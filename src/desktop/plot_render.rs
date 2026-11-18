@@ -217,6 +217,17 @@ fn thin_to_columns(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
     thinned
 }
 
+/// Everything the figure needs apart from its target and resolution.
+pub(super) struct Figure<'a> {
+    pub plot: &'a PreparedPlot,
+    pub legend: &'a PlotLegend,
+    pub visual: &'a PlotVisual,
+    pub canvas: &'a PlotCanvas,
+    pub panel_variables: &'a [String],
+}
+
+/// Render at the visual settings' DPI, as a PNG export does.
+#[cfg(test)]
 pub(super) fn render_line(
     plot: &PreparedPlot,
     settings: &PlotLegend,
@@ -225,6 +236,155 @@ pub(super) fn render_line(
     panel_variables: &[String],
 ) -> Result<egui::ColorImage> {
     visual.validate()?;
+    let figure = Figure {
+        plot,
+        legend: settings,
+        visual,
+        canvas,
+        panel_variables,
+    };
+    render_bitmap(&figure, f64::from(visual.dpi))
+}
+
+/// Draw the figure into a bitmap at `dpi`, where 96 DPI draws one pixel per
+/// reference pixel of the canvas. The figure is drawn at twice the size and
+/// averaged down, which smooths lines and text: Plotters' bitmap backend draws
+/// lines without anti-aliasing.
+pub(super) fn render_bitmap(figure: &Figure<'_>, dpi: f64) -> Result<egui::ColorImage> {
+    let scale = dpi / f64::from(PlotVisual::REFERENCE_DPI);
+    let side = |pixels: u32| ((f64::from(pixels) * scale).round() as usize).max(1);
+    let (width, height) = (side(figure.visual.width), side(figure.visual.height));
+    anyhow::ensure!(
+        width.max(height) <= 2 * PlotVisual::MAX_BITMAP_SIDE as usize,
+        "The plot is too large to draw"
+    );
+    // Supersampling quadruples the pixels, so very large figures skip it.
+    let factor = if width * height <= 4_000_000 { 2 } else { 1 };
+    let (wide, high) = (width * factor, height * factor);
+    let mut buffer = vec![255; wide * high * 3];
+    {
+        let area =
+            BitMapBackend::with_buffer(&mut buffer, (wide as u32, high as u32)).into_drawing_area();
+        draw_figure(&area, figure, scale * factor as f64)?;
+    }
+    Ok(egui::ColorImage::from_rgb(
+        [width, height],
+        &downsample(&buffer, (wide, high), factor),
+    ))
+}
+
+/// Average each `factor` × `factor` block of an RGB buffer into one pixel.
+fn downsample(pixels: &[u8], (width, height): (usize, usize), factor: usize) -> Vec<u8> {
+    if factor == 1 {
+        return pixels.to_vec();
+    }
+    let (out_width, out_height) = (width / factor, height / factor);
+    let count = (factor * factor) as u32;
+    let mut out = Vec::with_capacity(out_width * out_height * 3);
+    for y in 0..out_height {
+        for x in 0..out_width {
+            let mut sum = [0u32; 3];
+            for dy in 0..factor {
+                let row = (y * factor + dy) * width;
+                for dx in 0..factor {
+                    let index = (row + x * factor + dx) * 3;
+                    for (total, value) in sum.iter_mut().zip(&pixels[index..index + 3]) {
+                        *total += u32::from(*value);
+                    }
+                }
+            }
+            out.extend(sum.map(|total| ((total + count / 2) / count) as u8));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExportFormat {
+    Png,
+    Svg,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Svg => "svg",
+        }
+    }
+}
+
+/// Write the figure to a file. PNG uses the visual settings' DPI; SVG declares
+/// the canvas size in reference pixels, which viewers show at 96 DPI.
+pub(super) fn export(
+    figure: &Figure<'_>,
+    format: ExportFormat,
+    path: &std::path::Path,
+) -> Result<()> {
+    figure.visual.validate()?;
+    match format {
+        ExportFormat::Png => {
+            let image = render_bitmap(figure, f64::from(figure.visual.dpi))?;
+            let [width, height] = image.size;
+            let file = std::io::BufWriter::new(
+                std::fs::File::create(path)
+                    .with_context(|| format!("Could not create {}", path.display()))?,
+            );
+            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            // Record the DPI so that documents place the image at the canvas size.
+            let per_metre = (f64::from(figure.visual.dpi) / 0.0254).round() as u32;
+            encoder.set_pixel_dims(Some(png::PixelDimensions {
+                xppu: per_metre,
+                yppu: per_metre,
+                unit: png::Unit::Meter,
+            }));
+            let rgb: Vec<u8> = image
+                .pixels
+                .iter()
+                .flat_map(|pixel| [pixel.r(), pixel.g(), pixel.b()])
+                .collect();
+            encoder
+                .write_header()
+                .and_then(|mut writer| writer.write_image_data(&rgb))
+                .with_context(|| format!("Could not write {}", path.display()))?;
+        }
+        ExportFormat::Svg => {
+            // Plotters writes whole-number coordinates, so draw at four times
+            // the canvas size for quarter-pixel detail, then declare the canvas
+            // size so that viewers show it at its intended size.
+            const DETAIL: u32 = 4;
+            let (width, height) = (figure.visual.width, figure.visual.height);
+            let mut svg = String::new();
+            {
+                let area = SVGBackend::with_string(&mut svg, (width * DETAIL, height * DETAIL))
+                    .into_drawing_area();
+                draw_figure(&area, figure, f64::from(DETAIL))?;
+            }
+            let drawn = format!(r#"width="{}" height="{}""#, width * DETAIL, height * DETAIL);
+            let svg = svg.replacen(&drawn, &format!(r#"width="{width}" height="{height}""#), 1);
+            std::fs::write(path, svg)
+                .with_context(|| format!("Could not write {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Draw the figure on any Plotters backend, with `pixel_scale` backend pixels
+/// per reference pixel of the canvas.
+fn draw_figure<DB: DrawingBackend>(
+    area: &DrawingArea<DB, Shift>,
+    figure: &Figure<'_>,
+    pixel_scale: f64,
+) -> Result<()> {
+    let Figure {
+        plot,
+        legend: settings,
+        visual,
+        canvas,
+        panel_variables,
+    } = *figure;
     let [r, g, b] = canvas.background;
     let background = RGBColor(r, g, b);
     let luminance = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
@@ -232,11 +392,12 @@ pub(super) fn render_line(
     let series = &plot.series;
     let panels = panels(series, panel_variables);
     let family = plot_fonts::render_family(visual.font)?;
-    let px = |pixels| visual.scaled(pixels) as i32;
-    let width = px(visual.width);
-    let height = px(visual.height);
+    let px = |pixels: u32| (f64::from(pixels) * pixel_scale).round() as i32;
+    let (width, height) = area.dim_in_pixel();
+    let (width, height) = (width as i32, height as i32);
     let gap = px(10);
-    let stroke = visual.scaled(2).max(1);
+    let stroke = px(2).max(1) as u32;
+    let hairline = px(1).max(1) as u32;
     let tick_extra = visual.tick_label_size.saturating_sub(17);
     let axis_extra = visual.axis_label_size.saturating_sub(20);
     let x_area = px(57 + tick_extra + axis_extra);
@@ -302,7 +463,7 @@ pub(super) fn render_line(
             settings,
             &font,
             bounds,
-            visual,
+            (pixel_scale, visual.legend_size),
             !panel_variables.is_empty(),
         )?
     };
@@ -356,10 +517,7 @@ pub(super) fn render_line(
             })?
     };
     let rows = count.div_ceil(columns);
-    let figure_size = (width as u32, height as u32);
-    let mut buffer = vec![255; (figure_size.0 * figure_size.1 * 3) as usize];
     {
-        let area = BitMapBackend::with_buffer(&mut buffer, figure_size).into_drawing_area();
         let draw_error = |error| anyhow!("{error}");
         area.fill(&background).map_err(draw_error)?;
         let cell_width = chart_size.0 / columns as i32;
@@ -432,8 +590,11 @@ pub(super) fn render_line(
                     let (key, start, end) = endpoints(line);
                     major_positions.insert(key);
                     if canvas.major_grid {
-                        area.draw(&PathElement::new([start, end], foreground.mix(0.20)))
-                            .map_err(draw_error)?;
+                        area.draw(&PathElement::new(
+                            [start, end],
+                            foreground.mix(0.20).stroke_width(hairline),
+                        ))
+                        .map_err(draw_error)?;
                     }
                     Ok::<_, anyhow::Error>(())
                 })?;
@@ -445,8 +606,11 @@ pub(super) fn render_line(
                     |line| {
                         let (key, start, end) = endpoints(line);
                         if !major_positions.contains(&key) {
-                            area.draw(&PathElement::new([start, end], foreground.mix(0.10)))
-                                .map_err(draw_error)?;
+                            area.draw(&PathElement::new(
+                                [start, end],
+                                foreground.mix(0.10).stroke_width(hairline),
+                            ))
+                            .map_err(draw_error)?;
                         }
                         Ok::<_, anyhow::Error>(())
                     },
@@ -473,6 +637,9 @@ pub(super) fn render_line(
                 .x_desc(x_label)
                 .y_desc(y_label)
                 .disable_mesh()
+                // Plotters sizes tick marks in backend pixels; scale them with
+                // the rest of the figure so they keep their length at any DPI.
+                .set_all_tick_mark_size(px(5))
                 .axis_style(foreground.stroke_width(px(1) as u32))
                 .x_label_formatter(&|value| time_axis.label(*value).to_owned())
                 .y_label_formatter(&|value| {
@@ -499,7 +666,7 @@ pub(super) fn render_line(
                 area.draw_text(
                     offset,
                     &style,
-                    (x_pixels.end, y_pixels.end + px(10) + tick_height),
+                    (x_pixels.end, y_pixels.end + px(16) + tick_height),
                 )
                 .map_err(draw_error)?;
             }
@@ -529,7 +696,7 @@ pub(super) fn render_line(
                                     })
                                     .collect();
                                 points.dedup();
-                                draw_line_chunk(&area, &thin_to_columns(&points), color, stroke)?;
+                                draw_line_chunk(area, &thin_to_columns(&points), color, stroke)?;
                             }
                         }
                     }
@@ -550,12 +717,12 @@ pub(super) fn render_line(
                     settings,
                     &font,
                     (rectangle.2, rectangle.3),
-                    visual,
+                    (pixel_scale, visual.legend_size),
                     !panel_variables.is_empty(),
                 )? {
                     let position = plot_legend::align(settings.position, rectangle, legend.size());
                     legend.draw(
-                        &area,
+                        area,
                         position,
                         &font,
                         (background, foreground),
@@ -567,7 +734,7 @@ pub(super) fn render_line(
         if let (Some(legend), Some(rectangle)) = (&legend, reserved) {
             let position = plot_legend::align(settings.position, rectangle, legend.size());
             legend.draw(
-                &area,
+                area,
                 position,
                 &font,
                 (background, foreground),
@@ -578,10 +745,7 @@ pub(super) fn render_line(
             .map_err(draw_error)
             .context("Could not draw the line plot")?;
     }
-    Ok(egui::ColorImage::from_rgb(
-        [figure_size.0 as usize, figure_size.1 as usize],
-        &buffer,
-    ))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -900,7 +1064,7 @@ mod tests {
         assert!(thinned.len() <= 4 * 230 && thinned.len() < points.len() / 10);
         assert!(thinned.windows(2).all(|pair| pair[0] != pair[1]));
         for stroke in [1, 2, 3, 4, 5] {
-            let mut draw = |points: &[(i32, i32)]| -> Result<Vec<u8>> {
+            let draw = |points: &[(i32, i32)]| -> Result<Vec<u8>> {
                 let mut pixels = vec![255; width * height * 3];
                 {
                     let area =
@@ -924,6 +1088,125 @@ mod tests {
                 "stroke {stroke}: {differing} pixels differ"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn downsampling_averages_blocks() {
+        // A 4 × 2 image of black and white columns becomes two grey pixels.
+        let pixels: Vec<u8> = [0u8, 255, 0, 255, 0, 255, 0, 255]
+            .iter()
+            .flat_map(|value| [*value; 3])
+            .collect();
+        assert_eq!(downsample(&pixels, (4, 2), 2), [128; 6]);
+        assert_eq!(downsample(&pixels, (4, 2), 1), pixels);
+    }
+
+    #[test]
+    fn previews_follow_the_screen_and_exports_follow_the_settings() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        for (room, offset) in [("Kitchen", 0.0), ("Bedroom", 5.0)] {
+            let folder = root.join("House").join(room);
+            std::fs::create_dir_all(&folder)?;
+            let mut body = String::from("timestamp,pm25\n");
+            for minute in 0..600 {
+                let value = offset + 10.0 + (f64::from(minute) / 40.0).sin() * 4.0;
+                body.push_str(&format!(
+                    "2026-10-01T{:02}:{:02}:00Z,{value:.2}\n",
+                    minute / 60,
+                    minute % 60
+                ));
+            }
+            std::fs::write(folder.join("measure.csv"), body)?;
+        }
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            &root,
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let settings = PlotSettings {
+            general: PlotGeneral {
+                x: vec!["timestamp".into()],
+                y: vec!["particle-monitor_PM2.5".into()],
+                ..PlotGeneral::default()
+            },
+            groups: ["room".into()].into(),
+            ..PlotSettings::default()
+        };
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let lines = prepare_lines(&workspace, &revision, &table, &settings)?;
+        let plot = PreparedPlot::new(
+            lines,
+            settings.general.clone(),
+            &mut SeriesColors::default(),
+        )?;
+        let figure = Figure {
+            plot: &plot,
+            legend: &settings.legend,
+            visual: &settings.visual,
+            canvas: &settings.canvas,
+            panel_variables: &[],
+        };
+        // The canvas is 614 × 461 reference pixels: a screen with two pixels per
+        // point needs twice that, and a half-size preview half of it.
+        assert_eq!(render_bitmap(&figure, 192.0)?.size, [1228, 922]);
+        assert_eq!(render_bitmap(&figure, 48.0)?.size, [307, 231]);
+        let image = render_bitmap(&figure, 96.0)?;
+        assert_eq!(image.size, [614, 461]);
+        // Supersampling leaves blends between each line colour and the white
+        // background, which a bitmap drawn without anti-aliasing never has.
+        let RGBColor(r, g, b) = plot.colors[0];
+        let blends = image
+            .pixels
+            .iter()
+            .filter(|pixel| {
+                // How far each channel sits from the line colour towards white.
+                let shares: Vec<f32> = [(pixel.r(), r), (pixel.g(), g), (pixel.b(), b)]
+                    .iter()
+                    .map(|&(value, line)| {
+                        f32::from(value - line.min(value)) / f32::from(255 - line)
+                    })
+                    .collect();
+                let (low, high) = shares.iter().fold((1.0f32, 0.0f32), |(low, high), &share| {
+                    (low.min(share), high.max(share))
+                });
+                low > 0.1 && high < 0.9 && high - low < 0.08
+            })
+            .count();
+        assert!(blends > 500, "{blends} blended pixels");
+
+        let png_path = temp.path().join("plot.png");
+        export(&figure, ExportFormat::Png, &png_path)?;
+        let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&png_path)?));
+        let reader = decoder.read_info()?;
+        let info = reader.info();
+        assert_eq!((info.width, info.height), (640, 480));
+        let dims = info.pixel_dims.expect("DPI is recorded");
+        assert_eq!(dims.xppu, (100.0f64 / 0.0254).round() as u32);
+
+        let svg_path = temp.path().join("plot.svg");
+        export(&figure, ExportFormat::Svg, &svg_path)?;
+        let svg = std::fs::read_to_string(&svg_path)?;
+        assert!(
+            svg.starts_with(r#"<svg width="614" height="461" viewBox="0 0 2456 1844""#),
+            "{}",
+            &svg[..200]
+        );
+        assert!(svg.contains("Kitchen") && svg.contains("<polyline"));
+
+        // Exports refuse settings the Visual section would reject.
+        let huge = PlotVisual {
+            width: 2400,
+            dpi: 240,
+            ..settings.visual.clone()
+        };
+        let too_big = Figure {
+            visual: &huge,
+            ..figure
+        };
+        assert!(export(&too_big, ExportFormat::Png, &png_path).is_err());
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ use plotters::{
     prelude::*,
     style::text_anchor::{HPos, Pos, VPos},
 };
-use sensor_workbench::plot_view::{LegendPosition, PlotLegend, PlotVisual};
+use sensor_workbench::plot_view::{LegendPosition, PlotLegend};
 
 pub(super) struct LegendLayout {
     widths: Vec<i32>,
@@ -16,6 +16,7 @@ pub(super) struct LegendLayout {
     key: i32,
     line_width: i32,
     stroke: u32,
+    frame: u32,
 }
 
 impl LegendLayout {
@@ -24,16 +25,16 @@ impl LegendLayout {
         settings: &PlotLegend,
         font: &FontDesc<'_>,
         (width, height): (i32, i32),
-        visual: &PlotVisual,
+        (pixel_scale, text_size): (f64, u32),
         all_entries: bool,
     ) -> Result<Option<Self>> {
         let len = labels.len();
         if !settings.show || len == 0 {
             return Ok(None);
         }
-        let px = |pixels| visual.scaled(pixels) as i32;
+        let px = |pixels: u32| (f64::from(pixels) * pixel_scale).round() as i32;
         let padding = px(10);
-        let row = px(visual.legend_size + 7);
+        let row = px(text_size + 7);
         let key = px(32);
         let max_columns = ((width - 2 * padding) / (key + px(30))).max(1) as usize;
         let row_limit = ((height - 2 * padding) / row).max(1) as usize;
@@ -93,7 +94,8 @@ impl LegendLayout {
             row,
             key,
             line_width: px(23),
-            stroke: visual.scaled(2).max(1),
+            stroke: px(2).max(1) as u32,
+            frame: px(1).max(1) as u32,
         }))
     }
 
@@ -121,7 +123,7 @@ impl LegendLayout {
         .map_err(error)?;
         area.draw(&Rectangle::new(
             [(x, y), (x + w, y + h)],
-            foreground.mix(0.3),
+            foreground.mix(0.3).stroke_width(self.frame),
         ))
         .map_err(error)?;
         let text = TextStyle::from(font.clone())

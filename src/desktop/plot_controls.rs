@@ -1,5 +1,8 @@
 use super::{
-    plot_fonts, sidebar_sections,
+    plot_display::PlotDisplay,
+    plot_fonts,
+    plot_render::ExportFormat,
+    sidebar_sections,
     table_controls::{heading, history_buttons, show_history, Action},
     Desktop, SidebarTabColor,
 };
@@ -49,7 +52,7 @@ fn visual_controls(ui: &mut egui::Ui, visual: &mut PlotVisual) {
     for (label, value, range) in [
         ("Canvas width", &mut visual.width, PlotVisual::WIDTH),
         ("Canvas height", &mut visual.height, PlotVisual::HEIGHT),
-        ("DPI", &mut visual.dpi, PlotVisual::DPI),
+        ("PNG export DPI", &mut visual.dpi, PlotVisual::DPI),
     ] {
         ui.horizontal_wrapped(|ui| {
             ui.label(label);
@@ -84,6 +87,39 @@ fn visual_controls(ui: &mut egui::Ui, visual: &mut PlotVisual) {
             ui.label(label);
             ui.add(egui::DragValue::new(value).range(PlotVisual::TEXT_SIZE));
         });
+    }
+}
+
+/// Export buttons for the plot as it is shown, with the last export's outcome.
+fn export_controls(ui: &mut egui::Ui, display: &mut PlotDisplay) {
+    ui.separator();
+    ui.label("Export");
+    ui.horizontal(|ui| {
+        for format in [ExportFormat::Png, ExportFormat::Svg] {
+            let extension = format.extension();
+            let button = egui::Button::new(format!("{}…", extension.to_uppercase()));
+            if !ui.add_enabled(display.can_export(), button).clicked() {
+                continue;
+            }
+            let picked = rfd::FileDialog::new()
+                .set_title("Export plot")
+                .add_filter(extension.to_uppercase(), &[extension])
+                .set_file_name(format!("plot.{extension}"))
+                .save_file();
+            if let Some(mut path) = picked {
+                if path
+                    .extension()
+                    .is_none_or(|current| !current.eq_ignore_ascii_case(extension))
+                {
+                    path.set_extension(extension);
+                }
+                display.start_export(ui.ctx(), format, path);
+            }
+        }
+    });
+    ui.weak("Exports use the applied settings: PNG at the export DPI, SVG at the canvas size.");
+    if !display.export_message.is_empty() {
+        ui.label(&display.export_message);
     }
 }
 
@@ -314,6 +350,7 @@ impl Desktop {
             .plot_controls
             .entry(view)
             .or_insert_with(|| Controls::new(history.plot_settings()));
+        let display = &mut self.plot_display;
         let plot_issues = state
             .selected_columns(revision)
             .ok()
@@ -429,12 +466,14 @@ impl Desktop {
                         if let Err(error) = &valid {
                             ui.colored_label(ui.visuals().error_fg_color, error.to_string());
                         }
-                        ui.add_enabled(
-                            valid.is_ok() && controls.draft.visual != controls.applied.visual,
-                            egui::Button::new("Apply visual settings"),
-                        )
-                        .clicked()
-                        .then(|| PlotEdit::Visual {
+                        let apply = ui
+                            .add_enabled(
+                                valid.is_ok() && controls.draft.visual != controls.applied.visual,
+                                egui::Button::new("Apply visual settings"),
+                            )
+                            .clicked();
+                        export_controls(ui, display);
+                        apply.then(|| PlotEdit::Visual {
                             settings: controls.draft.visual.clone(),
                         })
                     } else if matches!(section, General | Grouping) {

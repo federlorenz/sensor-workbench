@@ -107,17 +107,25 @@ cargo run --locked
    settings** to redraw the plot.
    Plotters draws the legend as part of the figure. The **Legend** section
    controls its position, placement inside or outside the axes, and columns.
-   Use **Visual** to set the canvas width and height, DPI, font, and sizes
-   for axis labels, tick labels, and legend text. Canvas and text sizes use
-   reference pixels at 96 DPI. Higher DPI increases bitmap resolution while
-   keeping the canvas proportions and relative text sizes. An outside legend
-   is placed within the canvas, beside the axes. The default uses a 640 × 480
-   bitmap at 100 DPI, DejaVu Sans, and the Matplotlib colour cycle.
+   Use **Visual** to set the canvas width and height, the PNG export DPI,
+   font, and sizes for axis labels, tick labels, and legend text. Canvas and
+   text sizes use reference pixels at 96 DPI, so a higher DPI exports a larger
+   PNG with the same proportions and relative text sizes. An outside legend
+   is placed within the canvas, beside the axes. The defaults export a
+   640 × 480 PNG at 100 DPI, with DejaVu Sans and the Matplotlib colour cycle.
+   The preview does not depend on the DPI: it is drawn for your screen, with
+   one image pixel per screen pixel, at the canvas size or scaled down to fit
+   the pane. It redraws at the new size after the window or pane is resized.
+   Lines and text are smoothed by drawing at twice the resolution and
+   averaging. **Export** saves the plot as shown with the applied settings:
+   **PNG…** at the export DPI (recorded in the file), or **SVG…** at the
+   canvas size, with text set in the chosen font, which the viewer needs
+   installed to match.
    Use **Canvas** to set the background colour and toggle major or minor
    gridlines. The default is white with major gridlines enabled.
    Click **Apply visual settings** to redraw the plot
-   with the current series. Clear **Resize preview** to keep the configured
-   display size and scroll when the figure is larger than the pane. Save the
+   with the current series. Clear **Resize preview** to show the canvas at
+   its full size and scroll when it is larger than the pane. Save the
    view to keep these settings. Helvetica and Arial are available when the
    corresponding regular system font is installed. A saved view using an
    unavailable font displays with Ubuntu Light and keeps its original selection.
