@@ -1,0 +1,433 @@
+# Sensor Workbench
+
+A native Rust desktop app for scanning, tagging, and inspecting sensor logs.
+The app uses egui for the interface, Polars for Parquet storage and
+columnar table operations, and SQLite for the local catalog and portable datasets.
+
+## Get started
+
+Install stable Rust and a C compiler. On Linux, use a desktop with X11
+or Wayland and OpenGL support. From the project directory run:
+
+```bash
+cargo run --locked
+```
+
+1. Choose **Dataset → Scan folder**. The defaults use the bundled CSV and
+   Excel demo and its schema folder. The scan opens **Sources**, showing each
+   imported source’s identifier, sensor filter value, row count, tags, UTC
+   start and end times, and length. Columns run: identifier, monitor/sensor name, rows, start, end,
+   length, then metadata tags: scanned folder tags and scan tags, header tags
+   (in file order), schema metadata columns, and any other columns
+   (alphabetically). **Export metadata columns** uses the same order. Hover over an identifier to
+   see the source path. Click a header to sort or filter using categories,
+   inclusive numeric bounds, or UTC date/time bounds. Filters combine
+   across columns and affect only the Sources table.
+   Click a metadata cell to edit its text, then press Enter to commit or
+   Escape to cancel. Metadata headers offer **Edit visible cells…**, which
+   sets one value for all sources matching the current filters, including
+   rows outside the scroll viewport. Use **Select None** to deselect all
+   categories. Metadata headers also offer rename and remove actions.
+   Use **Delete sources** in the sidebar to select multiple sources with
+   checkboxes or Ctrl-click (Command-click on Mac) and delete them together.
+   A row's context menu also offers deletion. Save the dataset to keep
+   these changes.
+   Scan issues are available under **Needs attention**.
+   **Length** excludes logging gaps and is calculated at scan time and saved
+   with each source. By default it sums the intervals between distinct
+   timestamps that are not gaps, where a gap is an interval longer than 1.5
+   times the monitor's TOML `sampling_seconds` (or, if the schema omits it, the
+   median positive interval). Check **Use median gap to calculate length** in
+   **Scan folder** to use the number of distinct timestamps multiplied by the
+   median positive interval instead; a single distinct timestamp then counts one
+   `sampling_seconds` interval if the schema sets it. Datasets saved before this
+   change show first-to-last span until rescanned.
+   Each new scan stores the median positive interval between distinct timestamps for
+   each source, regardless of the length mode. A source with fewer than two distinct
+   timestamps has no observed median gap.
+   With a dataset open, **Scan folder** adds sources to it and returns to
+   **Sources**. Each scan can use different folder levels and metadata tags.
+   Enter an IANA zone such as `Africa/Dar_es_Salaam` in **Sources time zone**
+   to save the analysis zone for the new sources. A blank entry uses the source
+   schema's time zone or UTC offset. This field does not change how the schema
+   parses logfile timestamps. **Settings → Localize time** displays **Sources**
+   start and end in each source's zone and shows the applicable UTC offset.
+   A folder named `_` leaves its level's tag empty while preserving deeper
+   folder levels.
+   Rescans reuse the content fingerprint of unchanged files and the
+   timing summary of unchanged imported shards. Enable **Verify source
+   contents** to hash every candidate source file. A verification scan still
+   reuses valid Parquet imports. Up to four files are processed concurrently,
+   and sources and issues are published in discovery order.
+2. Select **Main view** to browse the imported records. Choose **New → Full View**
+   to start with all measurements and metadata, or **New → Simplified View**
+   to start with identifier, timestamp, start, end, length, scan tags, user-added
+   metadata, and schema fields marked `simplified_view`. Metadata from
+   `[csv.header_metadata]` and `metadata_columns` is available in Full Table.
+   Both start with identifier and omit the source path. **Table time** defaults
+   to **Source local time**, using each source's own time zone or UTC if none
+   was supplied. It applies to datetime values, filters, sorting, time bins,
+   calendar parts, completeness screening, and exports from the table. Choose
+   **UTC** before applying an aggregation to use UTC throughout. The explicit
+   **Datetime (UTC)** column is also available in **Columns** when the dataset has a local zone. Saved
+   aggregations retain their original time basis, including UTC for older
+   saved aggregations. The line plot uses the same time basis for `timestamp`.
+   **Length** displays source duration as days, hours, minutes, seconds, and milliseconds
+   (for example, `1d 01:02:05.007`). CSV exports use milliseconds.
+   New and loaded Full and Simplified views start with a blank central pane.
+   The display icon beside **Undo** and **Redo** cycles through **Nothing**,
+   **Table**, and **Plot**. Display modes belong to the open tab. The sidebar
+   controls still work with the central pane hidden. Table preparation and
+   viewport reads run only while **Table** is shown. **Plot** mode shows the
+   **General**, **Grouping**, **Axes**, **Legend**, **Visual**, **Canvas**, **Components**, **Panel**, and **History**
+   sections in the right sidebar. Use **General** to choose a plot type and
+   axes from the active view's columns. Use **Grouping** to select any of
+   those columns. Use **Apply** in each plot section to commit its settings.
+   Both sidebars show the same **History** and share **Undo** and **Redo**.
+   **Save view** keeps applied table and plot edits.
+   Choose **Line**, select one or more datetime X columns and numeric Y columns,
+   and apply the settings to draw the plot. Each grouping combination and
+   axis pairing uses one colour and legend entry. Each source has its own
+   path, and missing readings break paths. Filters and aggregation recalculate
+   the plot using the applied settings. Sections with unavailable columns
+   highlight the affected settings.
+   To split a line plot into panels, apply grouping, open **Panel**, enable
+   **Panel mode**, and select one or more applied grouping variables. Each
+   observed combination gets a titled panel, with the remaining groups drawn as separate
+   series. Panels share axis scales. An outside legend lists all series, while
+   an inside legend lists the series in its own panel. Use **Apply panel
+   settings** to redraw the plot.
+   Plotters draws the legend as part of the figure. The **Legend** section
+   controls its position, placement inside or outside the axes, and columns.
+   Use **Visual** to set the canvas width and height, DPI, font, and sizes
+   for axis labels, tick labels, and legend text. Canvas and text sizes use
+   reference pixels at 96 DPI. Higher DPI increases bitmap resolution while
+   keeping the canvas proportions and relative text sizes. An outside legend
+   is placed within the canvas, beside the axes. The default uses a 640 × 480
+   bitmap at 100 DPI, DejaVu Sans, and the Matplotlib colour cycle.
+   Use **Canvas** to set the background colour and toggle major or minor
+   gridlines. The default is white with major gridlines enabled.
+   Click **Apply visual settings** to redraw the plot
+   with the current series. Clear **Resize preview** to keep the configured
+   display size and scroll when the figure is larger than the pane. Save the
+   view to keep these settings. Helvetica and Arial are available when the
+   corresponding regular system font is installed. A saved view using an
+   unavailable font displays with Ubuntu Light and keeps its original selection.
+   Restart the app after installing a font.
+   Only visible rows are rendered, using 18-point rows.
+   Use **Columns**, **Filters**, and **Sort** in the table's left sidebar to configure
+   the view. The column selector in a Simplified Table lists only columns in
+   that preset. Use the **Up** and **Down** buttons in **Columns**, then **Apply columns**,
+   to change their order. In **Filters**, choose one of the displayed columns.
+   Text categories load automatically from the rows currently in the table.
+   You can also match text with a regular expression or set inclusive numerical
+   or datetime bounds in the selected column's clock. Datetime filters accept time-of-day bounds and
+   length bounds are entered in seconds. **Positive** keeps matches and **Negative**
+   removes them. Applying another filter narrows the current result, even when
+   it uses the same column. Applying an operation prepares its form for the
+   next operation. The **Undo** and **Redo** icons are at the top of the
+   table sidebar. **Undo** restores the table and sidebar inputs from before
+   Apply, and **Redo** restores the post-Apply state. **History** lists
+   the operations.
+   Use the **Save** icon in the left sidebar to name the current view and save
+   its edits and undo/redo position in the open dataset. The **Load** icon
+   lists saved Full, Simplified, and Coverage views, and includes an option
+   to delete a saved view. **Dataset → Save dataset** writes these changes to
+   the dataset file. A saved table runs against the current dataset,
+   including newly scanned sources.
+   Use **Tools → Export table…** to export the current table as CSV.
+   **Add column** inserts an empty text, numeric, or boolean column. **Map column
+   values** sets a column from typed conditions, with AND evaluated before OR.
+   **Calculate column values** accepts column names (use `col('name')` for names
+   with spaces or punctuation), numbers, booleans, arithmetic, comparison, and
+   boolean operators. For example, `PM - mean(PM)` centers a measurement on the
+   rows left by earlier filters. The supported aggregate functions are
+   `mean`, `sum`, `min`, `max`, and `count`. They skip missing values.
+   The **Expression syntax** panel lists supported math functions. Missing
+   operands and non-finite results produce missing values. Calculations return
+   a number or boolean and preserve the type when updating an existing column.
+   Edits replay from the saved table history over the imported dataset. Row-wise
+   transformations are evaluated when a page is read. Filtering and sorting
+   scan just the columns they need. Whole-table statistics scan their input
+   columns once per calculation step.
+
+3. Choose **Dataset → Save dataset** and use the system save dialog to
+   choose a folder and filename for the portable `.swb` file.
+   **Dataset → Open dataset** opens only **Sources**. Use **New** to create a
+   view or **Load** to open one you saved.
+   Use **Dataset → Close dataset** to release the open dataset and its views.
+   Save first to keep any newly imported sources.
+
+With a dataset open, **Dataset → Export metadata columns…** saves a CSV with one
+row per source: `identifier`, `start`, `end` (UTC), then every metadata column,
+including folder tags, scan tags and schema `metadata_columns`. **Dataset →
+Import metadata columns…** reads such a CSV, matches rows to sources by
+`identifier`, and updates any metadata value that differs, as one change that
+**Save dataset** keeps. A CSV column that is not yet a metadata column is
+created for all sources, so you can add columns by editing the CSV; a name that
+clashes with an existing column (ignoring case) is an error and nothing is
+applied. `start` and `end` are read-only and skipped, columns with blank or
+reserved names are ignored, and the status line reports added columns and rows
+with unknown identifiers.
+
+Use **Dataset → Merge datasets…** to append two or more saved `.swb`
+datasets. Add files with the system chooser, reorder them if needed, and
+click **Merge datasets**. The result opens on **Sources**. Use **Save
+dataset** to save the result as a new `.swb`.
+
+The **New** icon in the left sidebar opens a Full View, Simplified View,
+Sources View, or Coverages View. Click a view tab to activate it, or **×**
+to close it. Click a sidebar section header to expand its controls and
+collapse the other section. Click the expanded header to close it.
+The Sources sidebar has
+**Summary**, **Delete sources**, **Add column**, and **Map column values**.
+**Add column** creates an empty text metadata column with the entered name.
+**Map column values** maps a text metadata column using conditions on Sources
+columns. Join conditions with AND or OR (AND takes precedence). For list
+membership, enter one value per line. **Matches regex** is true when the
+column's text matches the regular expression anywhere (use `^` and `$` to match
+the whole value, `(?i)` to ignore case); missing values never match. Set a value for matching sources and
+either keep or set the value for other sources. The operation evaluates all
+sources against their original values, regardless of the table filters.
+Drag either sidebar's inner edge to resize it. The arrow at the top of each
+sidebar collapses it and reopens it at its previous width when space allows.
+**Activity** controls the scan and operation log.
+Plot and Coverage are placeholders. Older table views display imported
+records without applying historical analysis settings.
+
+## File and folder dialogs
+
+Browse buttons open system folder, open-file, or save-file dialogs. You can
+also type a path directly. On Linux, the dialogs use an XDG Desktop Portal
+backend that supports file selection, with Zenity available as a fallback.
+
+## Import options
+
+- Use **Browse…** beside **Source folder** to choose a directory. The scan
+  visits nested folders. Enable **Bundled monitor schemas** for UPAS,
+  PurpleAir, and LCM. Enable **Custom schemas** and choose **Folder** to load your own TOML
+  schemas. Choose **TOML file** to use an existing combined configuration. Use **Tools → Dataset tools… → Propose a schema from a sample**
+  to draft a custom schema.
+- A schema folder is scanned at its top level for `.toml` files. Each
+  monitor can have its own file with top-level `id`, `version`, and
+  `timestamp` keys and `[[fields]]` entries. See `demo/schemas/` for
+  examples. A `scan-tags.toml` file can set shared `tag_levels`. Set
+  these once or use identical values across files. Legacy `[[schemas]]`
+  files also work inside a folder. Duplicate schema IDs with the same
+  version and conflicting tag levels are reported as errors.
+- Set `simplified_view = true` in a `[[fields]]` entry (or `[[schemas.fields]]`
+  in a combined file) to show that measurement by default in a Simplified Table.
+  The default is `false`. This setting only controls the starting columns in that view.
+- Set optional `sampling_seconds` in a numeric `[[fields]]` entry
+  (`[[schemas.fields]]` in a combined file) to set the expected spacing of that
+  measurement for line plots. Use a positive whole number of seconds.
+
+  ```toml
+  [[fields]]
+  name = "PM2_5MC"
+  source = "PM2_5MC"
+  kind = "number"
+  sampling_seconds = 300
+  ```
+
+  If omitted, the scanner looks for a regular cadence in the source's valid
+  readings and saves it with the source. A line connects readings across
+  scheduled blanks and breaks when the next reading is more than 25% late.
+  For unknown cadence, blank rows continue to break the line. Older datasets
+  infer cadence from their stored measurements as needed. Regular aggregated
+  plots use their time-bin width. This field setting does not affect
+  aggregation completeness or source lengths.
+- Set `metadata_columns` at the top level of a schema (or inside a
+  `[[schemas]]` entry). Each entry can be a text column name, `[name, kind]`, or
+  `[name, kind, unit]`. For example:
+
+  ```toml
+  metadata_columns = ["operator", ["sample_mass", "number", "g"], ["batch", "text"]]
+  ```
+
+  Each matching source gets these columns, empty until filled in through source
+  editing or metadata CSV import. The `number` and `text` kinds are the same as
+  for measurement fields. Names must be unique, must
+  not repeat a folder tag level or scan tag, and cannot use reserved names such
+  as `identifier`, `start` or `end`.
+- A CSV schema can capture file header rows as metadata. Add a
+  `[csv.header_metadata]` table (`[schemas.csv.header_metadata]` in a combined
+  file) for logs whose rows above the header row look like
+  `name,value,unit/info`, as in UPAS logs:
+
+  ```toml
+  [csv]
+  header_row = 118
+  data_row = 120
+
+  [csv.header_metadata]
+  first_row = 2                  # default 1
+  last_row = 117                 # default: the row before header_row
+  prefix = "upas_"               # optional, added to every tag name
+  include = ["UPASserial", "SampleName", "FlowRate"]   # optional; default captures every row
+  exclude = ["LogFilename"]      # optional
+  columns = [["UPASserial", "text"], ["FlowRate", "number", "L/min"]]
+  ```
+
+  Each captured row becomes a metadata tag on that source, like a folder tag:
+  the name is the first field and the value is the second, trimmed, with the
+  schema's `missing` values stored as empty. Rows with fewer than two fields
+  (blank lines, section headings) are skipped. The optional `columns` entries use
+  names before the prefix is added. A declared field selected by the include and
+  exclude rules appears even when its value is absent. A schema unit takes
+  precedence over the third field from the file. Hover over the column header
+  in **Sources** to see the unit or note. Numeric metadata is available for
+  filtering and aggregation in **Full Table**. Blank or invalid numeric values
+  are read as missing there. A name that is reserved, repeated, or already used by a folder
+  tag, schema metadata column, or scan tag fails that file and is listed under
+  **Needs attention**; set a `prefix` or `exclude` the row. Header metadata
+  cannot be combined with `concatenate_by_folder` or worksheets. The bundled
+  UPAS schema captures a short list (serial, firmware, sample name, cartridge
+  ID and the main setup values); remove its `include` list to capture every row.
+- **Folder tag levels** names the metadata derived from nested folders.
+  Use **Add metadata tag** in the scan dialog to add source-wide metadata.
+  The scan assigns a
+  stable `identifier` tag and a `sensor` tag. PurpleAir files belonging
+  to the same folder share an identifier, and their original paths are
+  shown in the table.
+- **All variables** also imports named columns outside the schema.
+  Schema-defined fields retain their types. Extra fields are stored as
+  text to preserve values such as serial numbers with leading zeroes.
+  In the table, schema-specific columns are qualified with the schema ID.
+- Use **Needs attention → Review import** to inspect source rows, test or
+  draft a schema, select a matching schema, set a UTC offset or IANA time
+  zone, or set a file aside. PurpleAir files flagged as having a potentially
+  unset clock can be included after their timestamps have been checked.
+  Rescan applies the updated import settings. The previous revision
+  remains available.
+- **Activity** shows progress, the scan log, and job outcomes.
+  **Cancel scan** stops the import without publishing a new revision.
+  The dataset inspector also retains UPAS filter-summary import and export.
+
+## Dataset files
+
+A portable `.swb` contains the imported Parquet data and its metadata.
+It reopens without the original logs or import cache. The app reads the
+catalog at open and loads Parquet shards from the archive as needed,
+checking each shard's checksum on first read. Small shards use a bounded
+memory cache and oversized shards use temporary files that are released
+after the read. Keep the archive available while the dataset is open.
+
+Saving view or catalog changes back to the same archive usually updates
+only the catalog. Saving to a new filename or saving changes to the
+embedded set of shards needs room for a complete output file. Use
+`verify-dataset` to check all embedded data. The original logs are needed
+for rescans and import repairs.
+
+**Save view** and **Open view** also support lightweight JSON files that
+refer to a revision in the original cache. Keep that cache available at
+the path stored in the file. Older project and JSON files retain their
+saved analysis settings and history on round-trip.
+
+## Command line
+
+```bash
+cargo run --locked -- scan demo/logs demo/schemas sensor-cache demo.swb
+cargo run --locked -- scan demo/logs demo/schemas sensor-cache demo.swb --verify-contents
+cargo run --locked -- export demo.swb imported-records.csv
+cargo run --locked -- save-dataset sensor-view.json dataset.swb
+cargo run --locked -- verify-dataset dataset.swb
+cargo run --locked -- propose demo/logs/site-a/room-1/particles.csv timestamp
+```
+
+Set `SENSOR_WORKBENCH_PROFILE_TABLE=1` when launching the app to log the
+query phases for an edited table (raw filters, filters on edited values,
+whole-column statistics and sorting), plus viewport read timings. The **Activity** panel shows the
+total duration of table preparation.
+
+Run `cargo test --locked` for the scan, table, and persistence tests.
+The supplied-sensor integration tests also run with
+`SENSOR_WORKBENCH_SAMPLE` set to the extracted sensor sample directory
+and the test argument `--ignored`.
+
+## Query benchmark
+
+Sorted views reuse projected Parquet row groups between viewport reads.
+The decoded cache is limited to 128 MiB per sorted view, with separate
+limits on the number of retained groups and Parquet footers.
+
+The headless benchmark measures table preparation, Linux peak process RSS
+at preparation, and read latency for 20 deterministic 256-row pages.
+Use the same build profile and thread settings for comparisons.
+
+```bash
+python3 examples/generate_query_bench.py /tmp/swb-bench/logs
+cargo run --locked -- scan /tmp/swb-bench/logs /tmp/swb-bench/schema.toml /tmp/swb-bench/cache /tmp/swb-bench/views.json
+export RAYON_NUM_THREADS=4 POLARS_MAX_THREADS=4
+for operation in filter sort sort-scroll aggregate; do
+    cargo run --locked --example query_bench -- /tmp/swb-bench/views.json synthetic_m00 "$operation"
+done
+```
+
+The `sort` run jumps across the sorted table. The `sort-scroll` run walks through adjacent pages.
+
+The generator creates 32 CSV files with 1.6 million rows across 100 measurement
+columns in total. The benchmark also accepts an existing `.swb` and a numeric
+field name. Preparation and page timings start after the dataset opens.
+
+## Dataset methods in Rust
+
+The CLI and desktop can open the portable datasets produced by the Rust API.
+Use the same public field names for tags, measurements, and timestamps:
+
+```rust
+use sensor_workbench::{Dataset, dataset::{Condition, Filter, Value}};
+use std::path::Path;
+
+let a = Dataset::open(Path::new("campaign-a.swb"))?;
+let b = Dataset::open(Path::new("campaign-b.swb"))?;
+let combined = a.append(&b)?;
+let filtered = combined.subset(&[
+    Filter { field: "site", condition: Condition::Eq(Value::Text("site-a".into())) },
+    Filter { field: "particle-monitor_PM2.5", condition: Condition::Gt(Value::Number(25.0)) },
+])?;
+let sites = filtered.set_variable("site")?;
+filtered.save(Path::new("subset.swb"))?;
+# Ok::<(), anyhow::Error>(())
+```
+
+- `field_names()` lists the names accepted by both `subset` and `set_variable`.
+- `append` stacks rows in input order, including repeated imports. Source identifiers
+  are namespaced in the result and the original identifier is retained for provenance.
+- `subset` combines conditions with AND. `In` matches one of several values for a field.
+  Comparisons skip missing values. Use `IsMissing` or `IsPresent` to select them.
+  Timestamps use UTC milliseconds. The source's original start and end metadata remain
+  available after subsetting.
+- `set_variable` returns sorted distinct typed values, including `Value::Missing`
+  when at least one row lacks the field. An empty dataset returns an empty set.
+
+Operations leave the inputs intact. Append and metadata-only subsets reuse
+Parquet files through hard links when possible, with copies as a fallback.
+Row filters process one Parquet shard at a time and write changed shards into
+the derived work area. Save the result as `.swb` to keep it independently.
+These methods are available through the Rust API.
+
+### Querying without creating a dataset
+
+`Dataset::query` takes the same filters as `Dataset::subset`. A query can
+produce a scrollable table data source or stream projected batches for a plot:
+
+```rust
+let query = combined.query(&filters)?;
+let fields = ["timestamp_utc", "particle-monitor_PM2.5"];
+let table = query.table(&fields)?;
+let rows = table.read(0..256)?;
+let plot = query.plot(&fields)?;
+plot.for_each_batch(|rows| {
+    // Pass these typed rows to the plot's reducer or series builder.
+    Ok(())
+})?;
+```
+
+Both results support additional AND conditions through `subset` and distinct
+values through `set_variable`. Filtering on a field outside the projection is
+supported. Table preparation builds an index of matching row positions for
+random access, which may require scanning the filter columns once. Plot
+preparation defers reads until iteration and processes one shard at a time.
+Neither query writes Parquet. Use `Dataset::subset` to create a saveable dataset.
+These are Rust APIs for table and plot consumers.

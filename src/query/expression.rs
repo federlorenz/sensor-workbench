@@ -1,0 +1,669 @@
+//! Restricted table expressions. Only the tokens and functions below are executable.
+use crate::dataset::{FieldKind, Value};
+use anyhow::{bail, ensure, Context, Result};
+use regex::Regex;
+use std::sync::LazyLock;
+
+static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r#"^(?:[a-zA-Z_][a-zA-Z_0-9]*|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|'(?:[^'\\]|\\['\\])*'|"(?:[^"\\]|\\["\\])*"|\*\*|==|!=|<=|>=|[+*/%<>&|~(),-])"#,
+).unwrap()
+});
+
+pub(super) enum Expr {
+    Literal(Value),
+    Field(usize, FieldKind),
+    Unary(&'static str, Box<Expr>),
+    Binary(&'static str, Box<Expr>, Box<Expr>),
+    Math(fn(f64) -> f64, Box<Expr>),
+    Reduction(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Reduce {
+    Mean,
+    Sum,
+    Min,
+    Max,
+    Count,
+}
+
+pub(super) struct Expression {
+    pub expr: Expr,
+    pub reductions: Vec<(Reduce, Expr)>,
+}
+
+impl Expression {
+    pub fn parse(
+        input: &str,
+        resolve: impl Fn(&str) -> Result<(usize, FieldKind)>,
+    ) -> Result<Self> {
+        let mut tokens = Vec::new();
+        let mut tail = input.trim_start();
+        while !tail.is_empty() {
+            let token = TOKEN
+                .find(tail)
+                .context("Unsupported token in column expression")?
+                .as_str();
+            tokens.push(token);
+            ensure!(
+                tokens.len() <= 256,
+                "Column expressions support at most 256 tokens"
+            );
+            tail = tail[token.len()..].trim_start();
+        }
+        let mut parser = Parser {
+            tokens: tokens.into_iter().peekable(),
+            resolve,
+            reductions: Vec::new(),
+        };
+        let expr = parser.parse(0)?;
+        ensure!(
+            parser.tokens.peek().is_none(),
+            "Unexpected token at the end of the expression"
+        );
+        Ok(Self {
+            expr,
+            reductions: parser.reductions,
+        })
+    }
+}
+
+struct Parser<'a, F> {
+    tokens: std::iter::Peekable<std::vec::IntoIter<&'a str>>,
+    resolve: F,
+    reductions: Vec<(Reduce, Expr)>,
+}
+
+impl<F: Fn(&str) -> Result<(usize, FieldKind)>> Parser<'_, F> {
+    fn expect(&mut self, expected: &str) -> Result<()> {
+        ensure!(
+            self.tokens.next() == Some(expected),
+            "Expected {expected:?}"
+        );
+        Ok(())
+    }
+
+    fn parse(&mut self, min: u8) -> Result<Expr> {
+        let token = self.tokens.next().context("Incomplete column expression")?;
+        let mut left = match token {
+            "(" => {
+                let expr = self.parse(0)?;
+                self.expect(")")?;
+                expr
+            }
+            "+" => Expr::Unary("+", Box::new(self.parse(6)?)),
+            "-" => Expr::Unary("-", Box::new(self.parse(6)?)),
+            "~" => Expr::Unary("~", Box::new(self.parse(6)?)),
+            "true" | "True" => Expr::Literal(Value::Bool(true)),
+            "false" | "False" => Expr::Literal(Value::Bool(false)),
+            name if self.tokens.peek() == Some(&"(") => self.call(name)?,
+            number if number.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.') => {
+                let number = number.parse::<f64>()?;
+                ensure!(number.is_finite(), "Expected a finite number");
+                Expr::Literal(Value::Number(number))
+            }
+            name if name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_') => {
+                let (index, kind) = (self.resolve)(name)?;
+                Expr::Field(index, kind)
+            }
+            _ => bail!("Expected a constant, column, or approved function"),
+        };
+        while let Some(op) = self.tokens.peek().and_then(|token| binary(token)) {
+            let (op, precedence, next) = op;
+            if precedence < min {
+                break;
+            }
+            self.tokens.next();
+            left = Expr::Binary(op, Box::new(left), Box::new(self.parse(next)?));
+        }
+        Ok(left)
+    }
+
+    fn call(&mut self, name: &str) -> Result<Expr> {
+        self.expect("(")?;
+        if name == "col" {
+            let token = self
+                .tokens
+                .next()
+                .context("col expects a quoted column name")?;
+            ensure!(
+                token.starts_with(['\'', '"']),
+                "col expects a quoted column name"
+            );
+            let mut chars = token[1..token.len() - 1].chars();
+            let mut column = String::new();
+            while let Some(ch) = chars.next() {
+                column.push(if ch == '\\' {
+                    chars.next().context("Invalid escaped column name")?
+                } else {
+                    ch
+                });
+            }
+            self.expect(")")?;
+            let (index, kind) = (self.resolve)(&column)?;
+            return Ok(Expr::Field(index, kind));
+        }
+        let before = self.reductions.len();
+        let expr = self.parse(0)?;
+        self.expect(")")?;
+        if let Some(reduce) = match name {
+            "mean" => Some(Reduce::Mean),
+            "sum" => Some(Reduce::Sum),
+            "min" => Some(Reduce::Min),
+            "max" => Some(Reduce::Max),
+            "count" => Some(Reduce::Count),
+            _ => None,
+        } {
+            ensure!(
+                before == self.reductions.len(),
+                "Aggregate functions cannot be nested"
+            );
+            if !matches!(reduce, Reduce::Count) {
+                ensure!(numeric(expr.kind()?), "{name} requires numeric values");
+            } else {
+                expr.kind()?;
+            }
+            self.reductions.push((reduce, expr));
+            return Ok(Expr::Reduction(before));
+        }
+        let math: fn(f64) -> f64 = match name {
+            "abs" => f64::abs,
+            "sqrt" => f64::sqrt,
+            "exp" => f64::exp,
+            "ln" => f64::ln,
+            "log10" => f64::log10,
+            "round" => f64::round,
+            "floor" => f64::floor,
+            "ceil" => f64::ceil,
+            "sin" => f64::sin,
+            "cos" => f64::cos,
+            "tan" => f64::tan,
+            _ => bail!("Unknown column function {name:?}"),
+        };
+        Ok(Expr::Math(math, Box::new(expr)))
+    }
+}
+
+fn binary(token: &str) -> Option<(&'static str, u8, u8)> {
+    let (name, precedence) = match token {
+        "|" => ("|", 1),
+        "&" => ("&", 2),
+        "==" => ("==", 3),
+        "!=" => ("!=", 3),
+        "<" => ("<", 3),
+        "<=" => ("<=", 3),
+        ">" => (">", 3),
+        ">=" => (">=", 3),
+        "+" => ("+", 4),
+        "-" => ("-", 4),
+        "*" => ("*", 5),
+        "/" => ("/", 5),
+        "%" => ("%", 5),
+        "**" => return Some(("**", 7, 7)),
+        _ => return None,
+    };
+    Some((name, precedence, precedence + 1))
+}
+
+fn numeric(kind: FieldKind) -> bool {
+    matches!(kind, FieldKind::Number | FieldKind::Record)
+}
+
+fn number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => Some(*n),
+        Value::Record(n) => Some(*n as f64),
+        _ => None,
+    }
+}
+
+fn finite(value: f64) -> Value {
+    if value.is_finite() {
+        Value::Number(value)
+    } else {
+        Value::Missing
+    }
+}
+
+impl Expr {
+    pub fn kind(&self) -> Result<FieldKind> {
+        Ok(match self {
+            Self::Literal(Value::Bool(_)) => FieldKind::Boolean,
+            Self::Literal(_) | Self::Reduction(_) => FieldKind::Number,
+            Self::Field(_, kind) => *kind,
+            Self::Unary("~", expr) => {
+                ensure!(
+                    expr.kind()? == FieldKind::Boolean,
+                    "~ requires a boolean operand"
+                );
+                FieldKind::Boolean
+            }
+            Self::Unary(_, expr) | Self::Math(_, expr) => {
+                ensure!(numeric(expr.kind()?), "Expected a numeric operand");
+                FieldKind::Number
+            }
+            Self::Binary(op, left, right) => {
+                let (left, right) = (left.kind()?, right.kind()?);
+                match *op {
+                    "&" | "|" => {
+                        ensure!(
+                            left == FieldKind::Boolean && right == FieldKind::Boolean,
+                            "& and | require boolean operands"
+                        );
+                        FieldKind::Boolean
+                    }
+                    "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                        ensure!(
+                            left == right || (numeric(left) && numeric(right)),
+                            "Compare values of compatible types"
+                        );
+                        FieldKind::Boolean
+                    }
+                    _ => {
+                        ensure!(
+                            numeric(left) && numeric(right),
+                            "Arithmetic requires numeric operands"
+                        );
+                        FieldKind::Number
+                    }
+                }
+            }
+        })
+    }
+
+    pub fn eval(&self, row: &[Value], scalars: &[Value]) -> Value {
+        match self {
+            Self::Literal(value) => value.clone(),
+            Self::Field(index, _) => row[*index].clone(),
+            Self::Reduction(index) => scalars[*index].clone(),
+            Self::Unary(op, expr) => {
+                let value = expr.eval(row, scalars);
+                match (*op, value) {
+                    ("~", Value::Bool(value)) => Value::Bool(!value),
+                    ("-", value) => number(&value).map_or(Value::Missing, |n| finite(-n)),
+                    ("+", value) => number(&value).map_or(Value::Missing, finite),
+                    _ => Value::Missing,
+                }
+            }
+            Self::Math(fun, expr) => {
+                number(&expr.eval(row, scalars)).map_or(Value::Missing, |n| finite(fun(n)))
+            }
+            Self::Binary(op, left, right) => {
+                let (left, right) = (left.eval(row, scalars), right.eval(row, scalars));
+                if left == Value::Missing || right == Value::Missing {
+                    return Value::Missing;
+                }
+                let numbers = number(&left).zip(number(&right));
+                let order = || {
+                    numbers.map_or_else(|| left.cmp(&right), |(a, b)| a.partial_cmp(&b).unwrap())
+                };
+                match *op {
+                    "==" => Value::Bool(order().is_eq()),
+                    "!=" => Value::Bool(!order().is_eq()),
+                    "<" => Value::Bool(order().is_lt()),
+                    "<=" => Value::Bool(!order().is_gt()),
+                    ">" => Value::Bool(order().is_gt()),
+                    ">=" => Value::Bool(!order().is_lt()),
+                    "&" | "|" => match (left, right) {
+                        (Value::Bool(a), Value::Bool(b)) => {
+                            Value::Bool(if *op == "&" { a & b } else { a | b })
+                        }
+                        _ => Value::Missing,
+                    },
+                    op => numbers.map_or(Value::Missing, |(a, b)| {
+                        finite(match op {
+                            "+" => a + b,
+                            "-" => a - b,
+                            "*" => a * b,
+                            "/" => a / b,
+                            "%" => a % b,
+                            "**" => a.powf(b),
+                            _ => unreachable!(),
+                        })
+                    }),
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct Summary {
+    operation: Reduce,
+    count: u64,
+    value: f64,
+}
+
+impl Summary {
+    pub fn new(operation: Reduce) -> Self {
+        Self {
+            operation,
+            count: 0,
+            value: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, value: Value) {
+        if matches!(value, Value::Missing) {
+            return;
+        }
+        self.count += 1;
+        if let Some(value) = number(&value) {
+            self.value = match self.operation {
+                Reduce::Min if self.count > 1 => self.value.min(value),
+                Reduce::Max if self.count > 1 => self.value.max(value),
+                Reduce::Min | Reduce::Max => value,
+                _ => self.value + value,
+            };
+        }
+    }
+
+    pub fn finish(self) -> Value {
+        match self.operation {
+            Reduce::Count => Value::Number(self.count as f64),
+            _ if self.count == 0 => Value::Missing,
+            Reduce::Mean => finite(self.value / self.count as f64),
+            _ => finite(self.value),
+        }
+    }
+}
+
+impl Expr {
+    pub(super) fn remap(&mut self, slots: &[usize]) {
+        match self {
+            Self::Field(index, _) => *index = slots[*index],
+            Self::Unary(_, expr) | Self::Math(_, expr) => expr.remap(slots),
+            Self::Binary(_, a, b) => {
+                a.remap(slots);
+                b.remap(slots);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Expr {
+    pub(super) fn slots(&self, needed: &mut std::collections::BTreeSet<usize>) {
+        match self {
+            Self::Field(index, _) => {
+                needed.insert(*index);
+            }
+            Self::Unary(_, expr) | Self::Math(_, expr) => expr.slots(needed),
+            Self::Binary(_, left, right) => {
+                left.slots(needed);
+                right.slots(needed);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Expr {
+    pub(super) fn eval_columns(
+        &self,
+        columns: &[polars::prelude::Column],
+        scalars: &[Value],
+        len: usize,
+    ) -> Result<polars::prelude::Column> {
+        use super::columnar::{constant, dtype, finite};
+        use polars::prelude::{
+            BooleanChunked, ChunkApply, ChunkCompareEq, ChunkCompareIneq, Column, DataType,
+            Float64Chunked, IntoColumn,
+        };
+        let evaluate = |expr: &Expr| expr.eval_columns(columns, scalars, len);
+        let number = |column: Column| column.cast(&DataType::Float64);
+        match self {
+            Self::Literal(value) => Ok(constant(value, len)),
+            Self::Field(index, kind) => Ok(columns[*index].cast(&dtype(*kind))?),
+            Self::Reduction(index) => Ok(number(constant(&scalars[*index], len))?),
+            Self::Unary("~", expr) => Ok((!evaluate(expr)?.bool()?).into_column()),
+            Self::Unary(op, expr) => {
+                let values = number(evaluate(expr)?)?;
+                let values = values.f64()?;
+                finite(if *op == "-" {
+                    values.apply_values(|n| -n)
+                } else {
+                    values.clone()
+                })
+            }
+            Self::Math(function, expr) => {
+                finite(number(evaluate(expr)?)?.f64()?.apply_values(*function))
+            }
+            Self::Binary(op, left, right) => {
+                let mut a = evaluate(left)?;
+                let mut b = evaluate(right)?;
+                if numeric(left.kind()?) {
+                    a = number(a)?;
+                    b = number(b)?;
+                }
+                let compared = match *op {
+                    "&" | "|" => {
+                        let result = if *op == "&" { (&a & &b)? } else { (&a | &b)? };
+                        // The expression language propagates either missing operand.
+                        if a.null_count() == 0 && b.null_count() == 0 {
+                            return Ok(result);
+                        }
+                        let valid = &a.is_not_null() & &b.is_not_null();
+                        return Ok(result
+                            .bool()?
+                            .into_iter()
+                            .zip(&valid)
+                            .map(|(value, valid)| value.filter(|_| valid == Some(true)))
+                            .collect::<BooleanChunked>()
+                            .into_column());
+                    }
+                    "==" => a
+                        .as_materialized_series()
+                        .equal(b.as_materialized_series())?,
+                    "!=" => a
+                        .as_materialized_series()
+                        .not_equal(b.as_materialized_series())?,
+                    "<" => a.as_materialized_series().lt(b.as_materialized_series())?,
+                    "<=" => a
+                        .as_materialized_series()
+                        .lt_eq(b.as_materialized_series())?,
+                    ">" => a.as_materialized_series().gt(b.as_materialized_series())?,
+                    ">=" => a
+                        .as_materialized_series()
+                        .gt_eq(b.as_materialized_series())?,
+                    op => {
+                        let result =
+                            match op {
+                                "+" => (&a + &b)?,
+                                "-" => (&a - &b)?,
+                                "*" => (&a * &b)?,
+                                "/" => (&a / &b)?,
+                                "%" | "**" => {
+                                    // Use Rust's remainder and power semantics for saved expressions.
+                                    let values: Float64Chunked =
+                                        a.f64()?
+                                            .into_iter()
+                                            .zip(b.f64()?)
+                                            .map(|(a, b)| {
+                                                a.zip(b).map(|(a, b)| {
+                                                    if op == "%" {
+                                                        a % b
+                                                    } else {
+                                                        a.powf(b)
+                                                    }
+                                                })
+                                            })
+                                            .collect();
+                                    return finite(values);
+                                }
+                                _ => unreachable!("validated expression operator"),
+                            };
+                        return finite(result.f64()?.clone());
+                    }
+                };
+                Ok(compared.into_column())
+            }
+        }
+    }
+}
+
+impl Expression {
+    pub(super) fn slot_kinds(&self) -> std::collections::BTreeMap<usize, FieldKind> {
+        fn collect(expr: &Expr, kinds: &mut std::collections::BTreeMap<usize, FieldKind>) {
+            match expr {
+                Expr::Field(slot, kind) => {
+                    kinds.insert(*slot, *kind);
+                }
+                Expr::Unary(_, input) | Expr::Math(_, input) => collect(input, kinds),
+                Expr::Binary(_, lhs, rhs) => {
+                    collect(lhs, kinds);
+                    collect(rhs, kinds);
+                }
+                _ => {}
+            }
+        }
+        let mut kinds = std::collections::BTreeMap::new();
+        collect(&self.expr, &mut kinds);
+        for (_, reduction) in &self.reductions {
+            collect(reduction, &mut kinds);
+        }
+        kinds
+    }
+}
+
+impl Summary {
+    pub(super) fn update_column(&mut self, column: &polars::prelude::Column) -> Result<()> {
+        if matches!(self.operation, Reduce::Count) {
+            self.count += (column.len() - column.null_count()) as u64;
+        } else {
+            use polars::prelude::DataType;
+            for value in column
+                .cast(&DataType::Float64)?
+                .f64()?
+                .into_iter()
+                .flatten()
+            {
+                self.update(Value::Number(value));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::columnar;
+    use FieldKind as K;
+    use Value::{Bool, Missing, Number, Record, Text, Timestamp};
+
+    #[test]
+    fn columnar_operators_match_saved_row_expression_semantics() -> Result<()> {
+        let names = [
+            ("x", K::Number),
+            ("y", K::Number),
+            ("flag", K::Boolean),
+            ("label", K::Text),
+            ("other", K::Text),
+            ("date", K::Timestamp),
+            ("later", K::Timestamp),
+            ("record", K::Record),
+        ];
+        let rows = [
+            vec![
+                Number(-5.0),
+                Number(3.0),
+                Bool(false),
+                Text("a".into()),
+                Text("b".into()),
+                Timestamp(1),
+                Timestamp(2),
+                Record(7),
+            ],
+            vec![
+                Number(0.0),
+                Number(0.0),
+                Bool(true),
+                Missing,
+                Text("b".into()),
+                Missing,
+                Timestamp(0),
+                Record(1),
+            ],
+            vec![
+                Missing,
+                Number(2.0),
+                Bool(true),
+                Text("b".into()),
+                Text("b".into()),
+                Timestamp(2),
+                Timestamp(1),
+                Missing,
+            ],
+            vec![
+                Number(2.0),
+                Number(-2.0),
+                Missing,
+                Text("é".into()),
+                Text("z".into()),
+                Timestamp(3),
+                Timestamp(3),
+                Record(2),
+            ],
+        ];
+        let columns: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(slot, &(_, kind))| {
+                columnar::from_values(rows.iter().map(|row| row[slot].clone()), kind)
+            })
+            .collect();
+        for source in [
+            "x + 4 - y / 3 * 2",
+            "x / y",
+            "x % y",
+            "x ** y",
+            "sqrt(x)",
+            "-y",
+            "x < y",
+            "x != y",
+            "record == y",
+            "label >= other",
+            "label == other",
+            "date < later",
+            "~flag",
+            "flag <= (x < y)",
+            "flag & (x > 0)",
+            "flag | (x > 0)",
+            "~flag & true",
+            "x - mean(x)",
+            "count(flag)",
+        ] {
+            let expression = Expression::parse(source, |field| {
+                let index = names
+                    .iter()
+                    .position(|&(name, _)| name == field)
+                    .context("unknown test field")?;
+                Ok((index, names[index].1))
+            })?;
+            let mut scalars = Vec::new();
+            for (op, expr) in &expression.reductions {
+                let mut rowwise = Summary::new(*op);
+                for row in &rows {
+                    rowwise.update(expr.eval(row, &[]));
+                }
+                let mut columnwise = Summary::new(*op);
+                columnwise.update_column(&expr.eval_columns(&columns, &[], rows.len())?)?;
+                let scalar = columnwise.finish();
+                assert_eq!(scalar, rowwise.finish(), "{source}");
+                scalars.push(scalar);
+            }
+            let result = expression
+                .expr
+                .eval_columns(&columns, &scalars, rows.len())?;
+            for (index, row) in rows.iter().enumerate() {
+                assert_eq!(
+                    columnar::value(&result, index, expression.expr.kind()?)?,
+                    expression.expr.eval(row, &scalars),
+                    "{source}, row {index}"
+                );
+            }
+        }
+        Ok(())
+    }
+}

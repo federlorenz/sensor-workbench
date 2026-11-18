@@ -1,0 +1,810 @@
+use super::{
+    plot_fonts, sidebar_sections,
+    table_controls::{heading, history_buttons, show_history, Action},
+    Desktop, SidebarTabColor,
+};
+use eframe::egui;
+use sensor_workbench::{
+    dataset::FieldKind,
+    line_plot::validate_line,
+    plot_view::{
+        numerical, LegendPosition, PlotEdit, PlotFont, PlotLegend, PlotSettings, PlotType,
+        PlotVisual,
+    },
+    table_view::TableEdit,
+};
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(super) enum Section {
+    General,
+    Grouping,
+    Axes,
+    Legend,
+    Visual,
+    Canvas,
+    Components,
+    Panel,
+    History,
+}
+
+fn legend_controls(ui: &mut egui::Ui, legend: &mut PlotLegend) {
+    ui.checkbox(&mut legend.show, "Show legend");
+    ui.label("Legend position");
+    egui::ComboBox::from_id_salt("legend_position")
+        .selected_text(legend.position.label())
+        .show_ui(ui, |ui| {
+            for position in LegendPosition::ALL {
+                ui.selectable_value(&mut legend.position, position, position.label());
+            }
+        });
+    ui.checkbox(&mut legend.inside, "Place legend inside the plot");
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Legend columns");
+        ui.add(egui::DragValue::new(&mut legend.columns).range(1..=u32::MAX));
+    });
+}
+
+fn visual_controls(ui: &mut egui::Ui, visual: &mut PlotVisual) {
+    ui.checkbox(&mut visual.resize_preview, "Resize preview");
+    for (label, value, range) in [
+        ("Canvas width", &mut visual.width, PlotVisual::WIDTH),
+        ("Canvas height", &mut visual.height, PlotVisual::HEIGHT),
+        ("DPI", &mut visual.dpi, PlotVisual::DPI),
+    ] {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(label);
+            ui.add(egui::DragValue::new(value).range(range));
+        });
+    }
+    ui.label("Font");
+    if !plot_fonts::available(visual.font) {
+        ui.weak("Font unavailable on this system. Preview uses Ubuntu Light.");
+    }
+    egui::ComboBox::from_id_salt("plot_font")
+        .selected_text(visual.font.label())
+        .show_ui(ui, |ui| {
+            for font in PlotFont::ALL {
+                let available = plot_fonts::available(font);
+                ui.add_enabled_ui(available, |ui| {
+                    let label = if available {
+                        font.label().to_owned()
+                    } else {
+                        format!("{} (unavailable)", font.label())
+                    };
+                    ui.selectable_value(&mut visual.font, font, label);
+                });
+            }
+        });
+    for (label, value) in [
+        ("Axis labels", &mut visual.axis_label_size),
+        ("Tick labels", &mut visual.tick_label_size),
+        ("Legend text", &mut visual.legend_size),
+    ] {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(label);
+            ui.add(egui::DragValue::new(value).range(PlotVisual::TEXT_SIZE));
+        });
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Controls {
+    draft: PlotSettings,
+    applied: PlotSettings,
+}
+
+impl Controls {
+    pub(super) fn new(settings: PlotSettings) -> Self {
+        Self {
+            draft: settings.clone(),
+            applied: settings,
+        }
+    }
+
+    pub(super) fn restore(&mut self, edit: &PlotEdit, settings: PlotSettings) {
+        match edit {
+            PlotEdit::General { .. } => self.draft.general.clone_from(&settings.general),
+            PlotEdit::Grouping { .. } => self.draft.groups.clone_from(&settings.groups),
+            PlotEdit::Legend { .. } => self.draft.legend.clone_from(&settings.legend),
+            PlotEdit::Visual { .. } => self.draft.visual.clone_from(&settings.visual),
+            PlotEdit::Canvas { .. } => self.draft.canvas.clone_from(&settings.canvas),
+            PlotEdit::Panel { .. } => self.draft.panel.clone_from(&settings.panel),
+        }
+        self.applied = settings;
+    }
+}
+
+struct Columns<'a> {
+    fields: &'a [String],
+    kinds: &'a [FieldKind],
+}
+
+impl<'a> Columns<'a> {
+    fn matching(
+        &self,
+        accepts: impl Fn(FieldKind) -> bool + 'a,
+    ) -> impl Iterator<Item = &'a String> {
+        self.fields
+            .iter()
+            .zip(self.kinds)
+            .filter_map(move |(field, &kind)| accepts(kind).then_some(field))
+    }
+}
+
+impl Controls {
+    fn general(&mut self, ui: &mut egui::Ui, columns: &Columns<'_>) {
+        egui::ComboBox::from_id_salt("plot_type")
+            .selected_text(self.draft.general.plot_type.label())
+            .show_ui(ui, |ui| {
+                for choice in PlotType::ALL {
+                    ui.selectable_value(&mut self.draft.general.plot_type, choice, choice.label());
+                }
+            });
+        let plot_type = self.draft.general.plot_type;
+        if plot_type != PlotType::Histogram {
+            multi_picker(
+                ui,
+                "X axis",
+                columns.matching(move |kind| plot_type.allows_x(kind)),
+                &mut self.draft.general.x,
+            );
+        }
+        multi_picker(
+            ui,
+            "Y axis",
+            columns.matching(numerical),
+            &mut self.draft.general.y,
+        );
+    }
+
+    fn grouping(&mut self, ui: &mut egui::Ui, columns: &Columns<'_>) {
+        multi_picker(
+            ui,
+            "Group by",
+            columns.fields.iter(),
+            &mut self.draft.groups,
+        );
+    }
+}
+
+fn column_picker_popup(
+    ui: &mut egui::Ui,
+    id: &str,
+    selected: impl Into<egui::WidgetText>,
+    close_behavior: egui::PopupCloseBehavior,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let frame_height = egui::Frame::popup(ui.style()).total_margin().sum().y;
+    let popup_height = (ui.ctx().screen_rect().height() * 0.75)
+        .min(520.0)
+        .min(ui.spacing().default_area_size.y);
+    let height = (popup_height - frame_height).max(0.0);
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .height(height)
+        .close_behavior(close_behavior)
+        .show_ui(ui, |ui| {
+            // ComboBox height is a maximum. Reserve the full list area even
+            // when the current plot type only allows a few columns.
+            ui.set_min_height(height);
+            contents(ui);
+        });
+}
+
+fn multi_picker<'a, Selection>(
+    ui: &mut egui::Ui,
+    label: &str,
+    choices: impl Iterator<Item = &'a String>,
+    selected: &mut Selection,
+) where
+    Selection: ColumnSelection,
+{
+    let mut choices: Vec<_> = choices.collect();
+    let current = selected.fields();
+    let unavailable: Vec<_> = current
+        .iter()
+        .filter(|field| !choices.contains(field))
+        .map(|field| (*field).clone())
+        .collect();
+    choices.extend(unavailable.iter());
+    ui.label(label);
+    let caption = match current.as_slice() {
+        [] => "Choose columns".into(),
+        [field] => heading(field).into(),
+        fields => format!("{} columns selected", fields.len()),
+    };
+    if choices.is_empty() {
+        ui.weak("No eligible columns");
+        return;
+    }
+    column_picker_popup(
+        ui,
+        label,
+        caption,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            for field in choices {
+                let mut checked = selected.contains_field(field);
+                let response = if unavailable.contains(field) {
+                    ui.checkbox(&mut checked, format!("{} (unavailable)", heading(field)))
+                } else {
+                    ui.checkbox(&mut checked, heading(field))
+                };
+                if response.changed() {
+                    selected.set(field, checked);
+                }
+            }
+        },
+    );
+}
+
+trait ColumnSelection {
+    fn fields(&self) -> Vec<&String>;
+    fn contains_field(&self, field: &str) -> bool;
+    fn set(&mut self, field: &str, selected: bool);
+}
+
+impl ColumnSelection for Vec<String> {
+    fn fields(&self) -> Vec<&String> {
+        self.iter().collect()
+    }
+
+    fn contains_field(&self, field: &str) -> bool {
+        self.iter().any(|name| name == field)
+    }
+
+    fn set(&mut self, field: &str, selected: bool) {
+        if selected {
+            self.push(field.into());
+        } else {
+            self.retain(|name| name != field);
+        }
+    }
+}
+
+impl ColumnSelection for std::collections::BTreeSet<String> {
+    fn fields(&self) -> Vec<&String> {
+        self.iter().collect()
+    }
+
+    fn contains_field(&self, field: &str) -> bool {
+        self.contains(field)
+    }
+
+    fn set(&mut self, field: &str, selected: bool) {
+        if selected {
+            self.insert(field.into());
+        } else {
+            self.remove(field);
+        }
+    }
+}
+
+impl Desktop {
+    pub(super) fn plot_sidebar(&mut self, ui: &mut egui::Ui) {
+        use Section::*;
+        use SidebarTabColor::*;
+
+        let Some(view) = self.selectable_display_view() else {
+            return;
+        };
+        let Some(state) = self.active_table_state() else {
+            return;
+        };
+        let Some(revision) = &self.revision else {
+            return;
+        };
+        let Some(history) = self
+            .document
+            .as_ref()
+            .and_then(|doc| doc.table_history(view))
+        else {
+            return;
+        };
+        let idle = self.job.is_none();
+        let mut action = ui
+            .horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                history_buttons(ui, idle, Some(history))
+            })
+            .inner;
+        ui.separator();
+
+        let controls = self
+            .plot_controls
+            .entry(view)
+            .or_insert_with(|| Controls::new(history.plot_settings()));
+        let plot_issues = state
+            .selected_columns(revision)
+            .ok()
+            .map(|(fields, kinds)| validate_line(fields, kinds, &controls.applied))
+            .unwrap_or_default();
+        sidebar_sections(
+            ui,
+            ("plot_sections", view),
+            &mut self.plot_section,
+            [
+                (
+                    General,
+                    "General",
+                    if plot_issues.general.is_empty() {
+                        Teal
+                    } else {
+                        Red
+                    },
+                ),
+                (
+                    Grouping,
+                    "Grouping",
+                    if plot_issues.grouping.is_empty() {
+                        Purple
+                    } else {
+                        Red
+                    },
+                ),
+                (Axes, "Axes", Green),
+                (Legend, "Legend", Amber),
+                (Visual, "Visual", Teal),
+                (Canvas, "Canvas", Blue),
+                (Components, "Components", Blue),
+                (Panel, "Panel", Teal),
+                (History, "History", Amber),
+            ],
+            |ui, section| {
+                if section == History {
+                    show_history(ui, history);
+                    return;
+                }
+                let problems = match section {
+                    General => &plot_issues.general[..],
+                    Grouping => &plot_issues.grouping[..],
+                    _ => &[],
+                };
+                for problem in problems {
+                    ui.colored_label(ui.visuals().error_fg_color, problem);
+                }
+                ui.add_enabled_ui(idle, |ui| {
+                    let edit = if section == Legend {
+                        legend_controls(ui, &mut controls.draft.legend);
+                        ui.add_enabled(
+                            controls.draft.legend != controls.applied.legend,
+                            egui::Button::new("Apply legend"),
+                        )
+                        .clicked()
+                        .then(|| PlotEdit::Legend {
+                            settings: controls.draft.legend.clone(),
+                        })
+                    } else if section == Panel {
+                        let groups = &controls.applied.groups;
+                        let panel = &mut controls.draft.panel;
+                        if groups.is_empty() {
+                            let mut enabled = false;
+                            ui.add_enabled(false, egui::Checkbox::new(&mut enabled, "Panel mode"));
+                            ui.weak("Apply a grouping before enabling panel mode.");
+                            return;
+                        }
+                        panel.variables.retain(|field| groups.contains(field));
+                        if ui.checkbox(&mut panel.enabled, "Panel mode").changed()
+                            && panel.enabled
+                            && panel.variables.is_empty()
+                        {
+                            panel.variables.extend(groups.first().cloned());
+                        }
+                        ui.add_enabled_ui(panel.enabled, |ui| {
+                            multi_picker(
+                                ui,
+                                "Panel variables",
+                                groups.iter(),
+                                &mut panel.variables,
+                            );
+                        });
+                        let valid = !panel.variables.is_empty();
+                        ui.add_enabled(
+                            (!panel.enabled || valid) && *panel != controls.applied.panel,
+                            egui::Button::new("Apply panel settings"),
+                        )
+                        .clicked()
+                        .then(|| PlotEdit::Panel {
+                            settings: panel.clone(),
+                        })
+                    } else if section == Canvas {
+                        let canvas = &mut controls.draft.canvas;
+                        ui.horizontal(|ui| {
+                            ui.label("Background colour");
+                            ui.color_edit_button_srgb(&mut canvas.background);
+                        });
+                        ui.checkbox(&mut canvas.major_grid, "Show major gridlines");
+                        ui.checkbox(&mut canvas.minor_grid, "Show minor gridlines");
+                        ui.add_enabled(
+                            *canvas != controls.applied.canvas,
+                            egui::Button::new("Apply canvas settings"),
+                        )
+                        .clicked()
+                        .then(|| PlotEdit::Canvas {
+                            settings: canvas.clone(),
+                        })
+                    } else if section == Visual {
+                        visual_controls(ui, &mut controls.draft.visual);
+                        let valid = controls.draft.visual.validate();
+                        if let Err(error) = &valid {
+                            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                        }
+                        ui.add_enabled(
+                            valid.is_ok() && controls.draft.visual != controls.applied.visual,
+                            egui::Button::new("Apply visual settings"),
+                        )
+                        .clicked()
+                        .then(|| PlotEdit::Visual {
+                            settings: controls.draft.visual.clone(),
+                        })
+                    } else if matches!(section, General | Grouping) {
+                        let (fields, kinds) = match state.selected_columns(revision) {
+                            Ok(columns) => columns,
+                            Err(error) => {
+                                ui.colored_label(ui.visuals().error_fg_color, error);
+                                return;
+                            }
+                        };
+                        let columns = Columns { fields, kinds };
+                        if section == General {
+                            ui.label("Plot type");
+                            controls.general(ui, &columns);
+                            ui.add_enabled(
+                                controls.draft.general != controls.applied.general,
+                                egui::Button::new("Apply plot settings"),
+                            )
+                            .clicked()
+                            .then(|| PlotEdit::General {
+                                settings: controls.draft.general.clone(),
+                            })
+                        } else {
+                            controls.grouping(ui, &columns);
+                            ui.add_enabled(
+                                controls.draft.groups != controls.applied.groups,
+                                egui::Button::new("Apply grouping"),
+                            )
+                            .clicked()
+                            .then(|| PlotEdit::Grouping {
+                                columns: controls.draft.groups.clone(),
+                            })
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(edit) = edit {
+                        action = Some(Action::Edit(TableEdit::Plot { edit }));
+                    }
+                });
+            },
+        );
+        if let Some(action) = action {
+            if let Err(error) = self.apply_table_action(view, action) {
+                self.show_error(error);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_history_restores_plot_controls_and_round_trips_saved_views() -> anyhow::Result<()> {
+        use sensor_workbench::{
+            ingest,
+            model::{Config, Document},
+            plot_view::PlotGeneral,
+            project,
+            table_view::{Sort, TableLayout},
+        };
+        use std::path::Path;
+
+        let temp = tempfile::tempdir()?;
+        let cache = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(Path::new("demo/logs"), &cache, &config)?;
+        let mut doc = Document::new(cache, revision.id.clone());
+        let view = doc.add_table(TableLayout::Full)?;
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision);
+        desktop.plot_controls.insert(view, Controls::default());
+        desktop
+            .plot_controls
+            .get_mut(&view)
+            .unwrap()
+            .draft
+            .legend
+            .show = false;
+        let original_table = desktop.active_table_state().unwrap();
+
+        let legend = PlotLegend {
+            position: LegendPosition::TopLeft,
+            show: true,
+            inside: true,
+            columns: 3,
+        };
+        desktop.apply_table_action(
+            view,
+            Action::Edit(TableEdit::Plot {
+                edit: PlotEdit::General {
+                    settings: PlotGeneral {
+                        x: vec!["timestamp".into()],
+                        y: vec!["particle-monitor_PM2.5".into()],
+                        ..PlotGeneral::default()
+                    },
+                },
+            }),
+        )?;
+        assert!(std::sync::Arc::ptr_eq(
+            &original_table,
+            &desktop.active_table_state().unwrap()
+        ));
+        assert!(!desktop.plot_controls[&view].draft.legend.show);
+        desktop.apply_table_action(
+            view,
+            Action::Edit(TableEdit::Plot {
+                edit: PlotEdit::Grouping {
+                    columns: ["timestamp".into()].into(),
+                },
+            }),
+        )?;
+        desktop.apply_table_action(
+            view,
+            Action::Edit(TableEdit::Sort {
+                by: Some(Sort {
+                    field: "timestamp".into(),
+                    descending: true,
+                }),
+            }),
+        )?;
+        desktop.apply_table_action(
+            view,
+            Action::Edit(TableEdit::Plot {
+                edit: PlotEdit::Legend {
+                    settings: legend.clone(),
+                },
+            }),
+        )?;
+        assert_eq!(desktop.plot_controls[&view].draft.legend, legend);
+
+        desktop.apply_table_action(view, Action::Undo)?;
+        assert_eq!(
+            desktop.plot_controls[&view].draft.legend,
+            PlotLegend::default()
+        );
+        assert!(desktop
+            .active_table_state()
+            .unwrap()
+            .settings
+            .sort
+            .is_some());
+        desktop.apply_table_action(view, Action::Undo)?;
+        assert!(desktop
+            .active_table_state()
+            .unwrap()
+            .settings
+            .sort
+            .is_none());
+        assert!(desktop.plot_controls[&view]
+            .draft
+            .groups
+            .contains("timestamp"));
+        desktop.apply_table_action(view, Action::Redo)?;
+        assert!(desktop
+            .active_table_state()
+            .unwrap()
+            .settings
+            .sort
+            .is_some());
+
+        let doc = desktop.document.as_mut().unwrap();
+        doc.save_view(view, "Plot and table", false)?;
+        let path = temp.path().join("project.swb");
+        project::save(&path, doc, desktop.revision.as_ref().unwrap())?;
+        let (doc, revision, workspace) = project::open(&path)?;
+        desktop.open_document(doc, revision, Some(workspace));
+        let doc = desktop.document.as_mut().unwrap();
+        let loaded = doc.load_view("Plot and table")?;
+        let history = doc.table_history(loaded).unwrap();
+        assert_eq!(history.cursor(), 3);
+        assert_eq!(
+            history
+                .edits()
+                .iter()
+                .map(TableEdit::label)
+                .collect::<Vec<_>>(),
+            [
+                "Set plot type and axes",
+                "Set plot grouping",
+                "Sort timestamp (descending)",
+                "Set plot legend"
+            ]
+        );
+        let controls = Controls::new(history.plot_settings());
+        assert_eq!(controls.draft.general.x, ["timestamp"]);
+        assert!(controls.draft.groups.contains("timestamp"));
+        assert_eq!(controls.draft.legend, PlotLegend::default());
+
+        desktop.activate_view();
+        assert_eq!(desktop.selectable_display_view(), Some(loaded));
+        desktop.plot_controls.insert(loaded, controls);
+        desktop.apply_table_action(loaded, Action::Redo)?;
+        assert_eq!(desktop.plot_controls[&loaded].draft.legend, legend);
+        assert!(desktop
+            .active_table_state()
+            .unwrap()
+            .settings
+            .sort
+            .is_some());
+        let visual = PlotVisual {
+            dpi: 144,
+            resize_preview: false,
+            width: 800,
+            font: PlotFont::Arial,
+            ..PlotVisual::default()
+        };
+        let plot_generation = desktop.plot_generation;
+        desktop.apply_table_action(
+            loaded,
+            Action::Edit(TableEdit::Plot {
+                edit: PlotEdit::Visual {
+                    settings: visual.clone(),
+                },
+            }),
+        )?;
+        assert_eq!(desktop.plot_generation, plot_generation);
+        assert_eq!(desktop.plot_controls[&loaded].draft.visual, visual);
+        desktop.apply_table_action(loaded, Action::Undo)?;
+        assert_eq!(
+            desktop.plot_controls[&loaded].draft.visual,
+            PlotVisual::default()
+        );
+        desktop.apply_table_action(loaded, Action::Redo)?;
+
+        let canvas = sensor_workbench::plot_view::PlotCanvas {
+            background: [230, 240, 250],
+            major_grid: false,
+            minor_grid: true,
+        };
+        desktop.apply_table_action(
+            loaded,
+            Action::Edit(TableEdit::Plot {
+                edit: PlotEdit::Canvas {
+                    settings: canvas.clone(),
+                },
+            }),
+        )?;
+        assert_eq!(desktop.plot_generation, plot_generation);
+        desktop.apply_table_action(loaded, Action::Undo)?;
+        assert_eq!(
+            desktop.plot_controls[&loaded].draft.canvas,
+            Default::default()
+        );
+        desktop.apply_table_action(loaded, Action::Redo)?;
+        let legacy: PlotEdit = serde_json::from_str(
+            r#"{"section":"panel","settings":{"enabled":true,"variable":"timestamp"}}"#,
+        )?;
+        let PlotEdit::Panel { settings: legacy } = legacy else {
+            unreachable!()
+        };
+        assert_eq!(legacy.variables, ["timestamp"]);
+        let legacy_empty: sensor_workbench::plot_view::PlotPanel =
+            serde_json::from_str(r#"{"enabled":false,"variable":null}"#)?;
+        assert!(legacy_empty.variables.is_empty());
+
+        let panel = sensor_workbench::plot_view::PlotPanel {
+            enabled: true,
+            variables: vec!["timestamp".into()],
+        };
+        desktop.apply_table_action(
+            loaded,
+            Action::Edit(TableEdit::Plot {
+                edit: PlotEdit::Panel {
+                    settings: panel.clone(),
+                },
+            }),
+        )?;
+        assert_eq!(desktop.plot_generation, plot_generation);
+        desktop.apply_table_action(loaded, Action::Undo)?;
+        assert!(!desktop.plot_controls[&loaded].draft.panel.enabled);
+        desktop.apply_table_action(loaded, Action::Redo)?;
+        let doc = desktop.document.as_mut().unwrap();
+        doc.save_view(loaded, "Custom appearance", false)?;
+        project::save(&path, doc, desktop.revision.as_ref().unwrap())?;
+        let (mut doc, _, _workspace) = project::open(&path)?;
+        let saved = doc.load_view("Custom appearance")?;
+        assert_eq!(
+            doc.table_history(saved).unwrap().plot_settings().visual,
+            visual
+        );
+        assert_eq!(
+            doc.table_history(saved).unwrap().plot_settings().canvas,
+            canvas
+        );
+        let plot = doc.table_history(saved).unwrap().plot_settings();
+        assert_eq!(plot.panel, panel);
+        assert_eq!(
+            plot.panel_variables()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["timestamp"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_and_long_column_popups_use_the_same_height() {
+        for screen_height in [560.0, 800.0] {
+            let screen =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, screen_height));
+            let measure = |offset, count| {
+                let ctx = egui::Context::default();
+                let mut popup = egui::Id::NULL;
+                for _ in 0..3 {
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                ui.add_space(offset);
+                                popup = ui
+                                    .make_persistent_id(egui::Id::new("columns"))
+                                    .with("popup");
+                                ui.memory_mut(|mem| mem.open_popup(popup));
+                                column_picker_popup(
+                                    ui,
+                                    "columns",
+                                    "Choose column",
+                                    egui::PopupCloseBehavior::CloseOnClick,
+                                    |ui| {
+                                        for index in 0..count {
+                                            ui.label(format!("Column {index}"));
+                                        }
+                                    },
+                                );
+                            });
+                        },
+                    );
+                }
+                ctx.memory(|mem| mem.area_rect(popup)).unwrap()
+            };
+            let sparse = measure(70.0, 2);
+            let long = measure(210.0, 80);
+            assert!(sparse.height() >= 400.0, "{sparse:?}");
+            assert!(
+                (sparse.height() - long.height()).abs() < 1.0,
+                "{sparse:?} {long:?}"
+            );
+            assert!(screen.contains_rect(sparse), "{sparse:?}");
+            assert!(screen.contains_rect(long), "{long:?}");
+        }
+    }
+
+    #[test]
+    fn plot_types_use_the_expected_column_kinds() {
+        use FieldKind::*;
+        let fields = ["timestamp", "site", "pm25", "pm25_count", "good"].map(str::to_owned);
+        let columns = Columns {
+            fields: &fields,
+            kinds: &[Timestamp, Text, Number, Record, Boolean],
+        };
+        for (plot_type, expected) in [
+            (PlotType::Line, &["timestamp"][..]),
+            (PlotType::Box, &["site"]),
+            (PlotType::Scatter, &["pm25", "pm25_count"]),
+            (PlotType::Histogram, &[]),
+            (PlotType::Bar, &["site"]),
+        ] {
+            let x: Vec<_> = columns
+                .matching(move |kind| plot_type.allows_x(kind))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(x, expected);
+        }
+        let y: Vec<_> = columns.matching(numerical).map(String::as_str).collect();
+        assert_eq!(y, ["pm25", "pm25_count"]);
+    }
+}

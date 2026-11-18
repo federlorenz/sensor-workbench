@@ -1,0 +1,1549 @@
+use anyhow::{ensure, Context, Result};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+pub const TIME: &str = "_timestamp_utc_ms";
+pub const ROW: &str = "_source_record";
+pub const SENSOR: &str = "sensor";
+pub const IDENTIFIER: &str = "identifier";
+pub const VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Number,
+    Text,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Field {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_seconds: Option<u32>,
+    pub name: String,
+    pub source: String,
+    pub kind: Kind,
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub simplified_view: bool,
+    #[serde(default)]
+    pub unit: String,
+}
+
+/// Schema declaration for source metadata. A bare name retains the text default.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum MetadataColumn {
+    Name(String),
+    Typed((String, Kind)),
+    WithUnit((String, Kind, String)),
+}
+
+impl MetadataColumn {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Name(name) | Self::Typed((name, _)) | Self::WithUnit((name, _, _)) => name,
+        }
+    }
+
+    pub fn kind(&self) -> Option<&Kind> {
+        match self {
+            Self::Name(_) => None,
+            Self::Typed((_, kind)) | Self::WithUnit((_, kind, _)) => Some(kind),
+        }
+    }
+
+    pub fn unit(&self) -> Option<&str> {
+        match self {
+            Self::WithUnit((_, _, unit)) => Some(unit),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn declaration(&self) -> Option<MetadataType> {
+        Some(MetadataType {
+            kind: self.kind()?.clone(),
+            unit: self.unit().map(str::to_owned),
+        })
+    }
+
+    pub(crate) fn rename(&mut self, replacement: &str) {
+        match self {
+            Self::Name(name) | Self::Typed((name, _)) | Self::WithUnit((name, _, _)) => {
+                *name = replacement.to_owned();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MetadataType {
+    pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schema {
+    pub id: String,
+    pub version: u32,
+    pub timestamp: String,
+    #[serde(default)]
+    pub timestamp_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_seconds: Option<u32>,
+    /// Metadata columns that every scanned source of this monitor has, empty until filled in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata_columns: Vec<MetadataColumn>,
+    #[serde(default)]
+    pub utc_offset_minutes: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<chrono_tz::Tz>,
+    #[serde(default = "comma")]
+    pub delimiter: char,
+    #[serde(default)]
+    pub sheet: Option<String>,
+    #[serde(default)]
+    pub missing: Vec<String>,
+    pub fields: Vec<Field>,
+    #[serde(default, skip_serializing_if = "CsvLayout::is_default")]
+    pub csv: CsvLayout,
+}
+
+impl Schema {
+    pub(crate) fn parse_timestamp(&self, value: &str) -> Result<i64> {
+        parse_time_in_zone(
+            value,
+            self.timestamp_format.as_deref(),
+            self.utc_offset_minutes,
+            self.time_zone,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CsvLayout {
+    #[serde(default)]
+    pub header_row: Option<u32>,
+    #[serde(default)]
+    pub data_row: Option<u32>,
+    #[serde(default)]
+    pub concatenate_by_folder: bool,
+    #[serde(default)]
+    pub blank_header_from_sibling: bool,
+    #[serde(default)]
+    pub trim_substitute: bool,
+    #[serde(default)]
+    pub allow_short_rows: bool,
+    /// Capture `name,value,unit/info` rows above the CSV header row as source metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_metadata: Option<HeaderMetadata>,
+}
+
+/// Which rows of a CSV preamble become source metadata tags.
+///
+/// Each row is `name,value[,unit/info]`, split with the schema's delimiter. Blank rows and
+/// rows with fewer than two fields (such as section headings) are skipped.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderMetadata {
+    /// First one-based row to read. Defaults to 1.
+    #[serde(default)]
+    pub first_row: Option<u32>,
+    /// Last one-based row to read. Defaults to the row before `header_row`.
+    #[serde(default)]
+    pub last_row: Option<u32>,
+    /// Text added to the start of every tag name.
+    #[serde(default)]
+    pub prefix: String,
+    /// Capture only these names (before the prefix is added). Empty captures every row.
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// Skip these names (before the prefix is added).
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Type and unit declarations keyed by the preamble name before adding the prefix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<MetadataColumn>,
+}
+
+impl CsvLayout {
+    pub fn header_row(&self) -> u32 {
+        self.header_row.unwrap_or(1)
+    }
+    pub fn data_row(&self) -> u32 {
+        self.data_row
+            .unwrap_or_else(|| self.header_row().saturating_add(1))
+    }
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+fn comma() -> char {
+    ','
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub tag_levels: Vec<String>,
+    pub schemas: Vec<Schema>,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let cfg = if path.is_dir() {
+            Self::load_folder(path)?
+        } else {
+            toml::from_str(&fs::read_to_string(path)?)
+                .with_context(|| format!("Read schema configuration {}", path.display()))?
+        };
+        cfg.validate()
+            .with_context(|| format!("Validate schema configuration {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    fn load_folder(path: &Path) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SchemaFile {
+            tag_levels: Option<Vec<String>>,
+            #[serde(default)]
+            schemas: Vec<Schema>,
+        }
+
+        let mut files = Vec::new();
+        for entry in
+            fs::read_dir(path).with_context(|| format!("Read schema folder {}", path.display()))?
+        {
+            let file = entry?.path();
+            if file
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+                && file.is_file()
+            {
+                files.push(file);
+            }
+        }
+        files.sort();
+
+        let mut schemas = Vec::new();
+        let mut ids = std::collections::BTreeMap::new();
+        let mut tag_levels = None;
+        for file in files {
+            let (file_schemas, file_tags) = (|| -> Result<_> {
+                let value: toml::Table = toml::from_str(&fs::read_to_string(&file)?)?;
+                if value.contains_key("schemas")
+                    || value.contains_key("tag_levels") && !value.contains_key("id")
+                {
+                    let config: SchemaFile = toml::Value::Table(value).try_into()?;
+                    ensure!(
+                        !config.schemas.is_empty() || config.tag_levels.is_some(),
+                        "Define a schema or tag_levels"
+                    );
+                    Ok((config.schemas, config.tag_levels))
+                } else {
+                    let schema: Schema = toml::Value::Table(value).try_into()?;
+                    Ok((vec![schema], None))
+                }
+            })()
+            .with_context(|| format!("Read schema file {}", file.display()))?;
+            if let Some(levels) = file_tags {
+                if let Some((previous, previous_file)) = &tag_levels {
+                    ensure!(
+                        previous == &levels,
+                        "Conflicting tag_levels in {} and {}",
+                        file.display(),
+                        previous_file
+                    );
+                } else {
+                    tag_levels = Some((levels, file.display().to_string()));
+                }
+            }
+            for schema in file_schemas {
+                if let Some(previous) =
+                    ids.insert((schema.id.clone(), schema.version), file.clone())
+                {
+                    anyhow::bail!(
+                        "Duplicate schema {} v{} in {} and {}",
+                        schema.id,
+                        schema.version,
+                        previous.display(),
+                        file.display()
+                    );
+                }
+                Self {
+                    tag_levels: Vec::new(),
+                    schemas: vec![schema.clone()],
+                }
+                .validate()
+                .with_context(|| {
+                    format!(
+                        "Validate schema {} v{} in {}",
+                        schema.id,
+                        schema.version,
+                        file.display()
+                    )
+                })?;
+                schemas.push(schema);
+            }
+        }
+        ensure!(
+            !schemas.is_empty(),
+            "No monitor schemas found in {}",
+            path.display()
+        );
+        Ok(Self {
+            tag_levels: tag_levels.map_or_else(Vec::new, |(levels, _)| levels),
+            schemas,
+        })
+    }
+
+    /// A custom file or folder, when supplied, defines the default folder tag levels.
+    pub fn for_scan(custom: Option<&Path>, include_bundled: bool) -> Result<Self> {
+        let mut config = custom.map(Self::load).transpose()?;
+        if include_bundled {
+            let bundled: Self = toml::from_str(include_str!("../schemas/sensor-logs.toml"))
+                .context("Read bundled monitor schemas")?;
+            if let Some(config) = &mut config {
+                for schema in bundled.schemas {
+                    ensure!(
+                        !config.schemas.iter().any(|custom| custom.id == schema.id && custom.version == schema.version),
+                        "Custom schema {} v{} duplicates a bundled schema. Use custom schemas only, or give the custom schema a different ID or version.",
+                        schema.id, schema.version
+                    );
+                    config.schemas.push(schema);
+                }
+            } else {
+                config = Some(bundled);
+            }
+        }
+        let config = config
+            .context("Select bundled monitor schemas or provide a custom schema folder or file")?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn with_folder_tag_levels(mut self, input: &str) -> Result<Self> {
+        if !input.trim().is_empty() {
+            self.tag_levels = input.split(',').map(str::trim).map(str::to_owned).collect();
+            self.validate()?;
+        }
+        Ok(self)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let mut tags = std::collections::BTreeSet::new();
+        ensure!(
+            self.tag_levels
+                .iter()
+                .all(|tag| !tag.trim().is_empty() && tags.insert(tag.to_lowercase())),
+            "Folder tag names must be non-empty and unique"
+        );
+        ensure!(
+            !self.tag_levels.iter().any(|tag| [
+                IDENTIFIER,
+                SENSOR,
+                "timestamp",
+                "start",
+                "end",
+                "source",
+                "source_record"
+            ]
+            .iter()
+            .any(|name| tag.eq_ignore_ascii_case(name))),
+            "A folder tag uses a reserved dataset column name"
+        );
+        let mut schemas = std::collections::BTreeSet::new();
+        ensure!(!self.schemas.is_empty(), "Define at least one schema");
+        for schema in &self.schemas {
+            ensure!(
+                !schema.id.trim().is_empty() && schemas.insert((&schema.id, schema.version)),
+                "Schema ID and version must uniquely identify a schema"
+            );
+            ensure!(
+                !schema.timestamp.trim().is_empty(),
+                "Timestamp column cannot be empty"
+            );
+            ensure!(
+                schema.sampling_seconds.is_none_or(|seconds| seconds > 0),
+                "Schema sampling interval must be at least one second"
+            );
+            let mut metadata = std::collections::BTreeSet::new();
+            for column in &schema.metadata_columns {
+                let name = column.name();
+                ensure!(
+                    !name.is_empty() && name.trim() == name,
+                    "Metadata column names must be non-empty, without leading or trailing spaces"
+                );
+                ensure!(
+                    !is_reserved_metadata_name(name),
+                    "Metadata column {name:?} uses a reserved name"
+                );
+                ensure!(
+                    metadata.insert(name.to_lowercase()),
+                    "Duplicate metadata column {name:?} in schema {}",
+                    schema.id
+                );
+                ensure!(
+                    !self
+                        .tag_levels
+                        .iter()
+                        .any(|tag| tag.eq_ignore_ascii_case(name)),
+                    "Metadata column {name:?} duplicates a folder tag"
+                );
+            }
+            ensure!(
+                schema.delimiter.is_ascii()
+                    && !matches!(schema.delimiter, '\r' | '\n' | '\0' | '"'),
+                "Unsupported CSV delimiter"
+            );
+            ensure!(
+                schema.fields.len() > 0,
+                "Schema {} has no measurement fields",
+                schema.id
+            );
+            ensure!(
+                schema.csv.header_row() > 0 && schema.csv.data_row() > schema.csv.header_row(),
+                "CSV data row must follow its one-based header row"
+            );
+            ensure!(
+                !schema.csv.blank_header_from_sibling || schema.csv.concatenate_by_folder,
+                "A sibling header requires folder concatenation"
+            );
+            if let Some(spec) = &schema.csv.header_metadata {
+                ensure!(
+                    schema.sheet.is_none(),
+                    "Header metadata applies to CSV files, not worksheets"
+                );
+                ensure!(
+                    !schema.csv.concatenate_by_folder,
+                    "Header metadata cannot be combined with folder concatenation"
+                );
+                let first = spec.first_row.unwrap_or(1);
+                let last = spec
+                    .last_row
+                    .unwrap_or_else(|| schema.csv.header_row().saturating_sub(1));
+                ensure!(
+                    first >= 1 && first <= last && last < schema.csv.header_row(),
+                    "Header metadata rows must run from row 1 or later to a row before the CSV header row"
+                );
+                ensure!(
+                    spec.include
+                        .iter()
+                        .chain(&spec.exclude)
+                        .all(|name| !name.trim().is_empty() && name.trim() == name),
+                    "Header metadata names must be non-empty, without leading or trailing spaces"
+                );
+                let mut names = BTreeSet::new();
+                for column in &spec.columns {
+                    let raw = column.name();
+                    let name = format!("{}{raw}", spec.prefix);
+                    ensure!(
+                        !raw.is_empty() && raw.trim() == raw,
+                        "Header metadata column names must be non-empty, without leading or trailing spaces"
+                    );
+                    ensure!(
+                        names.insert(name.to_lowercase()),
+                        "Duplicate header metadata column {raw:?}"
+                    );
+                    ensure!(
+                        !is_reserved_metadata_name(&name)
+                            && !metadata.contains(&name.to_lowercase())
+                            && !self.tag_levels.iter().any(|tag| tag.eq_ignore_ascii_case(&name)),
+                        "Header metadata column {name:?} is reserved or duplicates another metadata column"
+                    );
+                }
+            }
+            let mut names = std::collections::BTreeSet::new();
+            let mut sources = std::collections::BTreeSet::from([schema.timestamp.as_str()]);
+            for field in &schema.fields {
+                ensure!(
+                    field.sampling_seconds.is_none_or(|seconds| seconds > 0),
+                    "Field {} sampling interval must be at least one second",
+                    field.name
+                );
+                ensure!(
+                    !field.name.trim().is_empty()
+                        && !matches!(field.name.as_str(), TIME | ROW)
+                        && !field.name.eq_ignore_ascii_case(IDENTIFIER)
+                        && names.insert(field.name.as_str()),
+                    "Duplicate, empty or reserved field {}",
+                    field.name
+                );
+                ensure!(
+                    !field.source.trim().is_empty() && sources.insert(field.source.as_str()),
+                    "Duplicate or empty source column {}",
+                    field.source
+                );
+            }
+            ensure!(
+                (-1439..=1439).contains(&schema.utc_offset_minutes),
+                "Invalid UTC offset"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Names that metadata columns cannot use: generated tags, internal columns, and the
+/// headings of the Sources table.
+pub fn is_reserved_metadata_name(name: &str) -> bool {
+    [
+        IDENTIFIER,
+        SENSOR,
+        TIME,
+        ROW,
+        "timestamp",
+        "timestamp_utc",
+        "source",
+        "source_record",
+        "start",
+        "end",
+        "length",
+        "rows",
+        "group",
+        "statistics",
+        "weekday",
+        "interval_start_utc",
+        "Monitor/sensor name",
+        "Start datetime (UTC)",
+        "End datetime (UTC)",
+    ]
+    .iter()
+    .any(|reserved| reserved.eq_ignore_ascii_case(name))
+}
+
+pub fn parse_time(value: &str, format: Option<&str>, offset: i32) -> Result<i64> {
+    parse_time_in_zone(value, format, offset, None)
+}
+
+pub fn parse_utc_range_bound(input: &str, upper: bool, time_only: bool) -> Result<i64> {
+    if time_only {
+        use chrono::{NaiveTime, Timelike};
+        let time = input
+            .parse::<NaiveTime>()
+            .or_else(|_| NaiveTime::parse_from_str(input, "%H:%M"))
+            .context("Enter a UTC time as HH:MM or HH:MM:SS")?;
+        return Ok(i64::from(time.num_seconds_from_midnight()) * 1000
+            + i64::from(time.nanosecond() / 1_000_000));
+    }
+    let date_only = input.parse::<NaiveDate>().is_ok();
+    let time =
+        parse_time(input, None, 0).context("Enter a UTC date (YYYY-MM-DD) or a date and time")?;
+    Ok(time + if upper && date_only { 86_399_999 } else { 0 })
+}
+
+fn parse_time_in_zone(
+    value: &str,
+    format: Option<&str>,
+    offset: i32,
+    time_zone: Option<chrono_tz::Tz>,
+) -> Result<i64> {
+    if let Ok(time) = DateTime::parse_from_rfc3339(value) {
+        return Ok(time.timestamp_millis());
+    }
+    let zone = FixedOffset::east_opt(offset * 60).context("Invalid UTC offset")?;
+    if let Some(format) = format {
+        if let Ok(time) = DateTime::parse_from_str(value, format) {
+            return Ok(time.timestamp_millis());
+        }
+    }
+    let time = match format {
+        Some(format) => NaiveDateTime::parse_from_str(value, format).or_else(|_| {
+            NaiveDate::parse_from_str(value, format).map(|date| date.and_hms_opt(0, 0, 0).unwrap())
+        })?,
+        None => value
+            .parse::<NaiveDateTime>()
+            .or_else(|_| NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f"))
+            .or_else(|_| {
+                value
+                    .parse::<NaiveDate>()
+                    .map(|date| date.and_hms_opt(0, 0, 0).unwrap())
+            })?,
+    };
+    if let Some(zone) = time_zone {
+        return match zone.from_local_datetime(&time) {
+            chrono::LocalResult::Single(timestamp) => Ok(timestamp.timestamp_millis()),
+            chrono::LocalResult::Ambiguous(..) => anyhow::bail!(
+                "Local timestamp is ambiguous in {zone}; provide an explicit UTC offset"
+            ),
+            chrono::LocalResult::None => anyhow::bail!("Local timestamp does not exist in {zone}"),
+        };
+    }
+    Ok(zone
+        .from_local_datetime(&time)
+        .single()
+        .context("Invalid local timestamp")?
+        .timestamp_millis())
+}
+
+pub fn time_label(value: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(value)
+        .map(|time| time.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+        .unwrap_or_else(|| value.to_string())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Shard {
+    pub file: String,
+    pub rows: usize,
+    pub min: i64,
+    pub max: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ShardOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShardOrigin {
+    pub key: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Source {
+    pub key: String,
+    pub path: String,
+    pub sheet: Option<String>,
+    pub schema: Schema,
+    pub tags: BTreeMap<String, String>,
+    /// Optional analysis zone assigned to this source when it was scanned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_time_zone: Option<chrono_tz::Tz>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upas_volume_m3: Option<f64>,
+    pub shards: Vec<Shard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_identifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_bounds: Option<(i64, i64)>,
+    /// Physical field names and inferred intervals, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_cadence_ms: Option<BTreeMap<String, i64>>,
+    /// Tags captured from the file header, in file order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_tags: Vec<String>,
+    /// Unit or note text shown for source tags, by tag name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tag_info: BTreeMap<String, String>,
+    /// Explicit schema datatypes for metadata cells. Older sources use text.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tag_types: BTreeMap<String, MetadataType>,
+    /// Tags from the scanned folder levels, then the scan's own metadata tags, in scan order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scan_tags: Vec<String>,
+    /// Length in milliseconds, calculated when the source was scanned. Older datasets omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_ms: Option<i64>,
+    /// Median positive interval between distinct timestamps, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_gap_ms: Option<i64>,
+}
+
+impl Source {
+    pub(crate) fn time_zone(&self) -> SourceTimeZone {
+        if let Some(zone) = self.source_time_zone.or(self.schema.time_zone) {
+            SourceTimeZone::Named(zone)
+        } else {
+            SourceTimeZone::Fixed(self.fixed_time_offset().unwrap_or_else(|| Utc.fix()))
+        }
+    }
+
+    pub fn time_zone_label(&self) -> String {
+        if let Some(zone) = self.source_time_zone.or(self.schema.time_zone) {
+            return zone.to_string();
+        }
+        match self.fixed_time_offset() {
+            Some(offset) if offset.local_minus_utc() != 0 => format!("UTC{offset}"),
+            _ => "UTC".into(),
+        }
+    }
+
+    pub fn local_time_label(&self, timestamp: i64) -> String {
+        let Some(time) = DateTime::<Utc>::from_timestamp_millis(timestamp) else {
+            return timestamp.to_string();
+        };
+        const FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f %:z";
+        if let Some(zone) = self.source_time_zone.or(self.schema.time_zone) {
+            time.with_timezone(&zone).format(FORMAT).to_string()
+        } else if let Some(offset) = self.fixed_time_offset() {
+            time.with_timezone(&offset).format(FORMAT).to_string()
+        } else {
+            time.format(FORMAT).to_string()
+        }
+    }
+
+    fn fixed_time_offset(&self) -> Option<FixedOffset> {
+        FixedOffset::east_opt(self.schema.utc_offset_minutes.checked_mul(60)?)
+    }
+
+    /// The saved length, or the first-to-last span for datasets saved without one.
+    pub fn length(&self) -> Option<i64> {
+        self.length_ms.or_else(|| {
+            self.bounds()
+                .map(|(start, end)| end.saturating_sub(start).max(0))
+        })
+    }
+
+    pub fn bounds(&self) -> Option<(i64, i64)> {
+        self.imported_bounds.or_else(|| {
+            Some((
+                self.shards.iter().map(|shard| shard.min).min()?,
+                self.shards.iter().map(|shard| shard.max).max()?,
+            ))
+        })
+    }
+
+    pub fn shard_key<'a>(&'a self, shard: &'a Shard) -> &'a str {
+        shard
+            .origin
+            .as_ref()
+            .map_or(&self.key, |origin| &origin.key)
+    }
+
+    pub fn contains_file(&self, key: &str) -> bool {
+        self.key == key || self.shards.iter().any(|shard| self.shard_key(shard) == key)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum SourceTimeZone {
+    Named(chrono_tz::Tz),
+    Fixed(FixedOffset),
+}
+
+impl SourceTimeZone {
+    pub(crate) fn is_utc(self) -> bool {
+        match self {
+            Self::Named(zone) => zone == chrono_tz::UTC,
+            Self::Fixed(offset) => offset.local_minus_utc() == 0,
+        }
+    }
+
+    pub(crate) fn wall_time(self, utc_ms: i64) -> i64 {
+        let offset = match self {
+            Self::Fixed(offset) => offset,
+            Self::Named(zone) => {
+                let Some(time) = DateTime::from_timestamp_millis(utc_ms) else {
+                    return utc_ms;
+                };
+                zone.offset_from_utc_datetime(&time.naive_utc()).fix()
+            }
+        };
+        utc_ms.saturating_add(i64::from(offset.local_minus_utc()) * 1000)
+    }
+
+    pub(crate) fn wall_interval_width(self, start: i64, width: i64) -> Option<i64> {
+        let Self::Named(zone) = self else {
+            return Some(width);
+        };
+        let before = |wall_ms| -> Option<i64> {
+            let wall = DateTime::from_timestamp_millis(wall_ms)?.naive_utc();
+            use chrono::LocalResult::*;
+            match zone.from_local_datetime(&wall) {
+                Single(time) => Some(time.timestamp_millis()),
+                None => chrono_tz::GapInfo::new(&wall, &zone)?
+                    .end
+                    .map(|time| time.timestamp_millis()),
+                Ambiguous(first, second) => {
+                    // The clock repeats this boundary. In addition to everything
+                    // before its first occurrence, count the portion of the fold
+                    // between the offset transition and its second occurrence.
+                    let first_ms = first.timestamp_millis();
+                    let second_ms = second.timestamp_millis();
+                    let (mut low, mut high) = (first_ms, second_ms);
+                    while high - low > 1 {
+                        let mid = low.midpoint(high);
+                        let time = DateTime::from_timestamp_millis(mid)?;
+                        if zone.offset_from_utc_datetime(&time.naive_utc()) == *first.offset() {
+                            low = mid;
+                        } else {
+                            high = mid;
+                        }
+                    }
+                    Some(first_ms + (second_ms - high))
+                }
+            }
+        };
+        Some(before(start.checked_add(width)?)? - before(start)?)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Issue {
+    pub path: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<ScanInput>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clock_unset: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanInput {
+    pub file: PathBuf,
+    pub sheet: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScanSettings {
+    pub root: PathBuf,
+    pub config: Config,
+    pub metadata: Vec<(String, String)>,
+    pub all_variables: bool,
+    /// Optional analysis zone for the sources added by this scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_time_zone: Option<chrono_tz::Tz>,
+    /// Calculate source length from the median gap instead of summing non-gap intervals.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub median_gap_length: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ImportDecision {
+    SetAside,
+    UseSettings {
+        schema: Option<(String, u32)>,
+        utc_offset_minutes: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_zone: Option<chrono_tz::Tz>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        accept_unset_clock: bool,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImportRepair {
+    pub input: ScanInput,
+    // None restores automatic handling.
+    pub decision: Option<ImportDecision>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Revision {
+    pub id: String,
+    pub sources: Vec<Source>,
+    pub issues: Vec<Issue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_settings: Option<ScanSettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_decisions: Vec<ImportRepair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) columns: Option<DatasetColumns>,
+}
+
+impl Revision {
+    pub fn has_local_time(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|source| !source.time_zone().is_utc())
+    }
+
+    pub(crate) fn schema_metadata_names(&self) -> BTreeSet<&str> {
+        self.sources
+            .iter()
+            .flat_map(|source| {
+                source.header_tags.iter().map(String::as_str).chain(
+                    source
+                        .schema
+                        .metadata_columns
+                        .iter()
+                        .map(MetadataColumn::name),
+                )
+            })
+            .collect()
+    }
+
+    /// Metadata tag names (without the generated identifier and sensor) in display order:
+    /// scanned folder and scan tags, header tags, schema metadata columns, then any other
+    /// tags alphabetically.
+    pub fn ordered_tags(&self) -> Vec<String> {
+        let present: std::collections::BTreeSet<&str> = self
+            .sources
+            .iter()
+            .flat_map(|source| source.tags.keys())
+            .map(String::as_str)
+            .filter(|name| !matches!(*name, IDENTIFIER | SENSOR))
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut ordered = Vec::new();
+        let mut push = |name: &str| {
+            if present.contains(name) && seen.insert(name.to_owned()) {
+                ordered.push(name.to_owned());
+            }
+        };
+        for source in &self.sources {
+            source.scan_tags.iter().for_each(|name| push(name));
+        }
+        for source in &self.sources {
+            source.header_tags.iter().for_each(|name| push(name));
+        }
+        for source in &self.sources {
+            source
+                .schema
+                .metadata_columns
+                .iter()
+                .for_each(|column| push(column.name()));
+        }
+        present.iter().for_each(|name| push(name));
+        ordered
+    }
+
+    pub(crate) fn add_identifiers(&mut self) -> Result<()> {
+        for source in &mut self.sources {
+            source.tags.insert(SENSOR.into(), source.schema.id.clone());
+            if source.tags.contains_key(IDENTIFIER) {
+                continue;
+            }
+            let folder = source.schema.csv.concatenate_by_folder && source.sheet.is_none();
+            let identity =
+                serde_json::to_vec(&("sensor-workbench/identifier/v1", folder, &source.path))?;
+            let hash = blake3::hash(&identity);
+            let mut bytes = [0; 16];
+            bytes.copy_from_slice(&hash.as_bytes()[..16]);
+            let identifier = uuid::Builder::from_custom_bytes(bytes).into_uuid();
+            source
+                .tags
+                .insert(IDENTIFIER.into(), identifier.to_string());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_tag_types<'a>(sources: impl IntoIterator<Item = &'a Source>) -> Result<()> {
+    let mut declarations = BTreeMap::new();
+    for source in sources {
+        for (name, declaration) in &source.tag_types {
+            let unit = declaration.unit.as_deref();
+            let (kind, declared_unit) = declarations
+                .entry(name)
+                .or_insert((&declaration.kind, unit));
+            ensure!(
+                *kind == &declaration.kind,
+                "Metadata column {name:?} has conflicting schema datatypes"
+            );
+            if let Some(unit) = unit {
+                ensure!(
+                    declared_unit.is_none_or(|previous| previous == unit),
+                    "Metadata column {name:?} has conflicting schema units"
+                );
+                *declared_unit = Some(unit);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DatasetColumns {
+    pub schema: Schema,
+    physical_fields: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl DatasetColumns {
+    pub(crate) fn retain_sources(&mut self, sources: &[Source]) {
+        let keys: std::collections::BTreeSet<_> =
+            sources.iter().map(|source| source.key.as_str()).collect();
+        self.physical_fields
+            .retain(|key, _| keys.contains(key.as_str()));
+    }
+
+    pub fn original_field(&self, source: &Source, name: &str) -> Option<&str> {
+        self.physical_fields
+            .get(&source.key)?
+            .get(name)
+            .map(String::as_str)
+    }
+
+    pub fn new(revision: &Revision) -> Self {
+        if let Some(columns) = &revision.columns {
+            return columns.clone();
+        }
+        use std::collections::BTreeSet;
+        let mut schema = revision.sources[0].schema.clone();
+        schema.fields.clear();
+        schema.sampling_seconds = None;
+        let metadata: BTreeSet<_> = revision
+            .sources
+            .iter()
+            .flat_map(|source| source.tags.keys().cloned())
+            .filter(|key| ![IDENTIFIER, "timestamp", "start", "end"].contains(&key.as_str()))
+            .collect();
+        let schema_metadata = revision.schema_metadata_names();
+        for name in std::iter::once("start".to_owned())
+            .chain(std::iter::once("end".to_owned()))
+            .chain(metadata)
+        {
+            let definitions = revision
+                .sources
+                .iter()
+                .filter_map(|source| source.tag_types.get(&name));
+            let unit = definitions
+                .clone()
+                .find_map(|definition| definition.unit.as_ref())
+                .or_else(|| {
+                    revision
+                        .sources
+                        .iter()
+                        .find_map(|source| source.tag_info.get(&name))
+                })
+                .cloned()
+                .unwrap_or_default();
+            let kind = definitions
+                .map(|definition| definition.kind.clone())
+                .next()
+                .unwrap_or(Kind::Text);
+            schema.fields.push(Field {
+                name: name.clone(),
+                simplified_view: !schema_metadata.contains(name.as_str()),
+                source: name,
+                kind,
+                optional: true,
+                unit,
+                sampling_seconds: None,
+            });
+        }
+        let mut taken: BTreeSet<_> = schema
+            .fields
+            .iter()
+            .map(|field| field.name.clone())
+            .collect();
+        taken.extend(
+            [
+                TIME,
+                ROW,
+                IDENTIFIER,
+                "timestamp",
+                "timestamp_utc",
+                "source",
+                "source_record",
+                "group",
+                "statistics",
+                "weekday",
+                "interval_start_utc",
+            ]
+            .map(str::to_owned),
+        );
+        let mut physical_fields = BTreeMap::new();
+        let mut assigned = BTreeMap::<(String, String, u8, String), String>::new();
+        let mut simplified = BTreeSet::new();
+        let mut sources: Vec<_> = revision.sources.iter().collect();
+        sources.sort_by_key(|source| (&source.schema.id, source.schema.version, &source.key));
+        for source in sources {
+            let base = &source.schema;
+            let id = &base.id;
+            let mut mapping = BTreeMap::new();
+            for field in &base.fields {
+                if field.name == "timestamp" {
+                    continue;
+                }
+                if ["start", "end"].contains(&field.name.as_str()) {
+                    mapping.insert(field.name.clone(), field.name.clone());
+                    continue;
+                }
+                let kind = u8::from(field.kind == Kind::Text);
+                let identity = (id.to_owned(), field.name.clone(), kind, field.unit.clone());
+                let name = assigned.entry(identity).or_insert_with(|| {
+                    let base = format!("{id}_{}", field.name);
+                    let mut name = base.clone();
+                    let mut suffix = 2;
+                    while !taken.insert(name.clone()) {
+                        name = format!("{base}_{suffix}");
+                        suffix += 1;
+                    }
+                    schema.fields.push(Field {
+                        name: name.clone(),
+                        ..field.clone()
+                    });
+                    name
+                });
+                if field.simplified_view {
+                    simplified.insert(name.clone());
+                }
+                mapping.insert(name.clone(), field.name.clone());
+            }
+            physical_fields.insert(source.key.clone(), mapping);
+        }
+        for field in &mut schema.fields {
+            field.simplified_view |= simplified.contains(&field.name);
+        }
+        Self {
+            schema,
+            physical_fields,
+        }
+    }
+}
+
+pub fn digest(value: &impl Serialize) -> Result<String> {
+    Ok(blake3::hash(&serde_json::to_vec(value)?)
+        .to_hex()
+        .to_string())
+}
+
+pub fn catalog(workspace: &Path) -> Result<Connection> {
+    fs::create_dir_all(workspace)?;
+    let db = Connection::open(workspace.join("catalog.sqlite"))?;
+    db.busy_timeout(std::time::Duration::from_secs(10))?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS revisions (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS imported_sources (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS import_decisions (root TEXT PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS scan_fingerprints (path BLOB PRIMARY KEY, stamp TEXT NOT NULL, digest TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS scan_timings (id TEXT PRIMARY KEY, length_ms INTEGER, median_gap_ms INTEGER);
+        CREATE TABLE IF NOT EXISTS field_cadence (source TEXT NOT NULL, field TEXT NOT NULL, interval_ms INTEGER, PRIMARY KEY (source, field));",
+    )?;
+    Ok(db)
+}
+
+pub fn load_revision(workspace: &Path, id: &str) -> Result<Revision> {
+    let db = catalog(workspace)?;
+    let payload: String = db
+        .query_row(
+            "SELECT payload FROM revisions WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .with_context(|| {
+            format!(
+                "Dataset revision {id} is unavailable in {}",
+                workspace.display()
+            )
+        })?;
+    let mut revision: Revision = serde_json::from_str(&payload)?;
+    revision.add_identifiers()?;
+    Ok(revision)
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewPane {
+    Table,
+    Figure,
+    Coverage,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Command {
+    command: String,
+    payload: Box<serde_json::value::RawValue>,
+}
+
+#[derive(Deserialize)]
+struct NamedView {
+    id: u64,
+    name: String,
+    pane: ViewPane,
+}
+
+#[derive(Deserialize)]
+struct ViewTarget {
+    id: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Document {
+    pub version: u32,
+    pub workspace: PathBuf,
+    pub revision: String,
+    // Retain older view settings for compatibility. The dataset browser always reads imported rows.
+    initial: Option<Box<serde_json::value::RawValue>>,
+    history: Vec<Command>,
+    cursor: usize,
+    #[serde(default)]
+    active_view: u64,
+    #[serde(default, skip_serializing)]
+    table_histories: BTreeMap<u64, crate::table_view::TableHistory>,
+    #[serde(default)]
+    saved_tables: BTreeMap<String, crate::table_view::TableHistory>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    saved_coverages: BTreeSet<String>,
+}
+
+impl Document {
+    pub fn new(workspace: PathBuf, revision: String) -> Self {
+        Self {
+            version: VERSION,
+            workspace,
+            revision,
+            initial: None,
+            history: Vec::new(),
+            cursor: 0,
+            active_view: 0,
+            table_histories: BTreeMap::new(),
+            saved_tables: BTreeMap::new(),
+            saved_coverages: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.version == VERSION && self.cursor <= self.history.len(),
+            "Invalid or unsupported document version or history position"
+        );
+        for history in self
+            .table_histories
+            .values()
+            .chain(self.saved_tables.values())
+        {
+            history.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn views(&self) -> Vec<(u64, String, ViewPane)> {
+        #[derive(Deserialize)]
+        struct Rename {
+            id: u64,
+            name: String,
+        }
+
+        let mut views = BTreeMap::from([(0, ("Main view".into(), ViewPane::Table))]);
+        for entry in &self.history[..self.cursor] {
+            match entry.command.as_str() {
+                "add_named_view" => {
+                    if let Ok(view) = serde_json::from_str::<NamedView>(entry.payload.get()) {
+                        if view.id != 0 {
+                            views.insert(view.id, (view.name, view.pane));
+                        }
+                    }
+                }
+                "rename_view" => {
+                    if let Ok(rename) = serde_json::from_str::<Rename>(entry.payload.get()) {
+                        if let Some((name, _)) = views.get_mut(&rename.id) {
+                            *name = rename.name;
+                        }
+                    }
+                }
+                "remove_view" => {
+                    if let Ok(remove) = serde_json::from_str::<ViewTarget>(entry.payload.get()) {
+                        views.remove(&remove.id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        views
+            .into_iter()
+            .map(|(id, (name, pane))| (id, name, pane))
+            .collect()
+    }
+
+    pub fn table_history(&self, view: u64) -> Option<&crate::table_view::TableHistory> {
+        self.table_histories.get(&view)
+    }
+
+    pub fn table_history_mut(&mut self, view: u64) -> Result<&mut crate::table_view::TableHistory> {
+        ensure!(
+            self.views()
+                .iter()
+                .any(|(id, _, pane)| *id == view && *pane == ViewPane::Table),
+            "Unknown table view"
+        );
+        Ok(self.table_histories.entry(view).or_default())
+    }
+
+    pub fn saved_table_names(&self) -> impl Iterator<Item = &str> {
+        self.saved_tables.keys().map(String::as_str)
+    }
+
+    pub fn saved_view_names(&self) -> impl Iterator<Item = &str> {
+        self.saved_table_names()
+            .chain(self.saved_coverages.iter().map(String::as_str))
+    }
+
+    pub fn saved_table_layout(&self, name: &str) -> Option<crate::table_view::TableLayout> {
+        self.saved_tables.get(name).map(|history| history.layout())
+    }
+
+    pub fn save_view(&mut self, view: u64, name: &str, replace: bool) -> Result<()> {
+        let pane = self
+            .views()
+            .into_iter()
+            .find(|(id, _, _)| *id == view)
+            .context("Unknown view")?
+            .2;
+        match pane {
+            ViewPane::Table => self.save_table(view, name, replace),
+            ViewPane::Coverage => {
+                let name = name.trim();
+                ensure!(!name.is_empty(), "Enter a view name");
+                ensure!(
+                    replace || !self.saved_view_names().any(|saved| saved == name),
+                    "A saved view with that name already exists"
+                );
+                self.saved_tables.remove(name);
+                self.saved_coverages.insert(name.to_owned());
+                Ok(())
+            }
+            ViewPane::Figure => anyhow::bail!("This view cannot be saved"),
+        }
+    }
+
+    pub fn load_view(&mut self, name: &str) -> Result<u64> {
+        if self.saved_coverages.contains(name) {
+            self.add_named_view(ViewPane::Coverage, name)
+        } else {
+            self.load_table(name)
+        }
+    }
+
+    pub fn delete_saved_view(&mut self, name: &str) -> Result<()> {
+        if self.saved_coverages.remove(name) {
+            Ok(())
+        } else {
+            self.delete_table(name)
+        }
+    }
+
+    pub fn save_table(&mut self, view: u64, name: &str, replace: bool) -> Result<()> {
+        let name = name.trim();
+        ensure!(!name.is_empty(), "Enter a table name");
+        ensure!(
+            self.views()
+                .iter()
+                .any(|(id, _, pane)| *id == view && *pane == ViewPane::Table),
+            "Unknown table view"
+        );
+        ensure!(
+            replace || !self.saved_view_names().any(|saved| saved == name),
+            "A saved table with that name already exists"
+        );
+        let history = self.table_history(view).cloned().unwrap_or_default();
+        self.saved_coverages.remove(name);
+        self.saved_tables.insert(name.to_owned(), history);
+        Ok(())
+    }
+
+    pub fn delete_table(&mut self, name: &str) -> Result<()> {
+        self.saved_tables
+            .remove(name)
+            .context("Unknown saved table")?;
+        Ok(())
+    }
+
+    pub fn load_table(&mut self, name: &str) -> Result<u64> {
+        let history = self
+            .saved_tables
+            .get(name)
+            .context("Unknown saved table")?
+            .clone();
+        let id = self.add_named_view(ViewPane::Table, name)?;
+        self.table_histories.insert(id, history);
+        Ok(id)
+    }
+
+    // Older documents stored open Table tabs. Retain them as saved tables on import.
+    pub(crate) fn restore_saved_tables(&mut self) {
+        for (id, name, pane) in self.views() {
+            if id != 0 && pane == ViewPane::Table {
+                let history = self.table_histories.remove(&id).unwrap_or_default();
+                let unique_name = std::iter::once(name.clone())
+                    .chain((2..).map(|n| format!("{name} ({n})")))
+                    .find(|name| !self.saved_view_names().any(|saved| saved == name))
+                    .expect("there are finitely many saved tables");
+                self.saved_tables.insert(unique_name, history);
+            }
+        }
+        self.remove_table_tabs();
+    }
+
+    pub(crate) fn dataset_snapshot(&self) -> Self {
+        let mut snapshot = self.clone();
+        snapshot.remove_table_tabs();
+        snapshot
+    }
+
+    fn remove_table_tabs(&mut self) {
+        let table_ids: BTreeSet<_> = self
+            .history
+            .iter()
+            .filter(|entry| entry.command == "add_named_view")
+            .filter_map(|entry| serde_json::from_str::<NamedView>(entry.payload.get()).ok())
+            .filter(|view| view.pane == ViewPane::Table && view.id != 0)
+            .map(|view| view.id)
+            .collect();
+        let mut before_cursor = 0;
+        let mut index = 0;
+        self.history.retain(|entry| {
+            let keep = !(matches!(
+                entry.command.as_str(),
+                "add_named_view" | "rename_view" | "remove_view"
+            ) && serde_json::from_str::<ViewTarget>(entry.payload.get())
+                .is_ok_and(|view| table_ids.contains(&view.id)));
+            if keep && index < self.cursor {
+                before_cursor += 1;
+            }
+            index += 1;
+            keep
+        });
+        self.cursor = before_cursor;
+        if table_ids.contains(&self.active_view) {
+            self.active_view = self.views().first().map_or(0, |view| view.0);
+        }
+        self.table_histories.clear();
+    }
+
+    pub fn active_view(&self) -> u64 {
+        self.active_view
+    }
+
+    pub fn select_view(&mut self, id: u64) {
+        self.active_view = id;
+    }
+
+    pub fn add_view(&mut self, pane: ViewPane) -> Result<u64> {
+        let label = match pane {
+            ViewPane::Table => "Table",
+            ViewPane::Figure => "Plot",
+            ViewPane::Coverage => "Coverage",
+        };
+        self.add_numbered_view(pane, label)
+    }
+
+    pub fn add_table(&mut self, layout: crate::table_view::TableLayout) -> Result<u64> {
+        use crate::table_view::{TableHistory, TableLayout};
+        let label = match layout {
+            TableLayout::Legacy => "Table",
+            TableLayout::Full => "Full Table",
+            TableLayout::Simplified => "Simplified Table",
+        };
+        let id = self.add_numbered_view(ViewPane::Table, label)?;
+        self.table_histories.insert(id, TableHistory::new(layout));
+        Ok(id)
+    }
+
+    fn add_numbered_view(&mut self, pane: ViewPane, label: &str) -> Result<u64> {
+        let views = self.views();
+        let name = (1..)
+            .map(|n| format!("{label} {n}"))
+            .find(|name| !views.iter().any(|view| &view.1 == name))
+            .expect("there are finitely many views");
+        self.add_named_view(pane, &name)
+    }
+
+    fn add_named_view(&mut self, pane: ViewPane, name: &str) -> Result<u64> {
+        let id = self
+            .history
+            .iter()
+            .filter(|entry| entry.command == "add_named_view")
+            .filter_map(|entry| serde_json::from_str::<serde_json::Value>(entry.payload.get()).ok())
+            .filter_map(|value| value["id"].as_u64())
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .context("No more view IDs")?;
+        self.record_view_change(
+            "add_named_view",
+            serde_json::json!({"id": id, "name": name, "pane": pane}),
+        )?;
+        self.select_view(id);
+        Ok(id)
+    }
+
+    pub fn close_view(&mut self, id: u64) -> Result<()> {
+        let views = self.views();
+        let Some(position) = views.iter().position(|view| view.0 == id) else {
+            return Ok(());
+        };
+        self.record_view_change("remove_view", serde_json::json!({"id": id}))?;
+        self.table_histories.remove(&id);
+        if self.active_view == id {
+            self.active_view = views
+                .get(position + 1)
+                .or_else(|| position.checked_sub(1).and_then(|i| views.get(i)))
+                .map_or(0, |view| view.0);
+        }
+        Ok(())
+    }
+
+    fn record_view_change(&mut self, command: &str, value: serde_json::Value) -> Result<()> {
+        let payload = serde_json::value::to_raw_value(&value)?;
+        self.history.insert(
+            self.cursor,
+            Command {
+                command: command.into(),
+                payload,
+            },
+        );
+        self.cursor += 1;
+        Ok(())
+    }
+
+    pub fn set_upas_filters(
+        &mut self,
+        updates: BTreeMap<String, crate::upas::FilterSummary>,
+    ) -> Result<()> {
+        let payload = serde_json::value::to_raw_value(&updates)?;
+        // Add metadata at the current cursor while retaining any older redo history.
+        self.history.insert(
+            self.cursor,
+            Command {
+                command: "set_upas_filters".into(),
+                payload,
+            },
+        );
+        self.cursor += 1;
+        Ok(())
+    }
+
+    pub(crate) fn upas_filters(&self) -> Result<BTreeMap<String, crate::upas::FilterSummary>> {
+        let mut filters = BTreeMap::new();
+        for entry in &self.history[..self.cursor] {
+            if entry.command == "set_upas_filters" {
+                filters.extend(serde_json::from_str::<BTreeMap<_, _>>(entry.payload.get())?);
+            }
+        }
+        Ok(filters)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        atomic_write(path, &serde_json::to_vec_pretty(&self.dataset_snapshot())?)
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut doc: Self = serde_json::from_reader(fs::File::open(path)?)?;
+        doc.validate()?;
+        doc.restore_saved_tables();
+        load_revision(&doc.workspace, &doc.revision)?;
+        Ok(doc)
+    }
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_with(path, |file| {
+        file.write_all(bytes)?;
+        Ok(())
+    })
+}
+
+pub fn atomic_write_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    write(file.as_file_mut())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}

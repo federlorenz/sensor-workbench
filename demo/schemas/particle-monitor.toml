@@ -1,0 +1,24 @@
+id = "particle-monitor"
+version = 1
+timestamp = "timestamp"
+missing = ["NA", "-999"]
+
+[[fields]]
+name = "PM2.5"
+source = "pm25"
+kind = "number"
+unit = "µg/m³"
+
+[[fields]]
+name = "Temperature"
+source = "temperature_c"
+kind = "number"
+unit = "°C"
+optional = true
+
+[[fields]]
+name = "Status"
+source = "status"
+kind = "text"
+optional = true
+

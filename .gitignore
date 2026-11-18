@@ -1,0 +1,9 @@
+/target/
+/sensor-cache/
+/sensor-view.json
+/sensor-figure.svg
+/sensor-figure.png
+/sensor-table.csv
+/sensor-plot-data.csv
+/sensor-coverage.csv
+/proposed-schemas.toml

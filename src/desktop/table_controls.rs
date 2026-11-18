@@ -1,0 +1,1682 @@
+use super::{
+    sidebar_sections, Desktop, Finished, RawTable, SidebarTabColor, Tab, TableRows, ViewDisplay,
+};
+use anyhow::Result;
+use eframe::egui;
+use sensor_workbench::{
+    dataset::{Condition, FieldKind, Value},
+    model::{Revision, ViewPane, IDENTIFIER},
+    query::{
+        table_calculation_kind, table_cast_options, table_field_kinds, table_filter_kind,
+        table_range_condition, validate_view, view_columns, ViewColumns, ViewIndex,
+    },
+    records,
+    table_view::{
+        ColumnCast, ColumnEdit, OwnedFilter, Sort, TableEdit, TableHistory, TableLayout,
+        TableSettings, TimeBasis, WINDOW_START,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock},
+};
+
+mod aggregate;
+mod column_edits;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TableVersion {
+    pub(super) view: u64,
+    pub(super) generation: u64,
+}
+
+pub(super) struct TableState {
+    version: TableVersion,
+    pub(super) settings: TableSettings,
+    columns: OnceLock<ViewColumns>,
+    casts: OnceLock<Vec<(String, ColumnCast)>>,
+    field_kinds: OnceLock<Result<Vec<FieldKind>, String>>,
+}
+
+impl TableState {
+    pub(super) fn selected_columns(
+        &self,
+        revision: &Revision,
+    ) -> Result<(&[String], &[FieldKind]), &str> {
+        let fields = &self
+            .columns
+            .get_or_init(|| view_columns(revision, &self.settings))
+            .selected;
+        let kinds = self.field_kinds.get_or_init(|| {
+            table_field_kinds(revision, &self.settings, fields)
+                .map_err(|error| format!("{error:#}"))
+        });
+        match kinds {
+            Ok(kinds) => Ok((fields, kinds)),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+pub(super) struct PreparedTable {
+    pub(super) version: TableVersion,
+    pub(super) result: Result<RawTable, String>,
+}
+
+pub(super) enum ViewDialog {
+    New,
+    Save { view: u64, name: String },
+    Load { selected: Option<String> },
+    Delete { selected: Option<String> },
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum Section {
+    Columns,
+    AddColumn,
+    MapValues,
+    CalculateValues,
+    CastValues,
+    Aggregate,
+    Filters,
+    Sort,
+    History,
+}
+
+impl Section {
+    const TABS: [(Self, &'static str, SidebarTabColor); 9] = [
+        (Self::Columns, "Columns", SidebarTabColor::Green),
+        (Self::AddColumn, "Add column", SidebarTabColor::Teal),
+        (Self::MapValues, "Map column values", SidebarTabColor::Amber),
+        (
+            Self::CalculateValues,
+            "Calculate column values",
+            SidebarTabColor::Blue,
+        ),
+        (
+            Self::CastValues,
+            "Cast column values",
+            SidebarTabColor::Green,
+        ),
+        (Self::Aggregate, "Aggregate", SidebarTabColor::Teal),
+        (Self::Filters, "Filters", SidebarTabColor::Purple),
+        (Self::Sort, "Sort", SidebarTabColor::Amber),
+        (Self::History, "History", SidebarTabColor::Blue),
+    ];
+}
+
+#[derive(Default)]
+pub(super) struct Controls {
+    pub(super) dialog: Option<ViewDialog>,
+    section: Option<Section>,
+    version: Option<TableVersion>,
+    drafts: Drafts,
+    inactive_drafts: BTreeMap<u64, Drafts>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Drafts {
+    column_order: Vec<String>,
+    columns: BTreeSet<String>,
+    filter_field: String,
+    #[serde(skip)]
+    filter_kind: Option<FieldKind>,
+    filter_draft: FilterDraft,
+    #[serde(skip)]
+    categories: Option<Vec<Value>>,
+    sort_field: String,
+    descending: bool,
+    column_edits: column_edits::ColumnControls,
+    aggregate: aggregate::AggregateControls,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default)]
+struct FilterDraft {
+    negative: bool,
+    hidden: BTreeSet<Value>,
+    regex_mode: bool,
+    pattern: String,
+    from: String,
+    to: String,
+    include_missing: bool,
+    time_only: bool,
+}
+
+impl Default for FilterDraft {
+    fn default() -> Self {
+        Self {
+            negative: false,
+            hidden: BTreeSet::new(),
+            regex_mode: false,
+            pattern: String::new(),
+            from: String::new(),
+            to: String::new(),
+            include_missing: true,
+            time_only: false,
+        }
+    }
+}
+
+impl Drafts {
+    fn from_history(history: &TableHistory) -> Self {
+        let table_edit = |index: usize| {
+            history
+                .edits()
+                .get(index)
+                .filter(|edit| !matches!(edit, TableEdit::Plot { .. }))
+        };
+        let before = history
+            .restoring_draft_before_edit()
+            .then(|| table_edit(history.cursor()))
+            .flatten()
+            .map(|edit| (history.cursor(), edit));
+        let Some((index, edit)) = before.or_else(|| {
+            (0..history.cursor())
+                .rev()
+                .find_map(|index| table_edit(index).map(|edit| (index, edit)))
+        }) else {
+            return Self::default();
+        };
+        let mut drafts = history
+            .draft(index)
+            .and_then(|snapshot| serde_json::from_str(snapshot.get()).ok())
+            .unwrap_or_else(|| {
+                let mut drafts = Self::default();
+                if let TableEdit::Aggregate { specification } = edit {
+                    drafts.aggregate =
+                        aggregate::AggregateControls::from_specification(specification);
+                }
+                drafts
+            });
+        if before.is_none() {
+            drafts.reset_after(edit);
+        }
+        drafts
+    }
+
+    fn reset_after(&mut self, edit: &TableEdit) {
+        if matches!(edit, TableEdit::Aggregate { .. }) {
+            self.aggregate = aggregate::AggregateControls::default();
+        }
+        match edit {
+            TableEdit::Aggregate { .. } | TableEdit::Columns { .. } => {
+                self.column_order.clear();
+                self.columns.clear();
+            }
+            TableEdit::AddFilter { .. } => {
+                self.filter_field.clear();
+                self.filter_draft = FilterDraft::default();
+            }
+            TableEdit::Sort { .. } => {
+                self.sort_field.clear();
+                self.descending = false;
+            }
+            TableEdit::ColumnValues { edit } => self.column_edits.reset_after(edit),
+            _ => {}
+        }
+    }
+
+    fn refresh_columns(&mut self, options: &ViewColumns) {
+        if self.column_order.is_empty() {
+            self.column_order.clone_from(&options.selected);
+            self.columns = options.selected.iter().cloned().collect();
+        } else {
+            self.column_order
+                .retain(|name| options.available.contains(name));
+            self.columns.retain(|name| options.available.contains(name));
+        }
+        let present: BTreeSet<_> = self.column_order.iter().cloned().collect();
+        for name in options
+            .available
+            .iter()
+            .filter(|name| !present.contains(*name))
+        {
+            self.column_order.push(name.clone());
+            if options.selected.contains(name) {
+                self.columns.insert(name.clone());
+            }
+        }
+    }
+}
+
+impl Controls {
+    fn select_view(&mut self, version: TableVersion, doc: &sensor_workbench::model::Document) {
+        if self.version == Some(version) {
+            return;
+        }
+        if self
+            .version
+            .is_none_or(|previous| previous.view != version.view)
+        {
+            let next = self
+                .inactive_drafts
+                .remove(&version.view)
+                .unwrap_or_else(|| {
+                    doc.table_history(version.view)
+                        .map_or_else(Drafts::default, Drafts::from_history)
+                });
+            let previous = std::mem::replace(&mut self.drafts, next);
+            if let Some(old) = self
+                .version
+                .filter(|old| doc.table_history(old.view).is_some())
+            {
+                self.inactive_drafts.insert(old.view, previous);
+            }
+            self.inactive_drafts
+                .retain(|&view, _| doc.table_history(view).is_some());
+        }
+        self.drafts.categories = None;
+        self.drafts.filter_kind = None;
+        self.version = Some(version);
+    }
+}
+
+pub(super) enum Action {
+    Edit(TableEdit),
+    Undo,
+    Redo,
+}
+
+fn toolbar_icon(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    icon: egui::ImageSource<'static>,
+    label: &str,
+) -> bool {
+    let image = egui::Image::new(icon).fit_to_exact_size(egui::Vec2::splat(20.0));
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::image(image)
+            .image_tint_follows_text_color(true)
+            .min_size(egui::Vec2::splat(25.0))
+            .frame(false),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
+    });
+    response
+        .on_hover_text(label)
+        .on_disabled_hover_text(label)
+        .clicked()
+}
+
+pub(super) fn history_buttons(
+    ui: &mut egui::Ui,
+    idle: bool,
+    history: Option<&TableHistory>,
+) -> Option<Action> {
+    let undo = toolbar_icon(
+        ui,
+        idle && history.is_some_and(|h| h.cursor() > 0),
+        egui::include_image!("../../assets/phosphor/arrow-u-up-left.png"),
+        "Undo",
+    );
+    let redo = toolbar_icon(
+        ui,
+        idle && history.is_some_and(|h| h.cursor() < h.edits().len()),
+        egui::include_image!("../../assets/phosphor/arrow-u-up-right.png"),
+        "Redo",
+    );
+    if undo {
+        Some(Action::Undo)
+    } else if redo {
+        Some(Action::Redo)
+    } else {
+        None
+    }
+}
+
+pub(super) fn show_history(ui: &mut egui::Ui, history: &TableHistory) {
+    for (index, edit) in history.edits().iter().enumerate() {
+        let label = format!("{}. {}", index + 1, edit.label());
+        if index < history.cursor() {
+            ui.label(label);
+        } else {
+            ui.weak(label);
+        }
+    }
+}
+
+impl Desktop {
+    pub(super) fn finish_table_categories(
+        &mut self,
+        version: TableVersion,
+        field: String,
+        result: Result<Vec<Value>>,
+    ) {
+        if self.table_version() != Some(version) || self.table_controls.drafts.filter_field != field
+        {
+            if self.status == "Loading categories…" {
+                self.status.clear();
+            }
+            return;
+        }
+        self.status = match &result {
+            Ok(values) => format!("{} categories found", values.len()),
+            Err(error) if error.is::<records::ReadCancelled>() => {
+                "Category loading cancelled.".into()
+            }
+            Err(error) => format!("{error:#}"),
+        };
+        self.error = result
+            .as_ref()
+            .is_err_and(|error| !error.is::<records::ReadCancelled>());
+        if result.is_err() {
+            self.table_controls.drafts.filter_field.clear();
+            self.table_controls.drafts.filter_kind = None;
+            self.table_controls.drafts.filter_draft = FilterDraft::default();
+        }
+        self.table_controls.drafts.categories = result.ok();
+    }
+
+    fn table_version(&self) -> Option<TableVersion> {
+        Some(TableVersion {
+            view: self.document.as_ref()?.active_view(),
+            generation: self.table_session,
+        })
+    }
+
+    pub(super) fn active_table_state(&mut self) -> Option<Arc<TableState>> {
+        let version = self.table_version()?;
+        if let Some(state) = &self.table_state {
+            if state.version == version {
+                return Some(Arc::clone(state));
+            }
+        }
+        let settings = self
+            .document
+            .as_ref()?
+            .table_history(version.view)
+            .map_or_else(
+                || Some(TableSettings::default()),
+                |history| history.settings().ok(),
+            )?;
+        let state = Arc::new(TableState {
+            version,
+            settings,
+            columns: OnceLock::new(),
+            casts: OnceLock::new(),
+            field_kinds: OnceLock::new(),
+        });
+        self.table_state = Some(Arc::clone(&state));
+        Some(state)
+    }
+
+    pub(super) fn prepared_for_current_view(&self) -> Option<&PreparedTable> {
+        let version = self.table_version()?;
+        self.prepared_table
+            .as_ref()
+            .filter(|prepared| prepared.version == version)
+    }
+
+    pub(super) fn prepare_table(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() || self.table_display() != ViewDisplay::Table {
+            return;
+        }
+        let Some(state) = self.active_table_state() else {
+            return;
+        };
+        if let (Some(doc), Some(revision)) = (&self.document, self.revision.clone()) {
+            let workspace = doc.workspace.clone();
+            let keep_workspace = self.project_workspace.clone();
+            self.preparing_table = true;
+            self.run_query(ctx, "Preparing table…", move || {
+                let _keep_workspace = keep_workspace;
+                let result = ViewIndex::new(&workspace, &revision, &state.settings);
+                Ok(Finished::TablePrepared(state.version, result))
+            });
+        }
+    }
+
+    pub(super) fn finish_table(&mut self, version: TableVersion, result: Result<ViewIndex>) {
+        if self.table_display() != ViewDisplay::Table || self.table_version() != Some(version) {
+            if self.status == "Preparing table…" {
+                self.status.clear();
+            }
+            return;
+        }
+        self.status = match &result {
+            Ok(index) => format!("{} matching records", index.row_count()),
+            Err(error) => format!("{error:#}"),
+        };
+        self.error = result.is_err()
+            && !result
+                .as_ref()
+                .is_err_and(|error| error.is::<records::ReadCancelled>());
+        self.prepared_table = Some(PreparedTable {
+            version,
+            result: result
+                .map(|index| RawTable::with_index(TableRows::View(index)))
+                .map_err(|error| format!("{error:#}")),
+        });
+    }
+
+    fn start_calculation(&mut self, ctx: &egui::Context, target: String, expression: String) {
+        self.start_table_edit(ctx, "Calculating column…", move |revision, settings| {
+            let kind = table_calculation_kind(revision, settings, &expression)?;
+            Ok(TableEdit::ColumnValues {
+                edit: ColumnEdit::Calculate {
+                    target,
+                    expression,
+                    kind,
+                },
+            })
+        });
+    }
+
+    fn start_table_edit(
+        &mut self,
+        ctx: &egui::Context,
+        status: &str,
+        create_edit: impl FnOnce(&Revision, &TableSettings) -> Result<TableEdit> + Send + 'static,
+    ) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(state) = self.active_table_state() else {
+            return;
+        };
+        let (Some(doc), Some(revision)) = (&self.document, self.revision.clone()) else {
+            return;
+        };
+        let version = state.version;
+        let mut history = doc.table_history(version.view).cloned().unwrap_or_default();
+        let draft = serde_json::value::to_raw_value(&self.table_controls.drafts);
+        let workspace = doc.workspace.clone();
+        let keep_workspace = self.project_workspace.clone();
+        self.run_query(ctx, status, move || {
+            let _keep_workspace = keep_workspace;
+            history.push_with_draft(create_edit(&revision, &state.settings)?, draft?)?;
+            let settings = history.settings()?;
+            let index = ViewIndex::new(&workspace, &revision, &settings)?;
+            records::check_cancelled()?;
+            Ok(Finished::TableEdited(version, history, index))
+        });
+        ctx.request_repaint();
+    }
+
+    pub(super) fn finish_table_edit(
+        &mut self,
+        version: TableVersion,
+        history: TableHistory,
+        index: ViewIndex,
+    ) {
+        if self.table_version() != Some(version) {
+            return;
+        }
+        if let Err(error) = self.install_table_history(version.view, history) {
+            self.show_error(error);
+            return;
+        }
+        if self.table_display() == ViewDisplay::Table {
+            self.finish_table(self.table_version().unwrap(), Ok(index));
+        } else {
+            self.status = format!("{} matching records", index.row_count());
+            self.error = false;
+        }
+    }
+
+    pub(super) fn view_toolbar(&mut self, ui: &mut egui::Ui) {
+        let doc = self.document.as_ref();
+        let active = doc.map(|doc| doc.active_view());
+        let history = doc
+            .filter(|_| self.tab == Tab::Table)
+            .and_then(|doc| doc.table_history(doc.active_view()));
+        let idle = self.job.is_none();
+        let mut action = None;
+        let selectable = self.selectable_display_view();
+        let display = self.table_display();
+        let mut cycle = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if toolbar_icon(
+                ui,
+                idle && (doc.is_some() || self.revision.is_some()),
+                egui::include_image!("../../assets/toolbar/new.png"),
+                "New view",
+            ) {
+                self.table_controls.dialog = Some(ViewDialog::New);
+            }
+            if toolbar_icon(
+                ui,
+                idle && doc.is_some(),
+                egui::include_image!("../../assets/toolbar/load.png"),
+                "Load view",
+            ) {
+                self.table_controls.dialog = Some(ViewDialog::Load { selected: None });
+            }
+            if toolbar_icon(
+                ui,
+                idle && doc.is_some() && matches!(self.tab, Tab::Table | Tab::Coverage),
+                egui::include_image!("../../assets/toolbar/save.png"),
+                "Save view",
+            ) {
+                self.table_controls.dialog = active.map(|view| ViewDialog::Save {
+                    view,
+                    name: self.view_name.clone(),
+                });
+            }
+            action = history_buttons(ui, idle, history);
+            if selectable.is_some() {
+                cycle = toolbar_icon(
+                    ui,
+                    idle || self.preparing_table,
+                    egui::include_image!("../../assets/toolbar/display.png"),
+                    &format!(
+                        "Display: {} · Switch to {}",
+                        display.label(),
+                        display.next().label()
+                    ),
+                );
+            }
+        });
+        ui.separator();
+        if let (Some(view), Some(action)) = (active, action) {
+            if let Err(error) = self.apply_table_action(view, action) {
+                self.show_error(error);
+            }
+        }
+        if let Some(view) = selectable.filter(|_| cycle) {
+            self.cycle_view_display(view);
+        }
+    }
+
+    pub(super) fn view_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.table_controls.dialog.take() else {
+            return;
+        };
+        let mut activate = false;
+        let mut next_dialog = None;
+        let deleting = matches!(dialog, ViewDialog::Delete { .. });
+        let modal = egui::Modal::new(egui::Id::new("view_dialog")).show(ctx, |ui| {
+            ui.set_width(280.0);
+            if matches!(dialog, ViewDialog::New) {
+                ui.heading("New view");
+                for (label, pane, layout) in [
+                    ("Full View", Some(ViewPane::Table), Some(TableLayout::Full)),
+                    (
+                        "Simplified View",
+                        Some(ViewPane::Table),
+                        Some(TableLayout::Simplified),
+                    ),
+                    ("Sources View", None, None),
+                    ("Coverages View", Some(ViewPane::Coverage), None),
+                ] {
+                    let sources = pane.is_none();
+                    let enabled = if sources {
+                        self.revision.is_some()
+                    } else {
+                        self.document.is_some()
+                    };
+                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                        if sources {
+                            self.sources_open = true;
+                            self.tab = Tab::Sources;
+                            return true;
+                        }
+                        let doc = self.document.as_mut().unwrap();
+                        let result = match layout {
+                            Some(layout) => doc.add_table(layout),
+                            None => doc.add_view(pane.unwrap()),
+                        };
+                        match result {
+                            Ok(_) => activate = true,
+                            Err(error) => self.show_error(error),
+                        }
+                        return true;
+                    }
+                }
+                return ui.button("Cancel").clicked();
+            }
+            let Some(doc) = &mut self.document else {
+                return true;
+            };
+            let result = match &mut dialog {
+                ViewDialog::New => unreachable!(),
+                ViewDialog::Save { view, name } => {
+                    ui.heading("Save view");
+                    ui.label("View name");
+                    ui.text_edit_singleline(name);
+                    let exists = doc.saved_view_names().any(|saved| saved == name.trim());
+                    let label = if exists {
+                        "Replace saved view"
+                    } else {
+                        "Save view"
+                    };
+                    ui.add_enabled(!name.trim().is_empty(), egui::Button::new(label))
+                        .clicked()
+                        .then(|| {
+                            doc.save_view(*view, name, exists)
+                                .map(|()| format!("Saved view “{}” in this dataset.", name.trim()))
+                        })
+                }
+                ViewDialog::Load { selected } | ViewDialog::Delete { selected } => {
+                    let label = if deleting {
+                        "Delete saved view"
+                    } else {
+                        "Load view"
+                    };
+                    ui.heading(label);
+                    let mut names: Vec<_> = doc.saved_view_names().collect();
+                    names.sort_unstable();
+                    if names.is_empty() {
+                        ui.label("This dataset has no saved views.");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                for name in names {
+                                    let kind = match doc.saved_table_layout(name) {
+                                        Some(TableLayout::Full) => "Full View",
+                                        Some(TableLayout::Simplified) => "Simplified View",
+                                        Some(TableLayout::Legacy) => "Table",
+                                        None => "Coverages View",
+                                    };
+                                    if ui
+                                        .selectable_label(
+                                            selected.as_deref() == Some(name),
+                                            format!("{name} · {kind}"),
+                                        )
+                                        .clicked()
+                                    {
+                                        *selected = Some(name.to_owned());
+                                    }
+                                }
+                            });
+                    }
+                    let submit = ui.add_enabled(selected.is_some(), egui::Button::new(label));
+                    if !deleting
+                        && ui
+                            .add_enabled(
+                                selected.is_some(),
+                                egui::Button::new("Delete saved view…"),
+                            )
+                            .clicked()
+                    {
+                        next_dialog = Some(ViewDialog::Delete {
+                            selected: selected.clone(),
+                        });
+                        return true;
+                    }
+                    selected.as_ref().filter(|_| submit.clicked()).map(|name| {
+                        if deleting {
+                            doc.delete_saved_view(name)
+                                .map(|()| format!("Deleted saved view “{name}”."))
+                        } else {
+                            doc.load_view(name).map(|_| {
+                                activate = true;
+                                format!("Loaded view “{name}”.")
+                            })
+                        }
+                    })
+                }
+            };
+            match result {
+                Some(Ok(status)) => {
+                    self.status = status;
+                    self.error = false;
+                    true
+                }
+                Some(Err(error)) => {
+                    ui.label(format!("{error:#}"));
+                    ui.button("Cancel").clicked()
+                }
+                None => ui.button("Cancel").clicked(),
+            }
+        });
+        if !modal.inner && !modal.should_close() {
+            self.table_controls.dialog = Some(dialog);
+        } else if let Some(next) = next_dialog {
+            self.table_controls.dialog = Some(next);
+            ctx.request_repaint();
+        }
+        if activate {
+            self.activate_view();
+        }
+    }
+
+    pub(super) fn table_sidebar(&mut self, ui: &mut egui::Ui) {
+        let Some(state) = self.active_table_state() else {
+            return;
+        };
+        let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
+            return;
+        };
+        let view = state.version.view;
+        let refresh_drafts = self.table_controls.version != Some(state.version);
+        self.table_controls.select_view(state.version, doc);
+        if view == 0 {
+            if revision.has_local_time() {
+                ui.label("Table time: Source local time");
+            }
+            ui.weak("Use the New icon to open a Full or Simplified View.");
+            return;
+        }
+        let settings = &state.settings;
+        let column_options = state
+            .columns
+            .get_or_init(|| view_columns(revision, settings));
+        let fields = &column_options.available;
+        let drafts = &mut self.table_controls.drafts;
+        if refresh_drafts || drafts.column_order.is_empty() {
+            drafts.refresh_columns(column_options);
+            if !column_options.selected.contains(&drafts.filter_field) {
+                drafts.filter_field.clear();
+                drafts.filter_draft = FilterDraft::default();
+            }
+            if !fields.contains(&drafts.sort_field) {
+                drafts.sort_field.clear();
+                drafts.descending = false;
+            }
+            drafts.column_edits.retain_fields(&column_options.selected);
+        }
+        let empty = TableHistory::default();
+        let history = doc.table_history(view).unwrap_or(&empty);
+        let mut expanded = self.table_controls.section;
+        let controls = &mut self.table_controls.drafts;
+        let mut action = None;
+        let mut column_edit = None;
+        let mut calculation = None;
+        let mut aggregation = None;
+        let mut load_categories = None;
+        let idle = self.job.is_none();
+        let mut basis = settings.time_basis;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Table time");
+            if settings.is_aggregated() {
+                ui.label(basis.label())
+                    .on_hover_text("Time basis saved by the aggregation. Undo the aggregation to change it.");
+            } else {
+                ui.add_enabled_ui(idle, |ui| {
+                    egui::ComboBox::from_id_salt("table_time_basis")
+                        .selected_text(basis.label())
+                        .show_ui(ui, |ui| {
+                            for option in [TimeBasis::SourceLocal, TimeBasis::Utc] {
+                                ui.selectable_value(&mut basis, option, option.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text("Source local time uses each monitor’s zone. Sources with no zone or offset use UTC.");
+                });
+            }
+        });
+        if basis != settings.time_basis {
+            action = Some(Action::Edit(TableEdit::TimeBasis { basis }));
+        }
+        sidebar_sections(
+            ui,
+            ("table_sections", view),
+            &mut expanded,
+            Section::TABS,
+            |ui, section| match section {
+                Section::Columns => {
+                    if ui.button("Select all").clicked() {
+                        controls.columns = fields.iter().cloned().collect();
+                    }
+                    if ui.button("Select none").clicked() {
+                        controls.columns.clear();
+                    }
+                    let mut swap = None;
+                    let count = controls.column_order.len();
+                    let row_height = ui.spacing().interact_size.y;
+                    egui::ScrollArea::vertical()
+                        .id_salt("table_column_choices")
+                        .max_height(155.0)
+                        .show_rows(ui, row_height, count, |ui, range| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            for index in range {
+                                let field = &controls.column_order[index];
+                                ui.push_id(field, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(index > 0, egui::Button::new("Up").small())
+                                            .on_hover_text("Move column up")
+                                            .clicked()
+                                        {
+                                            swap = Some((index, index - 1));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                index + 1 < count,
+                                                egui::Button::new("Down").small(),
+                                            )
+                                            .on_hover_text("Move column down")
+                                            .clicked()
+                                        {
+                                            swap = Some((index, index + 1));
+                                        }
+                                        let mut selected = controls.columns.contains(field);
+                                        let label = heading(field);
+                                        if ui
+                                            .checkbox(&mut selected, label)
+                                            .on_hover_text(label)
+                                            .changed()
+                                        {
+                                            if selected {
+                                                controls.columns.insert(field.clone());
+                                            } else {
+                                                controls.columns.remove(field);
+                                            }
+                                        }
+                                    })
+                                });
+                            }
+                        });
+                    if let Some((from, to)) = swap {
+                        controls.column_order.swap(from, to);
+                    }
+                    if ui
+                        .add_enabled(
+                            !controls.columns.is_empty(),
+                            egui::Button::new("Apply columns"),
+                        )
+                        .clicked()
+                    {
+                        let picked: Vec<_> = controls
+                            .column_order
+                            .iter()
+                            .filter(|field| controls.columns.contains(*field))
+                            .cloned()
+                            .collect();
+                        let choice = (picked != column_options.defaults).then_some(picked);
+                        if choice != settings.fields {
+                            action = Some(Action::Edit(TableEdit::Columns { fields: choice }));
+                        }
+                    }
+                }
+                Section::AddColumn => column_edit = controls.column_edits.add(ui),
+                Section::MapValues => {
+                    column_edit =
+                        controls
+                            .column_edits
+                            .map(ui, revision, settings, &column_options.selected);
+                }
+                Section::CalculateValues => {
+                    calculation = controls.column_edits.calculate(ui, idle);
+                }
+                Section::CastValues => {
+                    let options = state.casts.get_or_init(|| {
+                        table_cast_options(revision, settings, &column_options.selected)
+                    });
+                    column_edit = controls.column_edits.cast(ui, options).map(Ok);
+                }
+                Section::Aggregate => match state.selected_columns(revision) {
+                    Ok((fields, kinds)) => {
+                        aggregation = controls.aggregate.show(
+                            ui,
+                            fields,
+                            kinds,
+                            idle,
+                            !settings.is_aggregated(),
+                            settings.time_basis,
+                        )
+                    }
+                    Err(error) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                },
+                Section::Filters => {
+                    if column_picker(
+                        ui,
+                        "table_filter_column",
+                        &mut controls.filter_field,
+                        &column_options.selected,
+                    ) {
+                        controls.filter_draft = FilterDraft::default();
+                        controls.categories = None;
+                        controls.filter_kind = None;
+                    }
+                    let field = &controls.filter_field;
+                    let draft = &mut controls.filter_draft;
+                    if column_options.selected.contains(field) {
+                        if controls.filter_kind.is_none() {
+                            controls.filter_kind =
+                                table_filter_kind(revision, settings, field).ok();
+                        }
+                        let Some(kind) = controls.filter_kind else {
+                            return;
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut draft.negative, false, "Positive");
+                            ui.selectable_value(&mut draft.negative, true, "Negative");
+                        });
+                        let categorical = matches!(kind, FieldKind::Text | FieldKind::Boolean);
+                        let can_apply = if categorical {
+                            if kind == FieldKind::Text {
+                                ui.checkbox(&mut draft.regex_mode, "Match regex");
+                            }
+                            if draft.regex_mode {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut draft.pattern)
+                                        .hint_text("Regular expression"),
+                                );
+                                !draft.pattern.is_empty()
+                            } else if let Some(values) = &controls.categories {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Select all").clicked() {
+                                        draft.hidden.clear();
+                                    }
+                                    if ui.button("Select none").clicked() {
+                                        draft.hidden = values.iter().cloned().collect();
+                                    }
+                                });
+                                let row_height = ui.spacing().interact_size.y;
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("table_categories", field))
+                                    .max_height(210.0)
+                                    .show_rows(ui, row_height, values.len(), |ui, range| {
+                                        ui.style_mut().wrap_mode =
+                                            Some(egui::TextWrapMode::Truncate);
+                                        for value in &values[range] {
+                                            let mut shown = !draft.hidden.contains(value);
+                                            let label = match value {
+                                                Value::Text(value) => value.as_str(),
+                                                Value::Bool(true) => "true",
+                                                Value::Bool(false) => "false",
+                                                _ => "(Missing)",
+                                            };
+                                            if ui.checkbox(&mut shown, label).changed() {
+                                                if shown {
+                                                    draft.hidden.remove(value);
+                                                } else {
+                                                    draft.hidden.insert(value.clone());
+                                                }
+                                            }
+                                        }
+                                    });
+                                true
+                            } else {
+                                ui.weak("Loading categories…");
+                                load_categories = Some(field.clone());
+                                false
+                            }
+                        } else {
+                            if kind == FieldKind::Timestamp
+                                && ui
+                                    .checkbox(&mut draft.time_only, "Filter by time of day")
+                                    .changed()
+                            {
+                                draft.from.clear();
+                                draft.to.clear();
+                            }
+                            let hint = match kind {
+                                FieldKind::Timestamp if draft.time_only => "HH:MM or HH:MM:SS",
+                                FieldKind::Timestamp => "YYYY-MM-DD or date and time",
+                                _ if field == "length" => "Duration in seconds",
+                                FieldKind::Record => "Whole number",
+                                _ => "Number",
+                            };
+                            for (label, value) in [
+                                ("From (inclusive)", &mut draft.from),
+                                ("To (inclusive)", &mut draft.to),
+                            ] {
+                                ui.label(label);
+                                ui.add(egui::TextEdit::singleline(value).hint_text(hint));
+                            }
+                            ui.checkbox(&mut draft.include_missing, "Include missing values");
+                            !draft.from.trim().is_empty()
+                                || !draft.to.trim().is_empty()
+                                || !draft.include_missing
+                        };
+                        if ui
+                            .add_enabled(can_apply, egui::Button::new("Apply filter"))
+                            .clicked()
+                        {
+                            let result = if categorical {
+                                if draft.regex_mode {
+                                    Ok(Condition::Regex(draft.pattern.clone()))
+                                } else {
+                                    let selected = controls
+                                        .categories
+                                        .iter()
+                                        .flatten()
+                                        .filter(|value| !draft.hidden.contains(*value))
+                                        .cloned()
+                                        .collect();
+                                    Ok(Condition::SelectedCategories(selected))
+                                }
+                            } else {
+                                table_range_condition(
+                                    revision,
+                                    settings,
+                                    field,
+                                    &draft.from,
+                                    &draft.to,
+                                    draft.include_missing,
+                                    draft.time_only,
+                                )
+                            };
+                            match result {
+                                Ok(condition) => {
+                                    let condition = if draft.negative {
+                                        Condition::Negated(Box::new(condition))
+                                    } else {
+                                        condition
+                                    };
+                                    action = Some(Action::Edit(TableEdit::AddFilter {
+                                        filter: OwnedFilter {
+                                            field: field.clone(),
+                                            condition,
+                                        },
+                                    }));
+                                }
+                                Err(error) => {
+                                    self.status = format!("{error:#}");
+                                    self.error = true;
+                                }
+                            }
+                        }
+                    }
+                    if !settings.filters.is_empty() {
+                        ui.weak("All filters must match.");
+                        if settings.filters.iter().any(|filter| filter.field == *field)
+                            && ui.button("Show all for this column").clicked()
+                        {
+                            action = Some(Action::Edit(TableEdit::SetFilter {
+                                field: field.clone(),
+                                condition: None,
+                            }));
+                        }
+                        for (index, filter) in settings.filters.iter().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(filter_label(filter));
+                                if ui
+                                    .push_id(index, |ui| ui.small_button("Remove").clicked())
+                                    .inner
+                                {
+                                    action = Some(Action::Edit(TableEdit::RemoveFilter { index }));
+                                }
+                            });
+                        }
+                        if ui.button("Clear filters").clicked() {
+                            action = Some(Action::Edit(TableEdit::ClearFilters));
+                        }
+                    }
+                }
+                Section::Sort => {
+                    column_picker(ui, "table_sort_column", &mut controls.sort_field, fields);
+                    ui.checkbox(&mut controls.descending, "Descending");
+                    if ui
+                        .add_enabled(
+                            !controls.sort_field.is_empty(),
+                            egui::Button::new("Apply sort"),
+                        )
+                        .clicked()
+                    {
+                        let by = Some(Sort {
+                            field: controls.sort_field.clone(),
+                            descending: controls.descending,
+                        });
+                        if by != settings.sort {
+                            action = Some(Action::Edit(TableEdit::Sort { by }));
+                        }
+                    }
+                    if ui
+                        .add_enabled(settings.sort.is_some(), egui::Button::new("Clear sort"))
+                        .clicked()
+                    {
+                        action = Some(Action::Edit(TableEdit::Sort { by: None }));
+                    }
+                }
+                Section::History => show_history(ui, history),
+            },
+        );
+        self.table_controls.section = expanded;
+        if let Some(field) =
+            load_categories.filter(|_| action.is_none() && ui.is_enabled() && self.job.is_none())
+        {
+            let workspace = doc.workspace.clone();
+            let revision = self.revision.as_ref().unwrap().clone();
+            let keep_alive = self.project_workspace.clone();
+            let index = self
+                .prepared_for_current_view()
+                .and_then(|prepared| prepared.result.as_ref().ok())
+                .map(|table| table.index.clone());
+            self.run_query(ui.ctx(), "Loading categories…", move || {
+                let _keep_alive = keep_alive;
+                let result = (|| {
+                    let values = match index.as_deref() {
+                        Some(TableRows::View(index)) => {
+                            index.set_variable(&workspace, &revision, &field)?
+                        }
+                        _ => ViewIndex::new(&workspace, &revision, &state.settings)?
+                            .set_variable(&workspace, &revision, &field)?,
+                    };
+                    Ok(values.into_iter().collect())
+                })();
+                Ok(Finished::TableCategories(state.version, field, result))
+            });
+            self.loading_table_categories = true;
+            return;
+        }
+        if let Some(specification) = aggregation {
+            self.start_table_edit(ui.ctx(), "Aggregating table…", |_, _| {
+                Ok(TableEdit::Aggregate { specification })
+            });
+            return;
+        }
+        if let Some((target, expression)) = calculation {
+            self.start_calculation(ui.ctx(), target, expression);
+            return;
+        }
+        if let Some(edit) = column_edit {
+            match edit {
+                Ok(edit) => action = Some(Action::Edit(TableEdit::ColumnValues { edit })),
+                Err(error) => {
+                    self.show_error(error);
+                    return;
+                }
+            }
+        }
+        if let Some(action) = action {
+            if let Err(error) = self.apply_table_action(view, action) {
+                self.show_error(error);
+            }
+        }
+    }
+
+    pub(super) fn apply_table_action(&mut self, view: u64, action: Action) -> Result<()> {
+        let doc = self.document.as_ref().unwrap();
+        let mut history = doc.table_history(view).cloned().unwrap_or_default();
+        let affected = match &action {
+            Action::Edit(edit) => Some(edit),
+            Action::Undo => history
+                .cursor()
+                .checked_sub(1)
+                .and_then(|i| history.edits().get(i)),
+            Action::Redo => history.edits().get(history.cursor()),
+        };
+        let Some(affected) = affected else {
+            return Ok(());
+        };
+        let plot = match affected {
+            TableEdit::Plot { edit } => Some(edit.clone()),
+            _ => None,
+        };
+        match action {
+            Action::Edit(edit) if plot.is_some() => history.push(edit)?,
+            Action::Edit(edit) => {
+                let version = self.table_version().unwrap();
+                self.table_controls.select_view(version, doc);
+                let draft = serde_json::value::to_raw_value(&self.table_controls.drafts)?;
+                history.push_with_draft(edit, draft)?;
+                validate_view(self.revision.as_ref().unwrap(), &history.settings()?)?;
+            }
+            Action::Undo => history.undo(),
+            Action::Redo => history.redo(),
+        }
+        if let Some(edit) = plot {
+            let settings = history.plot_settings();
+            if matches!(
+                edit,
+                sensor_workbench::plot_view::PlotEdit::Legend { .. }
+                    | sensor_workbench::plot_view::PlotEdit::Visual { .. }
+                    | sensor_workbench::plot_view::PlotEdit::Canvas { .. }
+                    | sensor_workbench::plot_view::PlotEdit::Panel { .. }
+            ) {
+                self.plot_display.update_appearance(view, &settings);
+            } else {
+                self.plot_generation = self.plot_generation.wrapping_add(1);
+            }
+            if let Some(controls) = self.plot_controls.get_mut(&view) {
+                controls.restore(&edit, settings);
+            }
+            *self.document.as_mut().unwrap().table_history_mut(view)? = history;
+            self.status = "Plot settings updated.".into();
+        } else {
+            self.install_table_history(view, history)?;
+            if self.job.is_none() {
+                self.status = "Table view updated.".into();
+            }
+        }
+        if self.job.is_none() {
+            self.error = false;
+        }
+        Ok(())
+    }
+
+    fn install_table_history(&mut self, view: u64, history: TableHistory) -> Result<()> {
+        let version = self.table_version().unwrap();
+        self.table_controls
+            .select_view(version, self.document.as_ref().unwrap());
+        let drafts = Drafts::from_history(&history);
+        *self.document.as_mut().unwrap().table_history_mut(view)? = history;
+        self.table_controls.drafts = drafts;
+        self.table_session = self.table_session.wrapping_add(1);
+        Ok(())
+    }
+}
+
+pub(super) fn heading(field: &str) -> &str {
+    match field {
+        "timestamp" => "Datetime",
+        "timestamp_utc" => "Datetime (UTC)",
+        "length" => "Length",
+        WINDOW_START => "Window start",
+        "source" => "Source",
+        IDENTIFIER => IDENTIFIER,
+        _ => field,
+    }
+}
+
+fn column_picker<'a>(
+    ui: &mut egui::Ui,
+    id: &str,
+    current: &mut String,
+    fields: impl IntoIterator<Item = &'a String>,
+) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(if current.is_empty() {
+            "Choose column"
+        } else {
+            heading(current)
+        })
+        .show_ui(ui, |ui| {
+            for field in fields {
+                let selected = current == field;
+                if ui.selectable_label(selected, heading(field)).clicked() && !selected {
+                    current.clone_from(field);
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
+fn filter_label(filter: &OwnedFilter) -> String {
+    condition_label(&filter.field, &filter.condition)
+}
+
+fn condition_label(field: &str, condition: &Condition) -> String {
+    use Condition::*;
+    let (operator, value) = match condition {
+        Eq(value) => ("=", value),
+        Ne(value) => ("≠", value),
+        Lt(value) => ("<", value),
+        Le(value) => ("≤", value),
+        Gt(value) => (">", value),
+        Ge(value) => ("≥", value),
+        IsMissing => return format!("{} is missing", heading(field)),
+        IsPresent => return format!("{} is present", heading(field)),
+        In(_) => return format!("{} is in list", heading(field)),
+        SelectedCategories(values) => {
+            return format!("{} · {} selected categories", heading(field), values.len())
+        }
+        Negated(condition) => return format!("Exclude {}", condition_label(field, condition)),
+        Categories { hidden } => {
+            return format!("{} · {} hidden categories", heading(field), hidden.len())
+        }
+        Range { time_only, .. } => {
+            return format!(
+                "{} · {}",
+                heading(field),
+                if *time_only { "Time of day" } else { "Range" }
+            )
+        }
+        Regex(pattern) => return format!("{} matches {pattern}", heading(field)),
+    };
+    let value = sensor_workbench::query::display_view_cell(field, value.clone());
+    format!("{} {operator} {value}", heading(field))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sensor_workbench::{
+        model::{Document, ViewPane},
+        table_view::TableLayout,
+    };
+
+    #[test]
+    fn active_table_state_is_reused_until_the_history_or_view_changes() -> Result<()> {
+        let mut doc = Document::new(Default::default(), "test".into());
+        let legacy = doc.add_view(ViewPane::Table)?;
+        let full = doc.add_table(TableLayout::Full)?;
+        let mut desktop = Desktop {
+            document: Some(doc),
+            ..Desktop::default()
+        };
+        let before = desktop.active_table_state().unwrap();
+        assert!(Arc::ptr_eq(&before, &desktop.active_table_state().unwrap()));
+
+        let sort = Sort {
+            field: "pm25".into(),
+            descending: true,
+        };
+        desktop
+            .document
+            .as_mut()
+            .unwrap()
+            .table_history_mut(full)?
+            .push(TableEdit::Sort {
+                by: Some(sort.clone()),
+            })?;
+        desktop.table_session += 1;
+        let after = desktop.active_table_state().unwrap();
+        assert_eq!(after.settings.sort, Some(sort));
+        assert!(!Arc::ptr_eq(&before, &after));
+
+        desktop.document.as_mut().unwrap().select_view(legacy);
+        let other = desktop.active_table_state().unwrap();
+        assert_eq!(other.settings.layout, TableLayout::Legacy);
+        assert!(other.settings.sort.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn calculated_column_only_commits_after_a_successful_uncancelled_job() -> Result<()> {
+        use sensor_workbench::{ingest, model::Config};
+        use std::{path::Path, sync::mpsc, time::Duration};
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(Path::new("demo/logs"), &workspace, &config)?;
+        let mut doc = Document::new(workspace, revision.id.clone());
+        let view = doc.add_table(TableLayout::Full)?;
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision);
+        let version = desktop.table_version().unwrap();
+        let ctx = egui::Context::default();
+        let deliver = |app: &mut Desktop, cancel: bool| -> Result<()> {
+            let result = app
+                .job
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))?;
+            if cancel {
+                assert!(matches!(&result, Ok(Finished::TableEdited(..))));
+                app.query_job.as_ref().unwrap().cancel();
+            }
+            let (send, receiver) = mpsc::channel();
+            send.send(result)?;
+            app.job = Some(receiver);
+            app.poll();
+            Ok(())
+        };
+
+        desktop.table_controls.drafts = serde_json::from_value(serde_json::json!({
+            "column_edits": {"calculation_name": "derived", "expression": " 42 "}
+        }))?;
+        let draft = serde_json::to_value(&desktop.table_controls.drafts)?;
+        desktop.start_calculation(&ctx, "derived".into(), "missing_column + 1".into());
+        deliver(&mut desktop, false)?;
+        assert!(desktop.error);
+        assert!(desktop.table_version() == Some(version));
+
+        desktop.start_calculation(&ctx, "derived".into(), "42".into());
+        deliver(&mut desktop, true)?;
+        assert_eq!(desktop.status, "Operation cancelled.");
+        assert!(desktop.table_version() == Some(version));
+        assert!(desktop
+            .document
+            .as_ref()
+            .unwrap()
+            .table_history(view)
+            .unwrap()
+            .edits()
+            .is_empty());
+
+        assert_eq!(serde_json::to_value(&desktop.table_controls.drafts)?, draft);
+        desktop.start_calculation(&ctx, "derived".into(), "42".into());
+        deliver(&mut desktop, false)?;
+        assert_eq!(desktop.table_display(), ViewDisplay::Nothing);
+        assert!(desktop.prepared_for_current_view().is_none());
+        let state = desktop.active_table_state().unwrap();
+        assert!(
+            view_columns(desktop.revision.as_ref().unwrap(), &state.settings)
+                .selected
+                .iter()
+                .any(|field| field == "derived")
+        );
+        let history = desktop
+            .document
+            .as_ref()
+            .unwrap()
+            .table_history(view)
+            .unwrap();
+        assert_eq!(history.edits().len(), 1);
+        assert_eq!(
+            serde_json::to_value(&desktop.table_controls.drafts)?,
+            serde_json::to_value(Drafts::default())?
+        );
+        desktop.apply_table_action(view, Action::Undo)?;
+        assert_eq!(serde_json::to_value(&desktop.table_controls.drafts)?, draft);
+
+        Ok(())
+    }
+
+    #[test]
+    fn display_is_lazy_per_view_and_cancels_preparation_when_hidden() -> Result<()> {
+        use sensor_workbench::{ingest, model::Config};
+        use std::path::Path;
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(Path::new("demo/logs"), &workspace, &config)?;
+        let mut doc = Document::new(workspace, revision.id.clone());
+        let full = doc.add_table(TableLayout::Full)?;
+        let simplified = doc.add_table(TableLayout::Simplified)?;
+        doc.save_view(full, "Detailed", false)?;
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision);
+        let ctx = egui::Context::default();
+
+        assert_eq!(desktop.selectable_display_view(), Some(simplified));
+        assert_eq!(desktop.table_display(), ViewDisplay::Nothing);
+        desktop.prepare_table(&ctx);
+        assert!(desktop.job.is_none());
+        assert!(desktop.table.is_none() && desktop.prepared_table.is_none());
+
+        desktop.cycle_view_display(simplified);
+        assert_eq!(desktop.table_display(), ViewDisplay::Table);
+        desktop.prepare_table(&ctx);
+        let token = Arc::clone(desktop.query_job.as_ref().unwrap());
+        assert!(desktop.preparing_table);
+        desktop.cycle_view_display(simplified);
+        assert_eq!(desktop.table_display(), ViewDisplay::Plot);
+        assert!(token.requested());
+        assert!(desktop.job.is_none() && desktop.prepared_table.is_none());
+        desktop.prepare_table(&ctx);
+        assert!(desktop.job.is_none());
+        desktop.cycle_view_display(simplified);
+        assert_eq!(desktop.table_display(), ViewDisplay::Nothing);
+
+        desktop.document.as_mut().unwrap().select_view(full);
+        desktop.activate_view();
+        desktop.cycle_view_display(full);
+        assert_eq!(desktop.table_display(), ViewDisplay::Table);
+        let reopened = desktop.document.as_mut().unwrap().load_view("Detailed")?;
+        desktop.activate_view();
+        assert_eq!(desktop.selectable_display_view(), Some(reopened));
+        assert_eq!(desktop.table_display(), ViewDisplay::Nothing);
+        desktop.document.as_mut().unwrap().select_view(full);
+        desktop.activate_view();
+        assert_eq!(desktop.table_display(), ViewDisplay::Table);
+        desktop.document.as_mut().unwrap().select_view(0);
+        desktop.activate_view();
+        assert_eq!(desktop.selectable_display_view(), None);
+        assert_eq!(desktop.table_display(), ViewDisplay::Table);
+        Ok(())
+    }
+
+    #[test]
+    fn aggregation_apply_undo_and_redo_restore_table_and_exact_sidebar_inputs() -> Result<()> {
+        use sensor_workbench::{
+            ingest,
+            model::Config,
+            project,
+            table_view::{Aggregation, CalendarComponent, CalendarGrouping, Statistic},
+        };
+        use std::{path::Path, time::Duration};
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(Path::new("demo/logs"), &workspace, &config)?;
+        let mut doc = Document::new(workspace, revision.id.clone());
+        let view = doc.add_table(TableLayout::Full)?;
+        let other = doc.add_table(TableLayout::Full)?;
+        doc.select_view(view);
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision);
+        desktop.table_controls.select_view(
+            desktop.table_version().unwrap(),
+            desktop.document.as_ref().unwrap(),
+        );
+
+        let field = "particle-monitor_PM2.5";
+        let spec = Aggregation {
+            time_basis: TimeBasis::SourceLocal,
+            group_by: vec!["site".into(), "room".into()],
+            values: vec![field.into()],
+            statistics: vec![Statistic::Median, Statistic::Std],
+            time: None,
+            calendar: Some(CalendarGrouping {
+                field: "timestamp".into(),
+                components: vec![CalendarComponent::HourOfDay],
+            }),
+            completeness: None,
+        };
+        // The disabled interval controls and another form carry unsent values.
+        let mut aggregate =
+            serde_json::to_value(aggregate::AggregateControls::from_specification(&spec))?;
+        aggregate["amount"] = serde_json::json!(7);
+        aggregate["minimum_percent"] = serde_json::json!(85);
+        desktop.table_controls.drafts = serde_json::from_value(serde_json::json!({
+            "aggregate": aggregate,
+            "column_edits": {"calculation_name": "draft column", "expression": " 42 "},
+            "sort_field": field,
+            "descending": true
+        }))?;
+        let before = serde_json::to_value(&desktop.table_controls.drafts)?;
+        let ctx = egui::Context::default();
+        desktop.start_table_edit(&ctx, "Aggregating table…", |_, _| {
+            Ok(TableEdit::Aggregate {
+                specification: spec,
+            })
+        });
+        let result = desktop
+            .job
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))??;
+        let Finished::TableEdited(version, history, index) = result else {
+            panic!("expected an aggregated table");
+        };
+        desktop.finish_table_edit(version, history, index);
+        assert!(desktop
+            .active_table_state()
+            .unwrap()
+            .settings
+            .is_aggregated());
+        let after = serde_json::to_value(&desktop.table_controls.drafts)?;
+        assert_eq!(after["column_edits"], before["column_edits"]);
+        assert_eq!(
+            after["aggregate"],
+            serde_json::to_value(aggregate::AggregateControls::default())?
+        );
+
+        desktop.apply_table_action(view, Action::Undo)?;
+        assert!(!desktop
+            .active_table_state()
+            .unwrap()
+            .settings
+            .is_aggregated());
+        assert_eq!(
+            serde_json::to_value(&desktop.table_controls.drafts)?,
+            before
+        );
+        let doc = desktop.document.as_mut().unwrap();
+        doc.save_table(view, "Hourly", false)?;
+        let path = temp.path().join("hourly.swb");
+        project::save(&path, doc, desktop.revision.as_ref().unwrap())?;
+        let (mut saved_doc, _, _workspace) = project::open(&path)?;
+        let loaded = saved_doc.load_table("Hourly")?;
+        assert_eq!(
+            serde_json::to_value(Drafts::from_history(
+                saved_doc.table_history(loaded).unwrap()
+            ))?,
+            before
+        );
+
+        // Switch away and back before redoing the edit.
+        for tab in [other, view] {
+            desktop.document.as_mut().unwrap().select_view(tab);
+            desktop.table_controls.select_view(
+                desktop.table_version().unwrap(),
+                desktop.document.as_ref().unwrap(),
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(&desktop.table_controls.drafts)?,
+            before
+        );
+        desktop.apply_table_action(view, Action::Redo)?;
+        assert!(desktop
+            .active_table_state()
+            .unwrap()
+            .settings
+            .is_aggregated());
+        assert_eq!(serde_json::to_value(&desktop.table_controls.drafts)?, after);
+
+        desktop.apply_table_action(view, Action::Undo)?;
+        desktop.apply_table_action(
+            view,
+            Action::Edit(TableEdit::Sort {
+                by: Some(Sort {
+                    field: field.into(),
+                    descending: true,
+                }),
+            }),
+        )?;
+        let drafts = serde_json::to_value(&desktop.table_controls.drafts)?;
+        assert_eq!(drafts["sort_field"], "");
+        assert_eq!(drafts["descending"], false);
+        assert_eq!(drafts["aggregate"], before["aggregate"]);
+        let history = desktop
+            .document
+            .as_ref()
+            .unwrap()
+            .table_history(view)
+            .unwrap();
+        assert_eq!(history.edits().len(), 1);
+        assert!(matches!(history.edits()[0], TableEdit::Sort { .. }));
+        desktop.apply_table_action(view, Action::Undo)?;
+        assert_eq!(
+            serde_json::to_value(&desktop.table_controls.drafts)?,
+            before
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_preparation_and_categories_do_not_replace_current_state() {
+        let mut desktop = Desktop {
+            document: Some(Document::new(Default::default(), "test".into())),
+            ..Desktop::default()
+        };
+        let old = desktop.table_version().unwrap();
+        desktop.table_session += 1;
+        let current = desktop.table_version().unwrap();
+
+        desktop.status = "Preparing table…".into();
+        desktop.finish_table(old, Err(anyhow::anyhow!("old preparation failed")));
+        assert!(desktop.prepared_table.is_none());
+        assert!(!desktop.error);
+        assert!(desktop.status.is_empty());
+
+        desktop.table_controls.drafts.filter_field = "sensor".into();
+        let categories = vec![Value::Text("UPAS".into())];
+        desktop.finish_table_categories(old, "sensor".into(), Ok(categories.clone()));
+        desktop.finish_table_categories(current, "identifier".into(), Ok(categories.clone()));
+        assert!(desktop.table_controls.drafts.categories.is_none());
+        desktop.finish_table_categories(current, "sensor".into(), Ok(categories.clone()));
+        assert_eq!(desktop.table_controls.drafts.categories, Some(categories));
+    }
+}

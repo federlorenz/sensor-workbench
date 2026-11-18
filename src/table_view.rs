@@ -1,0 +1,737 @@
+//! Saved operations for a table view. The history contains settings, never records.
+use crate::dataset::{Condition, FieldKind, Value};
+use crate::plot_view::{PlotEdit, PlotSettings};
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OwnedFilter {
+    pub field: String,
+    pub condition: Condition,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sort {
+    pub field: String,
+    pub descending: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnKind {
+    #[default]
+    Text,
+    Number,
+    Boolean,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnCast {
+    Text,
+    Number,
+}
+
+impl ColumnCast {
+    pub fn for_source(kind: FieldKind) -> Option<Self> {
+        match kind {
+            FieldKind::Number => Some(Self::Text),
+            FieldKind::Text => Some(Self::Number),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Number => "Number",
+        }
+    }
+
+    pub(crate) fn kind(self) -> FieldKind {
+        match self {
+            Self::Text => FieldKind::Text,
+            Self::Number => FieldKind::Number,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MapRule {
+    pub field: String,
+    pub condition: Condition,
+    pub or: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ColumnEdit {
+    Add {
+        name: String,
+        kind: ColumnKind,
+    },
+    Map {
+        target: String,
+        rules: Vec<MapRule>,
+        when_true: Value,
+        otherwise: Option<Value>,
+    },
+    Cast {
+        target: String,
+        to: ColumnCast,
+    },
+    Calculate {
+        target: String,
+        expression: String,
+        kind: ColumnKind,
+    },
+}
+
+impl ColumnEdit {
+    pub fn target(&self) -> &str {
+        match self {
+            Self::Add { name, .. } => name,
+            Self::Map { target, .. }
+            | Self::Cast { target, .. }
+            | Self::Calculate { target, .. } => target,
+        }
+    }
+
+    fn label(&self) -> String {
+        let action = match self {
+            Self::Add { .. } => "Add",
+            Self::Map { .. } => "Map",
+            Self::Calculate { .. } => "Calculate",
+            Self::Cast { target, to } => return format!("Cast column {target} to {}", to.label()),
+        };
+        format!("{action} column {}", self.target())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Statistic {
+    Mean,
+    Sum,
+    Min,
+    Max,
+    Count,
+    Median,
+    Std,
+}
+
+impl Statistic {
+    pub const ALL: [Self; 7] = [
+        Self::Mean,
+        Self::Sum,
+        Self::Min,
+        Self::Max,
+        Self::Count,
+        Self::Median,
+        Self::Std,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mean => "mean",
+            Self::Sum => "sum",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Count => "count",
+            Self::Median => "median",
+            Self::Std => "std",
+        }
+    }
+
+    pub(crate) fn field_kind(self) -> FieldKind {
+        match self {
+            Self::Count => FieldKind::Record,
+            _ => FieldKind::Number,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeUnit {
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+}
+
+impl TimeUnit {
+    pub const ALL: [Self; 5] = [
+        Self::Second,
+        Self::Minute,
+        Self::Hour,
+        Self::Day,
+        Self::Week,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Second => "Seconds",
+            Self::Minute => "Minutes",
+            Self::Hour => "Hours",
+            Self::Day => "Days",
+            Self::Week => "Weeks",
+        }
+    }
+
+    fn milliseconds(self) -> i64 {
+        match self {
+            Self::Second => 1_000,
+            Self::Minute => 60_000,
+            Self::Hour => 3_600_000,
+            Self::Day => 86_400_000,
+            Self::Week => 604_800_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeBin {
+    pub field: String,
+    pub amount: u32,
+    pub unit: TimeUnit,
+}
+
+impl TimeBin {
+    pub(crate) fn width_ms(&self) -> i64 {
+        self.unit.milliseconds() * i64::from(self.amount)
+    }
+
+    pub(crate) fn start(&self, timestamp: i64) -> Result<i64> {
+        let width = self.width_ms();
+        ensure!(width > 0, "Time bin width must be positive");
+        // The Unix epoch falls on a Thursday. Anchor weekly bins to the preceding Monday.
+        let offset = if self.unit == TimeUnit::Week {
+            -3 * TimeUnit::Day.milliseconds()
+        } else {
+            0
+        };
+        timestamp
+            .checked_sub(offset)
+            .and_then(|shifted| shifted.checked_sub(shifted.rem_euclid(width)))
+            .and_then(|start| start.checked_add(offset))
+            .ok_or_else(|| anyhow::anyhow!("Timestamp is outside the supported time bin range"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarComponent {
+    Weekday,
+    HourOfDay,
+    MinuteOfHour,
+    SecondOfMinute,
+    DayOfMonth,
+    MonthOfYear,
+    IsoWeek,
+}
+
+impl CalendarComponent {
+    pub const ALL: [Self; 7] = [
+        Self::Weekday,
+        Self::HourOfDay,
+        Self::MinuteOfHour,
+        Self::SecondOfMinute,
+        Self::DayOfMonth,
+        Self::MonthOfYear,
+        Self::IsoWeek,
+    ];
+
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::Weekday => "weekday",
+            Self::HourOfDay => "hour_of_day",
+            Self::MinuteOfHour => "minute_of_hour",
+            Self::SecondOfMinute => "second_of_minute",
+            Self::DayOfMonth => "day_of_month",
+            Self::MonthOfYear => "month_of_year",
+            Self::IsoWeek => "iso_week",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Weekday => "Weekday (Mon = 0)",
+            Self::HourOfDay => "Hour of day",
+            Self::MinuteOfHour => "Minute of hour",
+            Self::SecondOfMinute => "Second of minute",
+            Self::DayOfMonth => "Day of month",
+            Self::MonthOfYear => "Month of year",
+            Self::IsoWeek => "ISO week of year",
+        }
+    }
+
+    pub(crate) fn value(self, time: chrono::DateTime<chrono::Utc>) -> i64 {
+        use chrono::{Datelike, Timelike};
+        i64::from(match self {
+            Self::Weekday => time.weekday().num_days_from_monday(),
+            Self::HourOfDay => time.hour(),
+            Self::MinuteOfHour => time.minute(),
+            Self::SecondOfMinute => time.second(),
+            Self::DayOfMonth => time.day(),
+            Self::MonthOfYear => time.month(),
+            Self::IsoWeek => time.iso_week().week(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarGrouping {
+    pub field: String,
+    pub components: Vec<CalendarComponent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletenessScreen {
+    pub interval: TimeBin,
+    pub minimum_percent: u8,
+}
+
+pub const WINDOW_START: &str = "window_start";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeBasis {
+    #[default]
+    SourceLocal,
+    Utc,
+}
+
+impl TimeBasis {
+    fn legacy_utc() -> Self {
+        Self::Utc
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SourceLocal => "Source local time",
+            Self::Utc => "UTC",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Aggregation {
+    pub group_by: Vec<String>,
+    pub values: Vec<String>,
+    pub statistics: Vec<Statistic>,
+    pub time: Option<TimeBin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<CalendarGrouping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completeness: Option<CompletenessScreen>,
+    /// Saved aggregations written before time bases were introduced use UTC.
+    #[serde(default = "TimeBasis::legacy_utc")]
+    pub time_basis: TimeBasis,
+}
+
+impl Aggregation {
+    pub(crate) fn statistic_fields(&self) -> impl Iterator<Item = (String, Statistic)> + '_ {
+        self.values.iter().flat_map(|field| {
+            self.statistics
+                .iter()
+                .map(move |&statistic| (format!("{field}_{}", statistic.name()), statistic))
+        })
+    }
+
+    pub(crate) fn output_names(&self) -> impl Iterator<Item = String> + '_ {
+        self.group_by
+            .iter()
+            .cloned()
+            .chain(self.time.iter().map(|_| WINDOW_START.to_owned()))
+            .chain(self.calendar_fields().map(str::to_owned))
+            .chain(self.statistic_fields().map(|(name, _)| name))
+    }
+
+    pub(crate) fn calendar_fields(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.calendar
+            .iter()
+            .flat_map(|group| group.components.iter().map(|component| component.field()))
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(!self.values.is_empty(), "Select at least one value column");
+        ensure!(!self.statistics.is_empty(), "Select at least one statistic");
+        if let Some(bin) = &self.time {
+            ensure!(bin.amount > 0, "Time bin width must be positive");
+        }
+        if let Some(calendar) = &self.calendar {
+            ensure!(
+                !calendar.components.is_empty(),
+                "Select at least one calendar component"
+            );
+        }
+        if let Some(screen) = &self.completeness {
+            ensure!(
+                screen.interval.amount > 0,
+                "Completeness interval must be positive"
+            );
+            ensure!(
+                screen.minimum_percent <= 100,
+                "Minimum completeness must be between 0 and 100 percent"
+            );
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for name in self.output_names() {
+            ensure!(
+                names.insert(name.clone()),
+                "Duplicate aggregation output column {name:?}"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum TableEdit {
+    ColumnValues {
+        edit: ColumnEdit,
+    },
+    Columns {
+        fields: Option<Vec<String>>,
+    },
+    AddFilter {
+        filter: OwnedFilter,
+    },
+    SetFilter {
+        field: String,
+        condition: Option<Condition>,
+    },
+    RemoveFilter {
+        index: usize,
+    },
+    ClearFilters,
+    TimeBasis {
+        basis: TimeBasis,
+    },
+    Aggregate {
+        specification: Aggregation,
+    },
+    Sort {
+        by: Option<Sort>,
+    },
+    Plot {
+        edit: PlotEdit,
+    },
+}
+
+impl TableEdit {
+    pub fn label(&self) -> String {
+        match self {
+            Self::ColumnValues { edit } => edit.label(),
+            Self::Columns {
+                fields: Some(fields),
+            } => format!("Show {} columns", fields.len()),
+            Self::Columns { fields: None } => "Show all columns".into(),
+            Self::AddFilter { filter } => format!("Filter {}", filter.field),
+            Self::SetFilter { field, condition } => {
+                if condition.is_some() {
+                    format!("Filter {field}")
+                } else {
+                    format!("Show all values for {field}")
+                }
+            }
+            Self::RemoveFilter { index } => format!("Remove filter {}", index + 1),
+            Self::ClearFilters => "Clear filters".into(),
+            Self::TimeBasis { basis } => format!("Use {}", basis.label()),
+            Self::Aggregate { specification } => {
+                format!("Aggregate {} value columns", specification.values.len())
+            }
+            Self::Sort { by: Some(sort) } => format!(
+                "Sort {} ({})",
+                sort.field,
+                if sort.descending {
+                    "descending"
+                } else {
+                    "ascending"
+                }
+            ),
+            Self::Sort { by: None } => "Clear sort".into(),
+            Self::Plot { edit } => edit.label().into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableLayout {
+    #[default]
+    Legacy,
+    Full,
+    Simplified,
+}
+
+impl TableLayout {
+    fn is_legacy(&self) -> bool {
+        *self == Self::Legacy
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct TableSettings {
+    pub layout: TableLayout,
+    pub time_basis: TimeBasis,
+    pub fields: Option<Vec<String>>,
+    pub filters: Vec<OwnedFilter>,
+    pub sort: Option<Sort>,
+    pub column_edits: Vec<ColumnEdit>,
+    pub(crate) filter_stages: Vec<usize>,
+    pub(crate) aggregate: Option<Box<AggregateStage>>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct AggregateStage {
+    pub(crate) input: TableSettings,
+    pub(crate) specification: Aggregation,
+}
+
+impl TableSettings {
+    pub fn is_aggregated(&self) -> bool {
+        self.aggregate.is_some()
+    }
+
+    /// Frequency of the current window column, including a window carried
+    /// forward as a grouping key by a later summary.
+    pub fn aggregation_time_bin(&self) -> Option<&TimeBin> {
+        let mut stage = self.aggregate.as_deref()?;
+        loop {
+            if let Some(bin) = &stage.specification.time {
+                return Some(bin);
+            }
+            if !stage
+                .specification
+                .group_by
+                .iter()
+                .any(|field| field == WINDOW_START)
+            {
+                return None;
+            }
+            stage = stage.input.aggregate.as_deref()?;
+        }
+    }
+
+    pub(crate) fn filter_stage(&self, index: usize) -> usize {
+        self.filter_stages
+            .get(index)
+            .copied()
+            .unwrap_or(self.column_edits.len())
+    }
+
+    fn remove_filters_for(&mut self, field: &str) {
+        for index in (0..self.filters.len()).rev() {
+            if self.filters[index].field == field {
+                self.filters.remove(index);
+                self.filter_stages.remove(index);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TableHistory {
+    version: u32,
+    #[serde(default, skip_serializing_if = "TableLayout::is_legacy")]
+    layout: TableLayout,
+    edits: Vec<TableEdit>,
+    cursor: usize,
+    // Sidebar input before each edit, separate from the replayable data operations.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    drafts: BTreeMap<usize, Box<RawValue>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restore_before: bool,
+}
+
+impl Default for TableHistory {
+    fn default() -> Self {
+        Self::new(TableLayout::Legacy)
+    }
+}
+
+impl TableHistory {
+    pub fn new(layout: TableLayout) -> Self {
+        Self {
+            version: 1,
+            layout,
+            edits: Vec::new(),
+            cursor: 0,
+            drafts: BTreeMap::new(),
+            restore_before: false,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.version == 1 && self.cursor <= self.edits.len(),
+            "Invalid or unsupported table history version or cursor"
+        );
+        self.replay(self.edits.len())?;
+        Ok(())
+    }
+
+    pub fn layout(&self) -> TableLayout {
+        self.layout
+    }
+
+    pub fn edits(&self) -> &[TableEdit] {
+        &self.edits
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn push(&mut self, edit: TableEdit) -> Result<()> {
+        apply(&mut self.settings()?, &edit)?;
+        self.edits.truncate(self.cursor);
+        self.drafts.retain(|&index, _| index < self.cursor);
+        self.edits.push(edit);
+        self.cursor += 1;
+        self.restore_before = false;
+        Ok(())
+    }
+
+    pub fn push_with_draft(&mut self, edit: TableEdit, draft: Box<RawValue>) -> Result<()> {
+        self.push(edit)?;
+        self.drafts.insert(self.cursor - 1, draft);
+        Ok(())
+    }
+
+    pub fn draft(&self, index: usize) -> Option<&RawValue> {
+        self.drafts.get(&index).map(Box::as_ref)
+    }
+
+    pub fn restoring_draft_before_edit(&self) -> bool {
+        self.restore_before
+    }
+
+    pub fn undo(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.restore_before = true;
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if self.cursor < self.edits.len() {
+            self.cursor += 1;
+            self.restore_before = false;
+        }
+    }
+
+    pub fn settings(&self) -> Result<TableSettings> {
+        self.replay(self.cursor)
+    }
+
+    pub fn plot_settings(&self) -> PlotSettings {
+        let mut plot = PlotSettings::default();
+        for edit in &self.edits[..self.cursor] {
+            if let TableEdit::Plot { edit } = edit {
+                edit.apply(&mut plot);
+            }
+        }
+        plot
+    }
+
+    fn replay(&self, through: usize) -> Result<TableSettings> {
+        let mut settings = TableSettings {
+            layout: self.layout,
+            ..TableSettings::default()
+        };
+        for edit in &self.edits[..through] {
+            apply(&mut settings, edit)?;
+        }
+        Ok(settings)
+    }
+}
+
+fn apply(settings: &mut TableSettings, edit: &TableEdit) -> Result<()> {
+    match edit {
+        TableEdit::ColumnValues { edit } => {
+            let target = edit.target();
+            ensure!(!target.trim().is_empty(), "Enter a column name");
+            if matches!(edit, ColumnEdit::Add { .. } | ColumnEdit::Calculate { .. }) {
+                if let Some(fields) = &mut settings.fields {
+                    if !fields.iter().any(|field| field == target) {
+                        fields.push(target.into());
+                    }
+                }
+            }
+            settings.column_edits.push(edit.clone());
+        }
+        TableEdit::Columns { fields } => {
+            if let Some(fields) = fields {
+                ensure!(
+                    !fields.is_empty()
+                        && fields
+                            .iter()
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len()
+                            == fields.len(),
+                    "Select at least one column and include each column only once"
+                );
+            }
+            settings.fields.clone_from(fields);
+        }
+        TableEdit::AddFilter { filter } => {
+            settings.filters.push(filter.clone());
+            settings.filter_stages.push(settings.column_edits.len());
+        }
+        TableEdit::SetFilter { field, condition } => {
+            settings.remove_filters_for(field);
+            if let Some(condition) = condition {
+                settings.filters.push(OwnedFilter {
+                    field: field.clone(),
+                    condition: condition.clone(),
+                });
+                settings.filter_stages.push(settings.column_edits.len());
+            }
+        }
+        TableEdit::RemoveFilter { index } => {
+            ensure!(
+                *index < settings.filters.len(),
+                "Invalid table filter index"
+            );
+            settings.filters.remove(*index);
+            settings.filter_stages.remove(*index);
+        }
+        TableEdit::ClearFilters => {
+            settings.filters.clear();
+            settings.filter_stages.clear();
+        }
+        TableEdit::TimeBasis { basis } => {
+            ensure!(
+                !settings.is_aggregated(),
+                "The aggregation has a saved time basis"
+            );
+            settings.time_basis = *basis;
+        }
+        TableEdit::Aggregate { specification } => {
+            specification.validate()?;
+            ensure!(
+                specification.completeness.is_none() || !settings.is_aggregated(),
+                "Completeness screening requires a table of measurements before aggregation"
+            );
+            let mut input = std::mem::take(settings);
+            if !input.is_aggregated() {
+                input.time_basis = specification.time_basis;
+            }
+            settings.layout = input.layout;
+            settings.time_basis = input.time_basis;
+            settings.aggregate = Some(Box::new(AggregateStage {
+                input,
+                specification: specification.clone(),
+            }));
+        }
+        TableEdit::Sort { by } => settings.sort.clone_from(by),
+        TableEdit::Plot { edit } => edit.validate()?,
+    }
+    Ok(())
+}

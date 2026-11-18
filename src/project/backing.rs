@@ -1,0 +1,254 @@
+//! Storage for an open portable dataset. Its workspace remains writable for
+//! new shards, while existing shards are read from the archive on demand.
+use super::*;
+use polars::io::mmap::MmapBytesReader;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{Cursor, Seek},
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
+};
+use tempfile::TempDir;
+
+const MEMORY_FILE_LIMIT: usize = 8 * 1024 * 1024;
+const MEMORY_CACHE_LIMIT: usize = 64 * 1024 * 1024;
+const MAX_CACHED_FILES: usize = 128;
+
+type Stores = Mutex<BTreeMap<PathBuf, Weak<Backing>>>;
+fn stores() -> &'static Stores {
+    static STORES: OnceLock<Stores> = OnceLock::new();
+    STORES.get_or_init(Mutex::default)
+}
+
+pub struct ProjectWorkspace {
+    _directory: TempDir,
+    path: PathBuf,
+    backing: Option<Arc<Backing>>,
+}
+
+impl std::fmt::Debug for ProjectWorkspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectWorkspace")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl ProjectWorkspace {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn local(directory: TempDir) -> Result<Self> {
+        let path = directory.path().canonicalize()?;
+        Ok(Self {
+            _directory: directory,
+            path,
+            backing: None,
+        })
+    }
+
+    pub(super) fn portable(
+        directory: TempDir,
+        path: PathBuf,
+        db: Connection,
+        fingerprint: blake3::Hash,
+    ) -> Result<Self> {
+        let mut workspace = Self::local(directory)?;
+        let backing = Arc::new(Backing {
+            path,
+            state: Mutex::new(State {
+                db,
+                fingerprint,
+                files: VecDeque::new(),
+                bytes: 0,
+            }),
+        });
+        stores()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Dataset storage registry is unavailable"))?
+            .insert(workspace.path.clone(), Arc::downgrade(&backing));
+        workspace.backing = Some(backing);
+        Ok(workspace)
+    }
+}
+
+impl Drop for ProjectWorkspace {
+    fn drop(&mut self) {
+        if self.backing.is_some() {
+            if let Ok(mut stores) = stores().lock() {
+                stores.remove(&self.path);
+            }
+        }
+    }
+}
+
+// Let Polars create owned buffers instead of borrowing memory from a cursor
+// that may be dropped or evicted before a decoded result.
+struct EmbeddedBytes(Cursor<Arc<[u8]>>);
+
+impl Read for EmbeddedBytes {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl Seek for EmbeddedBytes {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(position)
+    }
+}
+
+impl MmapBytesReader for EmbeddedBytes {}
+
+pub(super) struct Backing {
+    pub path: PathBuf,
+    state: Mutex<State>,
+}
+
+struct State {
+    db: Connection,
+    fingerprint: blake3::Hash,
+    files: VecDeque<(String, Arc<[u8]>)>,
+    bytes: usize,
+}
+
+impl Backing {
+    fn lock(&self) -> Result<MutexGuard<'_, State>> {
+        self.state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Dataset storage is unavailable"))
+    }
+
+    pub(super) fn fingerprint(&self) -> Result<blake3::Hash> {
+        Ok(self.lock()?.fingerprint)
+    }
+
+    pub(super) fn mark_saved(&self, fingerprint: blake3::Hash) -> Result<()> {
+        self.lock()?.fingerprint = fingerprint;
+        Ok(())
+    }
+
+    fn open_shard(&self, workspace: &Path, name: &str) -> Result<Box<dyn MmapBytesReader>> {
+        let mut state = self.lock()?;
+        if let Some(index) = state.files.iter().position(|(key, _)| key == name) {
+            let entry = state
+                .files
+                .remove(index)
+                .context("Missing cached Parquet shard")?;
+            let bytes = Arc::clone(&entry.1);
+            state.files.push_back(entry);
+            return Ok(Box::new(EmbeddedBytes(Cursor::new(bytes))));
+        }
+        let (id, bytes, hash) = shard_header(&state.db, name)?;
+        if bytes > MEMORY_FILE_LIMIT {
+            // Oversized shards spill individually to an anonymous temporary file.
+            let mut file = tempfile::tempfile_in(workspace)?;
+            copy_embedded(&state.db, name, id, bytes, &hash, &mut file)?;
+            file.rewind()?;
+            return Ok(Box::new(file));
+        }
+        let mut data = Vec::with_capacity(bytes);
+        copy_embedded(&state.db, name, id, bytes, &hash, &mut data)?;
+        let data: Arc<[u8]> = data.into();
+        while state.bytes + bytes > MEMORY_CACHE_LIMIT || state.files.len() >= MAX_CACHED_FILES {
+            let (_, evicted) = state
+                .files
+                .pop_front()
+                .context("Invalid embedded shard cache size")?;
+            state.bytes -= evicted.len();
+        }
+        state.bytes += bytes;
+        state.files.push_back((name.to_owned(), Arc::clone(&data)));
+        Ok(Box::new(EmbeddedBytes(Cursor::new(data))))
+    }
+
+    pub(super) fn verify(&self, names: BTreeSet<&str>) -> Result<()> {
+        let state = self.lock()?;
+        for name in names {
+            let (id, bytes, hash) = shard_header(&state.db, name)?;
+            copy_embedded(&state.db, name, id, bytes, &hash, &mut std::io::sink())?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn get(workspace: &Path) -> Result<Option<Arc<Backing>>> {
+    let registry = stores()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Dataset storage registry is unavailable"))?;
+    Ok(registry.get(workspace).and_then(Weak::upgrade))
+}
+
+pub(crate) fn open_shard(workspace: &Path, name: &str) -> Result<Box<dyn MmapBytesReader>> {
+    crate::records::check_cancelled()?;
+    let path = workspace.join("parquet").join(name);
+    match File::open(&path) {
+        Ok(file) => Ok(Box::new(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(backing) = get(workspace)? {
+                backing.open_shard(workspace, name)
+            } else {
+                Err(e).with_context(|| {
+                    format!("Could not open imported data file {}", path.display())
+                })
+            }
+        }
+        Err(e) => {
+            Err(e).with_context(|| format!("Could not open imported data file {}", path.display()))
+        }
+    }
+}
+
+pub(super) fn shard_header(db: &Connection, name: &str) -> Result<(i64, usize, String)> {
+    let (id, bytes, hash): (i64, i64, String) = db
+        .query_row(
+            "SELECT id, bytes, hash FROM shards WHERE filename = ?1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .with_context(|| format!("Missing imported data file {name}"))?;
+    ensure!(bytes > 0, "Invalid data size for {name}");
+    Ok((
+        id,
+        usize::try_from(bytes).context("Parquet shard exceeds addressable size")?,
+        hash,
+    ))
+}
+
+fn copy_embedded(
+    db: &Connection,
+    name: &str,
+    id: i64,
+    bytes: usize,
+    hash: &str,
+    writer: &mut impl Write,
+) -> Result<()> {
+    let mut query =
+        db.prepare_cached("SELECT part, data FROM chunks WHERE shard = ?1 ORDER BY part")?;
+    let mut chunks = query.query([id])?;
+    let mut remaining = bytes;
+    let mut digest = blake3::Hasher::new();
+    let mut expected = 0i64;
+    while let Some(row) = chunks.next()? {
+        crate::records::check_cancelled()?;
+        let part: i64 = row.get(0)?;
+        let data = row.get_ref(1)?.as_blob()?;
+        ensure!(
+            part == expected
+                && !data.is_empty()
+                && data.len() <= CHUNK_SIZE
+                && data.len() <= remaining,
+            "Invalid data chunk for {name}"
+        );
+        writer.write_all(data)?;
+        digest.update(data);
+        remaining -= data.len();
+        expected += 1;
+    }
+    ensure!(
+        remaining == 0 && digest.finalize().to_hex().as_str() == hash,
+        "Imported data file {name} is incomplete or damaged"
+    );
+    Ok(())
+}

@@ -1,0 +1,927 @@
+# Schemas for the supplied UPAS, PurpleAir, and LCM sample logs.
+tag_levels = ["setting", "stand", "monitor"]
+
+[[schemas]]
+id = "upas"
+version = 1
+timestamp = "DateTimeUTC"
+sampling_seconds = 30
+timestamp_format = "%Y-%m-%dT%H:%M:%S"
+missing = ["-9999", "-9999.0", "-9999.000000"]
+[schemas.csv]
+header_row = 118
+data_row = 120
+
+# Header rows are `name,value,unit/info`. Capture a short list as source metadata. Remove
+# `include` to capture every header row, or add `prefix = "upas_"` to namespace the tags.
+[schemas.csv.header_metadata]
+first_row = 2
+last_row = 117
+include = [
+  "UPASserial", "UPASfirmware", "SampleName", "CartridgeID", "SizeSelectiveInlet",
+  "FlowRateSetpoint", "FlowDutyCycle", "DutyCycleWindow", "ProgrammedRuntime",
+  "LogInterval", "SamplerConfiguration", "PMSensorInterval", "GPSUTCOffset", "ShutdownMode",
+]
+
+[[schemas.fields]]
+name = "PM2_5MC"
+source = "PM2_5MC"
+kind = "number"
+unit = "ug*m^-3"
+
+[[schemas.fields]]
+name = "SampleTime"
+source = "SampleTime"
+kind = "text"
+unit = "HH:MM:SS"
+
+[[schemas.fields]]
+name = "UnixTime"
+source = "UnixTime"
+kind = "number"
+unit = "s"
+
+[[schemas.fields]]
+name = "DateTimeLocal"
+source = "DateTimeLocal"
+kind = "text"
+optional = true
+
+[[schemas.fields]]
+name = "PumpingFlowFactory"
+source = "PumpingFlowFactory"
+kind = "number"
+optional = true
+unit = "L*min^-1"
+
+[[schemas.fields]]
+name = "OverallFlowFactory"
+source = "OverallFlowFactory"
+kind = "number"
+optional = true
+unit = "L*min^-1"
+
+[[schemas.fields]]
+name = "SampledVolumeFactory"
+source = "SampledVolumeFactory"
+kind = "number"
+optional = true
+unit = "L"
+
+[[schemas.fields]]
+name = "PumpingFlowOffset"
+source = "PumpingFlowOffset"
+kind = "number"
+optional = true
+unit = "L*min^-1"
+
+[[schemas.fields]]
+name = "OverallFlowOffset"
+source = "OverallFlowOffset"
+kind = "number"
+optional = true
+unit = "L*min^-1"
+
+[[schemas.fields]]
+name = "SampledVolumeOffset"
+source = "SampledVolumeOffset"
+kind = "number"
+optional = true
+unit = "L"
+
+[[schemas.fields]]
+name = "FilterDP"
+source = "FilterDP"
+kind = "number"
+optional = true
+unit = "Pa"
+
+[[schemas.fields]]
+name = "BatteryCharge"
+source = "BatteryCharge"
+kind = "number"
+optional = true
+unit = "%"
+
+[[schemas.fields]]
+name = "AtmoT"
+source = "AtmoT"
+kind = "number"
+optional = true
+unit = "C"
+
+[[schemas.fields]]
+name = "AtmoP"
+source = "AtmoP"
+kind = "number"
+optional = true
+unit = "hPa"
+
+[[schemas.fields]]
+name = "AtmoRH"
+source = "AtmoRH"
+kind = "number"
+optional = true
+unit = "%RH"
+
+[[schemas.fields]]
+name = "AtmoDensity"
+source = "AtmoDensity"
+kind = "number"
+optional = true
+unit = "g*L^-1"
+
+[[schemas.fields]]
+name = "AtmoAlt"
+source = "AtmoAlt"
+kind = "number"
+optional = true
+unit = "m ASL"
+
+[[schemas.fields]]
+name = "GPSQual"
+source = "GPSQual"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "GPSlat"
+source = "GPSlat"
+kind = "number"
+optional = true
+unit = "decimalDegree"
+
+[[schemas.fields]]
+name = "GPSlon"
+source = "GPSlon"
+kind = "number"
+optional = true
+unit = "decimalDegree"
+
+[[schemas.fields]]
+name = "GPSalt"
+source = "GPSalt"
+kind = "number"
+optional = true
+unit = "m"
+
+[[schemas.fields]]
+name = "GPSsat"
+source = "GPSsat"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "GPSspeed"
+source = "GPSspeed"
+kind = "number"
+optional = true
+unit = "m*s^-1"
+
+[[schemas.fields]]
+name = "GPShDOP"
+source = "GPShDOP"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "AccelX"
+source = "AccelX"
+kind = "number"
+optional = true
+unit = "mg"
+
+[[schemas.fields]]
+name = "AccelXVar"
+source = "AccelXVar"
+kind = "number"
+optional = true
+unit = "mg"
+
+[[schemas.fields]]
+name = "AccelXMin"
+source = "AccelXMin"
+kind = "number"
+optional = true
+unit = "mg"
+
+[[schemas.fields]]
+name = "AccelXMax"
+source = "AccelXMax"
+kind = "number"
+optional = true
+unit = "mg"
+
+[[schemas.fields]]
+name = "AccelY"
+source = "AccelY"
+kind = "number"
+optional = true
+unit = "mg"
+
+[[schemas.fields]]
+name = "AccelYVar"
+source = "AccelYVar"
+kind = "number"
+optional = true
+unit = "mg"
+
+[[schemas.fields]]
+name = "AccelYMin"
+source = "AccelYMin"
+kind = "number"
+optional = true
+unit = "mg"
+
+[[schemas.fields]]
+name = "AccelYMax"
+source = "AccelYMax"
+kind = "number"
+optional = true
+unit = "mg"
+
+[[schemas.fields]]
+name = "AccelZ"
+source = "AccelZ"
+kind = "number"
+optional = true
+unit = "mg"
+
+[[schemas.fields]]
+name = "AccelZVar"
+source = "AccelZVar"
+kind = "number"
+optional = true
+unit = "mg"
+
+[[schemas.fields]]
+name = "AccelZMin"
+source = "AccelZMin"
+kind = "number"
+optional = true
+unit = "mg"
+
+[[schemas.fields]]
+name = "AccelZMax"
+source = "AccelZMax"
+kind = "number"
+optional = true
+unit = "mg"
+
+[[schemas.fields]]
+name = "AccelComplianceCnt"
+source = "AccelComplianceCnt"
+kind = "number"
+optional = true
+unit = "#"
+
+[[schemas.fields]]
+name = "AccelComplianceHrs"
+source = "AccelComplianceHrs"
+kind = "number"
+optional = true
+unit = "hrs"
+
+[[schemas.fields]]
+name = "Xup"
+source = "Xup"
+kind = "number"
+optional = true
+unit = "%"
+
+[[schemas.fields]]
+name = "XDown"
+source = "XDown"
+kind = "number"
+optional = true
+unit = "%"
+
+[[schemas.fields]]
+name = "Yup"
+source = "Yup"
+kind = "number"
+optional = true
+unit = "%"
+
+[[schemas.fields]]
+name = "Ydown"
+source = "Ydown"
+kind = "number"
+optional = true
+unit = "%"
+
+[[schemas.fields]]
+name = "Zup"
+source = "Zup"
+kind = "number"
+optional = true
+unit = "%"
+
+[[schemas.fields]]
+name = "Zdown"
+source = "Zdown"
+kind = "number"
+optional = true
+unit = "%"
+
+[[schemas.fields]]
+name = "StepCount"
+source = "StepCount"
+kind = "number"
+optional = true
+unit = "#"
+
+[[schemas.fields]]
+name = "LUX"
+source = "LUX"
+kind = "number"
+optional = true
+unit = "lux"
+
+[[schemas.fields]]
+name = "UVindex"
+source = "UVindex"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "HighVisRaw"
+source = "HighVisRaw"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "LowVisRaw"
+source = "LowVisRaw"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "IRRaw"
+source = "IRRaw"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "UVRaw"
+source = "UVRaw"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "PMMeasCnt"
+source = "PMMeasCnt"
+kind = "number"
+optional = true
+unit = "#"
+
+[[schemas.fields]]
+name = "PM1MC"
+source = "PM1MC"
+kind = "number"
+optional = true
+unit = "ug*m^-3"
+
+[[schemas.fields]]
+name = "PM1MCVar"
+source = "PM1MCVar"
+kind = "number"
+optional = true
+unit = "ug*m^-3"
+
+[[schemas.fields]]
+name = "PM2_5MCVar"
+source = "PM2_5MCVar"
+kind = "number"
+optional = true
+unit = "ug*m^-3"
+
+[[schemas.fields]]
+name = "PM0_5NC"
+source = "PM0_5NC"
+kind = "number"
+optional = true
+unit = "#*cm^-3"
+
+[[schemas.fields]]
+name = "PM1NC"
+source = "PM1NC"
+kind = "number"
+optional = true
+unit = "#*cm^-3"
+
+[[schemas.fields]]
+name = "PM2_5NC"
+source = "PM2_5NC"
+kind = "number"
+optional = true
+unit = "#*cm^-3"
+
+[[schemas.fields]]
+name = "PMtypicalParticleSize"
+source = "PMtypicalParticleSize"
+kind = "number"
+optional = true
+unit = "um"
+
+[[schemas.fields]]
+name = "PM2_5SampledMassFactory"
+source = "PM2_5SampledMassFactory"
+kind = "number"
+optional = true
+unit = "ug"
+
+[[schemas.fields]]
+name = "PM2_5SampledMassOffset"
+source = "PM2_5SampledMassOffset"
+kind = "number"
+optional = true
+unit = "ug"
+
+[[schemas.fields]]
+name = "U12T"
+source = "U12T"
+kind = "number"
+optional = true
+unit = "C"
+
+[[schemas.fields]]
+name = "U29T"
+source = "U29T"
+kind = "number"
+optional = true
+unit = "C"
+
+[[schemas.fields]]
+name = "FdpT"
+source = "FdpT"
+kind = "number"
+optional = true
+unit = "C"
+
+[[schemas.fields]]
+name = "AccelT"
+source = "AccelT"
+kind = "number"
+optional = true
+unit = "C"
+
+[[schemas.fields]]
+name = "U29P"
+source = "U29P"
+kind = "number"
+optional = true
+unit = "hPa"
+
+[[schemas.fields]]
+name = "PumpPow1"
+source = "PumpPow1"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "PumpV"
+source = "PumpV"
+kind = "number"
+optional = true
+unit = "V"
+
+[[schemas.fields]]
+name = "MassFlowFactory"
+source = "MassFlowFactory"
+kind = "number"
+optional = true
+unit = "g*min^-1"
+
+[[schemas.fields]]
+name = "MFSVout"
+source = "MFSVout"
+kind = "number"
+optional = true
+unit = "V"
+
+[[schemas.fields]]
+name = "BattVolt"
+source = "BattVolt"
+kind = "number"
+optional = true
+unit = "V"
+
+[[schemas.fields]]
+name = "v3_3"
+source = "v3_3"
+kind = "number"
+optional = true
+unit = "V"
+
+[[schemas.fields]]
+name = "v5"
+source = "v5"
+kind = "number"
+optional = true
+unit = "V"
+
+[[schemas.fields]]
+name = "Charging"
+source = "Charging"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "ExtPow"
+source = "ExtPow"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "FLOWCTL"
+source = "FLOWCTL"
+kind = "number"
+optional = true
+unit = "s"
+
+[[schemas.fields]]
+name = "GPSRT"
+source = "GPSRT"
+kind = "number"
+optional = true
+unit = "s"
+
+[[schemas.fields]]
+name = "SD_DATAW"
+source = "SD_DATAW"
+kind = "number"
+optional = true
+unit = "s"
+
+[[schemas.fields]]
+name = "SD_HEADW"
+source = "SD_HEADW"
+kind = "number"
+optional = true
+unit = "s"
+
+[[schemas.fields]]
+name = "CO2"
+source = "CO2"
+kind = "number"
+optional = true
+unit = "ppm"
+
+[[schemas.fields]]
+name = "SCDT"
+source = "SCDT"
+kind = "number"
+optional = true
+unit = "C"
+
+[[schemas.fields]]
+name = "SCDRH"
+source = "SCDRH"
+kind = "number"
+optional = true
+unit = "%"
+
+[[schemas.fields]]
+name = "VOCRaw"
+source = "VOCRaw"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "NOXRaw"
+source = "NOXRaw"
+kind = "number"
+optional = true
+
+[[schemas]]
+id = "purpleair"
+version = 1
+timestamp = "UTCDateTime"
+sampling_seconds = 120
+timestamp_format = "%Y/%m/%dT%H:%M:%Sz"
+missing = ["nan", "NaN"]
+[schemas.csv]
+concatenate_by_folder = true
+blank_header_from_sibling = true
+trim_substitute = true
+allow_short_rows = true
+
+[[schemas.fields]]
+name = "pm2_5_atm"
+source = "pm2_5_atm"
+kind = "number"
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "mac_address"
+source = "mac_address"
+kind = "text"
+
+[[schemas.fields]]
+name = "firmware_ver"
+source = "firmware_ver"
+kind = "text"
+optional = true
+
+[[schemas.fields]]
+name = "hardware"
+source = "hardware"
+kind = "text"
+
+[[schemas.fields]]
+name = "current_temp_f"
+source = "current_temp_f"
+kind = "number"
+optional = true
+unit = "°F"
+
+[[schemas.fields]]
+name = "current_humidity"
+source = "current_humidity"
+kind = "number"
+optional = true
+unit = "%"
+
+[[schemas.fields]]
+name = "current_dewpoint_f"
+source = "current_dewpoint_f"
+kind = "number"
+optional = true
+unit = "°F"
+
+[[schemas.fields]]
+name = "pressure"
+source = "pressure"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "adc"
+source = "adc"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "mem"
+source = "mem"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "rssi"
+source = "rssi"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "uptime"
+source = "uptime"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "pm1_0_cf_1"
+source = "pm1_0_cf_1"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "pm2_5_cf_1"
+source = "pm2_5_cf_1"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "pm10_0_cf_1"
+source = "pm10_0_cf_1"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "pm1_0_atm"
+source = "pm1_0_atm"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "pm10_0_atm"
+source = "pm10_0_atm"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "pm2.5_aqi_cf_1"
+source = "pm2.5_aqi_cf_1"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "pm2.5_aqi_atm"
+source = "pm2.5_aqi_atm"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "p_0_3_um"
+source = "p_0_3_um"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "p_0_5_um"
+source = "p_0_5_um"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "p_1_0_um"
+source = "p_1_0_um"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "p_2_5_um"
+source = "p_2_5_um"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "p_5_0_um"
+source = "p_5_0_um"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "p_10_0_um"
+source = "p_10_0_um"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "pm1_0_cf_1_b"
+source = "pm1_0_cf_1_b"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "pm2_5_cf_1_b"
+source = "pm2_5_cf_1_b"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "pm10_0_cf_1_b"
+source = "pm10_0_cf_1_b"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "pm1_0_atm_b"
+source = "pm1_0_atm_b"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "pm2_5_atm_b"
+source = "pm2_5_atm_b"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "pm10_0_atm_b"
+source = "pm10_0_atm_b"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "pm2.5_aqi_cf_1_b"
+source = "pm2.5_aqi_cf_1_b"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "pm2.5_aqi_atm_b"
+source = "pm2.5_aqi_atm_b"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "p_0_3_um_b"
+source = "p_0_3_um_b"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "p_0_5_um_b"
+source = "p_0_5_um_b"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "p_1_0_um_b"
+source = "p_1_0_um_b"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "p_2_5_um_b"
+source = "p_2_5_um_b"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "p_5_0_um_b"
+source = "p_5_0_um_b"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "p_10_0_um_b"
+source = "p_10_0_um_b"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "gas"
+source = "gas"
+kind = "number"
+optional = true
+
+[[schemas]]
+id = "lcm"
+version = 1
+timestamp = "timestamp"
+sampling_seconds = 300
+
+[[schemas.fields]]
+name = "PM2.5"
+source = "PM2.5"
+kind = "number"
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "date"
+source = "date"
+kind = "text"
+optional = true
+
+[[schemas.fields]]
+name = "sensorName"
+source = "sensorName"
+kind = "text"
+
+[[schemas.fields]]
+name = "deviceId"
+source = "deviceId"
+kind = "text"
+
+[[schemas.fields]]
+name = "resolution"
+source = "resolution"
+kind = "text"
+optional = true
+
+[[schemas.fields]]
+name = "PM10"
+source = "PM10"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "CO2"
+source = "CO2"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "NO2"
+source = "NO2"
+kind = "number"
+optional = true
+
+[[schemas.fields]]
+name = "Temperature"
+source = "Temperature"
+kind = "number"
+optional = true
+unit = "°C"
+
+[[schemas.fields]]
+name = "Humidity"
+source = "Humidity"
+kind = "number"
+optional = true
+unit = "%"

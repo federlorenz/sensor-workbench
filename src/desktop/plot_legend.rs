@@ -1,0 +1,179 @@
+use anyhow::{anyhow, Result};
+use plotters::{
+    coord::Shift,
+    prelude::*,
+    style::text_anchor::{HPos, Pos, VPos},
+};
+use sensor_workbench::plot_view::{LegendPosition, PlotLegend, PlotVisual};
+
+pub(super) struct LegendLayout {
+    widths: Vec<i32>,
+    rows: i32,
+    labels: Vec<String>,
+    overflow: Option<String>,
+    padding: i32,
+    row: i32,
+    key: i32,
+    line_width: i32,
+    stroke: u32,
+}
+
+impl LegendLayout {
+    pub fn new(
+        labels: impl ExactSizeIterator<Item = String>,
+        settings: &PlotLegend,
+        font: &FontDesc<'_>,
+        (width, height): (i32, i32),
+        visual: &PlotVisual,
+        all_entries: bool,
+    ) -> Result<Option<Self>> {
+        let len = labels.len();
+        if !settings.show || len == 0 {
+            return Ok(None);
+        }
+        let px = |pixels| visual.scaled(pixels) as i32;
+        let padding = px(10);
+        let row = px(visual.legend_size + 7);
+        let key = px(32);
+        let max_columns = ((width - 2 * padding) / (key + px(30))).max(1) as usize;
+        let row_limit = ((height - 2 * padding) / row).max(1) as usize;
+        let mut columns = (settings.columns as usize).min(len).max(1).min(max_columns);
+        if all_entries {
+            columns = columns.max(len.div_ceil(row_limit));
+            anyhow::ensure!(
+                columns <= max_columns && height >= row + 2 * padding
+                    && width >= key + px(6) + 2 * padding,
+                "Increase the canvas size or reduce legend text size to fit all panel legend entries"
+            );
+        }
+        let slots = row_limit * columns;
+        let omitted = if len > slots { len - slots + 1 } else { 0 };
+        let text_width = (width - 2 * padding) / columns as i32 - key - px(6);
+        let mut widths = vec![0; columns];
+        let mut visible = Vec::new();
+        let width_of = |label: &str| {
+            font.box_size(label)
+                .map(|(width, _)| width as i32)
+                .map_err(|error| anyhow!("Could not measure legend text. {error:?}"))
+        };
+        let fit_label = |label: String, limit: i32| -> Result<String> {
+            if width_of(&label)? <= limit {
+                return Ok(label);
+            }
+            if width_of("…")? > limit {
+                return Ok(String::new());
+            }
+            let mut boundaries: Vec<_> = label.char_indices().map(|(index, _)| index).collect();
+            boundaries.push(label.len());
+            let keep = boundaries.partition_point(|&end| {
+                width_of(&format!("{}…", &label[..end])).is_ok_and(|w| w <= limit)
+            });
+            Ok(format!("{}…", &label[..boundaries[keep.saturating_sub(1)]]))
+        };
+        for (index, label) in labels.take(len - omitted).enumerate() {
+            let label = fit_label(label, text_width)?;
+            let col = index % columns;
+            widths[col] = widths[col].max(width_of(&label)? + key + px(6));
+            visible.push(label);
+        }
+        let overflow = if omitted > 0 {
+            let label = fit_label(format!("+{omitted} more"), text_width + key)?;
+            let col = visible.len() % columns;
+            widths[col] = widths[col].max(width_of(&label)? + px(6));
+            Some(label)
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            widths,
+            rows: (visible.len() + usize::from(overflow.is_some())).div_ceil(columns) as i32,
+            labels: visible,
+            overflow,
+            padding,
+            row,
+            key,
+            line_width: px(23),
+            stroke: visual.scaled(2).max(1),
+        }))
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        (
+            self.widths.iter().sum::<i32>() + 2 * self.padding,
+            self.rows * self.row + 2 * self.padding,
+        )
+    }
+
+    pub fn draw<DB: DrawingBackend>(
+        &self,
+        area: &DrawingArea<DB, Shift>,
+        (x, y): (i32, i32),
+        font: &FontDesc<'_>,
+        (background, foreground): (RGBColor, RGBColor),
+        colors: impl Iterator<Item = RGBColor>,
+    ) -> Result<()> {
+        let (w, h) = self.size();
+        let error = |error| anyhow!("{error}");
+        area.draw(&Rectangle::new(
+            [(x, y), (x + w, y + h)],
+            background.filled(),
+        ))
+        .map_err(error)?;
+        area.draw(&Rectangle::new(
+            [(x, y), (x + w, y + h)],
+            foreground.mix(0.3),
+        ))
+        .map_err(error)?;
+        let text = TextStyle::from(font.clone())
+            .color(&foreground)
+            .pos(Pos::new(HPos::Left, VPos::Center));
+        let columns = self.widths.len();
+        let mut offsets = Vec::with_capacity(columns);
+        let mut left = x + self.padding;
+        for width in &self.widths {
+            offsets.push(left);
+            left += width;
+        }
+        let position = |index: usize| {
+            (
+                offsets[index % columns],
+                y + self.padding + self.row / 2 + self.row * (index / columns) as i32,
+            )
+        };
+        for (index, (label, color)) in self.labels.iter().zip(colors).enumerate() {
+            let (x, y) = position(index);
+            area.draw(&PathElement::new(
+                vec![(x, y), (x + self.line_width, y)],
+                color.stroke_width(self.stroke),
+            ))
+            .map_err(error)?;
+            area.draw_text(label, &text, (x + self.key, y))
+                .map_err(error)?;
+        }
+        if let Some(overflow) = &self.overflow {
+            area.draw_text(overflow, &text, position(self.labels.len()))
+                .map_err(error)?;
+        }
+        Ok(())
+    }
+}
+
+/// Align a legend within a reserved rectangle, relative to its chart.
+pub(super) fn align(
+    position: LegendPosition,
+    (x, y, w, h): (i32, i32, i32, i32),
+    (width, height): (i32, i32),
+) -> (i32, i32) {
+    use LegendPosition::*;
+    let x = x + match position {
+        Left | TopLeft | BottomLeft => 0,
+        Right | TopRight | BottomRight => w - width,
+        Top | Bottom => (w - width) / 2,
+    };
+    let y = y + match position {
+        Top | TopLeft | TopRight => 0,
+        Bottom | BottomLeft | BottomRight => h - height,
+        Left | Right => (h - height) / 2,
+    };
+    (x, y)
+}
