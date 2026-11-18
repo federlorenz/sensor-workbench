@@ -1,0 +1,44 @@
+tag_levels = ["site", "room"]
+
+[[schemas]]
+id = "particle-monitor"
+version = 1
+timestamp = "timestamp"
+missing = ["NA", "-999"]
+
+[[schemas.fields]]
+name = "PM2.5"
+source = "pm25"
+kind = "number"
+unit = "µg/m³"
+
+[[schemas.fields]]
+name = "Temperature"
+source = "temperature_c"
+kind = "number"
+unit = "°C"
+optional = true
+
+[[schemas.fields]]
+name = "Status"
+source = "status"
+kind = "text"
+optional = true
+
+[[schemas]]
+id = "climate-monitor"
+version = 1
+timestamp = "Recorded at"
+sheet = "Log"
+
+[[schemas.fields]]
+name = "Temperature"
+source = "Temperature C"
+kind = "number"
+unit = "°C"
+
+[[schemas.fields]]
+name = "Humidity"
+source = "RH"
+kind = "number"
+unit = "%"

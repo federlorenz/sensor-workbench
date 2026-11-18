@@ -1,0 +1,833 @@
+use super::{
+    plot_fonts,
+    plot_legend::{self, LegendLayout},
+    table_controls::heading,
+};
+use anyhow::{anyhow, Context, Result};
+use eframe::egui;
+use plotters::{
+    coord::{
+        cartesian::MeshLine,
+        ranged1d::{BoldPoints, LightPoints, Ranged},
+        Shift,
+    },
+    prelude::*,
+};
+use sensor_workbench::{
+    dataset::Value,
+    line_plot::{LineIdentity, LineSeries as PreparedSeries},
+    plot_view::{LegendPosition, PlotCanvas, PlotGeneral, PlotLegend, PlotVisual},
+    query::display_view_cell,
+    records,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+const PALETTE: [[u8; 3]; 10] = [
+    [31, 119, 180],
+    [255, 127, 14],
+    [44, 160, 44],
+    [214, 39, 40],
+    [148, 103, 189],
+    [140, 86, 75],
+    [227, 119, 194],
+    [127, 127, 127],
+    [188, 189, 34],
+    [23, 190, 207],
+];
+
+#[derive(Clone, Default)]
+pub(super) struct SeriesColors {
+    assigned: BTreeMap<LineIdentity, [u8; 3]>,
+    used: BTreeSet<[u8; 3]>,
+}
+
+impl SeriesColors {
+    fn color(&mut self, identity: LineIdentity) -> Result<[u8; 3]> {
+        if let Some(color) = self.assigned.get(&identity) {
+            return Ok(*color);
+        }
+        for color in PALETTE {
+            if self.used.insert(color) {
+                self.assigned.insert(identity, color);
+                return Ok(color);
+            }
+        }
+        let hash = blake3::hash(&serde_json::to_vec(&identity)?);
+        let seed = u32::from_le_bytes(hash.as_bytes()[..4].try_into()?);
+        let mut color = [0; 3];
+        for offset in 0..u32::MAX {
+            // A broad hue range with darker colours for a white plotting surface.
+            let index = seed.wrapping_add(offset.wrapping_mul(0x9e3779b9));
+            let hue = f64::from(index & 0xffff) / 65536.0;
+            let saturation = 0.55 + 0.35 * f64::from((index >> 16) & 255) / 255.0;
+            let lightness = 0.33 + 0.14 * f64::from(index >> 24) / 255.0;
+            let (r, g, b) = HSLColor(hue, saturation, lightness).rgb();
+            color = [r, g, b];
+            if self.used.insert(color) {
+                break;
+            }
+        }
+        self.assigned.insert(identity, color);
+        Ok(color)
+    }
+}
+
+pub(super) struct PreparedPlot {
+    general: PlotGeneral,
+    series: Vec<PreparedSeries>,
+    colors: Vec<RGBColor>,
+}
+
+impl PreparedPlot {
+    pub fn new(
+        series: Vec<PreparedSeries>,
+        general: PlotGeneral,
+        colors: &mut SeriesColors,
+    ) -> Result<Self> {
+        let assigned = series
+            .iter()
+            .map(|line| {
+                let [r, g, b] = colors.color(line.identity.clone())?;
+                Ok(RGBColor(r, g, b))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            general,
+            series,
+            colors: assigned,
+        })
+    }
+}
+
+struct Panel {
+    title: Option<String>,
+    series: Vec<usize>,
+}
+
+fn panels(series: &[PreparedSeries], variables: &[String]) -> Vec<Panel> {
+    if variables.is_empty() {
+        return vec![Panel {
+            title: None,
+            series: (0..series.len()).collect(),
+        }];
+    }
+    let mut groups = BTreeMap::new();
+    for (index, line) in series.iter().enumerate() {
+        let values: Vec<_> = variables
+            .iter()
+            .map(|field| line.identity.group_value(field).unwrap_or(&Value::Missing))
+            .collect();
+        groups.entry(values).or_insert_with(Vec::new).push(index);
+    }
+    groups
+        .into_iter()
+        .map(|(values, series)| {
+            let title = variables
+                .iter()
+                .zip(values)
+                .map(|(field, value)| {
+                    let label = if *value == Value::Missing {
+                        "Missing".into()
+                    } else {
+                        display_view_cell(field, value.clone())
+                    };
+                    format!("{} = {label}", heading(field))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Panel {
+                title: Some(title),
+                series,
+            }
+        })
+        .collect()
+}
+
+fn draw_line_chunk<DB: DrawingBackend>(
+    area: &DrawingArea<DB, Shift>,
+    points: &[(i32, i32)],
+    color: RGBColor,
+    stroke: u32,
+) -> Result<()> {
+    let draw_error = |error| anyhow!("{error}");
+    if let [point] = points {
+        return area.draw_pixel(*point, &color).map_err(draw_error);
+    }
+    let style = color.stroke_width(stroke);
+    let mut start = 0;
+    if stroke > 1 {
+        for (index, triple) in points.windows(3).enumerate() {
+            let [a, b, c] = [triple[0], triple[1], triple[2]];
+            let incoming = (f64::from(b.0 - a.0), f64::from(b.1 - a.1));
+            let outgoing = (f64::from(c.0 - b.0), f64::from(c.1 - b.1));
+            let dot = incoming.0 * outgoing.0 + incoming.1 * outgoing.1;
+            let length_squared = |(x, y): (f64, f64)| x * x + y * y;
+            // A miter longer than four half-widths can produce a spike on
+            // Plotters' inner edge. Break the stroke there and round the join.
+            if dot < 0.0
+                && dot * dot > 0.765625 * length_squared(incoming) * length_squared(outgoing)
+            {
+                let join = index + 1;
+                area.draw(&PathElement::new(points[start..=join].to_vec(), style))
+                    .map_err(draw_error)?;
+                area.draw(&Circle::new(b, stroke / 2, color.filled()))
+                    .map_err(draw_error)?;
+                start = join;
+            }
+        }
+    }
+    if points.len() > start + 1 {
+        area.draw(&PathElement::new(points[start..].to_vec(), style))
+            .map_err(draw_error)?;
+    }
+    Ok(())
+}
+
+pub(super) fn render_line(
+    plot: &PreparedPlot,
+    settings: &PlotLegend,
+    visual: &PlotVisual,
+    canvas: &PlotCanvas,
+    panel_variables: &[String],
+) -> Result<egui::ColorImage> {
+    visual.validate()?;
+    let [r, g, b] = canvas.background;
+    let background = RGBColor(r, g, b);
+    let luminance = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
+    let foreground = if luminance < 128_000 { WHITE } else { BLACK };
+    let series = &plot.series;
+    let panels = panels(series, panel_variables);
+    let family = plot_fonts::render_family(visual.font)?;
+    let px = |pixels| visual.scaled(pixels) as i32;
+    let width = px(visual.width);
+    let height = px(visual.height);
+    let gap = px(10);
+    let stroke = visual.scaled(2).max(1);
+    let tick_extra = visual.tick_label_size.saturating_sub(17);
+    let axis_extra = visual.axis_label_size.saturating_sub(20);
+    let x_area = px(57 + tick_extra + axis_extra);
+    let y_area = px(96 + 6 * tick_extra + axis_extra);
+    let (mut x_min, mut x_max, mut y_min, mut y_max) =
+        (i64::MAX, i64::MIN, f64::INFINITY, f64::NEG_INFINITY);
+    for (index, (x, y)) in series
+        .iter()
+        .flat_map(|series| &series.paths)
+        .flatten()
+        .enumerate()
+    {
+        if index % 8192 == 0 {
+            records::check_cancelled()?;
+        }
+        if let Some(y) = y {
+            x_min = x_min.min(*x);
+            x_max = x_max.max(*x);
+            y_min = y_min.min(*y);
+            y_max = y_max.max(*y);
+        }
+    }
+    let (first, last) = (x_min, x_max);
+    if first == last {
+        x_min = first.saturating_sub(1000);
+        x_max = last.saturating_add(1000);
+    }
+    let magnitude = y_min.abs().max(y_max.abs());
+    anyhow::ensure!(magnitude.is_finite(), "No data to plot");
+    // Keep tick generation in range for extreme magnitudes.
+    let scale = if magnitude != 0.0 && !(1.0e-250..1.0e280).contains(&magnitude) {
+        magnitude
+    } else {
+        1.0
+    };
+    let (low, high) = (y_min / scale, y_max / scale);
+    let padding = if low == high {
+        (low.abs() * 0.05).max(0.01)
+    } else {
+        (high - low) * 0.04
+    };
+    let x_format = if last.saturating_sub(first) < 60_000 {
+        "%H:%M:%S%.3f"
+    } else if last.saturating_sub(first) < 86_400_000 {
+        "%H:%M:%S"
+    } else {
+        "%Y-%m-%d %H:%M"
+    };
+    let x_label = match plot.general.x.as_slice() {
+        [field] => heading(field),
+        _ => "Datetime",
+    };
+    let y_label = match plot.general.y.as_slice() {
+        [field] => heading(field),
+        _ => "Value",
+    };
+    let font = (family, px(visual.legend_size)).into_font();
+    use LegendPosition::*;
+    let side = matches!(settings.position, Left | Right);
+    let legend = if settings.inside {
+        None
+    } else {
+        let bounds = if side {
+            ((width / 3).min(width - y_area - px(90)), height - 2 * gap)
+        } else {
+            (width - 2 * gap, height / 3)
+        };
+        LegendLayout::new(
+            series.iter().map(|line| line.label.clone()),
+            settings,
+            &font,
+            bounds,
+            visual,
+            !panel_variables.is_empty(),
+        )?
+    };
+    let mut chart_offset = (0, 0);
+    let mut chart_size = (width, height);
+    let mut reserved = None;
+    if let Some(legend) = &legend {
+        let (w, h) = legend.size();
+        match settings.position {
+            Left | Right => {
+                chart_size.0 -= w + 2 * gap;
+                let x = if settings.position == Left {
+                    chart_offset.0 = w + 2 * gap;
+                    gap
+                } else {
+                    chart_size.0 + gap
+                };
+                reserved = Some((x, gap, w, height - 2 * gap));
+            }
+            position => {
+                chart_size.1 -= h + 2 * gap;
+                let y = if matches!(position, Top | TopLeft | TopRight) {
+                    chart_offset.1 = h + 2 * gap;
+                    gap
+                } else {
+                    chart_size.1 + gap
+                };
+                reserved = Some((gap, y, width - 2 * gap, h));
+            }
+        }
+    }
+    let count = panels.len();
+    let title_space = if !panel_variables.is_empty() {
+        px(visual.axis_label_size + 10)
+    } else {
+        0
+    };
+    let min_width = y_area + px(90);
+    let min_height = x_area + title_space + px(80);
+    let columns = if count == 1 {
+        1
+    } else {
+        (1..=count.min((chart_size.0 / min_width).max(0) as usize))
+            .filter(|columns| chart_size.1 / count.div_ceil(*columns) as i32 >= min_height)
+            .min_by_key(|columns| {
+                let rows = count.div_ceil(*columns) as i32;
+                (chart_size.0 / *columns as i32 - chart_size.1 / rows).abs()
+            })
+            .ok_or_else(|| {
+                anyhow!("Increase the canvas width or height to fit all {count} panels")
+            })?
+    };
+    let rows = count.div_ceil(columns);
+    let figure_size = (width as u32, height as u32);
+    let mut buffer = vec![255; (figure_size.0 * figure_size.1 * 3) as usize];
+    {
+        let area = BitMapBackend::with_buffer(&mut buffer, figure_size).into_drawing_area();
+        let draw_error = |error| anyhow!("{error}");
+        area.fill(&background).map_err(draw_error)?;
+        let cell_width = chart_size.0 / columns as i32;
+        let cell_height = chart_size.1 / rows as i32;
+        for (index, panel) in panels.iter().enumerate() {
+            records::check_cancelled()?;
+            let offset = (
+                chart_offset.0 + (index % columns) as i32 * cell_width,
+                chart_offset.1 + (index / columns) as i32 * cell_height,
+            );
+            let mut chart_area = area.clone().shrink(offset, (cell_width, cell_height));
+            if let Some(title) = &panel.title {
+                let size = px(visual.axis_label_size);
+                let title_font = (family, size).into_font();
+                let (title_width, _) = title_font
+                    .box_size(title)
+                    .map_err(|error| anyhow!("Could not measure panel title. {error:?}"))?;
+                let available = (cell_width - 2 * gap).max(1);
+                let scale = (f64::from(available) / f64::from(title_width.max(1))).min(1.0);
+                let font = (family, f64::from(size) * scale).into_font();
+                chart_area = chart_area
+                    .titled(title, font.color(&foreground))
+                    .map_err(draw_error)?;
+            }
+            let mut chart = ChartBuilder::on(&chart_area)
+                .margin(px(18))
+                .x_label_area_size(x_area)
+                .y_label_area_size(y_area)
+                .build_cartesian_2d(x_min..x_max, (low - padding)..(high + padding))
+                .map_err(draw_error)?;
+            let (x_pixels, y_pixels) = chart.plotting_area().get_pixel_range();
+            let tick_font = (family, px(visual.tick_label_size)).into_font();
+            let tick_sample = chrono::DateTime::from_timestamp_millis(first).map_or_else(
+                || first.to_string(),
+                |time| time.format(x_format).to_string(),
+            );
+            let tick_width = tick_font
+                .box_size(&tick_sample)
+                .map_err(|error| anyhow!("Could not measure tick text. {error:?}"))?
+                .0 as i32;
+            let x_ticks =
+                ((x_pixels.end - x_pixels.start) / (tick_width + px(8)).max(1)).clamp(2, 6);
+            let x_ticks = x_ticks as usize;
+            let y_ticks = 6;
+            let coords = chart.as_coord_spec();
+            fn endpoints<X: Ranged, Y: Ranged>(
+                line: MeshLine<'_, X, Y>,
+            ) -> ((bool, i32), (i32, i32), (i32, i32)) {
+                match line {
+                    MeshLine::XMesh(start, end, _) => ((true, start.0), start, end),
+                    MeshLine::YMesh(start, end, _) => ((false, start.1), start, end),
+                }
+            }
+            let mut major_positions = BTreeSet::new();
+            if canvas.major_grid || canvas.minor_grid {
+                coords.draw_mesh(BoldPoints(y_ticks), BoldPoints(x_ticks), |line| {
+                    let (key, start, end) = endpoints(line);
+                    major_positions.insert(key);
+                    if canvas.major_grid {
+                        area.draw(&PathElement::new([start, end], foreground.mix(0.20)))
+                            .map_err(draw_error)?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })?;
+            }
+            if canvas.minor_grid {
+                coords.draw_mesh(
+                    LightPoints::new(y_ticks, y_ticks * 4),
+                    LightPoints::new(x_ticks, x_ticks * 4),
+                    |line| {
+                        let (key, start, end) = endpoints(line);
+                        if !major_positions.contains(&key) {
+                            area.draw(&PathElement::new([start, end], foreground.mix(0.10)))
+                                .map_err(draw_error)?;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    },
+                )?;
+            }
+            area.draw(&Rectangle::new(
+                [
+                    (x_pixels.start, y_pixels.start),
+                    (x_pixels.end - 1, y_pixels.end - 1),
+                ],
+                foreground.stroke_width(px(1) as u32),
+            ))
+            .map_err(draw_error)?;
+            chart
+                .configure_mesh()
+                .x_labels(x_ticks)
+                .y_labels(y_ticks)
+                .label_style(tick_font.color(&foreground))
+                .axis_desc_style(
+                    (family, px(visual.axis_label_size))
+                        .into_font()
+                        .color(&foreground),
+                )
+                .x_desc(x_label)
+                .y_desc(y_label)
+                .disable_mesh()
+                .axis_style(foreground.stroke_width(px(1) as u32))
+                .x_label_formatter(&|value| {
+                    chrono::DateTime::from_timestamp_millis(*value).map_or_else(
+                        || value.to_string(),
+                        |time| time.format(x_format).to_string(),
+                    )
+                })
+                .y_label_formatter(&|value| {
+                    let y = value * scale;
+                    if y != 0.0 && (y.abs() < 0.01 || y.abs() >= 1e5) {
+                        format!("{y:.2e}")
+                    } else {
+                        format!("{y:.3}")
+                            .trim_end_matches('0')
+                            .trim_end_matches('.')
+                            .to_owned()
+                    }
+                })
+                .draw()
+                .map_err(draw_error)?;
+            for &index in &panel.series {
+                let line = &series[index];
+                let color = plot.colors[index];
+                records::check_cancelled()?;
+                for path in &line.paths {
+                    // Split at missing readings as well as between source identifiers.
+                    for segment in path.split(|point| point.1.is_none()) {
+                        if let [(x, Some(y))] = segment {
+                            chart
+                                .draw_series([Circle::new((*x, y / scale), px(3), color.filled())])
+                                .map_err(draw_error)?;
+                        } else if !segment.is_empty() {
+                            // Draw contiguous chunks with one shared endpoint so cancellation
+                            // can interrupt large paths without introducing visible breaks.
+                            for start in (0..segment.len() - 1).step_by(8192) {
+                                records::check_cancelled()?;
+                                let mut points: Vec<_> = segment
+                                    [start..(start + 8193).min(segment.len())]
+                                    .iter()
+                                    .filter_map(|(x, y)| {
+                                        y.map(|y| {
+                                            chart.plotting_area().map_coordinate(&(*x, y / scale))
+                                        })
+                                    })
+                                    .collect();
+                                points.dedup();
+                                draw_line_chunk(&area, &points, color, stroke)?;
+                            }
+                        }
+                    }
+                }
+            }
+            if settings.inside {
+                let rectangle = (
+                    x_pixels.start + gap,
+                    y_pixels.start + gap,
+                    x_pixels.end - x_pixels.start - 2 * gap,
+                    y_pixels.end - y_pixels.start - 2 * gap,
+                );
+                if let Some(legend) = LegendLayout::new(
+                    panel
+                        .series
+                        .iter()
+                        .map(|&index| series[index].label.clone()),
+                    settings,
+                    &font,
+                    (rectangle.2, rectangle.3),
+                    visual,
+                    !panel_variables.is_empty(),
+                )? {
+                    let position = plot_legend::align(settings.position, rectangle, legend.size());
+                    legend.draw(
+                        &area,
+                        position,
+                        &font,
+                        (background, foreground),
+                        panel.series.iter().map(|&index| plot.colors[index]),
+                    )?;
+                }
+            }
+        }
+        if let (Some(legend), Some(rectangle)) = (&legend, reserved) {
+            let position = plot_legend::align(settings.position, rectangle, legend.size());
+            legend.draw(
+                &area,
+                position,
+                &font,
+                (background, foreground),
+                plot.colors.iter().copied(),
+            )?;
+        }
+        area.present()
+            .map_err(draw_error)
+            .context("Could not draw the line plot")?;
+    }
+    Ok(egui::ColorImage::from_rgb(
+        [figure_size.0 as usize, figure_size.1 as usize],
+        &buffer,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sensor_workbench::{
+        dataset::{Condition, Value},
+        ingest,
+        line_plot::prepare_lines,
+        model::Config,
+        plot_view::{PlotFont, PlotGeneral, PlotSettings},
+        table_view::{OwnedFilter, TableEdit, TableHistory, TableLayout},
+    };
+    use std::path::Path;
+
+    #[test]
+    fn thick_hairpin_strokes_stay_near_the_data() -> Result<()> {
+        let mut pixels = vec![255; 80 * 100 * 3];
+        {
+            let area = BitMapBackend::with_buffer(&mut pixels, (80, 100)).into_drawing_area();
+            draw_line_chunk(&area, &[(40, 75), (40, 25), (41, 75), (43, 26)], RED, 2)?;
+        }
+        assert!(pixels
+            .chunks_exact(3)
+            .enumerate()
+            .any(|(i, color)| i / 80 == 50 && color == [255, 0, 0]));
+        assert!(pixels
+            .chunks_exact(3)
+            .enumerate()
+            .all(|(i, color)| (23..=77).contains(&(i / 80)) || color == [255, 255, 255]));
+        Ok(())
+    }
+
+    #[test]
+    fn plotters_draws_lines_and_keeps_surviving_group_colors_when_filtered() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        for (site, room, data) in [("Site B", "Kitchen", "1"), ("Site A", "Bedroom", "3")] {
+            let folder = root.join(site).join(room);
+            std::fs::create_dir_all(&folder)?;
+            std::fs::write(
+                folder.join("measure.csv"),
+                format!("timestamp,pm25\n2026-10-01T00:00:00Z,{data}\n2026-10-01T00:01:00Z,2\n"),
+            )?;
+        }
+        let workspace = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(&root, &workspace, &config)?;
+        let settings = PlotSettings {
+            general: PlotGeneral {
+                x: vec!["timestamp".into()],
+                y: vec!["particle-monitor_PM2.5".into()],
+                ..PlotGeneral::default()
+            },
+            groups: ["room".into()].into(),
+            ..PlotSettings::default()
+        };
+        let mut history = TableHistory::new(TableLayout::Full);
+        let mut colors = SeriesColors::default();
+        let lines = prepare_lines(&workspace, &revision, &history.settings()?, &settings)?;
+        let both = PreparedPlot::new(lines, settings.general.clone(), &mut colors)?;
+        let image = render_line(
+            &both,
+            &settings.legend,
+            &settings.visual,
+            &settings.canvas,
+            &[],
+        )?;
+        assert_eq!(both.colors.len(), 2);
+        assert_ne!(both.colors[0], both.colors[1]);
+        for RGBColor(r, g, b) in both.colors.iter().copied() {
+            assert!(image.pixels.contains(&egui::Color32::from_rgb(r, g, b)));
+        }
+        let panel_groups = panels(&both.series, &["room".into()]);
+        assert_eq!(panel_groups[0].title.as_deref(), Some("room = Bedroom"));
+        assert_eq!(panel_groups[1].title.as_deref(), Some("room = Kitchen"));
+        assert_eq!(
+            panel_groups
+                .iter()
+                .map(|panel| panel.series.len())
+                .collect::<Vec<_>>(),
+            [1, 1]
+        );
+        let panel_visual = PlotVisual {
+            width: 1000,
+            height: 640,
+            ..settings.visual.clone()
+        };
+        let outside = PlotLegend {
+            position: LegendPosition::Right,
+            ..settings.legend.clone()
+        };
+        let grouped = PlotSettings {
+            groups: ["site".into(), "room".into()].into(),
+            ..settings.clone()
+        };
+        let lines = prepare_lines(&workspace, &revision, &history.settings()?, &grouped)?;
+        let faceted = PreparedPlot::new(lines, grouped.general, &mut SeriesColors::default())?;
+        let variables = ["site".into(), "room".into()];
+        let combinations = panels(&faceted.series, &variables);
+        assert_eq!(
+            combinations
+                .iter()
+                .filter_map(|panel| panel.title.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                "site = Site A, room = Bedroom",
+                "site = Site B, room = Kitchen"
+            ]
+        );
+        let outside_image = render_line(
+            &faceted,
+            &outside,
+            &panel_visual,
+            &settings.canvas,
+            &variables,
+        )?;
+        let inside = PlotLegend {
+            position: LegendPosition::TopLeft,
+            inside: true,
+            ..outside
+        };
+        let inside_image = render_line(
+            &faceted,
+            &inside,
+            &panel_visual,
+            &settings.canvas,
+            &variables,
+        )?;
+        assert_eq!(outside_image.size, inside_image.size);
+        assert_ne!(outside_image.pixels, inside_image.pixels);
+        let width = outside_image.size[0];
+        for (index, &RGBColor(r, g, b)) in faceted.colors.iter().enumerate() {
+            let key = egui::Color32::from_rgb(r, g, b);
+            assert!(outside_image
+                .pixels
+                .iter()
+                .enumerate()
+                .any(|(pixel, &color)| pixel % width > width * 3 / 4 && color == key));
+            assert!(inside_image
+                .pixels
+                .iter()
+                .enumerate()
+                .any(
+                    |(pixel, &color)| (pixel % width >= width / 2) == (index == 1) && color == key
+                ));
+        }
+        let hidden = render_line(
+            &both,
+            &PlotLegend {
+                show: false,
+                ..settings.legend.clone()
+            },
+            &settings.visual,
+            &settings.canvas,
+            &[],
+        )?;
+        assert_eq!(hidden.size, [640, 480]);
+        assert_eq!(
+            both.colors,
+            [RGBColor(31, 119, 180), RGBColor(255, 127, 14)]
+        );
+        for position in LegendPosition::ALL {
+            use LegendPosition::*;
+            let legend = PlotLegend {
+                position,
+                columns: 2,
+                ..settings.legend.clone()
+            };
+            let outside = render_line(&both, &legend, &settings.visual, &settings.canvas, &[])?;
+            assert_eq!(outside.size, hidden.size);
+            let [width, height] = outside.size;
+            for RGBColor(r, g, b) in both.colors.iter().copied() {
+                let key = egui::Color32::from_rgb(r, g, b);
+                let in_reserved = |x, y| match position {
+                    Left => x < width / 3,
+                    Right => x >= width * 2 / 3,
+                    Top | TopLeft | TopRight => y < height / 8,
+                    Bottom | BottomLeft | BottomRight => y >= height * 7 / 8,
+                };
+                assert!(
+                    outside
+                        .pixels
+                        .iter()
+                        .enumerate()
+                        .any(|(index, &pixel)| pixel == key
+                            && in_reserved(index % width, index / width)),
+                    "missing legend key at {position:?}"
+                );
+            }
+            let inside = render_line(
+                &both,
+                &PlotLegend {
+                    inside: true,
+                    ..legend
+                },
+                &settings.visual,
+                &settings.canvas,
+                &[],
+            )?;
+            assert_eq!(inside.size, hidden.size);
+            assert_ne!(inside.pixels, hidden.pixels);
+        }
+        let no_legend = PlotLegend {
+            show: false,
+            ..settings.legend.clone()
+        };
+        let background = [20, 40, 60];
+        let render_grid = |major_grid, minor_grid| {
+            render_line(
+                &both,
+                &no_legend,
+                &settings.visual,
+                &PlotCanvas {
+                    background,
+                    major_grid,
+                    minor_grid,
+                },
+                &[],
+            )
+        };
+        let empty_canvas = render_grid(false, false)?;
+        assert_eq!(empty_canvas.pixels[0], egui::Color32::from_rgb(20, 40, 60));
+        let majors = render_grid(true, false)?;
+        let minors = render_grid(false, true)?;
+        assert_ne!(majors.pixels, empty_canvas.pixels);
+        assert_ne!(minors.pixels, empty_canvas.pixels);
+        assert_ne!(majors.pixels, minors.pixels);
+        assert_ne!(render_grid(true, true)?.pixels, majors.pixels);
+        let near_limit = PlotVisual {
+            width: 1638,
+            height: 320,
+            dpi: 240,
+            ..settings.visual.clone()
+        };
+        let large_legend = PlotLegend {
+            position: LegendPosition::Right,
+            ..settings.legend.clone()
+        };
+        assert_eq!(
+            render_line(&both, &large_legend, &near_limit, &settings.canvas, &[])?.size,
+            [4095, 800]
+        );
+        let visual = PlotVisual {
+            width: 640,
+            height: 400,
+            dpi: 144,
+            resize_preview: true,
+            font: PlotFont::Hack,
+            axis_label_size: 30,
+            tick_label_size: 24,
+            legend_size: 28,
+        };
+        let inside = PlotLegend {
+            inside: true,
+            ..settings.legend.clone()
+        };
+        let high_dpi = render_line(&both, &inside, &visual, &settings.canvas, &[])?;
+        assert_eq!(high_dpi.size, [960, 600]);
+        let standard = render_line(
+            &both,
+            &inside,
+            &PlotVisual {
+                dpi: 96,
+                ..visual.clone()
+            },
+            &settings.canvas,
+            &[],
+        )?;
+        assert_eq!(standard.size, [640, 400]);
+        let ubuntu = render_line(
+            &both,
+            &inside,
+            &PlotVisual {
+                font: PlotFont::Ubuntu,
+                ..visual.clone()
+            },
+            &settings.canvas,
+            &[],
+        )?;
+        assert_ne!(ubuntu.pixels, high_dpi.pixels);
+        let large = PlotVisual {
+            width: 2400,
+            dpi: 240,
+            ..visual
+        };
+        assert!(render_line(&both, &inside, &large, &settings.canvas, &[]).is_err());
+        history.push(TableEdit::AddFilter {
+            filter: OwnedFilter {
+                field: "room".into(),
+                condition: Condition::Eq(Value::Text("Kitchen".into())),
+            },
+        })?;
+        let lines = prepare_lines(&workspace, &revision, &history.settings()?, &settings)?;
+        let filtered = PreparedPlot::new(lines, settings.general.clone(), &mut colors)?;
+        assert_eq!(filtered.colors, [both.colors[1]]);
+        Ok(())
+    }
+}

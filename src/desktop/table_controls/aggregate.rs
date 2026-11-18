@@ -1,0 +1,306 @@
+use super::{column_picker, heading};
+use eframe::egui;
+use sensor_workbench::{
+    dataset::FieldKind,
+    table_view::{
+        Aggregation, CalendarComponent, CalendarGrouping, CompletenessScreen, Statistic, TimeBasis,
+        TimeBin, TimeUnit, WINDOW_START,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct AggregateControls {
+    groups: BTreeSet<String>,
+    values: BTreeSet<String>,
+    statistics: BTreeSet<Statistic>,
+    time_enabled: bool,
+    time_field: String,
+    amount: u32,
+    unit: TimeUnit,
+    calendar: BTreeSet<CalendarComponent>,
+    screen_enabled: bool,
+    minimum_percent: u8,
+    screening_amount: u32,
+    screening_unit: TimeUnit,
+}
+
+impl Default for AggregateControls {
+    fn default() -> Self {
+        Self {
+            groups: BTreeSet::new(),
+            values: BTreeSet::new(),
+            statistics: BTreeSet::from([Statistic::Mean]),
+            time_enabled: false,
+            time_field: String::new(),
+            amount: 1,
+            unit: TimeUnit::Hour,
+            calendar: BTreeSet::new(),
+            screen_enabled: false,
+            minimum_percent: 100,
+            screening_amount: 1,
+            screening_unit: TimeUnit::Hour,
+        }
+    }
+}
+
+impl AggregateControls {
+    pub(super) fn from_specification(spec: &Aggregation) -> Self {
+        let mut controls = Self {
+            groups: spec.group_by.iter().cloned().collect(),
+            values: spec.values.iter().cloned().collect(),
+            statistics: spec.statistics.iter().copied().collect(),
+            ..Self::default()
+        };
+        if let Some(time) = &spec.time {
+            controls.time_enabled = true;
+            controls.time_field.clone_from(&time.field);
+            controls.amount = time.amount;
+            controls.unit = time.unit;
+        }
+        if let Some(calendar) = &spec.calendar {
+            controls.calendar = calendar.components.iter().copied().collect();
+            controls.time_field.clone_from(&calendar.field);
+        }
+        if let Some(screen) = &spec.completeness {
+            controls.screen_enabled = true;
+            controls.minimum_percent = screen.minimum_percent;
+            controls.screening_amount = screen.interval.amount;
+            controls.screening_unit = screen.interval.unit;
+            controls.time_field.clone_from(&screen.interval.field);
+        }
+        controls
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        fields: &[String],
+        kinds: &[FieldKind],
+        idle: bool,
+        can_screen: bool,
+        time_basis: TimeBasis,
+    ) -> Option<Aggregation> {
+        let numeric: Vec<_> = fields
+            .iter()
+            .zip(kinds)
+            .filter_map(|(field, kind)| {
+                matches!(kind, FieldKind::Number | FieldKind::Record).then_some(field)
+            })
+            .collect();
+        let timestamps: Vec<_> = fields
+            .iter()
+            .zip(kinds)
+            .filter_map(|(field, kind)| (*kind == FieldKind::Timestamp).then_some(field))
+            .collect();
+        self.groups.retain(|field| fields.contains(field));
+        self.values.retain(|field| numeric.contains(&field));
+
+        ui.label("Group by");
+        column_checks(ui, "aggregate_groups", fields.iter(), &mut self.groups);
+        ui.label("Value columns");
+        column_checks(
+            ui,
+            "aggregate_values",
+            numeric.iter().copied(),
+            &mut self.values,
+        );
+        ui.label("Statistics");
+        ui.horizontal_wrapped(|ui| {
+            for stat in Statistic::ALL {
+                let mut selected = self.statistics.contains(&stat);
+                let mut response = ui.checkbox(&mut selected, stat.name());
+                if stat == Statistic::Std {
+                    response = response.on_hover_text("Sample standard deviation (n − 1)");
+                }
+                if response.changed() {
+                    if selected {
+                        self.statistics.insert(stat);
+                    } else {
+                        self.statistics.remove(&stat);
+                    }
+                }
+            }
+        });
+
+        let has_time = !timestamps.is_empty();
+        ui.add_enabled(
+            has_time,
+            egui::Checkbox::new(&mut self.time_enabled, "Time bins"),
+        );
+        ui.add_enabled_ui(has_time, |ui| {
+            ui.label("Calendar parts");
+            let caption = if self.calendar.is_empty() {
+                "Choose calendar parts".to_owned()
+            } else {
+                format!("{} selected", self.calendar.len())
+            };
+            egui::ComboBox::from_id_salt("aggregate_calendar")
+                .selected_text(caption)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show_ui(ui, |ui| {
+                    for component in CalendarComponent::ALL {
+                        let mut selected = self.calendar.contains(&component);
+                        if ui.checkbox(&mut selected, component.label()).changed() {
+                            if selected {
+                                self.calendar.insert(component);
+                            } else {
+                                self.calendar.remove(&component);
+                            }
+                        }
+                    }
+                });
+        });
+
+        if !can_screen {
+            self.screen_enabled = false;
+        }
+        let screening = ui.add_enabled(
+            can_screen && has_time,
+            egui::Checkbox::new(&mut self.screen_enabled, "Screen incomplete windows"),
+        ).on_hover_text("Requires measurement rows and a timestamp. Each selected value column must meet the minimum in each monitor window.");
+        if screening.changed() && self.screen_enabled {
+            self.screening_unit = if self.calendar.contains(&CalendarComponent::SecondOfMinute) {
+                TimeUnit::Second
+            } else if self.calendar.contains(&CalendarComponent::MinuteOfHour) {
+                TimeUnit::Minute
+            } else if self.calendar.contains(&CalendarComponent::HourOfDay)
+                || self.calendar.is_empty()
+            {
+                TimeUnit::Hour
+            } else {
+                TimeUnit::Day
+            };
+        }
+
+        let temporal = self.time_enabled || !self.calendar.is_empty() || self.screen_enabled;
+        if temporal && has_time {
+            if !timestamps.contains(&&self.time_field) {
+                self.time_field = timestamps
+                    .iter()
+                    .find(|field| field.as_str() == WINDOW_START)
+                    .copied()
+                    .unwrap_or(timestamps[0])
+                    .clone();
+            }
+            ui.label("Timestamp column");
+            column_picker(
+                ui,
+                "aggregate_time",
+                &mut self.time_field,
+                timestamps.iter().copied(),
+            );
+        }
+
+        let time = (self.time_enabled && has_time).then(|| {
+            ui.label("Bin width");
+            interval_picker(ui, "aggregate_unit", &mut self.amount, &mut self.unit);
+            TimeBin {
+                field: self.time_field.clone(),
+                amount: self.amount,
+                unit: self.unit,
+            }
+        });
+        let calendar = (!self.calendar.is_empty() && has_time).then(|| CalendarGrouping {
+            field: self.time_field.clone(),
+            components: self.calendar.iter().copied().collect(),
+        });
+        let completeness = (self.screen_enabled && has_time).then(|| {
+            ui.label("Minimum completeness");
+            ui.add(
+                egui::DragValue::new(&mut self.minimum_percent)
+                    .range(0..=100)
+                    .suffix("%"),
+            );
+            let interval = time.clone().unwrap_or_else(|| {
+                ui.label("Completeness interval");
+                interval_picker(
+                    ui,
+                    "screening_unit",
+                    &mut self.screening_amount,
+                    &mut self.screening_unit,
+                );
+                TimeBin {
+                    field: self.time_field.clone(),
+                    amount: self.screening_amount,
+                    unit: self.screening_unit,
+                }
+            });
+            CompletenessScreen {
+                interval,
+                minimum_percent: self.minimum_percent,
+            }
+        });
+        let available_time = !temporal || has_time;
+        ui.add_enabled(
+            idle && !self.values.is_empty() && !self.statistics.is_empty() && available_time,
+            egui::Button::new("Apply aggregation"),
+        )
+        .clicked()
+        .then(|| Aggregation {
+            time_basis,
+            group_by: fields
+                .iter()
+                .filter(|field| self.groups.contains(*field))
+                .cloned()
+                .collect(),
+            values: fields
+                .iter()
+                .filter(|field| self.values.contains(*field))
+                .cloned()
+                .collect(),
+            statistics: self.statistics.iter().copied().collect(),
+            time,
+            calendar,
+            completeness,
+        })
+    }
+}
+
+fn interval_picker(ui: &mut egui::Ui, id: &str, amount: &mut u32, unit: &mut TimeUnit) {
+    ui.horizontal(|ui| {
+        ui.add(egui::DragValue::new(amount).range(1..=u32::MAX));
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(unit.label())
+            .show_ui(ui, |ui| {
+                for option in TimeUnit::ALL {
+                    ui.selectable_value(unit, option, option.label());
+                }
+            });
+    });
+}
+
+fn column_checks<'a>(
+    ui: &mut egui::Ui,
+    id: &str,
+    fields: impl ExactSizeIterator<Item = &'a String>,
+    selection: &mut BTreeSet<String>,
+) {
+    let caption = if selection.is_empty() {
+        "Choose columns".to_owned()
+    } else {
+        format!("{} selected", selection.len())
+    };
+    ui.add_enabled_ui(fields.len() > 0, |ui| {
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(caption)
+            .height(240.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                for field in fields {
+                    let mut selected = selection.contains(field);
+                    let response =
+                        ui.push_id(field, |ui| ui.checkbox(&mut selected, heading(field)));
+                    if response.inner.changed() {
+                        if selected {
+                            selection.insert(field.clone());
+                        } else {
+                            selection.remove(field);
+                        }
+                    }
+                }
+            });
+    });
+}

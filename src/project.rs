@@ -1,0 +1,262 @@
+//! Portable datasets containing one scanned revision and its document state.
+
+use crate::model::{catalog, Document, Revision};
+use anyhow::{ensure, Context, Result};
+use rusqlite::{params, Connection, OpenFlags};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+};
+
+pub const EXTENSION: &str = "swb";
+const APPLICATION_ID: u32 = u32::from_be_bytes(*b"SWBP");
+const FORMAT_VERSION: u32 = 1;
+const CHUNK_SIZE: usize = 1024 * 1024;
+mod backing;
+pub(crate) use backing::open_shard;
+pub use backing::ProjectWorkspace;
+
+pub fn is_project_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
+}
+
+fn shard_names(revision: &Revision) -> Result<BTreeSet<&str>> {
+    ensure!(
+        !revision.sources.is_empty() || revision.columns.is_some(),
+        "The dataset has no imported sources"
+    );
+    let mut names = BTreeSet::new();
+    for shard in revision.sources.iter().flat_map(|source| &source.shards) {
+        let name = &shard.file;
+        ensure!(
+            name.ends_with(".parquet")
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte)),
+            "Invalid Parquet filename in dataset"
+        );
+        names.insert(name.as_str());
+    }
+    ensure!(
+        !names.is_empty() || revision.columns.is_some(),
+        "The dataset has no imported data files"
+    );
+    Ok(names)
+}
+
+fn payload(document: &Document, revision: &Revision) -> Result<(String, String)> {
+    let mut portable = document.dataset_snapshot();
+    portable.workspace.clear();
+    let mut snapshot = revision.clone();
+    if let Some(settings) = &mut snapshot.scan_settings {
+        settings.root.clear();
+    }
+    Ok((
+        serde_json::to_string(&portable)?,
+        serde_json::to_string(&snapshot)?,
+    ))
+}
+
+fn fingerprint(payload: &(String, String)) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(payload.0.len() as u64).to_le_bytes());
+    hasher.update(payload.0.as_bytes());
+    hasher.update(payload.1.as_bytes());
+    hasher.finalize()
+}
+
+fn stored_payload(db: &Connection) -> Result<(String, String)> {
+    Ok(db.query_row(
+        "SELECT document, revision FROM project WHERE id = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+/// A save back to the open archive can update metadata in one SQLite
+/// transaction if it still references exactly the embedded Parquet data.
+fn update_in_place(
+    path: &Path,
+    expected: blake3::Hash,
+    payload: &(String, String),
+    shards: &BTreeSet<&str>,
+    workspace: &Path,
+) -> Result<bool> {
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    db.busy_timeout(std::time::Duration::from_secs(10))?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure!(
+        fingerprint(&stored_payload(&tx)?) == expected,
+        "The dataset file changed since it was opened. Reopen it or save under a new name."
+    );
+    let embedded = {
+        let mut statement = tx.prepare("SELECT filename FROM shards")?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        names
+    };
+    let embedded: BTreeSet<_> = embedded.iter().map(String::as_str).collect();
+    if embedded != *shards
+        || shards
+            .iter()
+            .any(|name| workspace.join("parquet").join(name).exists())
+    {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE project SET document = ?1, revision = ?2 WHERE id = 1",
+        params![payload.0, payload.1],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn save(path: &Path, document: &Document, revision: &Revision) -> Result<()> {
+    ensure!(
+        is_project_path(path),
+        "Use a .swb filename to save a dataset"
+    );
+    ensure!(
+        document.revision == revision.id,
+        "The document refers to another dataset revision"
+    );
+    let shards = shard_names(revision)?;
+    let payload = payload(document, revision)?;
+    let source = backing::get(&document.workspace)?
+        .filter(|backing| path.canonicalize().is_ok_and(|path| path == backing.path));
+    let expected = source
+        .as_ref()
+        .map(|source| source.fingerprint())
+        .transpose()?;
+    if let Some((source, expected)) = source.as_ref().zip(expected) {
+        if update_in_place(path, expected, &payload, &shards, &document.workspace)? {
+            source.mark_saved(fingerprint(&payload))?;
+            return Ok(());
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = tempfile::NamedTempFile::new_in(parent)?;
+    let mut db = Connection::open(staging.path())?;
+    // The staging file is discarded on failure and is published only after sync.
+    db.pragma_update(None, "journal_mode", "OFF")?;
+    db.pragma_update(None, "application_id", APPLICATION_ID)?;
+    db.pragma_update(None, "user_version", FORMAT_VERSION)?;
+    let transaction = db.transaction()?;
+    transaction.execute_batch(
+        "CREATE TABLE project (id INTEGER PRIMARY KEY CHECK(id = 1), document TEXT NOT NULL, revision TEXT NOT NULL);
+         CREATE TABLE shards (id INTEGER PRIMARY KEY, filename TEXT UNIQUE NOT NULL, bytes INTEGER NOT NULL, hash TEXT NOT NULL);
+         CREATE TABLE chunks (shard INTEGER NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (shard, part)) WITHOUT ROWID;"
+    )?;
+    transaction.execute(
+        "INSERT INTO project VALUES (1, ?1, ?2)",
+        params![payload.0, payload.1],
+    )?;
+    {
+        let mut add_chunk = transaction.prepare("INSERT INTO chunks VALUES (?1, ?2, ?3)")?;
+        let mut add_shard = transaction.prepare("INSERT INTO shards VALUES (?1, ?2, ?3, ?4)")?;
+        let mut buffer = vec![0; CHUNK_SIZE];
+        for (id, name) in (1_i64..).zip(shards) {
+            let mut source = open_shard(&document.workspace, name)
+                .with_context(|| format!("Could not read imported data file {name}"))?;
+            let mut hash = blake3::Hasher::new();
+            let mut total = 0_i64;
+            for part in 0_i64.. {
+                let count = source.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                let bytes = &buffer[..count];
+                hash.update(bytes);
+                add_chunk.execute(params![id, part, bytes])?;
+                total += count as i64;
+            }
+            ensure!(total > 0, "Imported data file {name} is empty");
+            add_shard.execute(params![id, name, total, hash.finalize().to_hex().as_str()])?;
+        }
+    }
+    transaction.commit()?;
+    db.close().map_err(|(_, error)| error)?;
+    staging.as_file().sync_all()?;
+    if let Some(expected) = expected {
+        let current = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        current.pragma_update(None, "trusted_schema", false)?;
+        ensure!(
+            fingerprint(&stored_payload(&current)?) == expected,
+            "The dataset file changed while saving. Reopen it or save under a new name."
+        );
+    }
+    staging.persist(path)?;
+    if let Some(source) = source {
+        source.mark_saved(fingerprint(&payload))?;
+    }
+    Ok(())
+}
+
+/// Opens the catalog and keeps the archive available for on-demand shard reads.
+pub fn open(path: &Path) -> Result<(Document, Revision, ProjectWorkspace)> {
+    let path = path.canonicalize().context("Could not locate dataset")?;
+    let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("Could not open dataset {}", path.display()))?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    let application: u32 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(
+        application == APPLICATION_ID,
+        "This file is not a Sensor Workbench dataset"
+    );
+    ensure!(
+        version == FORMAT_VERSION,
+        "Unsupported Sensor Workbench dataset version {version}"
+    );
+    let payload = stored_payload(&db)?;
+    let mut document: Document = serde_json::from_str(&payload.0)?;
+    let revision: Revision = serde_json::from_str(&payload.1)?;
+    document.validate()?;
+    document.restore_saved_tables();
+    ensure!(
+        document.revision == revision.id
+            && revision.id.len() == 64
+            && revision.id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Invalid dataset revision"
+    );
+    for name in shard_names(&revision)? {
+        backing::shard_header(&db, name)?;
+    }
+    let directory = tempfile::Builder::new()
+        .prefix("sensor-workbench-")
+        .tempdir()?;
+    fs::create_dir(directory.path().join("parquet"))?;
+    let workspace = ProjectWorkspace::portable(directory, path, db, fingerprint(&payload))?;
+    document.workspace = workspace.path().to_owned();
+    catalog(&document.workspace)?.execute(
+        "INSERT INTO revisions (id, payload) VALUES (?1, ?2)",
+        params![revision.id, serde_json::to_string(&revision)?],
+    )?;
+    Ok((document, revision, workspace))
+}
+
+pub fn open_document(path: &Path) -> Result<(Document, Revision, Option<ProjectWorkspace>)> {
+    if is_project_path(path) {
+        let (document, revision, workspace) = open(path)?;
+        return Ok((document, revision, Some(workspace)));
+    }
+    let document = Document::open(path)?;
+    let revision = crate::model::load_revision(&document.workspace, &document.revision)?;
+    Ok((document, revision, None))
+}
+
+/// Check all embedded Parquet payloads and hashes without extracting them.
+pub fn verify(path: &Path) -> Result<()> {
+    let (doc, revision, _workspace) = open(path)?;
+    backing::get(&doc.workspace)?
+        .context("Missing archive storage")?
+        .verify(shard_names(&revision)?)
+}

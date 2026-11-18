@@ -1,0 +1,16 @@
+id = "climate-monitor"
+version = 1
+timestamp = "Recorded at"
+sheet = "Log"
+
+[[fields]]
+name = "Temperature"
+source = "Temperature C"
+kind = "number"
+unit = "°C"
+
+[[fields]]
+name = "Humidity"
+source = "RH"
+kind = "number"
+unit = "%"

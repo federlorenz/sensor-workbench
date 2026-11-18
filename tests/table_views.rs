@@ -1,0 +1,1818 @@
+use sensor_workbench::{
+    dataset::{edit_sources, Condition, SourceEdit, Value},
+    ingest,
+    model::{Config, Document, ViewPane},
+    project,
+    query::{view_columns, ViewIndex},
+    table_view::{OwnedFilter, Sort, TableEdit, TableLayout},
+};
+use std::{fs, path::Path};
+
+#[test]
+fn table_views_replay_save_and_follow_dataset_revisions() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    for (folder, values) in [
+        ("site-a/room-1", "100,2"),
+        ("site-a/room-2", "10,30"),
+        ("site-b/room-1", "999,NA"),
+    ] {
+        fs::create_dir_all(root.join(folder))?;
+        let (first, second) = values.split_once(',').unwrap();
+        fs::write(
+            root.join(folder).join("particles.csv"),
+            format!(
+                "timestamp,pm25\n2026-01-05T07:00:00Z,{first}\n2026-01-05T07:01:00Z,{second}\n"
+            ),
+        )?;
+    }
+    let workspace = temp.path().join("workspace");
+    let config = Config::load(Path::new("demo/schemas.toml"))?;
+    let revision = ingest::scan_with_metadata(
+        &root,
+        &workspace,
+        &config,
+        &[],
+        &ingest::ScanCancellation::default(),
+        |_| {},
+    )?;
+    let mut doc = Document::new(workspace.canonicalize()?, revision.id.clone());
+    let view = doc.add_view(ViewPane::Table)?;
+    let unsaved = doc.add_view(ViewPane::Table)?;
+    let plot = doc.add_view(ViewPane::Figure)?;
+    let field = "particle-monitor_PM2.5";
+    let history = doc.table_history_mut(view)?;
+    history.push(TableEdit::Columns {
+        fields: Some(vec![field.into()]),
+    })?;
+    for (field, condition) in [
+        ("site", Condition::Eq(Value::Text("site-a".into()))),
+        (field, Condition::Ge(Value::Number(10.0))),
+    ] {
+        history.push(TableEdit::AddFilter {
+            filter: OwnedFilter {
+                field: field.into(),
+                condition,
+            },
+        })?;
+    }
+    history.push(TableEdit::Sort {
+        by: Some(Sort {
+            field: field.into(),
+            descending: true,
+        }),
+    })?;
+    history.undo();
+    doc.save_table(view, "  Exposure  ", false)?;
+    assert!(doc.save_table(unsaved, "Exposure", false).is_err());
+    assert!(doc.save_table(view, " ", false).is_err());
+    doc.table_history_mut(view)?.redo();
+    doc.close_view(view)?;
+    doc.select_view(unsaved);
+    let path = temp.path().join("views.swb");
+    project::save(&path, &doc, &revision)?;
+    let (mut doc, revision, _workspace) = project::open(&path)?;
+    assert_eq!(
+        doc.views().iter().map(|view| view.0).collect::<Vec<_>>(),
+        [0, plot]
+    );
+    assert_eq!(doc.active_view(), 0);
+    assert_eq!(doc.saved_table_names().collect::<Vec<_>>(), ["Exposure"]);
+    let view = doc.load_table("Exposure")?;
+    assert_eq!(
+        doc.views().last(),
+        Some(&(view, "Exposure".into(), ViewPane::Table))
+    );
+    let history = doc.table_history_mut(view)?;
+    assert_eq!(history.cursor(), 3);
+    assert_eq!(history.edits().len(), 4);
+    assert!(history.settings()?.sort.is_none());
+    history.redo();
+    let settings = history.settings()?;
+    let index = ViewIndex::new(&doc.workspace, &revision, &settings)?;
+    assert_eq!(index.fields(), [field]);
+    assert_eq!(index.row_count(), 3);
+    assert_eq!(
+        index.read(&doc.workspace, &revision, 1..3)?,
+        vec![vec![Value::Number(30.0)], vec![Value::Number(10.0)]],
+    );
+    let csv = temp.path().join("table.csv");
+    index.export_csv(&doc.workspace, &revision, &csv)?;
+    assert_eq!(fs::read_to_string(csv)?, format!("{field}\n100\n30\n10\n"));
+    let source = revision
+        .sources
+        .iter()
+        .find(|source| source.tags["site"] == "site-b")
+        .unwrap();
+    let revised = edit_sources(
+        &doc.workspace,
+        &revision,
+        SourceEdit::SetTag {
+            source: &source.key,
+            name: "site",
+            value: "site-a",
+        },
+    )?;
+    let refreshed = ViewIndex::new(&doc.workspace, &revised, &settings)?;
+    assert_eq!(refreshed.row_count(), 4);
+    assert_eq!(
+        refreshed.read(&doc.workspace, &revised, 0..1)?,
+        vec![vec![Value::Number(999.0)]]
+    );
+    let history = doc.table_history_mut(view)?;
+    history.undo();
+    history.push(TableEdit::ClearFilters)?;
+    history.redo();
+    assert_eq!(history.edits().len(), 4);
+    assert!(history.settings()?.filters.is_empty());
+    assert!(history.settings()?.sort.is_none());
+    let copy = doc.load_table("Exposure")?;
+    let saved = doc.table_history(copy).unwrap();
+    assert_eq!(saved.cursor(), 3);
+    assert_eq!(saved.settings()?.filters.len(), 2);
+    assert!(saved.settings()?.sort.is_none());
+    doc.save_table(view, "Exposure", true)?;
+    let replaced = doc.load_table("Exposure")?;
+    assert!(doc
+        .table_history(replaced)
+        .unwrap()
+        .settings()?
+        .filters
+        .is_empty());
+    Ok(())
+}
+
+#[test]
+fn legacy_open_tables_become_explicitly_loadable() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let revision = ingest::scan(
+        Path::new("demo/logs"),
+        temp.path(),
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let mut doc = Document::new(temp.path().into(), revision.id.clone());
+    let view = doc.add_view(ViewPane::Table)?;
+    doc.table_history_mut(view)?.push(TableEdit::Columns {
+        fields: Some(vec!["sensor".into()]),
+    })?;
+    let mut legacy = serde_json::to_value(&doc)?;
+    legacy.as_object_mut().unwrap().remove("saved_tables");
+    legacy["table_histories"] = serde_json::json!({
+        view.to_string(): doc.table_history(view).unwrap()
+    });
+    let path = temp.path().join("legacy.swb");
+    project::save(&path, &doc, &revision)?;
+    rusqlite::Connection::open(&path)?.execute(
+        "UPDATE project SET document = ?",
+        [serde_json::to_string(&legacy)?],
+    )?;
+    let (mut doc, _, _workspace) = project::open(&path)?;
+    assert_eq!(doc.views().len(), 1);
+    assert_eq!(doc.saved_table_names().collect::<Vec<_>>(), ["Table 1"]);
+    let table = doc.load_table("Table 1")?;
+    assert_eq!(
+        doc.table_history(table).unwrap().settings()?.fields,
+        Some(vec!["sensor".into()])
+    );
+    Ok(())
+}
+
+#[test]
+fn deleting_a_saved_table_keeps_open_tabs_and_persists_on_dataset_save() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let revision = ingest::scan(
+        Path::new("demo/logs"),
+        temp.path(),
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let mut doc = Document::new(temp.path().into(), revision.id.clone());
+    let view = doc.add_view(ViewPane::Table)?;
+    doc.table_history_mut(view)?.push(TableEdit::Columns {
+        fields: Some(vec!["sensor".into()]),
+    })?;
+    doc.save_table(view, "Exposure", false)?;
+    doc.save_table(0, "All records", false)?;
+    let path = temp.path().join("saved.swb");
+    project::save(&path, &doc, &revision)?;
+
+    let view = doc.load_table("Exposure")?;
+    doc.delete_table("Exposure")?;
+    assert!(doc.delete_table("Exposure").is_err());
+    assert!(doc.load_table("Exposure").is_err());
+    assert_eq!(doc.active_view(), view);
+    assert_eq!(
+        doc.table_history(view).unwrap().settings()?.fields,
+        Some(vec!["sensor".into()])
+    );
+    {
+        let (on_disk, _, _workspace) = project::open(&path)?;
+        assert_eq!(
+            on_disk.saved_table_names().collect::<Vec<_>>(),
+            ["All records", "Exposure"]
+        );
+    }
+    project::save(&path, &doc, &revision)?;
+    let (reopened, _, _workspace) = project::open(&path)?;
+    assert_eq!(
+        reopened.saved_table_names().collect::<Vec<_>>(),
+        ["All records"]
+    );
+    Ok(())
+}
+
+#[test]
+fn table_layouts_pick_columns_and_survive_save_and_load() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let logs = temp.path().join("logs/site-a");
+    fs::create_dir_all(&logs)?;
+    fs::write(
+        logs.join("pm.csv"),
+        "Serial,S-42\ntimestamp,pm25\n2026-01-05T07:00:00Z,10\n2026-01-05T07:01:00Z,20\n",
+    )?;
+    let schema = temp.path().join("schemas.toml");
+    fs::write(
+        &schema,
+        r#"
+tag_levels = ["site"]
+[[schemas]]
+id = "particles"
+version = 1
+timestamp = "timestamp"
+sampling_seconds = 60
+metadata_columns = ["operator"]
+
+[schemas.csv]
+header_row = 2
+data_row = 3
+
+[schemas.csv.header_metadata]
+first_row = 1
+last_row = 1
+prefix = "log_"
+
+[[schemas.fields]]
+name = "pm"
+source = "pm25"
+kind = "number"
+simplified_view = true
+
+[[schemas.fields]]
+name = "temp"
+source = "temperature"
+kind = "number"
+optional = true
+"#,
+    )?;
+    let workspace = temp.path().join("workspace");
+    let scan = ingest::scan_with_metadata(
+        &temp.path().join("logs"),
+        &workspace,
+        &Config::load(&schema)?,
+        &[("campaign".into(), "dry".into())],
+        &ingest::ScanCancellation::default(),
+        |_| {},
+    )?;
+    let mut doc = Document::new(workspace.canonicalize()?, scan.id.clone());
+    let full = doc.add_table(TableLayout::Full)?;
+    let simplified = doc.add_table(TableLayout::Simplified)?;
+    doc.save_table(simplified, "Essential measurements", false)?;
+    let revision = edit_sources(
+        &doc.workspace,
+        &scan,
+        SourceEdit::AddTag {
+            name: "participant",
+        },
+    )?;
+    doc.revision.clone_from(&revision.id);
+    let check = |doc: &Document, revision: &_, view, is_full| -> anyhow::Result<()> {
+        let settings = doc.table_history(view).unwrap().settings()?;
+        let index = ViewIndex::new(&doc.workspace, revision, &settings)?;
+        let fields = index.fields();
+        assert_eq!(
+            &fields[..5],
+            ["identifier", "timestamp", "start", "end", "length"]
+        );
+        for name in ["site", "campaign", "participant", "particles_pm"] {
+            assert!(fields.iter().any(|field| field == name), "{fields:?}");
+        }
+        assert!(!fields.iter().any(|field| field == "source"));
+        let available = view_columns(revision, &settings).available;
+        for name in ["operator", "log_Serial"] {
+            assert_eq!(fields.iter().any(|field| field == name), is_full);
+            assert_eq!(available.iter().any(|field| field == name), is_full);
+        }
+        assert_eq!(
+            fields.iter().any(|field| field == "particles_temp"),
+            is_full
+        );
+        assert_eq!(
+            available.iter().any(|field| field == "particles_temp"),
+            is_full
+        );
+        assert_eq!(available, fields);
+        let rows = index.read(&doc.workspace, revision, 0..2)?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row[4] == Value::Record(60_000)));
+        Ok(())
+    };
+    check(&doc, &revision, full, true)?;
+    check(&doc, &revision, simplified, false)?;
+
+    let ordered = vec!["particles_pm".into(), "timestamp".into()];
+    doc.table_history_mut(simplified)?
+        .push(TableEdit::Columns {
+            fields: Some(ordered.clone()),
+        })?;
+    doc.save_table(simplified, "Reordered", false)?;
+    let path = temp.path().join("tables.swb");
+    project::save(&path, &doc, &revision)?;
+    let (mut doc, revision, _workspace) = project::open(&path)?;
+    let restored = doc.load_table("Essential measurements")?;
+    check(&doc, &revision, restored, false)?;
+    let reordered = doc.load_table("Reordered")?;
+    let history = doc.table_history_mut(reordered)?;
+    assert_eq!(history.settings()?.fields.as_ref(), Some(&ordered));
+    history.undo();
+    assert!(history.settings()?.fields.is_none());
+    history.redo();
+    let settings = history.settings()?;
+    let view = ViewIndex::new(&doc.workspace, &revision, &settings)?;
+    assert_eq!(view.fields(), ordered);
+    let csv = temp.path().join("reordered.csv");
+    view.export_csv(&doc.workspace, &revision, &csv)?;
+    assert_eq!(
+        fs::read_to_string(csv)?.lines().next(),
+        Some("particles_pm,timestamp")
+    );
+    let mut legacy_selection = doc.table_history(restored).unwrap().settings()?;
+    legacy_selection.fields = Some(vec![
+        "operator".into(),
+        "log_Serial".into(),
+        "particles_temp".into(),
+        "particles_pm".into(),
+    ]);
+    let view = ViewIndex::new(&doc.workspace, &revision, &legacy_selection)?;
+    assert_eq!(view.fields(), ["particles_pm"]);
+    legacy_selection.fields = Some(vec!["operator".into(), "log_Serial".into()]);
+    let view = ViewIndex::new(&doc.workspace, &revision, &legacy_selection)?;
+    assert_eq!(
+        &view.fields()[..5],
+        ["identifier", "timestamp", "start", "end", "length"]
+    );
+
+    let renamed = edit_sources(
+        &doc.workspace,
+        &revision,
+        SourceEdit::RenameTag {
+            name: "operator",
+            replacement: "renamed_operator",
+        },
+    )?;
+    let options = view_columns(&renamed, &doc.table_history(restored).unwrap().settings()?);
+    assert!(!options
+        .available
+        .iter()
+        .any(|name| name == "renamed_operator"));
+    Ok(())
+}
+
+#[test]
+fn table_filters_support_categories_ranges_and_regex() -> anyhow::Result<()> {
+    use sensor_workbench::query::{view_categories, view_range_condition};
+    let temp = tempfile::tempdir()?;
+    let logs = temp.path().join("logs");
+    fs::create_dir(&logs)?;
+    fs::write(
+        logs.join("data.csv"),
+        "timestamp,pm25,status\n2026-01-05T09:00:00Z,10,Good-a\n\
+         2026-01-05T18:00:00Z,NA,Good-b\n2026-01-05T23:59:59.999Z,30,Other\n\
+         2026-01-06T09:30:00Z,20,Good-c\n2026-01-06T12:00:00Z,25,\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let revision = ingest::scan(
+        &logs,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let status = "particle-monitor_Status";
+    let pm = "particle-monitor_PM2.5";
+    let categories = view_categories(&workspace, &revision, status)?;
+    assert_eq!(categories.len(), 5);
+    assert!(categories.contains(&Value::Missing));
+    let mut doc = Document::new(workspace.canonicalize()?, revision.id.clone());
+    let table = doc.add_table(TableLayout::Full)?;
+    let count = |doc: &Document, field: &str, condition| -> anyhow::Result<usize> {
+        let mut settings = doc.table_history(table).unwrap().settings()?;
+        settings.filters.push(OwnedFilter {
+            field: field.into(),
+            condition,
+        });
+        Ok(ViewIndex::new(&doc.workspace, &revision, &settings)?.row_count())
+    };
+    assert_eq!(
+        count(
+            &doc,
+            status,
+            Condition::Categories {
+                hidden: [Value::Missing, Value::Text("Other".into())].into()
+            }
+        )?,
+        3
+    );
+    assert_eq!(
+        count(
+            &doc,
+            pm,
+            view_range_condition(&revision, pm, "10", "20", true, false)?
+        )?,
+        3
+    );
+    assert_eq!(
+        count(
+            &doc,
+            "timestamp",
+            view_range_condition(
+                &revision,
+                "timestamp",
+                "2026-01-05",
+                "2026-01-05",
+                false,
+                false
+            )?
+        )?,
+        3
+    );
+    assert_eq!(
+        count(
+            &doc,
+            "timestamp",
+            view_range_condition(&revision, "timestamp", "09:00", "09:30", false, true)?
+        )?,
+        2
+    );
+    assert_eq!(
+        count(
+            &doc,
+            "start",
+            view_range_condition(&revision, "start", "09:00", "09:00", false, true)?
+        )?,
+        5
+    );
+    assert!(count(&doc, status, Condition::Regex("[".into())).is_err());
+    assert!(count(&doc, pm, Condition::Regex(".*".into())).is_err());
+    assert!(count(
+        &doc,
+        pm,
+        view_range_condition(&revision, pm, "20", "10", false, false)?
+    )
+    .is_err());
+    let negate = |condition| Condition::Negated(Box::new(condition));
+    assert_eq!(
+        count(
+            &doc,
+            status,
+            Condition::SelectedCategories([Value::Missing].into())
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            &doc,
+            status,
+            negate(Condition::SelectedCategories([Value::Missing].into()))
+        )?,
+        4
+    );
+    assert_eq!(
+        count(&doc, status, negate(Condition::Regex("^Good".into())))?,
+        2
+    );
+    assert_eq!(
+        count(
+            &doc,
+            "start",
+            negate(view_range_condition(
+                &revision, "start", "09:00", "09:00", false, true
+            )?)
+        )?,
+        0
+    );
+    assert_eq!(
+        count(
+            &doc,
+            pm,
+            negate(view_range_condition(
+                &revision, pm, "10", "20", true, false
+            )?)
+        )?,
+        2
+    );
+    let history = doc.table_history_mut(table)?;
+    history.push(TableEdit::SetFilter {
+        field: status.into(),
+        condition: Some(Condition::Regex("^Good".into())),
+    })?;
+    history.push(TableEdit::SetFilter {
+        field: pm.into(),
+        condition: Some(view_range_condition(
+            &revision, pm, "10", "20", false, false,
+        )?),
+    })?;
+    doc.save_table(table, "Filtered", false)?;
+    let path = temp.path().join("filters.swb");
+    project::save(&path, &doc, &revision)?;
+    let (mut loaded, revision, _workspace) = project::open(&path)?;
+    let table = loaded.load_table("Filtered")?;
+    let index = ViewIndex::new(
+        &loaded.workspace,
+        &revision,
+        &loaded.table_history(table).unwrap().settings()?,
+    )?;
+    assert_eq!(index.row_count(), 2);
+    let selected = index.set_variable(&loaded.workspace, &revision, status)?;
+    assert_eq!(
+        selected,
+        [Value::Text("Good-a".into()), Value::Text("Good-c".into())].into()
+    );
+    let history = loaded.table_history_mut(table)?;
+    history.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: status.into(),
+            condition: negate(Condition::SelectedCategories(
+                [Value::Text("Good-a".into())].into(),
+            )),
+        },
+    })?;
+    let settings = history.settings()?;
+    let narrowed = ViewIndex::new(&loaded.workspace, &revision, &settings)?;
+    assert_eq!(narrowed.row_count(), 1);
+    assert_eq!(
+        narrowed.set_variable(&loaded.workspace, &revision, status)?,
+        [Value::Text("Good-c".into())].into()
+    );
+    Ok(())
+}
+
+#[test]
+fn table_column_edits_replay_in_order_and_persist() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        dataset::FieldKind,
+        query::{table_calculation_kind, validate_view},
+        records::TableIndex,
+        table_view::{ColumnEdit, ColumnKind, MapRule},
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("a.csv"),
+        "timestamp,pm25,status\n2026-01-05T09:00:00Z,10,Good\n2026-01-05T09:30:00Z,20,Bad\n",
+    )?;
+    fs::write(
+        root.join("b.csv"),
+        "timestamp,pm25,status\n2026-01-06T09:00:00Z,30,Good\n2026-01-06T09:30:00Z,40,Good\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let revision = ingest::scan(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let mut doc = Document::new(workspace.canonicalize()?, revision.id.clone());
+    let view = doc.add_table(TableLayout::Full)?;
+    let history = doc.table_history_mut(view)?;
+    let pm = "particle-monitor_PM2.5";
+    let status = "particle-monitor_Status";
+    let imported = TableIndex::new(&revision)?;
+    let kind_of = |name| {
+        let position = imported
+            .columns()
+            .iter()
+            .position(|field| field == name)
+            .unwrap();
+        imported.column_kinds()[position]
+    };
+    assert!(kind_of(pm) == FieldKind::Number);
+    assert!(kind_of(status) == FieldKind::Text);
+
+    let column = |edit| TableEdit::ColumnValues { edit };
+
+    history.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: pm.into(),
+            condition: Condition::Le(Value::Number(30.0)),
+        },
+    })?;
+    history.push(column(ColumnEdit::Add {
+        name: "Adjustment".into(),
+        kind: ColumnKind::Number,
+    }))?;
+    history.push(column(ColumnEdit::Map {
+        target: "Adjustment".into(),
+        rules: vec![
+            MapRule {
+                field: status.into(),
+                condition: Condition::Regex("^Good$".into()),
+                or: false,
+            },
+            MapRule {
+                field: pm.into(),
+                condition: Condition::Gt(Value::Number(20.0)),
+                or: false,
+            },
+        ],
+        when_true: Value::Number(5.0),
+        otherwise: Some(Value::Number(0.0)),
+    }))?;
+    let expression =
+        "col('particle-monitor_PM2.5') - mean(col('particle-monitor_PM2.5')) + Adjustment";
+    assert_eq!(
+        table_calculation_kind(&revision, &history.settings()?, expression)?,
+        ColumnKind::Number
+    );
+    assert!(table_calculation_kind(&revision, &history.settings()?, "open('file')").is_err());
+    assert!(
+        table_calculation_kind(&revision, &history.settings()?, "mean(sum(Adjustment))").is_err()
+    );
+    history.push(column(ColumnEdit::Calculate {
+        target: "Offset".into(),
+        expression: expression.into(),
+        kind: ColumnKind::Number,
+    }))?;
+    history.push(column(ColumnEdit::Calculate {
+        target: "Flag".into(),
+        expression: "(Offset > 0) & ~(Offset > 20) | false".into(),
+        kind: ColumnKind::Boolean,
+    }))?;
+    history.push(TableEdit::Columns {
+        fields: Some(vec![pm.into(), "Offset".into(), "Flag".into()]),
+    })?;
+    history.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: "Flag".into(),
+            condition: Condition::SelectedCategories([Value::Bool(true)].into()),
+        },
+    })?;
+    let settings = history.settings()?;
+    validate_view(&revision, &settings)?;
+    let view_index = ViewIndex::new(&doc.workspace, &revision, &settings)?;
+    assert!(view_index.field_kinds() == [FieldKind::Number, FieldKind::Number, FieldKind::Boolean]);
+    assert_eq!(
+        view_index.read(&doc.workspace, &revision, 0..10)?,
+        vec![vec![
+            Value::Number(30.0),
+            Value::Number(15.0),
+            Value::Bool(true)
+        ]]
+    );
+    doc.save_table(view, "Edited", false)?;
+    let path = temp.path().join("edited.swb");
+    project::save(&path, &doc, &revision)?;
+    let (mut loaded, revision, _workspace) = project::open(&path)?;
+    let view = loaded.load_table("Edited")?;
+    let settings = loaded.table_history(view).unwrap().settings()?;
+    let table = ViewIndex::new(&loaded.workspace, &revision, &settings)?;
+    let file = temp.path().join("edited.csv");
+    table.export_csv(&loaded.workspace, &revision, &file)?;
+    assert_eq!(
+        fs::read_to_string(file)?,
+        format!("{pm},Offset,Flag\n30,15,true\n")
+    );
+    let history = loaded.table_history_mut(view)?;
+    history.undo();
+    history.push(TableEdit::Sort {
+        by: Some(Sort {
+            field: "Offset".into(),
+            descending: true,
+        }),
+    })?;
+    let settings = history.settings()?;
+    let table = ViewIndex::new(&loaded.workspace, &revision, &settings)?;
+    assert_eq!(table.row_count(), 3);
+    assert_eq!(
+        table.read(&loaded.workspace, &revision, 1..2)?,
+        vec![vec![
+            Value::Number(20.0),
+            Value::Number(0.0),
+            Value::Bool(false)
+        ]]
+    );
+    assert_eq!(
+        table.read_columns(&loaded.workspace, &revision, 1..2, 1..3)?,
+        vec![vec![Value::Number(0.0), Value::Bool(false)]]
+    );
+    assert_eq!(
+        table.set_variable(&loaded.workspace, &revision, "Flag")?,
+        [Value::Bool(true), Value::Bool(false)].into()
+    );
+    Ok(())
+}
+
+#[test]
+fn row_wise_table_edits_do_not_read_parquet_during_preparation() -> anyhow::Result<()> {
+    use sensor_workbench::table_view::{ColumnEdit, ColumnKind};
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("cache");
+    let revision = ingest::scan(
+        Path::new("demo/logs"),
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let mut doc = Document::new(workspace.canonicalize()?, revision.id.clone());
+    let view = doc.add_table(TableLayout::Full)?;
+    doc.table_history_mut(view)?.push(TableEdit::ColumnValues {
+        edit: ColumnEdit::Calculate {
+            target: "Offset".into(),
+            expression: "col('particle-monitor_PM2.5') + 2".into(),
+            kind: ColumnKind::Number,
+        },
+    })?;
+    let settings = doc.table_history(view).unwrap().settings()?;
+    let parquet = workspace.join("parquet");
+    let moved = workspace.join("test_parquet");
+    fs::rename(&parquet, &moved)?;
+    let prepared = ViewIndex::new(&workspace, &revision, &settings);
+    fs::rename(moved, parquet)?;
+    let index = prepared?;
+    assert!(index.row_count() > 0);
+    assert_eq!(index.fields().last().map(String::as_str), Some("Offset"));
+    assert_eq!(index.read(&workspace, &revision, 0..1)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn sorting_keeps_ties_in_dataset_order_and_missing_values_last() -> anyhow::Result<()> {
+    use sensor_workbench::table_view::{ColumnEdit, ColumnKind, MapRule};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("a.csv"),
+        concat!(
+            "timestamp,pm25,status\n",
+            "2026-01-05T09:00:00Z,20,first-tie\n",
+            "2026-01-05T09:10:00Z,NA,first-missing\n",
+            "2026-01-05T09:20:00Z,10,low\n",
+        ),
+    )?;
+    fs::write(
+        root.join("b.csv"),
+        concat!(
+            "timestamp,pm25,status\n",
+            "2026-01-05T09:30:00Z,20,second-tie\n",
+            "2026-01-05T09:40:00Z,30,high\n",
+            "2026-01-05T09:50:00Z,NA,second-missing\n",
+        ),
+    )?;
+    let workspace = temp.path().join("workspace");
+    let revision = ingest::scan(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let mut doc = Document::new(workspace, revision.id.clone());
+    let view = doc.add_table(TableLayout::Full)?;
+    let pm = "particle-monitor_PM2.5";
+    let status = "particle-monitor_Status";
+    let history = doc.table_history_mut(view)?;
+    history.push(TableEdit::Columns {
+        fields: Some(vec![status.into()]),
+    })?;
+    let raw = history.settings()?;
+    let raw_descending = history.settings()?;
+    history.push(TableEdit::ColumnValues {
+        edit: ColumnEdit::Add {
+            name: "sort_key".into(),
+            kind: ColumnKind::Number,
+        },
+    })?;
+    history.push(TableEdit::ColumnValues {
+        edit: ColumnEdit::Map {
+            target: "sort_key".into(),
+            rules: vec![MapRule {
+                field: pm.into(),
+                condition: Condition::Eq(Value::Number(20.0)),
+                or: false,
+            }],
+            when_true: Value::Number(1.0),
+            otherwise: None,
+        },
+    })?;
+    let edited = history.settings()?;
+    for (mut settings, field, descending, expected) in [
+        (
+            raw,
+            pm,
+            false,
+            [
+                "low",
+                "first-tie",
+                "second-tie",
+                "high",
+                "first-missing",
+                "second-missing",
+            ],
+        ),
+        (
+            raw_descending,
+            pm,
+            true,
+            [
+                "high",
+                "first-tie",
+                "second-tie",
+                "low",
+                "first-missing",
+                "second-missing",
+            ],
+        ),
+        (
+            edited,
+            "sort_key",
+            true,
+            [
+                "first-tie",
+                "second-tie",
+                "first-missing",
+                "low",
+                "high",
+                "second-missing",
+            ],
+        ),
+    ] {
+        settings.sort = Some(Sort {
+            field: field.into(),
+            descending,
+        });
+        let table = ViewIndex::new(&doc.workspace, &revision, &settings)?;
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|name| vec![Value::Text(name.into())])
+            .collect();
+        assert_eq!(table.fields()[0], status);
+        assert_eq!(
+            table.read_columns(&doc.workspace, &revision, 0..6, 0..1)?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn casts_preserve_filter_order_and_replay_with_saved_views() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        dataset::FieldKind,
+        table_view::{ColumnCast, ColumnEdit, TableHistory},
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("a.csv"),
+        "timestamp,pm25,status\n\
+         2026-01-05T00:00:00Z,1,drop\n\
+         2026-01-05T00:01:00Z,2,0012\n\
+         2026-01-05T00:02:00Z,3,bad\n\
+         2026-01-05T00:03:00Z,4,NaN\n\
+         2026-01-05T00:04:00Z,5,\n\
+         2026-01-05T00:05:00Z,6,2.5e1\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let revision = ingest::scan(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let status = "particle-monitor_Status";
+    let pm = "particle-monitor_PM2.5";
+    let mut history = TableHistory::new(TableLayout::Full);
+    let cast = |target: &str, to| TableEdit::ColumnValues {
+        edit: ColumnEdit::Cast {
+            target: target.into(),
+            to,
+        },
+    };
+    history.push(TableEdit::Columns {
+        fields: Some(vec![status.into(), pm.into()]),
+    })?;
+    history.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: status.into(),
+            condition: Condition::Negated(Box::new(Condition::Eq(Value::Text("drop".into())))),
+        },
+    })?;
+    history.push(cast(status, ColumnCast::Number))?;
+    history.push(cast(pm, ColumnCast::Text))?;
+    let index = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+    assert!(index.field_kinds() == [FieldKind::Number, FieldKind::Text]);
+    assert_eq!(
+        index.read(&workspace, &revision, 0..5)?,
+        vec![
+            vec![Value::Number(12.0), Value::Text("2".into())],
+            vec![Value::Missing, Value::Text("3".into())],
+            vec![Value::Missing, Value::Text("4".into())],
+            vec![Value::Missing, Value::Text("5".into())],
+            vec![Value::Number(25.0), Value::Text("6".into())],
+        ],
+    );
+    history.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: status.into(),
+            condition: Condition::Gt(Value::Number(20.0)),
+        },
+    })?;
+    history.push(cast(pm, ColumnCast::Number))?;
+    let mut restored: TableHistory = serde_json::from_str(&serde_json::to_string(&history)?)?;
+    restored.validate()?;
+    let index = ViewIndex::new(&workspace, &revision, &restored.settings()?)?;
+    assert!(index.field_kinds() == [FieldKind::Number, FieldKind::Number]);
+    assert_eq!(
+        index.read(&workspace, &revision, 0..1)?,
+        vec![vec![Value::Number(25.0), Value::Number(6.0)]]
+    );
+    restored.undo();
+    let index = ViewIndex::new(&workspace, &revision, &restored.settings()?)?;
+    assert!(index.field_kinds() == [FieldKind::Number, FieldKind::Text]);
+    Ok(())
+}
+
+#[test]
+fn aggregate_views_chain_casts_time_bins_post_filters_and_portable_history() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        dataset::FieldKind,
+        model::{parse_time, IDENTIFIER},
+        table_view::{
+            Aggregation, ColumnCast, ColumnEdit, Statistic, TimeBin, TimeUnit, WINDOW_START,
+        },
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("measurements.csv"),
+        "timestamp,pm25,status\n\
+         2026-01-05T00:00:00Z,10,001\n\
+         2026-01-05T00:30:00Z,20,3\n\
+         2026-01-05T01:10:00Z,90,5\n\
+         2026-01-06T02:00:00Z,40,bad\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let revision = ingest::scan(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let mut doc = Document::new(workspace.canonicalize()?, revision.id.clone());
+    let view = doc.add_table(TableLayout::Full)?;
+    let history = doc.table_history_mut(view)?;
+    let pm = "particle-monitor_PM2.5";
+    let status = "particle-monitor_Status";
+    history.push(TableEdit::ColumnValues {
+        edit: ColumnEdit::Cast {
+            target: status.into(),
+            to: ColumnCast::Number,
+        },
+    })?;
+    history.push(TableEdit::Aggregate {
+        specification: Aggregation {
+            time_basis: Default::default(),
+            group_by: vec![IDENTIFIER.into()],
+            values: vec![pm.into(), status.into()],
+            statistics: vec![Statistic::Mean, Statistic::Sum, Statistic::Count],
+            time: Some(TimeBin {
+                field: "timestamp".into(),
+                amount: 1,
+                unit: TimeUnit::Hour,
+            }),
+            calendar: None,
+            completeness: None,
+        },
+    })?;
+    let hourly = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+    assert_eq!(hourly.row_count(), 3);
+    assert!(hourly.field_kinds()[1] == FieldKind::Timestamp);
+    assert!(hourly.field_kinds()[4] == FieldKind::Record);
+    let hour = |value| Value::Timestamp(parse_time(value, None, 0).unwrap());
+    let rows = hourly.read_columns(&workspace, &revision, 0..3, 1..8)?;
+    assert_eq!(
+        rows[0],
+        vec![
+            hour("2026-01-05T00:00:00Z"),
+            Value::Number(15.0),
+            Value::Number(30.0),
+            Value::Record(2),
+            Value::Number(2.0),
+            Value::Number(4.0),
+            Value::Record(2),
+        ]
+    );
+    assert_eq!(
+        rows[2][4..],
+        [Value::Missing, Value::Number(0.0), Value::Record(0)]
+    );
+
+    history.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: format!("{status}_count"),
+            condition: Condition::Gt(Value::Record(0)),
+        },
+    })?;
+    // Deliberately use the previous result's datetime column, with different row weights.
+    history.push(TableEdit::Aggregate {
+        specification: Aggregation {
+            time_basis: Default::default(),
+            group_by: vec![IDENTIFIER.into()],
+            values: vec![format!("{pm}_mean"), format!("{pm}_sum")],
+            statistics: vec![Statistic::Mean, Statistic::Sum],
+            time: Some(TimeBin {
+                field: WINDOW_START.into(),
+                amount: 1,
+                unit: TimeUnit::Day,
+            }),
+            calendar: None,
+            completeness: None,
+        },
+    })?;
+    let daily = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+    assert_eq!(daily.row_count(), 1);
+    assert_eq!(
+        daily.read_columns(&workspace, &revision, 0..1, 1..6)?,
+        vec![vec![
+            hour("2026-01-05T00:00:00Z"),
+            Value::Number(52.5),
+            Value::Number(105.0),
+            Value::Number(60.0),
+            Value::Number(120.0)
+        ]]
+    );
+    history.undo();
+    assert_eq!(
+        ViewIndex::new(&workspace, &revision, &history.settings()?)?.row_count(),
+        2
+    );
+    history.redo();
+    doc.save_table(view, "Daily summary", false)?;
+    let path = temp.path().join("analysis.swb");
+    project::save(&path, &doc, &revision)?;
+    let (mut saved, revision, _project_workspace) = project::open(&path)?;
+    let view = saved.load_table("Daily summary")?;
+    let reopened = ViewIndex::new(
+        &saved.workspace,
+        &revision,
+        &saved.table_history(view).unwrap().settings()?,
+    )?;
+    assert_eq!(daily.fields(), reopened.fields());
+    assert_eq!(reopened.row_count(), 1);
+    let output = temp.path().join("daily.csv");
+    reopened.export_csv(&saved.workspace, &revision, &output)?;
+    let csv = fs::read_to_string(output)?;
+    assert!(csv.contains("window_start"));
+    assert!(csv.contains(",52.5,105,60,120"));
+    Ok(())
+}
+
+#[test]
+fn grouping_keeps_missing_keys_and_supports_summary_value_edits() -> anyhow::Result<()> {
+    use sensor_workbench::table_view::{
+        Aggregation, ColumnEdit, ColumnKind, Statistic, TableHistory,
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("measurements.csv"),
+        "timestamp,pm25,status\n2026-01-05T00:00:00Z,10,\n2026-01-05T00:30:00Z,20,Good\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let revision = ingest::scan(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let mut history = TableHistory::new(TableLayout::Full);
+    let status = "particle-monitor_Status";
+    let pm = "particle-monitor_PM2.5";
+    history.push(TableEdit::Aggregate {
+        specification: Aggregation {
+            time_basis: Default::default(),
+            group_by: vec![status.into()],
+            values: vec![pm.into()],
+            statistics: vec![Statistic::Min, Statistic::Max],
+            time: None,
+            calendar: None,
+            completeness: None,
+        },
+    })?;
+    history.push(TableEdit::ColumnValues {
+        edit: ColumnEdit::Calculate {
+            target: "centered".into(),
+            expression: format!("col('{pm}_min') - mean(col('{pm}_max'))"),
+            kind: ColumnKind::Number,
+        },
+    })?;
+    history.push(TableEdit::Sort {
+        by: Some(Sort {
+            field: "centered".into(),
+            descending: true,
+        }),
+    })?;
+    let table = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+    assert_eq!(
+        table.set_variable(&workspace, &revision, status)?,
+        [Value::Missing, Value::Text("Good".into())].into()
+    );
+    assert_eq!(
+        table.read(&workspace, &revision, 0..2)?,
+        vec![
+            vec![
+                Value::Text("Good".into()),
+                Value::Number(20.0),
+                Value::Number(20.0),
+                Value::Number(5.0)
+            ],
+            vec![
+                Value::Missing,
+                Value::Number(10.0),
+                Value::Number(10.0),
+                Value::Number(-5.0)
+            ]
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn calendar_groups_screen_each_monitor_window_before_pooling() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        dataset::FieldKind,
+        table_view::{
+            Aggregation, CalendarComponent, CalendarGrouping, ColumnCast, ColumnEdit,
+            CompletenessScreen, Statistic, TableHistory, TimeBin, TimeUnit,
+        },
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("a.csv"),
+        "timestamp,pm25,status\n\
+         2026-01-05T00:00:00Z,10,1\n\
+         2026-01-05T00:00:20Z,20,2\n\
+         2026-01-05T00:00:40Z,30,3\n\
+         2026-01-05T00:01:00Z,90,4\n\
+         2026-01-05T00:01:00Z,99,5\n\
+         2026-01-05T00:01:20Z,100,6\n\
+         2026-01-05T00:02:00Z,100,1\n\
+         2026-01-05T00:02:20Z,100,bad\n\
+         2026-01-05T00:02:40Z,100,3\n",
+    )?;
+    fs::write(
+        root.join("b.csv"),
+        "timestamp,pm25,status\n\
+         2026-01-12T00:00:00Z,50,5\n\
+         2026-01-12T00:00:30Z,60,6\n\
+         2026-01-12T00:01:00Z,110,1\n\
+         2026-01-12T00:01:30Z,120,bad\n\
+         2026-01-12T00:02:00Z,130,bad\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let mut revision = ingest::scan(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    for source in &mut revision.sources {
+        if source.path.ends_with("a.csv") {
+            // Explicit cadence takes precedence over a measured gap.
+            source.schema.sampling_seconds = Some(20);
+            source.median_gap_ms = Some(30_000);
+        } else {
+            // Emulate an older dataset without stored cadence for this monitor.
+            source.schema.sampling_seconds = None;
+            source.median_gap_ms = None;
+        }
+    }
+
+    let pm = "particle-monitor_PM2.5";
+    let status = "particle-monitor_Status";
+    let mut history = TableHistory::new(TableLayout::Full);
+    history.push(TableEdit::ColumnValues {
+        edit: ColumnEdit::Cast {
+            target: status.into(),
+            to: ColumnCast::Number,
+        },
+    })?;
+    history.push(TableEdit::Columns {
+        fields: Some(vec!["timestamp".into(), pm.into(), status.into()]),
+    })?;
+    let spec = |unit, minimum_percent| Aggregation {
+        time_basis: Default::default(),
+        group_by: Vec::new(),
+        values: vec![pm.into(), status.into()],
+        statistics: vec![Statistic::Mean, Statistic::Count],
+        time: None,
+        calendar: Some(CalendarGrouping {
+            field: "timestamp".into(),
+            components: vec![CalendarComponent::Weekday, CalendarComponent::HourOfDay],
+        }),
+        completeness: Some(CompletenessScreen {
+            interval: TimeBin {
+                field: "timestamp".into(),
+                amount: 1,
+                unit,
+            },
+            minimum_percent,
+        }),
+    };
+    history.push(TableEdit::Aggregate {
+        specification: spec(TimeUnit::Minute, 100),
+    })?;
+    let serialized = serde_json::to_string(&history)?;
+    let mut replay: TableHistory = serde_json::from_str(&serialized)?;
+    let summary = ViewIndex::new(&workspace, &revision, &replay.settings()?)?;
+    assert_eq!(summary.fields()[..2], ["weekday", "hour_of_day"]);
+    assert!(summary.field_kinds()[..2] == [FieldKind::Record, FieldKind::Record]);
+    assert_eq!(
+        summary.read(&workspace, &revision, 0..2)?,
+        vec![vec![
+            Value::Record(0),
+            Value::Record(0),
+            Value::Number(34.0),
+            Value::Record(5),
+            Value::Number(3.4),
+            Value::Record(5),
+        ]]
+    );
+    for (unit, threshold, expected) in [(TimeUnit::Minute, 66, 11), (TimeUnit::Second, 100, 11)] {
+        let mut history = history.clone();
+        history.undo();
+        history.push(TableEdit::Aggregate {
+            specification: spec(unit, threshold),
+        })?;
+        let index = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+        assert_eq!(
+            index.read(&workspace, &revision, 0..1)?[0][3],
+            Value::Record(expected)
+        );
+    }
+    // A later calendar aggregation can use the derived integer fields as regular groups.
+    let mut later = spec(TimeUnit::Second, 100);
+    later.group_by = vec!["weekday".into()];
+    later.values = vec![format!("{pm}_mean")];
+    later.calendar = None;
+    assert!(replay
+        .push(TableEdit::Aggregate {
+            specification: later.clone()
+        })
+        .is_err());
+    later.completeness = None;
+    replay.push(TableEdit::Aggregate {
+        specification: later,
+    })?;
+    let chained = ViewIndex::new(&workspace, &revision, &replay.settings()?)?;
+    assert_eq!(
+        chained.read(&workspace, &revision, 0..1)?[0][1],
+        Value::Number(34.0)
+    );
+    Ok(())
+}
+
+#[test]
+fn calendar_hours_sort_numerically_across_groups_and_keep_their_statistics() -> anyhow::Result<()> {
+    use sensor_workbench::table_view::{
+        Aggregation, CalendarComponent, CalendarGrouping, Statistic, TableHistory,
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("monitor.csv"),
+        "timestamp,pm25,status\n\
+         2026-01-05T23:00:00Z,40,A\n\
+         2026-01-05T02:00:00Z,20,A\n\
+         2026-01-05T01:00:00+01:00,10,A\n\
+         2026-01-05T01:00:00Z,50,B\n\
+         2026-01-05T02:30:00Z,80,B\n\
+         2026-01-05T10:00:00Z,35,A\n\
+         2026-01-12T02:00:00Z,24,A\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let revision = ingest::scan(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let pm = "particle-monitor_PM2.5";
+    let status = "particle-monitor_Status";
+    let settings_for = |groups| {
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(TableEdit::Aggregate {
+            specification: Aggregation {
+                time_basis: Default::default(),
+                group_by: groups,
+                values: vec![pm.into()],
+                statistics: vec![Statistic::Mean, Statistic::Count],
+                time: None,
+                calendar: Some(CalendarGrouping {
+                    field: "timestamp".into(),
+                    components: vec![CalendarComponent::HourOfDay],
+                }),
+                completeness: None,
+            },
+        })?;
+        Ok::<_, anyhow::Error>(history)
+    };
+    let pooled = settings_for(Vec::new())?;
+    let index = ViewIndex::new(&workspace, &revision, &pooled.settings()?)?;
+    assert_eq!(
+        index.read_columns(&workspace, &revision, 0..10, 0..1)?,
+        [0, 1, 2, 10, 23].map(|hour| vec![Value::Record(hour)]),
+    );
+
+    let mut history = settings_for(vec![status.into()])?;
+    let saved = serde_json::to_string(&history)?;
+    history = serde_json::from_str(&saved)?;
+    let index = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+    assert_eq!(
+        index.fields(),
+        [
+            status,
+            "hour_of_day",
+            &format!("{pm}_mean"),
+            &format!("{pm}_count")
+        ]
+    );
+    let expected = [
+        ("A", 0, 10.0, 1),
+        ("B", 1, 50.0, 1),
+        ("A", 2, 22.0, 2),
+        ("B", 2, 80.0, 1),
+        ("A", 10, 35.0, 1),
+        ("A", 23, 40.0, 1),
+    ];
+    assert_eq!(
+        index.read(&workspace, &revision, 0..10)?,
+        expected.map(|(group, hour, mean, count)| vec![
+            Value::Text(group.into()),
+            Value::Record(hour),
+            Value::Number(mean),
+            Value::Record(count)
+        ]),
+    );
+    assert_eq!(
+        index.read_columns(&workspace, &revision, 1..3, 1..3)?,
+        vec![
+            vec![Value::Record(1), Value::Number(50.0)],
+            vec![Value::Record(2), Value::Number(22.0)],
+        ],
+    );
+    let csv_path = temp.path().join("hours.csv");
+    index.export_csv(&workspace, &revision, &csv_path)?;
+    let csv = fs::read_to_string(csv_path)?;
+    assert!(csv.contains("A,0,10,1\nB,1,50,1\nA,2,22,2\nB,2,80,1\nA,10,35,1\nA,23,40,1\n"));
+
+    history.push(TableEdit::Sort {
+        by: Some(Sort {
+            field: format!("{pm}_mean"),
+            descending: true,
+        }),
+    })?;
+    let sorted = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+    assert_eq!(
+        sorted.read_columns(&workspace, &revision, 0..1, 1..3)?,
+        vec![vec![Value::Record(2), Value::Number(80.0)]],
+    );
+    Ok(())
+}
+
+#[test]
+fn median_and_sample_std_handle_missing_values_and_small_groups() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        dataset::FieldKind,
+        table_view::{Aggregation, Statistic, TableHistory},
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("monitor.csv"),
+        "timestamp,pm25,status\n\
+         2026-01-05T00:00:00Z,3,odd\n\
+         2026-01-05T00:01:00Z,1,odd\n\
+         2026-01-05T00:02:00Z,2,odd\n\
+         2026-01-05T00:03:00Z,NA,odd\n\
+         2026-01-05T00:04:00Z,4,even\n\
+         2026-01-05T00:05:00Z,2,even\n\
+         2026-01-05T00:06:00Z,7,single\n\
+         2026-01-05T00:07:00Z,NA,missing\n\
+         2026-01-05T00:08:00Z,10000000000000000,offset\n\
+         2026-01-05T00:09:00Z,10000000000000002,offset\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let revision = ingest::scan(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+
+    let pm = "particle-monitor_PM2.5";
+    let status = "particle-monitor_Status";
+    let mut history = TableHistory::new(TableLayout::Full);
+    history.push(TableEdit::Aggregate {
+        specification: Aggregation {
+            time_basis: Default::default(),
+            group_by: vec![status.into()],
+            values: vec![pm.into()],
+            statistics: vec![Statistic::Median, Statistic::Std, Statistic::Count],
+            time: None,
+            calendar: None,
+            completeness: None,
+        },
+    })?;
+    let history: TableHistory = serde_json::from_str(&serde_json::to_string(&history)?)?;
+    let table = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+    assert_eq!(
+        table.fields(),
+        [
+            status,
+            &format!("{pm}_median"),
+            &format!("{pm}_std"),
+            &format!("{pm}_count")
+        ],
+    );
+    assert!(table.field_kinds()[1..] == [FieldKind::Number, FieldKind::Number, FieldKind::Record]);
+    use Value::{Missing, Number, Record, Text};
+    assert_eq!(
+        table.read(&workspace, &revision, 0..5)?,
+        vec![
+            vec![
+                Text("even".into()),
+                Number(3.0),
+                Number(2.0_f64.sqrt()),
+                Record(2)
+            ],
+            vec![Text("missing".into()), Missing, Missing, Record(0)],
+            vec![Text("odd".into()), Number(2.0), Number(1.0), Record(3)],
+            vec![
+                Text("offset".into()),
+                Number(1e16),
+                Number(2.0_f64.sqrt()),
+                Record(2),
+            ],
+            vec![Text("single".into()), Number(7.0), Missing, Record(1)],
+        ],
+    );
+    Ok(())
+}
+
+#[test]
+fn raw_numeric_summary_matches_edited_fallback_on_filtered_columns() -> anyhow::Result<()> {
+    use sensor_workbench::table_view::{
+        Aggregation, ColumnEdit, ColumnKind, Statistic, TableHistory,
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("monitor.csv"),
+        "timestamp,pm25,temperature_c\n\
+         2026-01-05T00:00:00Z,2,8\n\
+         2026-01-05T00:01:00Z,NA,9\n\
+         2026-01-05T00:02:00Z,4,10\n\
+         2026-01-05T00:03:00Z,100,NA\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let revision = ingest::scan(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let pm = "particle-monitor_PM2.5";
+    let mut raw = TableHistory::new(TableLayout::Full);
+    raw.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: pm.into(),
+            condition: Condition::Range {
+                min: None,
+                max: Some(Value::Number(10.0)),
+                include_missing: true,
+                time_only: false,
+            },
+        },
+    })?;
+    let mut edited = raw.clone();
+    edited.push(TableEdit::ColumnValues {
+        edit: ColumnEdit::Add {
+            name: "Unused".into(),
+            kind: ColumnKind::Number,
+        },
+    })?;
+    let aggregate = TableEdit::Aggregate {
+        specification: Aggregation {
+            time_basis: Default::default(),
+            group_by: Vec::new(),
+            values: vec![pm.into(), "particle-monitor_Temperature".into()],
+            statistics: vec![
+                Statistic::Count,
+                Statistic::Sum,
+                Statistic::Median,
+                Statistic::Std,
+            ],
+            time: None,
+            calendar: None,
+            completeness: None,
+        },
+    };
+    let read = |mut history: TableHistory| -> anyhow::Result<_> {
+        history.push(aggregate.clone())?;
+        ViewIndex::new(&workspace, &revision, &history.settings()?)?.read(
+            &workspace,
+            &revision,
+            0..1,
+        )
+    };
+    let actual = read(raw)?;
+    assert_eq!(actual, read(edited)?);
+    assert_eq!(
+        actual,
+        vec![vec![
+            Value::Record(2),
+            Value::Number(6.0),
+            Value::Number(3.0),
+            Value::Number(2.0_f64.sqrt()),
+            Value::Record(3),
+            Value::Number(27.0),
+            Value::Number(9.0),
+            Value::Number(1.0),
+        ]]
+    );
+    Ok(())
+}
+
+#[test]
+fn source_local_time_drives_table_plot_and_saved_calendar_aggregation() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        dataset::Dataset,
+        model::parse_time,
+        query::table_range_condition,
+        table_view::{
+            Aggregation, CalendarComponent, CalendarGrouping, Statistic, TimeBasis, TimeBin,
+            TimeUnit,
+        },
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    for site in ["dar", "kathmandu", "utc"] {
+        fs::create_dir_all(root.join(site).join("room"))?;
+        fs::write(
+            root.join(site).join("room/monitor.csv"),
+            "timestamp,pm25\n2026-01-04T21:30:00Z,10\n",
+        )?;
+    }
+    let workspace = temp.path().join("workspace");
+    let mut revision = ingest::scan(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    for source in &mut revision.sources {
+        source.source_time_zone = match source.tags["site"].as_str() {
+            "dar" => Some(chrono_tz::Africa::Dar_es_Salaam),
+            "kathmandu" => Some(chrono_tz::Asia::Kathmandu),
+            _ => None,
+        };
+    }
+    let utc = parse_time("2026-01-04T21:30:00Z", None, 0)?;
+    let dar = parse_time("2026-01-05T00:30:00Z", None, 0)?;
+    let kathmandu = parse_time("2026-01-05T03:15:00Z", None, 0)?;
+    let fields = ["timestamp", "timestamp_utc"];
+    let mut doc = Document::new(workspace.canonicalize()?, revision.id.clone());
+    let view = doc.add_table(TableLayout::Full)?;
+    let history = doc.table_history_mut(view)?;
+    let mut raw = history.clone();
+    raw.push(TableEdit::Columns {
+        fields: Some(fields.map(str::to_owned).to_vec()),
+    })?;
+    raw.push(TableEdit::Sort {
+        by: Some(Sort {
+            field: "timestamp".into(),
+            descending: false,
+        }),
+    })?;
+    let timestamps = |values: &[i64]| {
+        values
+            .iter()
+            .copied()
+            .map(Value::Timestamp)
+            .collect::<Vec<_>>()
+    };
+    let index = ViewIndex::new(&workspace, &revision, &raw.settings()?)?;
+    assert_eq!(
+        index.read(&workspace, &revision, 0..3)?,
+        vec![
+            timestamps(&[utc, utc]),
+            timestamps(&[dar, utc]),
+            timestamps(&[kathmandu, utc])
+        ]
+    );
+    let csv = temp.path().join("table.csv");
+    index.export_csv(&workspace, &revision, &csv)?;
+    assert!(fs::read_to_string(csv)?.contains("2026-01-05 03:15:00.000,2026-01-04 21:30:00.000"));
+    let filter = table_range_condition(
+        &revision,
+        &raw.settings()?,
+        "timestamp",
+        "00:00",
+        "01:00",
+        false,
+        true,
+    )?;
+    raw.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: "timestamp".into(),
+            condition: filter,
+        },
+    })?;
+    let index = ViewIndex::new(&workspace, &revision, &raw.settings()?)?;
+    assert_eq!(
+        index.read(&workspace, &revision, 0..3)?,
+        vec![timestamps(&[dar, utc])]
+    );
+
+    let spec = Aggregation {
+        time_basis: TimeBasis::default(),
+        group_by: vec!["site".into(), "room".into()],
+        values: vec!["particle-monitor_PM2.5".into()],
+        statistics: vec![Statistic::Mean],
+        time: None,
+        calendar: Some(CalendarGrouping {
+            field: "timestamp".into(),
+            components: vec![CalendarComponent::Weekday, CalendarComponent::HourOfDay],
+        }),
+        completeness: None,
+    };
+    history.push(TableEdit::Aggregate {
+        specification: spec.clone(),
+    })?;
+    let run = |history: &sensor_workbench::table_view::TableHistory| -> anyhow::Result<_> {
+        ViewIndex::new(&workspace, &revision, &history.settings()?)?.read(
+            &workspace,
+            &revision,
+            0..3,
+        )
+    };
+    let keys = |rows: Vec<Vec<Value>>| {
+        rows.into_iter()
+            .map(|row| row[2..4].to_vec())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        keys(run(history)?),
+        vec![
+            vec![Value::Record(0), Value::Record(0)],
+            vec![Value::Record(0), Value::Record(3)],
+            vec![Value::Record(6), Value::Record(21)],
+        ]
+    );
+    let mut legacy = serde_json::to_value(&*history)?;
+    legacy["edits"][0]["specification"]
+        .as_object_mut()
+        .unwrap()
+        .remove("time_basis");
+    assert!(keys(run(&serde_json::from_value(legacy)?)?)
+        .iter()
+        .all(|key| { key == &[Value::Record(6), Value::Record(21)] }));
+
+    let mut binned = history.clone();
+    binned.undo();
+    let mut spec = spec;
+    spec.time = Some(TimeBin {
+        field: "timestamp".into(),
+        amount: 1,
+        unit: TimeUnit::Day,
+    });
+    binned.push(TableEdit::Aggregate {
+        specification: spec,
+    })?;
+    let binned = run(&binned)?;
+    assert_eq!(
+        binned[0][2],
+        timestamps(&[parse_time("2026-01-04T00:00:00Z", None, 0)?])[0]
+    );
+    assert_eq!(
+        binned[1][2],
+        timestamps(&[parse_time("2026-01-05T00:00:00Z", None, 0)?])[0]
+    );
+
+    doc.save_table(view, "Local hours", false)?;
+    let file = temp.path().join("tables.swb");
+    project::save(&file, &doc, &revision)?;
+    let (mut reopened, saved_revision, _workspace) = project::open(&file)?;
+    let saved_view = reopened.load_table("Local hours")?;
+    let settings = reopened.table_history(saved_view).unwrap().settings()?;
+    let table = ViewIndex::new(&reopened.workspace, &saved_revision, &settings)?;
+    assert_eq!(
+        keys(table.read(&reopened.workspace, &saved_revision, 0..3)?),
+        keys(run(doc.table_history(view).unwrap())?)
+    );
+
+    let dataset = Dataset::open(&file)?;
+    let query = dataset.query(&[])?;
+    let rows = query.table(&fields)?.read(0..3)?;
+    assert!(rows.contains(&timestamps(&[dar, utc])));
+    assert!(rows.contains(&timestamps(&[kathmandu, utc])));
+    let mut plotted = Vec::new();
+    query.plot(&fields)?.for_each_batch(|batch| {
+        plotted.extend(batch);
+        Ok(())
+    })?;
+    assert_eq!(plotted, rows);
+    assert_eq!(
+        query
+            .with_time_basis(TimeBasis::Utc)
+            .table(&fields)?
+            .read(0..3)?,
+        vec![timestamps(&[utc, utc]); 3]
+    );
+    Ok(())
+}
+
+#[test]
+fn local_completeness_counts_both_occurrences_of_a_repeated_hour() -> anyhow::Result<()> {
+    use sensor_workbench::table_view::{
+        Aggregation, CalendarComponent, CalendarGrouping, CompletenessScreen, Statistic,
+        TableHistory, TimeBin, TimeUnit,
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("monitor.csv"),
+        "timestamp,pm25\n\
+         2026-10-25T00:00:00Z,10\n\
+         2026-10-25T00:30:00Z,20\n\
+         2026-10-25T01:00:00Z,30\n\
+         2026-10-25T01:30:00Z,40\n\
+         2026-10-25T02:00:00Z,90\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let mut config = Config::load(Path::new("demo/schemas.toml"))?;
+    config.schemas[0].fields[0].simplified_view = true;
+    let mut revision = ingest::scan_with_options(
+        &root,
+        &workspace,
+        &config,
+        ingest::ScanOptions {
+            source_time_zone: Some(chrono_tz::Europe::London),
+            ..Default::default()
+        },
+        &ingest::ScanCancellation::default(),
+        |_| {},
+    )?;
+    revision.sources[0].schema.sampling_seconds = Some(1800);
+    let pm = "particle-monitor_PM2.5";
+    let mut history = TableHistory::new(TableLayout::Simplified);
+    history.push(TableEdit::Columns {
+        fields: Some(vec!["timestamp".into(), pm.into()]),
+    })?;
+    history.push(TableEdit::Aggregate {
+        specification: Aggregation {
+            time_basis: Default::default(),
+            group_by: Vec::new(),
+            values: vec![pm.into()],
+            statistics: vec![Statistic::Count, Statistic::Mean],
+            time: None,
+            calendar: Some(CalendarGrouping {
+                field: "timestamp".into(),
+                components: vec![CalendarComponent::HourOfDay],
+            }),
+            completeness: Some(CompletenessScreen {
+                interval: TimeBin {
+                    field: "timestamp".into(),
+                    amount: 1,
+                    unit: TimeUnit::Hour,
+                },
+                minimum_percent: 100,
+            }),
+        },
+    })?;
+    let table = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+    assert_eq!(
+        table.read(&workspace, &revision, 0..3)?,
+        vec![vec![
+            Value::Record(1),
+            Value::Record(4),
+            Value::Number(25.0)
+        ]],
+    );
+    Ok(())
+}

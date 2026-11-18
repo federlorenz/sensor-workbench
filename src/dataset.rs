@@ -1,0 +1,1022 @@
+//! Dataset-level operations over imported sources and their on-disk records.
+
+use crate::model::*;
+use crate::query::{self, Selection};
+use crate::{ingest::ScanCancellation, project, records};
+use anyhow::{ensure, Context, Result};
+use polars::prelude::{AnyValue, Column, DataFrame, ParquetWriter};
+use rusqlite::params;
+use serde::Serialize;
+use std::{
+    cmp::Ordering,
+    collections::BTreeSet,
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+pub struct Dataset {
+    pub(crate) document: Document,
+    pub(crate) revision: Revision,
+    // Keeps the Parquet files alive for portable and derived datasets.
+    _workspace: Option<project::ProjectWorkspace>,
+}
+
+/// An edit to the source catalog. Imported measurements stay in their Parquet shards.
+#[derive(Serialize)]
+pub enum SourceEdit<'a> {
+    AddTag {
+        name: &'a str,
+    },
+    SetTag {
+        source: &'a str,
+        name: &'a str,
+        value: &'a str,
+    },
+    SetTags {
+        sources: &'a [&'a str],
+        name: &'a str,
+        value: &'a str,
+    },
+    MapTag {
+        name: &'a str,
+        assignments: &'a [(&'a str, &'a str)],
+    },
+    RenameTag {
+        name: &'a str,
+        replacement: &'a str,
+    },
+    RemoveTag {
+        name: &'a str,
+    },
+    /// Add empty metadata columns, then set values as (source key, column, value).
+    SetMetadata {
+        new_columns: &'a [&'a str],
+        assignments: &'a [(&'a str, &'a str, &'a str)],
+    },
+    DeleteSource {
+        source: &'a str,
+    },
+    DeleteSources {
+        sources: &'a [&'a str],
+    },
+}
+
+pub fn edit_sources(
+    workspace: &Path,
+    current: &Revision,
+    edit: SourceEdit<'_>,
+) -> Result<Revision> {
+    ensure!(!current.sources.is_empty(), "No imported sources");
+    let mut revision = current.clone();
+    let mut columns = DatasetColumns::new(current);
+    let tag = match &edit {
+        SourceEdit::SetTag { name, .. }
+        | SourceEdit::SetTags { name, .. }
+        | SourceEdit::MapTag { name, .. }
+        | SourceEdit::RenameTag { name, .. }
+        | SourceEdit::RemoveTag { name } => Some(*name),
+        SourceEdit::AddTag { .. }
+        | SourceEdit::SetMetadata { .. }
+        | SourceEdit::DeleteSource { .. }
+        | SourceEdit::DeleteSources { .. } => None,
+    };
+    if let Some(name) = tag {
+        ensure!(
+            !matches!(name, IDENTIFIER | SENSOR)
+                && current
+                    .sources
+                    .iter()
+                    .any(|source| source.tags.contains_key(name)),
+            "Only source metadata columns can be edited"
+        );
+    }
+    match &edit {
+        SourceEdit::AddTag { name } => {
+            validate_tag_name(&columns, name, None)?;
+            for source in &mut revision.sources {
+                source.tags.insert((*name).into(), String::new());
+            }
+            columns.schema.fields.push(Field {
+                name: (*name).into(),
+                source: (*name).into(),
+                kind: Kind::Text,
+                optional: true,
+                simplified_view: true,
+                unit: String::new(),
+                sampling_seconds: None,
+            });
+        }
+        SourceEdit::SetTag {
+            source,
+            name,
+            value,
+        } => set_tags(&mut revision, &[*source], name, value)?,
+        SourceEdit::SetTags {
+            sources,
+            name,
+            value,
+        } => {
+            set_tags(&mut revision, sources, name, value)?;
+        }
+        SourceEdit::SetMetadata {
+            new_columns,
+            assignments,
+        } => {
+            ensure!(
+                !new_columns.is_empty() || !assignments.is_empty(),
+                "No metadata changes to apply"
+            );
+            for name in *new_columns {
+                validate_tag_name(&columns, name, None)?;
+                for source in &mut revision.sources {
+                    source.tags.insert((*name).into(), String::new());
+                }
+                columns.schema.fields.push(Field {
+                    name: (*name).into(),
+                    source: (*name).into(),
+                    kind: Kind::Text,
+                    optional: true,
+                    simplified_view: true,
+                    unit: String::new(),
+                    sampling_seconds: None,
+                });
+            }
+            let positions: std::collections::BTreeMap<_, _> = revision
+                .sources
+                .iter()
+                .enumerate()
+                .map(|(index, source)| (source.key.clone(), index))
+                .collect();
+            for (key, name, value) in *assignments {
+                ensure!(
+                    !matches!(*name, IDENTIFIER | SENSOR)
+                        && revision
+                            .sources
+                            .iter()
+                            .any(|source| source.tags.contains_key(*name)),
+                    "Only source metadata columns can be edited"
+                );
+                let index = positions
+                    .get(*key)
+                    .context("A selected source is no longer present")?;
+                revision.sources[*index]
+                    .tags
+                    .insert((*name).into(), (*value).into());
+            }
+        }
+        SourceEdit::MapTag { name, assignments } => {
+            let mut values: std::collections::BTreeMap<_, _> =
+                assignments.iter().copied().collect();
+            ensure!(
+                values.len() == assignments.len(),
+                "A source has more than one assignment"
+            );
+            for source in &mut revision.sources {
+                if let Some(value) = values.remove(source.key.as_str()) {
+                    source.tags.insert((*name).into(), value.into());
+                }
+            }
+            ensure!(values.is_empty(), "A selected source is no longer present");
+        }
+        SourceEdit::RenameTag { name, replacement } => {
+            if name == replacement {
+                return Ok(revision);
+            }
+            validate_tag_name(&columns, replacement, Some(name))?;
+            for source in &mut revision.sources {
+                if let Some(value) = source.tags.remove(*name) {
+                    source.tags.insert((*replacement).into(), value);
+                }
+                if let Some(info) = source.tag_info.remove(*name) {
+                    source.tag_info.insert((*replacement).into(), info);
+                }
+                if let Some(declaration) = source.tag_types.remove(*name) {
+                    source.tag_types.insert((*replacement).into(), declaration);
+                }
+                for listed in source.header_tags.iter_mut().chain(&mut source.scan_tags) {
+                    if listed == name {
+                        *listed = (*replacement).into();
+                    }
+                }
+                for column in &mut source.schema.metadata_columns {
+                    if column.name() == *name {
+                        column.rename(replacement);
+                    }
+                }
+            }
+            if let Some(field) = columns
+                .schema
+                .fields
+                .iter_mut()
+                .find(|field| field.name == *name)
+            {
+                field.name = (*replacement).into();
+                field.source = (*replacement).into();
+            }
+        }
+        SourceEdit::RemoveTag { name } => {
+            for source in &mut revision.sources {
+                source.tags.remove(*name);
+                source.tag_info.remove(*name);
+                source.tag_types.remove(*name);
+                source.header_tags.retain(|listed| listed != name);
+                source.scan_tags.retain(|listed| listed != name);
+                source
+                    .schema
+                    .metadata_columns
+                    .retain(|column| column.name() != *name);
+            }
+            columns.schema.fields.retain(|field| field.name != *name);
+        }
+        SourceEdit::DeleteSource { source } => {
+            delete_sources(&mut revision, &mut columns, &[*source])?;
+        }
+        SourceEdit::DeleteSources { sources } => {
+            delete_sources(&mut revision, &mut columns, sources)?;
+        }
+    }
+    revision.columns = Some(columns);
+    revision.id = digest(&("source_edit", &current.id, &edit))?;
+    catalog(workspace)?.execute(
+        "INSERT OR IGNORE INTO revisions (id, payload) VALUES (?1, ?2)",
+        params![revision.id, serde_json::to_string(&revision)?],
+    )?;
+    Ok(revision)
+}
+
+fn validate_tag_name(columns: &DatasetColumns, name: &str, previous: Option<&str>) -> Result<()> {
+    ensure!(
+        !name.is_empty() && name.trim() == name,
+        "Enter a non-empty column name without leading or trailing spaces"
+    );
+    let conflicts = [
+        IDENTIFIER,
+        SENSOR,
+        TIME,
+        ROW,
+        "timestamp",
+        "timestamp_utc",
+        "source",
+        "source_record",
+        "start",
+        "end",
+        "group",
+        "statistics",
+        "weekday",
+        "interval_start_utc",
+        "Monitor/sensor name",
+        "Rows",
+        "Start datetime (UTC)",
+        "End datetime (UTC)",
+        "Length",
+    ];
+    ensure!(
+        !conflicts
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+            && !columns
+                .schema
+                .fields
+                .iter()
+                .any(|field| Some(field.name.as_str()) != previous
+                    && field.name.eq_ignore_ascii_case(name)),
+        "Column {name:?} already exists or is reserved"
+    );
+    Ok(())
+}
+
+fn delete_sources(
+    revision: &mut Revision,
+    columns: &mut DatasetColumns,
+    sources: &[&str],
+) -> Result<()> {
+    let mut keys: BTreeSet<_> = sources.iter().copied().collect();
+    ensure!(!keys.is_empty(), "Select at least one source");
+    revision
+        .sources
+        .retain(|source| !keys.remove(source.key.as_str()));
+    ensure!(keys.is_empty(), "A selected source is no longer present");
+    columns.retain_sources(&revision.sources);
+    Ok(())
+}
+
+fn set_tags(revision: &mut Revision, sources: &[&str], name: &str, value: &str) -> Result<()> {
+    let mut keys: BTreeSet<_> = sources.iter().copied().collect();
+    ensure!(!keys.is_empty(), "No matching sources to edit");
+    for source in &mut revision.sources {
+        if keys.remove(source.key.as_str()) {
+            source.tags.insert(name.into(), value.into());
+        }
+    }
+    ensure!(keys.is_empty(), "A selected source is no longer present");
+    Ok(())
+}
+
+/// Add an imported batch to the current workspace while keeping the existing
+/// revision and source identifiers available to saved views.
+pub fn append_scan(
+    workspace: &Path,
+    current: &Revision,
+    scan_workspace: &Path,
+    scan: &Revision,
+    cancellation: &ScanCancellation,
+) -> Result<Revision> {
+    cancellation.check()?;
+    ensure!(!scan.sources.is_empty(), "The scan has no imported sources");
+    validate_tag_types(current.sources.iter().chain(&scan.sources))?;
+    let mut sources = current.sources.clone();
+    let mut keys: BTreeSet<_> = sources.iter().map(|source| source.key.clone()).collect();
+    let mut identifiers: BTreeSet<_> = sources
+        .iter()
+        .filter_map(|source| source.tags.get(IDENTIFIER).cloned())
+        .collect();
+    let same_workspace = workspace == scan_workspace;
+    for (index, original) in scan.sources.iter().enumerate() {
+        cancellation.check()?;
+        let mut source = original.clone();
+        let key = digest(&("append_scan", &current.id, &scan.id, index, &source.key))?;
+        if !keys.insert(source.key.clone()) {
+            ensure!(keys.insert(key.clone()), "Duplicate appended source key");
+            source.key = key.clone();
+        }
+        if let Some(original_id) = original.tags.get(IDENTIFIER) {
+            if !identifiers.insert(original_id.clone()) {
+                let hash = blake3::hash(key.as_bytes());
+                let mut bytes = [0; 16];
+                bytes.copy_from_slice(&hash.as_bytes()[..16]);
+                let id = uuid::Builder::from_custom_bytes(bytes)
+                    .into_uuid()
+                    .to_string();
+                ensure!(
+                    identifiers.insert(id.clone()),
+                    "Duplicate appended identifier"
+                );
+                source
+                    .original_identifier
+                    .get_or_insert_with(|| original_id.clone());
+                source.tags.insert(IDENTIFIER.into(), id);
+            }
+        }
+        if !same_workspace {
+            let parquet = workspace.join("parquet");
+            fs::create_dir_all(&parquet)?;
+            for (n, shard) in source.shards.iter_mut().enumerate() {
+                cancellation.check()?;
+                let from = scan_workspace.join("parquet").join(&shard.file);
+                let filename = format!("scan-{key}-{n}.parquet");
+                let to = parquet.join(&filename);
+                if !to.is_file() && fs::hard_link(&from, &to).is_err() {
+                    let mut input = File::open(&from)?;
+                    let mut staging = tempfile::NamedTempFile::new_in(&parquet)?;
+                    let mut buffer = vec![0; 1024 * 1024];
+                    loop {
+                        cancellation.check()?;
+                        let count = input.read(&mut buffer)?;
+                        if count == 0 {
+                            break;
+                        }
+                        staging.write_all(&buffer[..count])?;
+                    }
+                    staging.persist(&to)?;
+                }
+                shard.file = filename;
+            }
+        }
+        sources.push(source);
+    }
+
+    let mut revision = derived_revision(sources);
+    revision.issues.clone_from(&current.issues);
+    revision.issues.extend(scan.issues.iter().cloned());
+    let mut columns = DatasetColumns::new(&revision);
+    for field in DatasetColumns::new(current).schema.fields {
+        if !columns
+            .schema
+            .fields
+            .iter()
+            .any(|present| present.name == field.name)
+        {
+            columns.schema.fields.push(field);
+        }
+    }
+    revision.columns = Some(columns);
+    revision.id = digest(&("append_scan", &current.id, &scan.id, same_workspace))?;
+    cancellation.check()?;
+    catalog(workspace)?.execute(
+        "INSERT OR IGNORE INTO revisions (id, payload) VALUES (?1, ?2)",
+        params![revision.id, serde_json::to_string(&revision)?],
+    )?;
+    Ok(revision)
+}
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub enum Value {
+    Missing,
+    Number(f64),
+    Bool(bool),
+    Text(String),
+    Timestamp(i64),
+    Record(i64),
+}
+
+impl Value {
+    fn compare(&self, other: &Self) -> Option<Ordering> {
+        match (self, other) {
+            (Self::Missing, Self::Missing) => Some(Ordering::Equal),
+            (Self::Number(a), Self::Number(b)) => a.partial_cmp(b),
+            (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
+            (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
+            (Self::Timestamp(a), Self::Timestamp(b)) | (Self::Record(a), Self::Record(b)) => {
+                Some(a.cmp(b))
+            }
+            _ => None,
+        }
+    }
+
+    fn type_order(&self) -> u8 {
+        match self {
+            Self::Missing => 0,
+            Self::Number(_) => 1,
+            Self::Text(_) => 2,
+            Self::Timestamp(_) => 3,
+            Self::Record(_) => 4,
+            Self::Bool(_) => 5,
+        }
+    }
+}
+
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.compare(other).unwrap_or_else(|| match (self, other) {
+            (Self::Number(a), Self::Number(b)) => a.is_nan().cmp(&b.is_nan()),
+            _ => self.type_order().cmp(&other.type_order()),
+        })
+    }
+}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Value {}
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq)]
+pub enum Condition {
+    Eq(Value),
+    Ne(Value),
+    Lt(Value),
+    Le(Value),
+    Gt(Value),
+    Ge(Value),
+    In(Vec<Value>),
+    Categories {
+        hidden: BTreeSet<Value>,
+    },
+    Range {
+        min: Option<Value>,
+        max: Option<Value>,
+        include_missing: bool,
+        time_only: bool,
+    },
+    Regex(String),
+    SelectedCategories(BTreeSet<Value>),
+    Negated(Box<Condition>),
+    IsMissing,
+    IsPresent,
+}
+
+#[derive(Clone, Debug)]
+pub struct Filter<'a> {
+    pub field: &'a str,
+    pub condition: Condition,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    Text,
+    Boolean,
+    Number,
+    Timestamp,
+    Record,
+}
+
+impl FieldKind {
+    pub(crate) fn accepts(self, value: &Value) -> bool {
+        match (self, value) {
+            (Self::Number, Value::Number(number)) => number.is_finite(),
+            (Self::Boolean, Value::Bool(_))
+            | (Self::Text, Value::Text(_))
+            | (Self::Timestamp, Value::Timestamp(_))
+            | (Self::Record, Value::Record(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Condition {
+    pub(crate) fn base(&self) -> &Self {
+        match self {
+            Self::Negated(condition) => condition.base(),
+            _ => self,
+        }
+    }
+
+    pub(crate) fn validate(&self, field: &str, kind: FieldKind) -> Result<()> {
+        let values = match self {
+            Self::IsMissing | Self::IsPresent => &[],
+            Self::In(values) => values.as_slice(),
+            Self::Negated(condition) => return condition.validate(field, kind),
+            Self::Categories { hidden } | Self::SelectedCategories(hidden) => {
+                ensure!(
+                    matches!(kind, FieldKind::Text | FieldKind::Boolean),
+                    "Categories require a text or boolean column"
+                );
+                ensure!(
+                    hidden
+                        .iter()
+                        .all(|value| *value == Value::Missing || kind.accepts(value)),
+                    "Invalid category for field {field:?}"
+                );
+                return Ok(());
+            }
+            Self::Range {
+                min,
+                max,
+                time_only,
+                ..
+            } => {
+                ensure!(
+                    kind != FieldKind::Text && (!time_only || kind == FieldKind::Timestamp),
+                    "Invalid range type for field {field:?}"
+                );
+                ensure!(
+                    min.iter().chain(max).all(|value| kind.accepts(value)),
+                    "Invalid range bound for field {field:?}"
+                );
+                ensure!(
+                    !matches!((min, max), (Some(min), Some(max)) if min > max),
+                    "The lower bound must be at or below the upper bound"
+                );
+                return Ok(());
+            }
+            Self::Regex(pattern) => {
+                ensure!(
+                    kind == FieldKind::Text,
+                    "Regex is only available for text columns"
+                );
+                regex::Regex::new(pattern).context("Invalid regular expression")?;
+                return Ok(());
+            }
+            Self::Eq(value)
+            | Self::Ne(value)
+            | Self::Lt(value)
+            | Self::Le(value)
+            | Self::Gt(value)
+            | Self::Ge(value) => std::slice::from_ref(value),
+        };
+        ensure!(
+            values.iter().all(|value| kind.accepts(value)),
+            "Invalid value type for field {field:?}; use IsMissing to match missing values"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn matches(&self, actual: &Value, regex: Option<&regex::Regex>) -> bool {
+        match self {
+            Self::IsMissing => *actual == Value::Missing,
+            Self::IsPresent => *actual != Value::Missing,
+            Self::Categories { hidden } => !hidden.contains(actual),
+            Self::SelectedCategories(selected) => selected.contains(actual),
+            Self::Negated(condition) => !condition.matches(actual, regex),
+            Self::Range {
+                min,
+                max,
+                include_missing,
+                time_only,
+            } => {
+                let value = match actual {
+                    Value::Missing => return *include_missing,
+                    Value::Timestamp(ms) if *time_only => {
+                        Value::Timestamp(ms.rem_euclid(86_400_000))
+                    }
+                    _ => actual.clone(),
+                };
+                min.as_ref()
+                    .is_none_or(|bound| value.compare(bound).is_some_and(|order| !order.is_lt()))
+                    && max.as_ref().is_none_or(|bound| {
+                        value.compare(bound).is_some_and(|order| !order.is_gt())
+                    })
+            }
+            Self::Regex(_) => {
+                matches!(actual, Value::Text(text) if regex.is_some_and(|re| re.is_match(text)))
+            }
+            _ if *actual == Value::Missing => false,
+            Self::Eq(value) => actual == value,
+            Self::Ne(value) => actual != value,
+            Self::Lt(value) => actual < value,
+            Self::Le(value) => actual <= value,
+            Self::Gt(value) => actual > value,
+            Self::Ge(value) => actual >= value,
+            Self::In(values) => values.contains(actual),
+        }
+    }
+}
+
+// The same public field name can resolve to a tag, an imported column, or
+// a missing value depending on the current source and shard.
+pub(crate) enum ShardField<'a> {
+    Constant(Value),
+    Column(&'a str),
+    LocalTimestamp(SourceTimeZone),
+}
+
+pub(crate) enum BoundShardField<'a> {
+    Constant(&'a Value),
+    Column(&'a str, &'a Column),
+    LocalTimestamp(SourceTimeZone, &'a Column),
+    Missing,
+}
+
+impl ShardField<'_> {
+    pub(crate) fn bind<'a>(&'a self, frame: &'a DataFrame) -> BoundShardField<'a> {
+        match self {
+            Self::Constant(value) => BoundShardField::Constant(value),
+            Self::LocalTimestamp(zone) => frame
+                .column(TIME)
+                .map_or(BoundShardField::Missing, |column| {
+                    BoundShardField::LocalTimestamp(*zone, column)
+                }),
+            Self::Column(name) => frame
+                .column(name)
+                .map_or(BoundShardField::Missing, |column| {
+                    BoundShardField::Column(name, column)
+                }),
+        }
+    }
+
+    pub(crate) fn value(&self, frame: &DataFrame, row: usize) -> Result<Value> {
+        self.bind(frame).value(row)
+    }
+}
+
+impl BoundShardField<'_> {
+    pub(crate) fn value(&self, row: usize) -> Result<Value> {
+        let (name, column) = match *self {
+            Self::Constant(value) => return Ok(value.clone()),
+            Self::Column(name, column) => (name, column),
+            Self::LocalTimestamp(zone, column) => {
+                return Ok(match column.get(row)? {
+                    AnyValue::Int64(value) => Value::Timestamp(zone.wall_time(value)),
+                    _ => Value::Missing,
+                });
+            }
+            Self::Missing => return Ok(Value::Missing),
+        };
+        Ok(match column.get(row)? {
+            AnyValue::Null => Value::Missing,
+            AnyValue::Float64(value) => Value::Number(value),
+            AnyValue::String(value) => Value::Text(value.into()),
+            AnyValue::StringOwned(value) => Value::Text(value.to_string()),
+            AnyValue::Int64(value) if name == TIME => Value::Timestamp(value),
+            AnyValue::Int64(value) if name == ROW => Value::Record(value),
+            value => Value::Text(value.to_string()),
+        })
+    }
+}
+
+pub(crate) fn field_kind(columns: &DatasetColumns, field: &str) -> Result<FieldKind> {
+    match field {
+        "timestamp" | "timestamp_utc" => Ok(FieldKind::Timestamp),
+        "source_record" | "length" => Ok(FieldKind::Record),
+        "source" | IDENTIFIER => Ok(FieldKind::Text),
+        _ => columns
+            .schema
+            .fields
+            .iter()
+            .find(|column| column.name == field)
+            .map(|column| match column.kind {
+                Kind::Number => FieldKind::Number,
+                Kind::Text => FieldKind::Text,
+            })
+            .with_context(|| format!("Unknown dataset field {field:?}")),
+    }
+}
+
+/// Decode a source tag through the effective table schema. The original spelling
+/// stays in the source catalog for metadata editing and CSV round trips.
+pub(crate) fn metadata_value(columns: &DatasetColumns, name: &str, value: &str) -> Value {
+    if value.is_empty() {
+        return Value::Missing;
+    }
+    if field_kind(columns, name).is_ok_and(|kind| kind == FieldKind::Number) {
+        value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .map_or(Value::Missing, Value::Number)
+    } else {
+        Value::Text(value.to_owned())
+    }
+}
+
+pub(crate) fn resolve_field<'a>(
+    columns: &'a DatasetColumns,
+    source: &'a Source,
+    shard: &'a Shard,
+    field: &str,
+) -> ShardField<'a> {
+    match field {
+        "timestamp" | "timestamp_utc" => return ShardField::Column(TIME),
+        "source_record" => return ShardField::Column(ROW),
+        "length" => {
+            return ShardField::Constant(source.length().map_or(Value::Missing, Value::Record))
+        }
+        "source" => {
+            return ShardField::Constant(Value::Text(shard.origin.as_ref().map_or_else(
+                || records::source_label(source),
+                |origin| origin.path.clone(),
+            )))
+        }
+        _ => {}
+    }
+    if let Some(value) = source.tags.get(field) {
+        return ShardField::Constant(metadata_value(columns, field, value));
+    }
+    if let Some(name) = columns.original_field(source, field) {
+        if shard
+            .columns
+            .as_ref()
+            .is_none_or(|names| names.iter().any(|column| column == name))
+        {
+            return ShardField::Column(name);
+        }
+    }
+    if let Some((start, end)) = source.bounds() {
+        match field {
+            "start" => return ShardField::Constant(Value::Text(time_label(start))),
+            "end" => return ShardField::Constant(Value::Text(time_label(end))),
+            _ => {}
+        }
+    }
+    ShardField::Constant(Value::Missing)
+}
+
+impl Dataset {
+    pub fn open(path: &Path) -> Result<Self> {
+        let (document, revision, workspace) = project::open_document(path)?;
+        Ok(Self {
+            document,
+            revision,
+            _workspace: workspace,
+        })
+    }
+
+    /// Append portable datasets in the specified order.
+    pub fn append_files(paths: &[PathBuf]) -> Result<Self> {
+        ensure!(paths.len() >= 2, "Select at least two .swb datasets");
+        ensure!(
+            paths.iter().all(|path| project::is_project_path(path)),
+            "Select .swb dataset files"
+        );
+        let open = |path: &Path| {
+            Self::open(path).with_context(|| format!("Open dataset {}", path.display()))
+        };
+        let mut merged = open(&paths[0])?;
+        for path in &paths[1..] {
+            let input = open(path)?;
+            merged = merged
+                .append(&input)
+                .with_context(|| format!("Append dataset {}", path.display()))?;
+        }
+        Ok(merged)
+    }
+
+    /// Transfer the document, revision, and ownership of their temporary workspace.
+    pub fn into_parts(self) -> (Document, Revision, Option<project::ProjectWorkspace>) {
+        (self.document, self.revision, self._workspace)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        project::save(path, &self.document, &self.revision)
+    }
+
+    pub fn revision(&self) -> &Revision {
+        &self.revision
+    }
+
+    /// Names accepted by both subset and set_variable.
+    pub fn field_names(&self) -> Vec<String> {
+        let columns = DatasetColumns::new(&self.revision);
+        let mut names = vec![
+            "timestamp_utc".into(),
+            "source".into(),
+            "source_record".into(),
+            IDENTIFIER.into(),
+        ];
+        for field in columns.schema.fields {
+            if !names.contains(&field.name) {
+                names.push(field.name);
+            }
+        }
+        names
+    }
+
+    pub fn export_csv(&self, path: &Path) -> Result<()> {
+        records::export_csv(&self.document, &self.revision, path)
+    }
+
+    /// Stack datasets in left-to-right order, preserving source boundaries and provenance.
+    pub fn append(&self, other: &Self) -> Result<Self> {
+        validate_tag_types(self.revision.sources.iter().chain(&other.revision.sources))?;
+        let workspace = new_workspace()?;
+        let mut sources = Vec::new();
+        let mut summaries = std::collections::BTreeMap::new();
+        for (side, input) in [self, other].into_iter().enumerate() {
+            let filters = input.document.upas_filters()?;
+            for (index, original) in input.revision.sources.iter().enumerate() {
+                let mut source = original.clone();
+                source.key = digest(&("append", side, &input.revision.id, index, &original.key))?;
+                if let Some(id) = original.tags.get(IDENTIFIER) {
+                    let hash = blake3::hash(source.key.as_bytes());
+                    let mut bytes = [0; 16];
+                    bytes.copy_from_slice(&hash.as_bytes()[..16]);
+                    let derived = uuid::Builder::from_custom_bytes(bytes)
+                        .into_uuid()
+                        .to_string();
+                    source.original_identifier.get_or_insert_with(|| id.clone());
+                    if let Some(summary) = filters.get(id) {
+                        summaries.insert(derived.clone(), summary.clone());
+                    }
+                    source.tags.insert(IDENTIFIER.into(), derived);
+                }
+                for (n, shard) in source.shards.iter_mut().enumerate() {
+                    records::check_cancelled()?;
+                    let mut copy = shard.clone();
+                    copy.file = format!("{}-{n}.parquet", source.key);
+                    copy_shard(&input.document.workspace, shard, workspace.path(), &copy)?;
+                    *shard = copy;
+                }
+                sources.push(source);
+            }
+        }
+        let mut revision = derived_revision(sources);
+        // Keep names from empty inputs and fields absent from their retained sources.
+        let mut columns = if revision.sources.is_empty() {
+            DatasetColumns::new(&self.revision)
+        } else {
+            DatasetColumns::new(&revision)
+        };
+        for input in [self, other] {
+            for field in DatasetColumns::new(&input.revision).schema.fields {
+                if !columns
+                    .schema
+                    .fields
+                    .iter()
+                    .any(|current| current.name == field.name)
+                {
+                    columns.schema.fields.push(field);
+                }
+            }
+        }
+        revision.columns = Some(columns);
+        let mut dataset = finish(workspace, revision)?;
+        if !summaries.is_empty() {
+            dataset.document.set_upas_filters(summaries)?;
+        }
+        Ok(dataset)
+    }
+
+    /// Keep rows satisfying all filters. Whole matching shards are reused.
+    pub fn subset(&self, filters: &[Filter<'_>]) -> Result<Self> {
+        let columns = DatasetColumns::new(&self.revision);
+        query::validate_filters(&columns, filters)?;
+        let workspace = new_workspace()?;
+        let mut sources = Vec::new();
+        for original in &self.revision.sources {
+            let mut source = original.clone();
+            source.imported_bounds = original.bounds();
+            source.shards.clear();
+            for (number, shard) in original.shards.iter().enumerate() {
+                records::check_cancelled()?;
+                let mut selected = shard.clone();
+                match query::select(&self.document.workspace, &columns, original, shard, filters)? {
+                    Selection::None => continue,
+                    Selection::All => {
+                        copy_shard(&self.document.workspace, shard, workspace.path(), &selected)?;
+                    }
+                    Selection::Rows(offsets) => {
+                        let frame =
+                            records::read_shard(&self.document.workspace, shard, None, None)?;
+                        let mut kept = query::take_rows(&frame, offsets)?;
+                        let mut hash = blake3::Hasher::new();
+                        hash.update(shard.file.as_bytes());
+                        for record in kept.column(ROW)?.i64()?.into_no_null_iter() {
+                            hash.update(&record.to_le_bytes());
+                        }
+                        selected.file = format!(
+                            "{}-{number}-{}.parquet",
+                            source.key,
+                            hash.finalize().to_hex()
+                        );
+                        let time = kept.column(TIME)?.i64()?;
+                        selected.rows = kept.height();
+                        selected.min = time
+                            .into_no_null_iter()
+                            .min()
+                            .context("Missing timestamps")?;
+                        selected.max = time
+                            .into_no_null_iter()
+                            .max()
+                            .context("Missing timestamps")?;
+                        ParquetWriter::new(File::create(
+                            workspace.path().join("parquet").join(&selected.file),
+                        )?)
+                        .finish(&mut kept)?;
+                    }
+                }
+                source.shards.push(selected);
+            }
+            if !source.shards.is_empty() {
+                sources.push(source);
+            }
+        }
+        let mut revision = derived_revision(sources);
+        revision.columns = Some(columns);
+        let mut summaries = self.document.upas_filters()?;
+        summaries.retain(|id, _| {
+            revision
+                .sources
+                .iter()
+                .any(|source| source.tags.get(IDENTIFIER) == Some(id))
+        });
+        let mut dataset = finish(workspace, revision)?;
+        if !summaries.is_empty() {
+            dataset.document.set_upas_filters(summaries)?;
+        }
+        Ok(dataset)
+    }
+
+    /// Return sorted distinct values, with Missing included if any retained row lacks a value.
+    pub fn set_variable(&self, field: &str) -> Result<std::collections::BTreeSet<Value>> {
+        self.query(&[])?.set_variable(field)
+    }
+}
+
+fn new_workspace() -> Result<tempfile::TempDir> {
+    let workspace = tempfile::Builder::new()
+        .prefix("sensor-workbench-derived-")
+        .tempdir()?;
+    fs::create_dir(workspace.path().join("parquet"))?;
+    Ok(workspace)
+}
+
+fn derived_revision(sources: Vec<Source>) -> Revision {
+    Revision {
+        id: String::new(),
+        sources,
+        issues: Vec::new(),
+        scan_settings: None,
+        import_decisions: Vec::new(),
+        columns: None,
+    }
+}
+
+fn finish(workspace: tempfile::TempDir, mut revision: Revision) -> Result<Dataset> {
+    revision.id = digest(&("derived_dataset", &revision.sources, &revision.columns))?;
+    let path = workspace.path().canonicalize()?;
+    catalog(&path)?.execute(
+        "INSERT INTO revisions (id, payload) VALUES (?1, ?2)",
+        params![revision.id, serde_json::to_string(&revision)?],
+    )?;
+    let document = Document::new(path, revision.id.clone());
+    Ok(Dataset {
+        document,
+        revision,
+        _workspace: Some(project::ProjectWorkspace::local(workspace)?),
+    })
+}
+
+fn copy_shard(from: &Path, shard: &Shard, into: &Path, selected: &Shard) -> Result<()> {
+    let source = from.join("parquet").join(&shard.file);
+    let destination = into.join("parquet").join(&selected.file);
+    if destination.exists() {
+        return Ok(());
+    }
+    if fs::hard_link(&source, &destination).is_err() {
+        let mut input = project::open_shard(from, &shard.file)?;
+        let mut staging = tempfile::NamedTempFile::new_in(into.join("parquet"))?;
+        std::io::copy(&mut input, staging.as_file_mut())?;
+        staging.persist(&destination)?;
+    }
+    Ok(())
+}

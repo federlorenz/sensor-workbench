@@ -1,0 +1,35 @@
+[package]
+name = "sensor-workbench"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+calamine = { version = "0.38", features = ["dates"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
+csv = "1"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui_extras = { version = "0.31", features = ["image"] }
+epaint_default_fonts = "0.31"
+plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "line_series", "ab_glyph"] }
+polars = { version = "0.46", default-features = false, features = ["parquet"] }
+rayon = "1"
+regex = "1"
+rusqlite = { version = "0.34", features = ["bundled"] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+tempfile = "3"
+toml = "0.8"
+ttf-parser = "0.25"
+uuid = "1"
+walkdir = "2"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
