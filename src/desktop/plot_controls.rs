@@ -61,7 +61,7 @@ fn visual_controls(ui: &mut egui::Ui, visual: &mut PlotVisual) {
     }
     ui.label("Font");
     if !plot_fonts::available(visual.font) {
-        ui.weak("Font unavailable on this system. Preview uses Ubuntu Light.");
+        ui.weak("Font unavailable on this system. The plot uses DejaVu Sans.");
     }
     egui::ComboBox::from_id_salt("plot_font")
         .selected_text(visual.font.label())

@@ -37,20 +37,34 @@ const PALETTE: [[u8; 3]; 10] = [
     [23, 190, 207],
 ];
 
+/// Colours that stay with their group within a view. Each set of colour
+/// columns has its own palette, so colouring by site starts from the first
+/// colour even after the view was coloured by site and room.
 #[derive(Clone, Default)]
 pub(super) struct SeriesColors {
+    schemes: BTreeMap<Vec<String>, Scheme>,
+}
+
+#[derive(Clone, Default)]
+struct Scheme {
     assigned: BTreeMap<LineIdentity, [u8; 3]>,
     used: BTreeSet<[u8; 3]>,
 }
 
 impl SeriesColors {
     fn color(&mut self, identity: LineIdentity) -> Result<[u8; 3]> {
-        if let Some(color) = self.assigned.get(&identity) {
+        let fields = identity
+            .group_fields()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let scheme = self.schemes.entry(fields).or_default();
+        if let Some(color) = scheme.assigned.get(&identity) {
             return Ok(*color);
         }
         for color in PALETTE {
-            if self.used.insert(color) {
-                self.assigned.insert(identity, color);
+            if scheme.used.insert(color) {
+                scheme.assigned.insert(identity, color);
                 return Ok(color);
             }
         }
@@ -65,11 +79,11 @@ impl SeriesColors {
             let lightness = 0.33 + 0.14 * f64::from(index >> 24) / 255.0;
             let (r, g, b) = HSLColor(hue, saturation, lightness).rgb();
             color = [r, g, b];
-            if self.used.insert(color) {
+            if scheme.used.insert(color) {
                 break;
             }
         }
-        self.assigned.insert(identity, color);
+        scheme.assigned.insert(identity, color);
         Ok(color)
     }
 }
@@ -77,28 +91,73 @@ impl SeriesColors {
 pub(super) struct PreparedPlot {
     general: PlotGeneral,
     series: Vec<PreparedSeries>,
-    colors: Vec<RGBColor>,
+    /// The unit of each Y column, where the schema gives one.
+    y_units: Vec<Option<String>>,
 }
 
 impl PreparedPlot {
     pub fn new(
         series: Vec<PreparedSeries>,
         general: PlotGeneral,
-        colors: &mut SeriesColors,
-    ) -> Result<Self> {
-        let assigned = series
-            .iter()
-            .map(|line| {
-                let [r, g, b] = colors.color(line.identity.clone())?;
-                Ok(RGBColor(r, g, b))
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self {
+        y_units: Vec<Option<String>>,
+    ) -> Self {
+        Self {
             general,
             series,
-            colors: assigned,
-        })
+            y_units,
+        }
     }
+
+    /// The Y axis title: the column and its unit, or "Value" with the unit
+    /// that several columns share.
+    fn y_label(&self) -> String {
+        let shared = match self.y_units.as_slice() {
+            [first, rest @ ..] if rest.iter().all(|unit| unit == first) => first.as_deref(),
+            _ => None,
+        };
+        let name = match self.general.y.as_slice() {
+            [field] => heading(field),
+            _ => "Value",
+        };
+        match shared {
+            Some(unit) => format!("{name} ({unit})"),
+            None => name.to_owned(),
+        }
+    }
+}
+
+/// A colour for each series. Grouping columns that split the plot into panels
+/// are left out, so a group keeps one colour and one legend entry across
+/// panels.
+pub(super) fn series_colors(
+    plot: &PreparedPlot,
+    panel_variables: &[String],
+    colors: &mut SeriesColors,
+) -> Result<Vec<RGBColor>> {
+    plot.series
+        .iter()
+        .map(|line| {
+            let [r, g, b] = colors.color(line.identity.without(panel_variables))?;
+            Ok(RGBColor(r, g, b))
+        })
+        .collect()
+}
+
+/// One legend entry per colour among the given series, in group order.
+fn legend_entries(
+    plot: &PreparedPlot,
+    colors: &[RGBColor],
+    panel_variables: &[String],
+    series: impl Iterator<Item = usize>,
+) -> Vec<(String, RGBColor)> {
+    let mut entries = BTreeMap::new();
+    for index in series {
+        let identity = plot.series[index].identity.without(panel_variables);
+        entries
+            .entry(identity)
+            .or_insert_with_key(|identity| (identity.label(&plot.general), colors[index]));
+    }
+    entries.into_values().collect()
 }
 
 struct Panel {
@@ -224,6 +283,8 @@ pub(super) struct Figure<'a> {
     pub visual: &'a PlotVisual,
     pub canvas: &'a PlotCanvas,
     pub panel_variables: &'a [String],
+    /// A colour for each series, from [`series_colors`].
+    pub colors: &'a [RGBColor],
 }
 
 /// Render at the visual settings' DPI, as a PNG export does.
@@ -236,12 +297,14 @@ pub(super) fn render_line(
     panel_variables: &[String],
 ) -> Result<egui::ColorImage> {
     visual.validate()?;
+    let colors = series_colors(plot, panel_variables, &mut SeriesColors::default())?;
     let figure = Figure {
         plot,
         legend: settings,
         visual,
         canvas,
         panel_variables,
+        colors: &colors,
     };
     render_bitmap(&figure, f64::from(visual.dpi))
 }
@@ -384,6 +447,7 @@ fn draw_figure<DB: DrawingBackend>(
         visual,
         canvas,
         panel_variables,
+        colors,
     } = *figure;
     let [r, g, b] = canvas.background;
     let background = RGBColor(r, g, b);
@@ -443,10 +507,8 @@ fn draw_figure<DB: DrawingBackend>(
         [field] => heading(field),
         _ => "Datetime",
     };
-    let y_label = match plot.general.y.as_slice() {
-        [field] => heading(field),
-        _ => "Value",
-    };
+    let y_label = plot.y_label();
+    let all_entries = legend_entries(plot, colors, panel_variables, 0..series.len());
     let font = (family, px(visual.legend_size)).into_font();
     use LegendPosition::*;
     let side = matches!(settings.position, Left | Right);
@@ -459,7 +521,7 @@ fn draw_figure<DB: DrawingBackend>(
             (width - 2 * gap, height / 3)
         };
         LegendLayout::new(
-            series.iter().map(|line| line.label.clone()),
+            all_entries.iter().map(|(label, _)| label.clone()),
             settings,
             &font,
             bounds,
@@ -538,7 +600,9 @@ fn draw_figure<DB: DrawingBackend>(
                 let available = (cell_width - 2 * gap).max(1);
                 let scale = (f64::from(available) / f64::from(title_width.max(1))).min(1.0);
                 let font = (family, f64::from(size) * scale).into_font();
+                // Leave a gap above the title, as below it.
                 chart_area = chart_area
+                    .margin(px(8), 0, 0, 0)
                     .titled(title, font.color(&foreground))
                     .map_err(draw_error)?;
             }
@@ -616,12 +680,16 @@ fn draw_figure<DB: DrawingBackend>(
                     },
                 )?;
             }
-            area.draw(&Rectangle::new(
+            // Plotters draws the left and bottom axes just outside the plotting
+            // area. Close the frame with the top and right edges on the same
+            // lines, so all four sides have one width.
+            area.draw(&PathElement::new(
                 [
-                    (x_pixels.start, y_pixels.start),
-                    (x_pixels.end - 1, y_pixels.end - 1),
+                    (x_pixels.start - 1, y_pixels.start - 1),
+                    (x_pixels.end, y_pixels.start - 1),
+                    (x_pixels.end, y_pixels.end),
                 ],
-                foreground.stroke_width(px(1) as u32),
+                foreground.stroke_width(hairline),
             ))
             .map_err(draw_error)?;
             chart
@@ -635,12 +703,12 @@ fn draw_figure<DB: DrawingBackend>(
                         .color(&foreground),
                 )
                 .x_desc(x_label)
-                .y_desc(y_label)
+                .y_desc(&y_label)
                 .disable_mesh()
                 // Plotters sizes tick marks in backend pixels; scale them with
                 // the rest of the figure so they keep their length at any DPI.
                 .set_all_tick_mark_size(px(5))
-                .axis_style(foreground.stroke_width(px(1) as u32))
+                .axis_style(foreground.stroke_width(hairline))
                 .x_label_formatter(&|value| time_axis.label(*value).to_owned())
                 .y_label_formatter(&|value| {
                     let y = value * scale;
@@ -672,7 +740,7 @@ fn draw_figure<DB: DrawingBackend>(
             }
             for &index in &panel.series {
                 let line = &series[index];
-                let color = plot.colors[index];
+                let color = colors[index];
                 records::check_cancelled()?;
                 for path in &line.paths {
                     // Split at missing readings as well as between source identifiers.
@@ -709,11 +777,10 @@ fn draw_figure<DB: DrawingBackend>(
                     x_pixels.end - x_pixels.start - 2 * gap,
                     y_pixels.end - y_pixels.start - 2 * gap,
                 );
+                let entries =
+                    legend_entries(plot, colors, panel_variables, panel.series.iter().copied());
                 if let Some(legend) = LegendLayout::new(
-                    panel
-                        .series
-                        .iter()
-                        .map(|&index| series[index].label.clone()),
+                    entries.iter().map(|(label, _)| label.clone()),
                     settings,
                     &font,
                     (rectangle.2, rectangle.3),
@@ -726,7 +793,7 @@ fn draw_figure<DB: DrawingBackend>(
                         position,
                         &font,
                         (background, foreground),
-                        panel.series.iter().map(|&index| plot.colors[index]),
+                        entries.iter().map(|(_, color)| *color),
                     )?;
                 }
             }
@@ -738,7 +805,7 @@ fn draw_figure<DB: DrawingBackend>(
                 position,
                 &font,
                 (background, foreground),
-                plot.colors.iter().copied(),
+                all_entries.iter().map(|(_, color)| *color),
             )?;
         }
         area.present()
@@ -806,7 +873,8 @@ mod tests {
         let mut history = TableHistory::new(TableLayout::Full);
         let mut colors = SeriesColors::default();
         let lines = prepare_lines(&workspace, &revision, &history.settings()?, &settings)?;
-        let both = PreparedPlot::new(lines, settings.general.clone(), &mut colors)?;
+        let both = PreparedPlot::new(lines, settings.general.clone(), Vec::new());
+        let both_colors = series_colors(&both, &[], &mut colors)?;
         let image = render_line(
             &both,
             &settings.legend,
@@ -814,9 +882,9 @@ mod tests {
             &settings.canvas,
             &[],
         )?;
-        assert_eq!(both.colors.len(), 2);
-        assert_ne!(both.colors[0], both.colors[1]);
-        for RGBColor(r, g, b) in both.colors.iter().copied() {
+        assert_eq!(both_colors.len(), 2);
+        assert_ne!(both_colors[0], both_colors[1]);
+        for RGBColor(r, g, b) in both_colors.iter().copied() {
             assert!(image.pixels.contains(&egui::Color32::from_rgb(r, g, b)));
         }
         let panel_groups = panels(&both.series, &["room".into()]);
@@ -843,7 +911,7 @@ mod tests {
             ..settings.clone()
         };
         let lines = prepare_lines(&workspace, &revision, &history.settings()?, &grouped)?;
-        let faceted = PreparedPlot::new(lines, grouped.general, &mut SeriesColors::default())?;
+        let faceted = PreparedPlot::new(lines, grouped.general, Vec::new());
         let variables = ["site".into(), "room".into()];
         let combinations = panels(&faceted.series, &variables);
         assert_eq!(
@@ -856,29 +924,34 @@ mod tests {
                 "site = Site B, room = Kitchen"
             ]
         );
+        // Panels by room: colour and legend entries follow the remaining group.
+        let by_room = ["room".into()];
+        let faceted_colors = series_colors(&faceted, &by_room, &mut SeriesColors::default())?;
+        assert_eq!(
+            legend_entries(&faceted, &faceted_colors, &by_room, 0..2)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>(),
+            ["Site A", "Site B"]
+        );
         let outside_image = render_line(
             &faceted,
             &outside,
             &panel_visual,
             &settings.canvas,
-            &variables,
+            &by_room,
         )?;
         let inside = PlotLegend {
             position: LegendPosition::TopLeft,
             inside: true,
             ..outside
         };
-        let inside_image = render_line(
-            &faceted,
-            &inside,
-            &panel_visual,
-            &settings.canvas,
-            &variables,
-        )?;
+        let inside_image =
+            render_line(&faceted, &inside, &panel_visual, &settings.canvas, &by_room)?;
         assert_eq!(outside_image.size, inside_image.size);
         assert_ne!(outside_image.pixels, inside_image.pixels);
         let width = outside_image.size[0];
-        for (index, &RGBColor(r, g, b)) in faceted.colors.iter().enumerate() {
+        for (index, &RGBColor(r, g, b)) in faceted_colors.iter().enumerate() {
             let key = egui::Color32::from_rgb(r, g, b);
             assert!(outside_image
                 .pixels
@@ -905,7 +978,7 @@ mod tests {
         )?;
         assert_eq!(hidden.size, [640, 480]);
         assert_eq!(
-            both.colors,
+            both_colors,
             [RGBColor(31, 119, 180), RGBColor(255, 127, 14)]
         );
         for position in LegendPosition::ALL {
@@ -918,7 +991,7 @@ mod tests {
             let outside = render_line(&both, &legend, &settings.visual, &settings.canvas, &[])?;
             assert_eq!(outside.size, hidden.size);
             let [width, height] = outside.size;
-            for RGBColor(r, g, b) in both.colors.iter().copied() {
+            for RGBColor(r, g, b) in both_colors.iter().copied() {
                 let key = egui::Color32::from_rgb(r, g, b);
                 let in_reserved = |x, y| match position {
                     Left => x < width / 3,
@@ -1040,8 +1113,11 @@ mod tests {
             },
         })?;
         let lines = prepare_lines(&workspace, &revision, &history.settings()?, &settings)?;
-        let filtered = PreparedPlot::new(lines, settings.general.clone(), &mut colors)?;
-        assert_eq!(filtered.colors, [both.colors[1]]);
+        let filtered = PreparedPlot::new(lines, settings.general.clone(), Vec::new());
+        assert_eq!(
+            series_colors(&filtered, &[], &mut colors)?,
+            [both_colors[1]]
+        );
         Ok(())
     }
 
@@ -1137,17 +1213,45 @@ mod tests {
         };
         let table = TableHistory::new(TableLayout::Full).settings()?;
         let lines = prepare_lines(&workspace, &revision, &table, &settings)?;
-        let plot = PreparedPlot::new(
-            lines,
-            settings.general.clone(),
-            &mut SeriesColors::default(),
-        )?;
+        let y_units = vec![sensor_workbench::line_plot::column_unit(
+            &revision,
+            &table,
+            "particle-monitor_PM2.5",
+        )];
+        let plot = PreparedPlot::new(lines, settings.general.clone(), y_units);
+        assert_eq!(plot.y_label(), "particle-monitor_PM2.5 (µg/m³)");
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+
+        // Grouped by site and room with panels by room, the one site keeps one
+        // colour and one legend entry in both panels.
+        let both_groups = PlotSettings {
+            groups: ["site".into(), "room".into()].into(),
+            ..settings.clone()
+        };
+        let lines = prepare_lines(&workspace, &revision, &table, &both_groups)?;
+        let faceted = PreparedPlot::new(lines, both_groups.general.clone(), Vec::new());
+        let by_room = ["room".to_owned()];
+        let mut shared = SeriesColors::default();
+        let combined = series_colors(&faceted, &[], &mut shared)?;
+        assert_ne!(combined[0], combined[1]);
+        let paneled = series_colors(&faceted, &by_room, &mut shared)?;
+        assert_eq!(
+            paneled,
+            [RGBColor(31, 119, 180); 2],
+            "a fresh palette for the site alone"
+        );
+        assert_eq!(
+            legend_entries(&faceted, &paneled, &by_room, 0..2),
+            [("House".to_owned(), paneled[0])]
+        );
+
         let figure = Figure {
             plot: &plot,
             legend: &settings.legend,
             visual: &settings.visual,
             canvas: &settings.canvas,
             panel_variables: &[],
+            colors: &colors,
         };
         // The canvas is 614 × 461 reference pixels: a screen with two pixels per
         // point needs twice that, and a half-size preview half of it.
@@ -1157,7 +1261,7 @@ mod tests {
         assert_eq!(image.size, [614, 461]);
         // Supersampling leaves blends between each line colour and the white
         // background, which a bitmap drawn without anti-aliasing never has.
-        let RGBColor(r, g, b) = plot.colors[0];
+        let RGBColor(r, g, b) = colors[0];
         let blends = image
             .pixels
             .iter()

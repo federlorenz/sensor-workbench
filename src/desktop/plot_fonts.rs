@@ -10,7 +10,7 @@ pub(super) fn available(font: PlotFont) -> bool {
 
 pub(super) fn render_family(font: PlotFont) -> Result<&'static str> {
     family(font)
-        .or_else(|| family(PlotFont::Ubuntu))
+        .or_else(|| family(PlotFont::DejaVuSans))
         .ok_or_else(|| anyhow::anyhow!("Could not load the plot font"))
 }
 
@@ -156,7 +156,7 @@ mod tests {
             let expected = if available(font) {
                 font.label()
             } else {
-                "Ubuntu"
+                "DejaVu Sans"
             };
             let resolved = render_family(font)?;
             assert_eq!(resolved, expected);

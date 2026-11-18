@@ -87,7 +87,11 @@ cargo run --locked
    **Save view** keeps applied table and plot edits.
    Choose **Line**, select one or more datetime X columns and numeric Y columns,
    and apply the settings to draw the plot. Each grouping combination and
-   axis pairing uses one colour and legend entry. Each source has its own
+   axis pairing uses one colour and legend entry. A group keeps its colour
+   within the view when filters remove other groups, and each set of grouping
+   columns starts from the first palette colour. The Y-axis title includes
+   the column's unit from the schema; aggregated statistics keep their value
+   column's unit, except counts. Each source has its own
    path, and missing readings break paths. Datetime axes place ticks on whole
    calendar units (for example every 15 minutes, 6 hours, or the 1st, 8th,
    15th and 22nd of each month), choosing the finest step whose labels fit.
@@ -102,8 +106,10 @@ cargo run --locked
    To split a line plot into panels, apply grouping, open **Panel**, enable
    **Panel mode**, and select one or more applied grouping variables. Each
    observed combination gets a titled panel, with the remaining groups drawn as separate
-   series. Panels share axis scales. An outside legend lists all series, while
-   an inside legend lists the series in its own panel. Use **Apply panel
+   series. Colours and legend entries follow only the remaining groups, so a
+   group has the same colour in every panel and appears once in the legend.
+   Panels share axis scales. An outside legend lists every remaining group,
+   while an inside legend lists those in its own panel. Use **Apply panel
    settings** to redraw the plot.
    Plotters draws the legend as part of the figure. The **Legend** section
    controls its position, placement inside or outside the axes, and columns.
@@ -128,7 +134,7 @@ cargo run --locked
    its full size and scroll when it is larger than the pane. Save the
    view to keep these settings. Helvetica and Arial are available when the
    corresponding regular system font is installed. A saved view using an
-   unavailable font displays with Ubuntu Light and keeps its original selection.
+   unavailable font draws with DejaVu Sans and keeps its original selection.
    Restart the app after installing a font.
    Only visible rows are rendered, using 18-point rows.
    Use **Columns**, **Filters**, and **Sort** in the table's left sidebar to configure
