@@ -2,6 +2,7 @@ use super::{
     plot_fonts,
     plot_legend::{self, LegendLayout},
     table_controls::heading,
+    time_ticks::TimeAxis,
 };
 use anyhow::{anyhow, Context, Result};
 use eframe::egui;
@@ -12,6 +13,7 @@ use plotters::{
         Shift,
     },
     prelude::*,
+    style::text_anchor::{HPos, Pos, VPos},
 };
 use sensor_workbench::{
     dataset::Value,
@@ -183,6 +185,38 @@ fn draw_line_chunk<DB: DrawingBackend>(
     Ok(())
 }
 
+/// Keep the first, lowest, highest and last point of each run of points in one
+/// pixel column. The drawn line covers the same pixels, but a long series costs
+/// a few points per column instead of one per reading.
+fn thin_to_columns(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut thinned = Vec::with_capacity(points.len().min(4096));
+    let mut start = 0;
+    while start < points.len() {
+        let column = points[start].0;
+        let (mut low, mut high, mut end) = (start, start, start);
+        while end < points.len() && points[end].0 == column {
+            if points[end].1 < points[low].1 {
+                low = end;
+            }
+            if points[end].1 > points[high].1 {
+                high = end;
+            }
+            end += 1;
+        }
+        let mut keep = [start, low, high, end - 1];
+        keep.sort_unstable();
+        for index in keep {
+            // Different readings can share a pixel, and a zero-length segment
+            // makes Plotters draw a spike, so never repeat a point.
+            if thinned.last() != Some(&points[index]) {
+                thinned.push(points[index]);
+            }
+        }
+        start = end;
+    }
+    thinned
+}
+
 pub(super) fn render_line(
     plot: &PreparedPlot,
     settings: &PlotLegend,
@@ -243,13 +277,6 @@ pub(super) fn render_line(
         (low.abs() * 0.05).max(0.01)
     } else {
         (high - low) * 0.04
-    };
-    let x_format = if last.saturating_sub(first) < 60_000 {
-        "%H:%M:%S%.3f"
-    } else if last.saturating_sub(first) < 86_400_000 {
-        "%H:%M:%S"
-    } else {
-        "%Y-%m-%d %H:%M"
     };
     let x_label = match plot.general.x.as_slice() {
         [field] => heading(field),
@@ -357,25 +384,38 @@ pub(super) fn render_line(
                     .titled(title, font.color(&foreground))
                     .map_err(draw_error)?;
             }
-            let mut chart = ChartBuilder::on(&chart_area)
-                .margin(px(18))
-                .x_label_area_size(x_area)
-                .y_label_area_size(y_area)
-                .build_cartesian_2d(x_min..x_max, (low - padding)..(high + padding))
-                .map_err(draw_error)?;
-            let (x_pixels, y_pixels) = chart.plotting_area().get_pixel_range();
+            let y_range = (low - padding)..(high + padding);
+            let chart_builder = |x_axis| {
+                ChartBuilder::on(&chart_area)
+                    .margin(px(18))
+                    .x_label_area_size(x_area)
+                    .y_label_area_size(y_area)
+                    .build_cartesian_2d(x_axis, y_range.clone())
+                    .map_err(draw_error)
+            };
             let tick_font = (family, px(visual.tick_label_size)).into_font();
-            let tick_sample = chrono::DateTime::from_timestamp_millis(first).map_or_else(
-                || first.to_string(),
-                |time| time.format(x_format).to_string(),
-            );
-            let tick_width = tick_font
-                .box_size(&tick_sample)
-                .map_err(|error| anyhow!("Could not measure tick text. {error:?}"))?
-                .0 as i32;
-            let x_ticks =
-                ((x_pixels.end - x_pixels.start) / (tick_width + px(8)).max(1)).clamp(2, 6);
-            let x_ticks = x_ticks as usize;
+            // Measure the plotting width first, then choose calendar ticks whose
+            // labels fit along it with a gap between neighbours.
+            let (x_pixels, _) = chart_builder((x_min..x_max).with_key_points(Vec::new()))?
+                .plotting_area()
+                .get_pixel_range();
+            let axis_width = x_pixels.end - x_pixels.start;
+            let label_width = |label: &String| {
+                tick_font
+                    .box_size(label)
+                    .map_or(i32::MAX / 64, |(width, _)| width as i32)
+            };
+            let time_axis = TimeAxis::new(first, last, |labels| {
+                let widest = labels.iter().map(label_width).max().unwrap_or(0);
+                labels.len() as i32 * (widest + px(16)) <= axis_width
+            });
+            let x_ticks = time_axis.ticks.len().max(1);
+            let mut chart = chart_builder(
+                (x_min..x_max)
+                    .with_key_points(time_axis.ticks.clone())
+                    .with_light_points(time_axis.minor.clone()),
+            )?;
+            let (x_pixels, y_pixels) = chart.plotting_area().get_pixel_range();
             let y_ticks = 6;
             let coords = chart.as_coord_spec();
             fn endpoints<X: Ranged, Y: Ranged>(
@@ -434,12 +474,7 @@ pub(super) fn render_line(
                 .y_desc(y_label)
                 .disable_mesh()
                 .axis_style(foreground.stroke_width(px(1) as u32))
-                .x_label_formatter(&|value| {
-                    chrono::DateTime::from_timestamp_millis(*value).map_or_else(
-                        || value.to_string(),
-                        |time| time.format(x_format).to_string(),
-                    )
-                })
+                .x_label_formatter(&|value| time_axis.label(*value).to_owned())
                 .y_label_formatter(&|value| {
                     let y = value * scale;
                     if y != 0.0 && (y.abs() < 0.01 || y.abs() >= 1e5) {
@@ -453,6 +488,21 @@ pub(super) fn render_line(
                 })
                 .draw()
                 .map_err(draw_error)?;
+            if let Some(offset) = &time_axis.offset {
+                // The shared date context, under the right end of the tick labels.
+                let tick_height = tick_font
+                    .box_size("0")
+                    .map_or(0, |(_, height)| height as i32);
+                let style = TextStyle::from(tick_font.clone())
+                    .color(&foreground)
+                    .pos(Pos::new(HPos::Right, VPos::Top));
+                area.draw_text(
+                    offset,
+                    &style,
+                    (x_pixels.end, y_pixels.end + px(10) + tick_height),
+                )
+                .map_err(draw_error)?;
+            }
             for &index in &panel.series {
                 let line = &series[index];
                 let color = plot.colors[index];
@@ -479,7 +529,7 @@ pub(super) fn render_line(
                                     })
                                     .collect();
                                 points.dedup();
-                                draw_line_chunk(&area, &points, color, stroke)?;
+                                draw_line_chunk(&area, &thin_to_columns(&points), color, stroke)?;
                             }
                         }
                     }
@@ -828,6 +878,52 @@ mod tests {
         let lines = prepare_lines(&workspace, &revision, &history.settings()?, &settings)?;
         let filtered = PreparedPlot::new(lines, settings.general.clone(), &mut colors)?;
         assert_eq!(filtered.colors, [both.colors[1]]);
+        Ok(())
+    }
+
+    #[test]
+    fn thinning_to_pixel_columns_draws_the_same_pixels() -> Result<()> {
+        let (width, height) = (240, 120);
+        let mut state = 7u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as i32
+        };
+        // A dense, noisy series: about 80 readings per pixel column.
+        let mut points: Vec<_> = (0..20_000)
+            .map(|index| (10 + index / 90, 20 + next() % 80))
+            .collect();
+        points.dedup();
+        let thinned = thin_to_columns(&points);
+        assert!(thinned.len() <= 4 * 230 && thinned.len() < points.len() / 10);
+        assert!(thinned.windows(2).all(|pair| pair[0] != pair[1]));
+        for stroke in [1, 2, 3, 4, 5] {
+            let mut draw = |points: &[(i32, i32)]| -> Result<Vec<u8>> {
+                let mut pixels = vec![255; width * height * 3];
+                {
+                    let area =
+                        BitMapBackend::with_buffer(&mut pixels, (width as u32, height as u32))
+                            .into_drawing_area();
+                    draw_line_chunk(&area, points, BLUE, stroke)?;
+                }
+                Ok(pixels)
+            };
+            let (raw, thin) = (draw(&points)?, draw(&thinned)?);
+            let differing = raw
+                .chunks(3)
+                .zip(thin.chunks(3))
+                .filter(|(a, b)| a != b)
+                .count();
+            // Joins of odd-width strokes round differently by a pixel at some
+            // column tips; everything else matches exactly.
+            let allowed = if stroke <= 2 { 0 } else { width / 2 };
+            assert!(
+                differing <= allowed,
+                "stroke {stroke}: {differing} pixels differ"
+            );
+        }
         Ok(())
     }
 }

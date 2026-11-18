@@ -88,7 +88,15 @@ cargo run --locked
    Choose **Line**, select one or more datetime X columns and numeric Y columns,
    and apply the settings to draw the plot. Each grouping combination and
    axis pairing uses one colour and legend entry. Each source has its own
-   path, and missing readings break paths. Filters and aggregation recalculate
+   path, and missing readings break paths. Datetime axes place ticks on whole
+   calendar units (for example every 15 minutes, 6 hours, or the 1st, 8th,
+   15th and 22nd of each month), choosing the finest step whose labels fit.
+   Labels show only what changes, naming the next larger unit where it rolls
+   over (`Mar-02` at midnight, `Apr` on the 1st), and the date the whole axis
+   shares appears under its right end. Minor gridlines divide each step.
+   Before drawing, each series keeps only the first, lowest, highest and last
+   reading in every pixel column, so long logs draw quickly with the same
+   result. Filters and aggregation recalculate
    the plot using the applied settings. Sections with unavailable columns
    highlight the affected settings.
    To split a line plot into panels, apply grouping, open **Panel**, enable
