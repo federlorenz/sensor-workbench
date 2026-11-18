@@ -349,6 +349,7 @@ mod plot_render;
 mod source_table;
 mod table_controls;
 mod table_grid;
+mod time_ticks;
 
 struct AttentionForm {
     input: ScanInput,
