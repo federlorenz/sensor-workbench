@@ -1,11 +1,13 @@
 use super::{
-    plot_render::{export, render_bitmap, ExportFormat, Figure, PreparedPlot, SeriesColors},
+    plot_render::{
+        export, render_bitmap, series_colors, ExportFormat, Figure, PreparedPlot, SeriesColors,
+    },
     Desktop,
 };
 use anyhow::Result;
 use eframe::egui;
 use sensor_workbench::{
-    line_plot::{prepare_lines, validate_line},
+    line_plot::{column_unit, prepare_lines, validate_line},
     plot_view::{PlotCanvas, PlotLegend, PlotSettings, PlotVisual},
     records::ReadCancellation,
 };
@@ -38,14 +40,35 @@ struct Appearance {
 }
 
 impl Appearance {
-    fn figure<'a>(&'a self, plot: &'a PreparedPlot) -> Figure<'a> {
+    fn figure<'a>(
+        &'a self,
+        plot: &'a PreparedPlot,
+        colors: &'a [plotters::style::RGBColor],
+    ) -> Figure<'a> {
         Figure {
             plot,
             legend: &self.legend,
             visual: &self.visual,
             canvas: &self.canvas,
             panel_variables: &self.panel_variables,
+            colors,
         }
+    }
+
+    /// Colour the series for this appearance, then draw them.
+    fn draw(
+        &self,
+        data: Arc<PreparedPlot>,
+        mut colors: SeriesColors,
+        dpi: f64,
+    ) -> Result<Option<PlotFrame>> {
+        let assigned = series_colors(&data, &self.panel_variables, &mut colors)?;
+        let image = render_bitmap(&self.figure(&data, &assigned), dpi);
+        Ok(Some(PlotFrame {
+            data,
+            image,
+            colors: Some(colors),
+        }))
     }
 }
 
@@ -156,15 +179,25 @@ impl PlotDisplay {
             return;
         };
         let appearance = self.appearance.clone();
+        let mut colors = self.view_colors();
         let (send, result) = mpsc::channel();
         let ctx = ctx.clone();
         let target = path.clone();
         thread::spawn(move || {
-            let _ = send.send(export(&appearance.figure(&data), format, &target));
+            let written = series_colors(&data, &appearance.panel_variables, &mut colors)
+                .and_then(|assigned| export(&appearance.figure(&data, &assigned), format, &target));
+            let _ = send.send(written);
             ctx.request_repaint();
         });
         self.export_message = format!("Exporting {}…", path.display());
         self.export = Some(Export { path, result });
+    }
+
+    /// The colours already given to the shown view's groups.
+    fn view_colors(&self) -> SeriesColors {
+        self.key
+            .and_then(|key| self.colors.get(&key.view).cloned())
+            .unwrap_or_default()
     }
 
     pub(super) fn can_export(&self) -> bool {
@@ -270,18 +303,12 @@ impl PlotDisplay {
             return;
         }
         if let Some(data) = self.data.clone() {
+            let colors = self.view_colors();
             self.pending = Some(Pending::start(
                 ctx,
                 self.appearance.clone(),
                 dpi,
-                move |style| {
-                    let image = render_bitmap(&style.figure(&data), dpi);
-                    Ok(Some(PlotFrame {
-                        data,
-                        image,
-                        colors: None,
-                    }))
-                },
+                move |style| style.draw(data, colors, dpi),
             ));
         }
     }
@@ -371,7 +398,7 @@ impl Desktop {
         let workspace = doc.workspace.clone();
         let keep_alive = self.project_workspace.clone();
         let revision = Arc::clone(revision);
-        let mut colors = self
+        let colors = self
             .plot_display
             .colors
             .get(&view)
@@ -390,13 +417,14 @@ impl Desktop {
                 if series.is_empty() {
                     return Ok(None);
                 }
-                let data = Arc::new(PreparedPlot::new(series, settings.general, &mut colors)?);
-                let image = render_bitmap(&style.figure(&data), dpi);
-                Ok(Some(PlotFrame {
-                    data,
-                    image,
-                    colors: Some(colors),
-                }))
+                let y_units = settings
+                    .general
+                    .y
+                    .iter()
+                    .map(|field| column_unit(&revision, &table.settings, field))
+                    .collect();
+                let data = Arc::new(PreparedPlot::new(series, settings.general, y_units));
+                style.draw(data, colors, dpi)
             },
         ));
         Ok(())

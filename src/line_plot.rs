@@ -2,10 +2,10 @@
 use crate::{
     dataset::{FieldKind, Value},
     model::{catalog, DatasetColumns, Kind, Revision, Source, IDENTIFIER},
-    plot_view::{numerical, PlotSettings, PlotType},
+    plot_view::{numerical, PlotGeneral, PlotSettings, PlotType},
     query::{display_view_cell, table_field_kinds, view_columns, ViewIndex},
     records::check_cancelled,
-    table_view::{TableSettings, WINDOW_START},
+    table_view::{Statistic, TableSettings, WINDOW_START},
 };
 use anyhow::{ensure, Result};
 use std::{collections::BTreeMap, path::Path};
@@ -105,9 +105,32 @@ impl LineIdentity {
             .find_map(|(name, value)| (name == field).then_some(value))
     }
 
-    fn label(&self, plot: &PlotSettings) -> String {
+    /// The grouping columns this identity distinguishes, in order.
+    pub fn group_fields(&self) -> Vec<&str> {
+        self.groups
+            .iter()
+            .map(|(field, _)| field.as_str())
+            .collect()
+    }
+
+    /// The same line without the given grouping columns, such as the columns
+    /// that already split a plot into panels.
+    pub fn without(&self, fields: &[String]) -> Self {
+        Self {
+            x: self.x.clone(),
+            y: self.y.clone(),
+            groups: self
+                .groups
+                .iter()
+                .filter(|(field, _)| !fields.contains(field))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub fn label(&self, general: &PlotGeneral) -> String {
         let mut parts = Vec::new();
-        match (plot.general.x.len() > 1, plot.general.y.len() > 1) {
+        match (general.x.len() > 1, general.y.len() > 1) {
             (true, true) => parts.push(format!(
                 "{} vs {}",
                 axis_label(&self.y),
@@ -299,7 +322,7 @@ pub fn prepare_lines(
                 .collect();
             if !paths.is_empty() {
                 series.push(LineSeries {
-                    label: identity.label(plot),
+                    label: identity.label(&plot.general),
                     identity,
                     paths,
                 });
@@ -307,6 +330,43 @@ pub fn prepare_lines(
         }
     }
     Ok(series)
+}
+
+/// The unit of a table column from the dataset schema. Aggregated statistics
+/// keep the unit of their value column, apart from counts, and grouping columns
+/// keep theirs. A column replaced by a column edit has no known unit.
+pub fn column_unit(revision: &Revision, table: &TableSettings, field: &str) -> Option<String> {
+    let schema = DatasetColumns::new(revision).schema;
+    let units: BTreeMap<_, _> = schema
+        .fields
+        .iter()
+        .filter(|field| !field.unit.is_empty())
+        .map(|field| (field.name.as_str(), field.unit.as_str()))
+        .collect();
+    fn resolve(units: &BTreeMap<&str, &str>, table: &TableSettings, field: &str) -> Option<String> {
+        if table.column_edits.iter().any(|edit| edit.target() == field) {
+            return None;
+        }
+        let Some(stage) = table.aggregate.as_deref() else {
+            return units.get(field).map(|unit| (*unit).to_owned());
+        };
+        let specification = &stage.specification;
+        if specification.group_by.iter().any(|name| name == field) {
+            return resolve(units, &stage.input, field);
+        }
+        specification.values.iter().find_map(|value| {
+            specification
+                .statistics
+                .iter()
+                .find(|statistic| format!("{value}_{}", statistic.name()) == field)
+                .and_then(|statistic| {
+                    (*statistic != Statistic::Count)
+                        .then(|| resolve(units, &stage.input, value))
+                        .flatten()
+                })
+        })
+    }
+    resolve(&units, table, field)
 }
 
 fn field_intervals(
@@ -457,7 +517,7 @@ mod tests {
             specification: Aggregation {
                 group_by: vec!["room".into()],
                 values: vec![pm.into()],
-                statistics: vec![Statistic::Mean],
+                statistics: vec![Statistic::Mean, Statistic::Count],
                 time: None,
                 calendar: None,
                 completeness: None,
@@ -465,6 +525,17 @@ mod tests {
             },
         })?;
         let table = history.settings()?;
+        assert_eq!(
+            column_unit(&revision, &table, &format!("{pm}_mean")).as_deref(),
+            Some("µg/m³")
+        );
+        assert_eq!(column_unit(&revision, &table, &format!("{pm}_count")), None);
+        let raw = TableHistory::new(TableLayout::Full).settings()?;
+        assert_eq!(
+            column_unit(&revision, &raw, temperature).as_deref(),
+            Some("°C")
+        );
+        assert_eq!(column_unit(&revision, &raw, "room"), None);
         let fields = view_columns(&revision, &table).selected;
         let kinds = table_field_kinds(&revision, &table, &fields)?;
         let problems = validate_line(&fields, &kinds, &plot);
@@ -567,7 +638,14 @@ sampling_seconds = 120
             y: "pm".into(),
             groups: vec![("room".into(), Value::Text("Kitchen".into()))],
         };
-        assert_eq!(identity.label(&settings), "pm vs Datetime (UTC) - Kitchen");
+        assert_eq!(
+            identity.label(&settings.general),
+            "pm vs Datetime (UTC) - Kitchen"
+        );
+        assert_eq!(
+            identity.without(&["room".into()]).label(&settings.general),
+            "pm vs Datetime (UTC)"
+        );
         Ok(())
     }
 }
