@@ -1,5 +1,5 @@
 use super::{
-    plot_render::{render_line, PreparedPlot, SeriesColors},
+    plot_render::{export, render_bitmap, ExportFormat, Figure, PreparedPlot, SeriesColors},
     Desktop,
 };
 use anyhow::Result;
@@ -11,6 +11,7 @@ use sensor_workbench::{
 };
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{mpsc, Arc},
     thread,
 };
@@ -36,9 +37,23 @@ struct Appearance {
     panel_variables: Vec<String>,
 }
 
+impl Appearance {
+    fn figure<'a>(&'a self, plot: &'a PreparedPlot) -> Figure<'a> {
+        Figure {
+            plot,
+            legend: &self.legend,
+            visual: &self.visual,
+            canvas: &self.canvas,
+            panel_variables: &self.panel_variables,
+        }
+    }
+}
+
 struct Pending {
     cancel: Arc<ReadCancellation>,
     appearance: Appearance,
+    /// The resolution of the preview being drawn.
+    dpi: f64,
     result: mpsc::Receiver<Result<Option<PlotFrame>>>,
 }
 
@@ -46,6 +61,7 @@ impl Pending {
     fn start(
         ctx: &egui::Context,
         appearance: Appearance,
+        dpi: f64,
         work: impl FnOnce(&Appearance) -> Result<Option<PlotFrame>> + Send + 'static,
     ) -> Self {
         let cancel = Arc::new(ReadCancellation::default());
@@ -61,9 +77,15 @@ impl Pending {
         Self {
             cancel,
             appearance,
+            dpi,
             result,
         }
     }
+}
+
+struct Export {
+    path: PathBuf,
+    result: mpsc::Receiver<Result<()>>,
 }
 
 impl Drop for Pending {
@@ -78,7 +100,11 @@ pub(super) struct PlotDisplay {
     pending: Option<Pending>,
     data: Option<Arc<PreparedPlot>>,
     chart: Option<egui::TextureHandle>,
+    /// The resolution `chart` was drawn at.
+    chart_dpi: f64,
     message: String,
+    export: Option<Export>,
+    pub(super) export_message: String,
     appearance: Appearance,
     fixed_preview: bool,
     colors: BTreeMap<u64, SeriesColors>,
@@ -98,6 +124,69 @@ impl PlotDisplay {
             self.hide();
         }
         self.colors.remove(&view);
+    }
+
+    /// The resolution that shows the canvas at its display size with one bitmap
+    /// pixel per screen pixel. Canvas sizes are reference pixels at 96 DPI, so
+    /// 96 DPI times the screen's pixels per point draws it at full size; a
+    /// resized preview scales that down to fit the pane.
+    fn preview_dpi(&self, available: egui::Vec2, pixels_per_point: f32) -> f64 {
+        let visual = &self.appearance.visual;
+        let fit = if self.fixed_preview {
+            1.0
+        } else {
+            (available.x / visual.width as f32)
+                .min(available.y / visual.height as f32)
+                .clamp(0.05, 1.0)
+        };
+        // Whole DPI keeps small layout changes from forcing a redraw.
+        (f64::from(PlotVisual::REFERENCE_DPI) * f64::from(pixels_per_point * fit))
+            .round()
+            .max(8.0)
+    }
+
+    /// Export the plot as shown, in the background.
+    pub(super) fn start_export(
+        &mut self,
+        ctx: &egui::Context,
+        format: ExportFormat,
+        path: PathBuf,
+    ) {
+        let Some(data) = self.data.clone() else {
+            return;
+        };
+        let appearance = self.appearance.clone();
+        let (send, result) = mpsc::channel();
+        let ctx = ctx.clone();
+        let target = path.clone();
+        thread::spawn(move || {
+            let _ = send.send(export(&appearance.figure(&data), format, &target));
+            ctx.request_repaint();
+        });
+        self.export_message = format!("Exporting {}…", path.display());
+        self.export = Some(Export { path, result });
+    }
+
+    pub(super) fn can_export(&self) -> bool {
+        self.data.is_some() && self.chart.is_some() && self.export.is_none()
+    }
+
+    fn poll_export(&mut self) {
+        let Some(job) = &self.export else {
+            return;
+        };
+        let outcome = match job.result.try_recv() {
+            Ok(outcome) => outcome,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("Export stopped unexpectedly."))
+            }
+        };
+        self.export_message = match outcome {
+            Ok(()) => format!("Saved {}", job.path.display()),
+            Err(error) => format!("Could not export the plot. {error:#}"),
+        };
+        self.export = None;
     }
 
     pub(super) fn update_appearance(&mut self, view: u64, settings: &PlotSettings) {
@@ -136,6 +225,7 @@ impl PlotDisplay {
             }
         };
         let current = job.appearance == self.appearance;
+        let dpi = job.dpi;
         self.pending = None;
         match result {
             Ok(Some(frame)) => {
@@ -156,6 +246,7 @@ impl PlotDisplay {
                                 image,
                                 egui::TextureOptions::LINEAR,
                             ));
+                            self.chart_dpi = dpi;
                         }
                         Ok(_) => {
                             self.message =
@@ -170,25 +261,28 @@ impl PlotDisplay {
         }
     }
 
-    fn redraw_appearance(&mut self, ctx: &egui::Context) {
-        if self.chart.is_some() || self.pending.is_some() || !self.message.is_empty() {
+    /// Redraw the prepared series when the appearance changed, or when the
+    /// preview needs another resolution. A redraw at most runs at a time, and
+    /// the next one starts when it finishes, so resizing the window stays smooth.
+    fn redraw_appearance(&mut self, ctx: &egui::Context, dpi: f64) {
+        let sharp = self.chart.is_some() && self.chart_dpi == dpi;
+        if sharp || self.pending.is_some() || !self.message.is_empty() {
             return;
         }
         if let Some(data) = self.data.clone() {
-            self.pending = Some(Pending::start(ctx, self.appearance.clone(), move |style| {
-                let image = render_line(
-                    &data,
-                    &style.legend,
-                    &style.visual,
-                    &style.canvas,
-                    &style.panel_variables,
-                );
-                Ok(Some(PlotFrame {
-                    data,
-                    image,
-                    colors: None,
-                }))
-            }));
+            self.pending = Some(Pending::start(
+                ctx,
+                self.appearance.clone(),
+                dpi,
+                move |style| {
+                    let image = render_bitmap(&style.figure(&data), dpi);
+                    Ok(Some(PlotFrame {
+                        data,
+                        image,
+                        colors: None,
+                    }))
+                },
+            ));
         }
     }
 }
@@ -203,35 +297,36 @@ impl Desktop {
             table: self.table_session,
             settings: self.plot_generation,
         };
+        let available = ui.available_size();
+        let pixels_per_point = ui.ctx().pixels_per_point();
         if self.plot_display.key != Some(key) {
             self.plot_display.hide();
             self.plot_display.key = Some(key);
-            if let Err(error) = self.start_line_plot(ui.ctx(), view) {
+            if let Err(error) = self.start_line_plot(ui.ctx(), view, available) {
                 self.plot_display.message = format!("{error:#}");
             }
         }
         let plot = &mut self.plot_display;
         plot.poll(ui.ctx(), view);
-        plot.redraw_appearance(ui.ctx());
+        plot.poll_export();
+        let dpi = plot.preview_dpi(available, pixels_per_point);
+        plot.redraw_appearance(ui.ctx(), dpi);
         if let Some(chart) = &plot.chart {
-            let size = chart.size_vec2();
-            let available = ui.available_size();
-            let logical_scale =
-                PlotVisual::REFERENCE_DPI as f32 / plot.appearance.visual.dpi as f32;
+            // One bitmap pixel per screen pixel once the redraw at this
+            // resolution arrives; until then the previous bitmap is scaled.
+            let size = chart.size_vec2() * (dpi / plot.chart_dpi) as f32 / pixels_per_point;
+            let paint = |ui: &mut egui::Ui| {
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let min = egui::emath::GuiRounding::round_to_pixels(rect.min, pixels_per_point);
+                egui::Image::new(chart).paint_at(ui, egui::Rect::from_min_size(min, size));
+            };
             if plot.fixed_preview {
                 egui::ScrollArea::both()
                     .id_salt(("plot_preview", view))
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add(egui::Image::new(chart).fit_to_exact_size(size * logical_scale));
-                    });
+                    .show(ui, paint);
             } else {
-                let scale = (available.x / size.x)
-                    .min(available.y / size.y)
-                    .min(logical_scale);
-                if scale > 0.0 {
-                    ui.add(egui::Image::new(chart).fit_to_exact_size(size * scale));
-                }
+                paint(ui);
             }
         } else if plot.pending.is_some() {
             ui.horizontal(|ui| {
@@ -243,7 +338,12 @@ impl Desktop {
         }
     }
 
-    fn start_line_plot(&mut self, ctx: &egui::Context, view: u64) -> Result<()> {
+    fn start_line_plot(
+        &mut self,
+        ctx: &egui::Context,
+        view: u64,
+        available: egui::Vec2,
+    ) -> Result<()> {
         let Some(table) = self.active_table_state() else {
             return Ok(());
         };
@@ -277,9 +377,13 @@ impl Desktop {
             .get(&view)
             .cloned()
             .unwrap_or_default();
+        let dpi = self
+            .plot_display
+            .preview_dpi(available, ctx.pixels_per_point());
         self.plot_display.pending = Some(Pending::start(
             ctx,
             self.plot_display.appearance.clone(),
+            dpi,
             move |style| {
                 let _keep_alive = keep_alive;
                 let series = prepare_lines(&workspace, &revision, &table.settings, &settings)?;
@@ -287,13 +391,7 @@ impl Desktop {
                     return Ok(None);
                 }
                 let data = Arc::new(PreparedPlot::new(series, settings.general, &mut colors)?);
-                let image = render_line(
-                    &data,
-                    &style.legend,
-                    &style.visual,
-                    &style.canvas,
-                    &style.panel_variables,
-                );
+                let image = render_bitmap(&style.figure(&data), dpi);
                 Ok(Some(PlotFrame {
                     data,
                     image,

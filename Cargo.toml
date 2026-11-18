@@ -14,7 +14,8 @@ csv = "1"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 egui_extras = { version = "0.31", features = ["image"] }
 epaint_default_fonts = "0.31"
-plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "line_series", "ab_glyph"] }
+plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "svg_backend", "line_series", "ab_glyph"] }
+png = "0.18"
 polars = { version = "0.46", default-features = false, features = ["parquet"] }
 rayon = "1"
 regex = "1"
