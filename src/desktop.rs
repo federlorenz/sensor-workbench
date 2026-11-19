@@ -306,6 +306,7 @@ impl DatasetDialog {
 enum MetadataRequest {
     Export,
     Import,
+    Evaluate,
 }
 
 enum Finished {
@@ -1675,6 +1676,77 @@ impl Desktop {
         }
     }
 
+    /// Recompute calculated metadata columns from each source's current
+    /// metadata. Calculations in the scan dialog's schemas are used too, so
+    /// one added or changed after scanning applies without a rescan.
+    fn evaluate_columns(&mut self) {
+        let Some(revision) = self.revision.clone() else {
+            return;
+        };
+        let custom = self.use_custom_schemas && !self.schemas.trim().is_empty();
+        let schemas = (custom || self.include_bundled_schemas)
+            .then(|| {
+                let path = Path::new(self.schemas.trim());
+                if custom && !path.exists() && !self.include_bundled_schemas {
+                    return None;
+                }
+                Some(Config::for_scan(
+                    (custom && path.exists()).then_some(path),
+                    self.include_bundled_schemas,
+                ))
+            })
+            .flatten();
+        let (schemas, unread) = match schemas {
+            Some(Ok(config)) => (Some(config), None),
+            Some(Err(error)) => (None, Some(error)),
+            None => (None, None),
+        };
+        let mut definitions_changed = false;
+        let result = (|| {
+            let evaluation = sensor_workbench::calculated::plan(&revision, schemas.as_ref())?;
+            if evaluation.changes() || evaluation.from_schemas {
+                let assignments: Vec<_> = evaluation
+                    .assignments
+                    .iter()
+                    .map(|(key, name, value)| (key.as_str(), name.as_str(), value.as_str()))
+                    .collect();
+                let stored = revision.sources.iter().all(|source| {
+                    evaluation.definitions.iter().all(|definition| {
+                        definition.schema != source.schema.id
+                            || definition.version != source.schema.version
+                            || definition.columns == source.schema.calculated_columns
+                    })
+                });
+                definitions_changed = !stored;
+                if evaluation.changes() || !stored {
+                    self.apply_source_edit(SourceEdit::Calculate {
+                        definitions: &evaluation.definitions,
+                        assignments: &assignments,
+                    })?;
+                }
+            }
+            Ok::<_, anyhow::Error>(evaluation)
+        })();
+        match result {
+            Ok(evaluation) => {
+                let mut status = evaluation.summary();
+                if definitions_changed && !evaluation.changes() {
+                    status += " The schema files' calculations are now saved with the \
+                               sources; save dataset to keep them.";
+                }
+                if let Some(error) = unread {
+                    status += &format!(
+                        " The scan dialog's schemas could not be read, so the calculations \
+                         saved with the dataset were used: {error:#}"
+                    );
+                }
+                self.error = evaluation.columns.is_empty();
+                self.status = status;
+            }
+            Err(error) => self.show_error(error),
+        }
+    }
+
     fn import_metadata(&mut self, parent: &eframe::Frame) {
         let Some(revision) = self.revision.clone() else {
             return;
@@ -2867,6 +2939,7 @@ impl eframe::App for Desktop {
                         for (label, request) in [
                             ("Export metadata columns…", MetadataRequest::Export),
                             ("Import metadata columns…", MetadataRequest::Import),
+                            ("Evaluate columns", MetadataRequest::Evaluate),
                         ] {
                             if ui
                                 .add_enabled(metadata_enabled, egui::Button::new(label))
@@ -2958,6 +3031,7 @@ impl eframe::App for Desktop {
         match self.metadata_request.take() {
             Some(MetadataRequest::Export) => self.export_metadata(parent),
             Some(MetadataRequest::Import) => self.import_metadata(parent),
+            Some(MetadataRequest::Evaluate) => self.evaluate_columns(),
             None => {}
         }
         egui::TopBottomPanel::top("top_sidebar").show(ctx, |ui| {

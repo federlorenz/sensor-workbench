@@ -1,0 +1,376 @@
+//! Metadata columns computed from a source's other metadata, declared in a
+//! schema's `[[calculated_columns]]`. They are evaluated when a source is
+//! scanned and again on request, after metadata such as filter weights has
+//! been filled in.
+use crate::{
+    dataset::{FieldKind, Value},
+    model::{CalculatedColumn, Config, Kind, MetadataType, Revision, Schema, Source},
+    query::RowCalculation,
+};
+use anyhow::{bail, ensure, Context, Result};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Check a schema's calculations against the columns it declares. Columns
+/// that only exist once scanned (folder and scan tags, or columns added
+/// later) are taken to hold numbers here and checked again when evaluated.
+pub fn check_schema(schema: &Schema) -> Result<()> {
+    let mut declared = BTreeMap::new();
+    let header = schema.csv.header_metadata.as_ref();
+    for name in header.into_iter().flat_map(|header| &header.include) {
+        declared.insert(
+            format!("{}{name}", header.map_or("", |header| &header.prefix)),
+            FieldKind::Text,
+        );
+    }
+    for column in header
+        .into_iter()
+        .flat_map(|header| header.columns.iter().map(move |column| (header, column)))
+        .map(|(header, column)| (format!("{}{}", header.prefix, column.name()), column))
+        .chain(
+            schema
+                .metadata_columns
+                .iter()
+                .map(|column| (column.name().to_owned(), column)),
+        )
+    {
+        let (name, column) = column;
+        let kind = match column.kind() {
+            Some(Kind::Number) => FieldKind::Number,
+            _ => FieldKind::Text,
+        };
+        declared.insert(name, kind);
+    }
+    let measurements: BTreeSet<_> = schema
+        .fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect();
+    let calculated: Vec<_> = schema
+        .calculated_columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect();
+    for (position, column) in schema.calculated_columns.iter().enumerate() {
+        let parsed = RowCalculation::parse(&column.expression, |name| {
+            if measurements.contains(name) {
+                bail!(
+                    "{name:?} is a measurement; calculated columns use source metadata. \
+                     Use Calculate column values in a table for calculations on readings"
+                );
+            }
+            match calculated.iter().position(|other| *other == name) {
+                Some(other) if other >= position => bail!(
+                    "{name:?} is calculated {}; a calculation can only use columns \
+                     calculated before it",
+                    if other == position { "here" } else { "later" }
+                ),
+                Some(_) => return Ok(FieldKind::Number),
+                None => {}
+            }
+            Ok(declared.get(name).copied().unwrap_or(FieldKind::Number))
+        })
+        .and_then(|parsed| {
+            ensure!(
+                matches!(parsed.kind()?, FieldKind::Number | FieldKind::Record),
+                "A calculated column must give numbers"
+            );
+            Ok(parsed)
+        });
+        parsed.with_context(|| {
+            format!(
+                "Calculated column {:?} in schema {}",
+                column.name, schema.id
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// How each metadata column reads in calculations: as numbers when declared
+/// as numbers, or when every filled-in value is a number (such as a column
+/// added by metadata CSV import); otherwise as text.
+pub fn input_kinds<'a>(
+    sources: impl IntoIterator<Item = &'a Source>,
+) -> BTreeMap<String, FieldKind> {
+    let mut kinds = BTreeMap::new();
+    for source in sources {
+        for (name, value) in &source.tags {
+            let declared = source
+                .tag_types
+                .get(name)
+                .map(|declaration| declaration.kind == Kind::Number);
+            let number = declared.unwrap_or_else(|| {
+                let value = value.trim();
+                value.is_empty() || value.parse::<f64>().is_ok()
+            });
+            let kind = kinds.entry(name.clone()).or_insert(FieldKind::Number);
+            if !number {
+                *kind = FieldKind::Text;
+            }
+        }
+    }
+    kinds
+}
+
+/// One calculated value for one source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Calculated {
+    pub column: String,
+    /// The number as text, or empty when it could not be calculated.
+    pub value: String,
+    /// Inputs that were blank or absent for this source.
+    pub missing: Vec<String>,
+}
+
+/// Evaluate `columns` in order from the source's metadata. Each column can
+/// use the ones before it. A blank or absent input, or a result that is not
+/// a finite number (such as a division by zero), leaves the value empty.
+pub fn evaluate(
+    source: &Source,
+    columns: &[CalculatedColumn],
+    kinds: &BTreeMap<String, FieldKind>,
+) -> Result<Vec<Calculated>> {
+    let mut results: Vec<Calculated> = Vec::with_capacity(columns.len());
+    for column in columns {
+        let earlier = |name: &str| results.iter().find(|result| result.column == name);
+        let calculation = RowCalculation::parse(&column.expression, |name| {
+            if earlier(name).is_some() {
+                return Ok(FieldKind::Number);
+            }
+            // A column not in the dataset (yet) reads as blank, and is
+            // reported among the missing inputs.
+            Ok(kinds.get(name).copied().unwrap_or(FieldKind::Number))
+        })
+        .and_then(|calculation| {
+            ensure!(
+                matches!(calculation.kind()?, FieldKind::Number | FieldKind::Record),
+                "A calculated column must give numbers"
+            );
+            Ok(calculation)
+        })
+        .with_context(|| format!("Calculated column {:?}", column.name))?;
+        let mut missing = Vec::new();
+        let values: Vec<_> = calculation
+            .inputs()
+            .iter()
+            .map(|name| {
+                let text = earlier(name)
+                    .map(|result| result.value.as_str())
+                    .or_else(|| source.tags.get(name).map(String::as_str))
+                    .unwrap_or("")
+                    .trim();
+                let value = match kinds.get(name) {
+                    _ if text.is_empty() => Value::Missing,
+                    Some(FieldKind::Text) if earlier(name).is_none() => Value::Text(text.into()),
+                    _ => text.parse().map_or(Value::Missing, Value::Number),
+                };
+                if value == Value::Missing {
+                    missing.push(name.clone());
+                }
+                value
+            })
+            .collect();
+        let value = match calculation.eval(&values) {
+            Value::Number(number) if number.is_finite() => number.to_string(),
+            Value::Record(number) => number.to_string(),
+            _ => String::new(),
+        };
+        results.push(Calculated {
+            column: column.name.clone(),
+            value,
+            missing,
+        });
+    }
+    Ok(results)
+}
+
+fn declaration(column: &CalculatedColumn) -> MetadataType {
+    MetadataType {
+        kind: Kind::Number,
+        unit: (!column.unit.is_empty()).then(|| column.unit.clone()),
+    }
+}
+
+/// Give a newly scanned source its calculated columns, from the metadata it
+/// has so far.
+pub(crate) fn add_to_source(source: &mut Source) -> Result<()> {
+    let columns = source.schema.calculated_columns.clone();
+    if columns.is_empty() {
+        return Ok(());
+    }
+    for column in &columns {
+        source.tags.entry(column.name.clone()).or_default();
+        source
+            .tag_types
+            .insert(column.name.clone(), declaration(column));
+        if !column.unit.is_empty() {
+            source
+                .tag_info
+                .insert(column.name.clone(), column.unit.clone());
+        }
+    }
+    let kinds = input_kinds([&*source]);
+    for result in evaluate(source, &columns, &kinds)? {
+        source.tags.insert(result.column, result.value);
+    }
+    Ok(())
+}
+
+/// The calculations for one schema, as they will be stored with its sources.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Definitions {
+    pub schema: String,
+    pub version: u32,
+    pub columns: Vec<CalculatedColumn>,
+}
+
+/// What evaluating calculated columns would change.
+#[derive(Debug, Default)]
+pub struct Evaluation {
+    /// Calculations to store with each schema's sources.
+    pub definitions: Vec<Definitions>,
+    /// Values that differ from the current ones, as (source key, column, value).
+    pub assignments: Vec<(String, String, String)>,
+    /// Calculated columns not yet in the dataset, with their units.
+    pub new_columns: Vec<(String, String)>,
+    /// Calculated column names, in order.
+    pub columns: Vec<String>,
+    pub sources: usize,
+    pub values: usize,
+    pub blank: usize,
+    /// For each input, how many sources had it blank or absent.
+    pub missing: BTreeMap<String, usize>,
+    /// Whether some calculations came from `schemas` rather than the dataset.
+    pub from_schemas: bool,
+}
+
+impl Evaluation {
+    pub fn changes(&self) -> bool {
+        !self.assignments.is_empty() || !self.new_columns.is_empty()
+    }
+
+    /// A status line describing the outcome.
+    pub fn summary(&self) -> String {
+        if self.columns.is_empty() {
+            return "No calculated columns are defined. Add [[calculated_columns]] to a \
+                    schema, then scan or evaluate again."
+                .into();
+        }
+        let mut summary = format!(
+            "Evaluated {} for {} sources: {} values, {} blank.",
+            self.columns.join(", "),
+            self.sources,
+            self.values,
+            self.blank
+        );
+        if !self.missing.is_empty() {
+            let missing: Vec<_> = self
+                .missing
+                .iter()
+                .map(|(name, count)| format!("{name} in {count}"))
+                .collect();
+            summary.push_str(&format!(" Missing inputs: {}.", missing.join(", ")));
+        }
+        summary.push_str(if self.changes() {
+            " Save dataset to keep the changes."
+        } else {
+            " No values changed."
+        });
+        summary
+    }
+}
+
+/// Evaluate every source's calculated columns from its current metadata.
+/// Calculations in `schemas` replace or add to the ones saved with sources
+/// of the same schema ID and version, so a calculation added to a schema
+/// file after scanning applies without a rescan.
+pub fn plan(revision: &Revision, schemas: Option<&Config>) -> Result<Evaluation> {
+    let mut definitions: BTreeMap<(String, u32), Vec<CalculatedColumn>> = BTreeMap::new();
+    let mut evaluation = Evaluation::default();
+    for source in &revision.sources {
+        let key = (source.schema.id.clone(), source.schema.version);
+        if definitions.contains_key(&key) {
+            continue;
+        }
+        let mut columns = source.schema.calculated_columns.clone();
+        if let Some(schema) = schemas
+            .into_iter()
+            .flat_map(|config| &config.schemas)
+            .find(|schema| schema.id == source.schema.id && schema.version == source.schema.version)
+        {
+            for column in &schema.calculated_columns {
+                evaluation.from_schemas = true;
+                match columns.iter_mut().find(|stored| stored.name == column.name) {
+                    Some(stored) => *stored = column.clone(),
+                    None => columns.push(column.clone()),
+                }
+            }
+        }
+        definitions.insert(key, columns);
+    }
+    let kinds = input_kinds(&revision.sources);
+    let existing: BTreeSet<_> = revision
+        .sources
+        .iter()
+        .flat_map(|source| source.tags.keys().map(String::as_str))
+        .collect();
+    let mut names = BTreeSet::new();
+    for ((schema, version), columns) in &definitions {
+        for column in columns {
+            if names.insert(column.name.clone()) {
+                evaluation.columns.push(column.name.clone());
+                if !existing.contains(column.name.as_str()) {
+                    evaluation
+                        .new_columns
+                        .push((column.name.clone(), column.unit.clone()));
+                }
+            }
+        }
+        evaluation.definitions.push(Definitions {
+            schema: schema.clone(),
+            version: *version,
+            columns: columns.clone(),
+        });
+    }
+    for source in &revision.sources {
+        let columns = &definitions[&(source.schema.id.clone(), source.schema.version)];
+        if columns.is_empty() {
+            continue;
+        }
+        // A calculation new to these sources must not overwrite values that
+        // were entered in a column of the same name.
+        if let Some(column) = columns.iter().find(|column| {
+            !source
+                .schema
+                .calculated_columns
+                .iter()
+                .any(|stored| stored.name == column.name)
+                && !source.tags.get(&column.name).is_none_or(String::is_empty)
+        }) {
+            bail!(
+                "Column {:?} already holds entered values. Rename it, or give the \
+                 calculated column another name",
+                column.name
+            );
+        }
+        evaluation.sources += 1;
+        for result in evaluate(source, columns, &kinds)
+            .with_context(|| format!("Schema {}", source.schema.id))?
+        {
+            if result.value.is_empty() {
+                evaluation.blank += 1;
+            } else {
+                evaluation.values += 1;
+            }
+            for name in &result.missing {
+                *evaluation.missing.entry(name.clone()).or_default() += 1;
+            }
+            if source.tags.get(&result.column) != Some(&result.value) {
+                evaluation
+                    .assignments
+                    .push((source.key.clone(), result.column, result.value));
+            }
+        }
+    }
+    Ok(evaluation)
+}
