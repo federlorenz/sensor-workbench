@@ -1611,46 +1611,115 @@ impl ViewIndex {
             return Ok(());
         }
         for block in &self.blocks {
-            let source = &revision.sources[block.source];
-            let shard = &source.shards[block.shard];
-            let end = block.selection.len(shard);
-            let projection =
-                Projection::new(&self.columns, source, shard, &self.fields, self.time_basis);
-            for start in (0..end).step_by(BATCH) {
-                check_cancelled()?;
-                let range = start..(start + BATCH).min(end);
-                if let Some(edited) = &self.edited {
-                    edited.visit_columns(
-                        workspace,
-                        &self.columns,
-                        source,
-                        shard,
-                        &block.selection,
-                        range,
-                        |columns, len| visit(Some(source), columns, len),
-                    )?;
-                } else {
-                    visit_projection(
-                        workspace,
-                        shard,
-                        &block.selection,
-                        range,
-                        &projection.physical,
-                        None,
-                        |frame, range, start| {
-                            let len = range.len();
-                            let columns = columnar::project(
-                                &projection,
-                                frame,
-                                &block.selection,
-                                range,
-                                start,
-                                &self.field_kinds,
-                            )?
-                            .ok_or(columnar::UnsupportedProjection)?;
-                            visit(Some(source), columns, len)
-                        },
-                    )?;
+            self.block_column_batches(workspace, revision, block, &mut visit)?;
+        }
+        Ok(())
+    }
+
+    /// Visit one block's rows as typed column batches.
+    fn block_column_batches(
+        &self,
+        workspace: &Path,
+        revision: &Revision,
+        block: &ViewBlock,
+        mut visit: impl FnMut(Option<&Source>, Vec<Column>, usize) -> Result<()>,
+    ) -> Result<()> {
+        const BATCH: usize = 16_384;
+        let source = &revision.sources[block.source];
+        let shard = &source.shards[block.shard];
+        let end = block.selection.len(shard);
+        let projection =
+            Projection::new(&self.columns, source, shard, &self.fields, self.time_basis);
+        for start in (0..end).step_by(BATCH) {
+            check_cancelled()?;
+            let range = start..(start + BATCH).min(end);
+            if let Some(edited) = &self.edited {
+                edited.visit_columns(
+                    workspace,
+                    &self.columns,
+                    source,
+                    shard,
+                    &block.selection,
+                    range,
+                    |columns, len| visit(Some(source), columns, len),
+                )?;
+            } else {
+                visit_projection(
+                    workspace,
+                    shard,
+                    &block.selection,
+                    range,
+                    &projection.physical,
+                    None,
+                    |frame, range, start| {
+                        let len = range.len();
+                        let columns = columnar::project(
+                            &projection,
+                            frame,
+                            &block.selection,
+                            range,
+                            start,
+                            &self.field_kinds,
+                        )?
+                        .ok_or(columnar::UnsupportedProjection)?;
+                        visit(Some(source), columns, len)
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read and `map` column batches on all cores, then `consume` the results
+    /// one at a time in table order, as [`Self::for_each_column_batch`] visits
+    /// them. Order-sensitive work, such as floating-point sums, belongs in
+    /// `consume` so results do not depend on the number of cores. A few
+    /// shards per core are read at a time, which bounds the memory held.
+    fn map_column_batches<T: Send>(
+        &self,
+        workspace: &Path,
+        revision: &Revision,
+        map: impl Fn(Option<&Source>, Vec<Column>, usize) -> Result<T> + Sync,
+        mut consume: impl FnMut(T) -> Result<()>,
+    ) -> Result<()>
+    where
+        Self: Sync,
+    {
+        debug_assert!(self.order.is_none());
+        if self.aggregate_rows.is_some() {
+            return self.for_each_column_batch(workspace, revision, |source, columns, len| {
+                consume(map(source, columns, len)?)
+            });
+        }
+        let cancellation = active_read_cancellation();
+        let round = rayon::current_num_threads().max(1) * 4;
+        for blocks in self.blocks.chunks(round) {
+            check_cancelled()?;
+            let mapped: Vec<Result<Vec<T>>> = blocks
+                .par_iter()
+                .map(|block| {
+                    let read = || {
+                        let mut results = Vec::new();
+                        self.block_column_batches(
+                            workspace,
+                            revision,
+                            block,
+                            |source, columns, len| {
+                                results.push(map(source, columns, len)?);
+                                Ok(())
+                            },
+                        )?;
+                        Ok(results)
+                    };
+                    match &cancellation {
+                        Some(token) => token.run(read),
+                        None => read(),
+                    }
+                })
+                .collect();
+            for results in mapped {
+                for result in results? {
+                    consume(result)?;
                 }
             }
         }

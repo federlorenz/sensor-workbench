@@ -454,28 +454,33 @@ fn compute(
     if keys.is_empty() && time.is_none() && calendar.is_none() && screening.is_none() {
         groups.insert(Vec::new(), fresh());
     }
-    let columnar = index.for_each_column_batch(workspace, revision, |source, columns, len| {
-        let zone = source.filter(|_| local_screen).map(Source::time_zone);
-        let included = screening
-            .as_ref()
-            .map(|(monitor, time, spec, screened)| {
-                screened.batch(&columns[*monitor], &columns[*time], &spec.interval, zone)
-            })
-            .transpose()?;
-        grouped::add(
-            &mut groups,
-            &fresh,
-            &columns,
-            &index.field_kinds,
-            len,
-            &keys,
-            time.zip(spec.time.as_ref()),
-            calendar.zip(spec.calendar.as_ref()),
-            &values,
-            &spec.statistics,
-            included.as_deref(),
-        )
-    });
+    // Batches are read, screened and grouped on all cores, then merged in
+    // table order, so the statistics do not depend on the number of cores.
+    let columnar = index.map_column_batches(
+        workspace,
+        revision,
+        |source, columns, len| {
+            let zone = source.filter(|_| local_screen).map(Source::time_zone);
+            let included = screening
+                .as_ref()
+                .map(|(monitor, time, spec, screened)| {
+                    screened.batch(&columns[*monitor], &columns[*time], &spec.interval, zone)
+                })
+                .transpose()?;
+            grouped::partial(
+                &columns,
+                &index.field_kinds,
+                len,
+                &keys,
+                time.zip(spec.time.as_ref()),
+                calendar.zip(spec.calendar.as_ref()),
+                &values,
+                &spec.statistics,
+                included.as_deref(),
+            )
+        },
+        |batch| grouped::merge(&mut groups, &fresh, batch, &spec.statistics),
+    );
     if let Err(error) = columnar {
         if !error.is::<columnar::UnsupportedProjection>() {
             return Err(error);

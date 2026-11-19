@@ -2,7 +2,25 @@ use super::*;
 use crate::table_view::CalendarGrouping;
 use polars::prelude::{ChunkAgg, DataType, Int64Chunked, IntoColumn};
 
-pub(super) fn add(
+/// One group's readings of one value column within a batch.
+pub(super) enum Partial {
+    /// The finite values in table order, for the ordered accumulators.
+    Values(Vec<f64>),
+    /// Count and extrema, which merge exactly in any order.
+    Extrema {
+        count: i64,
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+}
+
+/// A batch's groups, each with a partial for every value column.
+pub(super) type BatchGroups = Vec<(Vec<Value>, Vec<Partial>)>;
+
+/// Group a batch and add it to `groups`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn add(
     groups: &mut BTreeMap<Vec<Value>, Vec<Measures>>,
     fresh: &impl Fn() -> Vec<Measures>,
     columns: &[Column],
@@ -15,6 +33,56 @@ pub(super) fn add(
     statistics: &[Statistic],
     included: Option<&[bool]>,
 ) -> Result<()> {
+    let batch = partial(
+        columns, kinds, len, keys, time, calendar, values, statistics, included,
+    )?;
+    merge(groups, fresh, batch, statistics)
+}
+
+/// Add a batch's groups to the running totals. Batches merge in table order,
+/// and each group's values in their order within the batch, so sums are the
+/// same however the batches were read.
+pub(super) fn merge(
+    groups: &mut BTreeMap<Vec<Value>, Vec<Measures>>,
+    fresh: &impl Fn() -> Vec<Measures>,
+    batch: BatchGroups,
+    statistics: &[Statistic],
+) -> Result<()> {
+    for (ordinal, (key, partials)) in batch.into_iter().enumerate() {
+        if ordinal % 1024 == 0 {
+            check_cancelled()?;
+        }
+        let measures = groups.entry(key).or_insert_with(fresh);
+        for (partial, measure) in partials.into_iter().zip(measures) {
+            match partial {
+                Partial::Values(values) => {
+                    for value in values {
+                        measure.add_number(value);
+                    }
+                }
+                Partial::Extrema { count, min, max } => {
+                    apply_extrema(measure, statistics, count, min, max)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Group a batch's readings, without touching the running totals, so that
+/// batches can be grouped in parallel.
+pub(super) fn partial(
+    columns: &[Column],
+    kinds: &[FieldKind],
+    len: usize,
+    keys: &[usize],
+    time: Option<(usize, &TimeBin)>,
+    calendar: Option<(usize, &CalendarGrouping)>,
+    values: &[usize],
+    statistics: &[Statistic],
+    included: Option<&[bool]>,
+) -> Result<BatchGroups> {
+    let mut output = BatchGroups::new();
     let mut selected = Vec::new();
     let mut windows = Vec::new();
     let mut parts: Vec<Vec<i64>> = calendar.map_or_else(Vec::new, |(_, spec)| {
@@ -65,10 +133,10 @@ pub(super) fn add(
             selected.push(IdxSize::try_from(index)?);
         }
         if selected.is_empty() {
-            return Ok(());
+            return Ok(output);
         }
     } else if len == 0 {
-        return Ok(());
+        return Ok(output);
     }
 
     let project = |index: usize| -> Result<Column> {
@@ -117,21 +185,24 @@ pub(super) fn add(
         .iter()
         .all(|key| matches!(key, Column::Scalar(_)))
     {
-        let measurements = groups.entry(group_key(0)?).or_insert_with(fresh);
-        for (column, measure) in numerical.iter().zip(measurements) {
-            if extrema_only {
-                reduce_extrema(column.clone(), measure, statistics)?;
-            } else {
-                for value in column
-                    .into_iter()
-                    .flatten()
-                    .filter(|value| value.is_finite())
-                {
-                    measure.add_number(value);
+        let partials = numerical
+            .iter()
+            .map(|column| {
+                if extrema_only {
+                    extrema(column.clone(), statistics)
+                } else {
+                    Ok(Partial::Values(
+                        column
+                            .into_iter()
+                            .flatten()
+                            .filter(|value| value.is_finite())
+                            .collect(),
+                    ))
                 }
-            }
-        }
-        return Ok(());
+            })
+            .collect::<Result<_>>()?;
+        output.push((group_key(0)?, partials));
+        return Ok(output);
     }
 
     // Group typed batches in Polars. Update the shared reducers in input order,
@@ -144,8 +215,8 @@ pub(super) fn add(
         }
         let first = group.first() as usize;
         debug_assert!(first < height);
-        let measures = groups.entry(group_key(first)?).or_insert_with(fresh);
-        for (column, measure) in numerical.iter().zip(measures) {
+        let mut partials = Vec::with_capacity(numerical.len());
+        for column in &numerical {
             use polars::prelude::GroupsIndicator;
             if extrema_only {
                 let selected = match &group {
@@ -156,12 +227,13 @@ pub(super) fn add(
                         column.slice(*start as i64, *len as usize)
                     }
                 };
-                reduce_extrema(selected, measure, statistics)?;
+                partials.push(extrema(selected, statistics)?);
                 continue;
             }
+            let mut finite = Vec::new();
             let mut update = |index| {
                 if let Some(number) = column.get(index).filter(|n| n.is_finite()) {
-                    measure.add_number(number);
+                    finite.push(number);
                 }
             };
             match &group {
@@ -172,26 +244,48 @@ pub(super) fn add(
                     (*start..*start + *len).for_each(|index| update(index as usize));
                 }
             }
+            partials.push(Partial::Values(finite));
         }
+        output.push((group_key(first)?, partials));
     }
-    Ok(())
+    Ok(output)
 }
 
 // Count and extrema merge exactly across shards. The other statistics use the
 // shared ordered accumulator to keep saved results reproducible.
-fn reduce_extrema(
-    chunk: Float64Chunked,
-    measure: &mut Measures,
-    stats: &[Statistic],
-) -> Result<()> {
+fn extrema(chunk: Float64Chunked, stats: &[Statistic]) -> Result<Partial> {
     use polars::prelude::ChunkFilter;
     let finite = chunk.filter(&chunk.is_finite())?;
     let count = (finite.len() - finite.null_count()) as i64;
+    let (min, max) = if count == 0 {
+        (None, None)
+    } else {
+        (
+            stats
+                .contains(&Statistic::Min)
+                .then(|| finite.min().context("Missing minimum for nonempty group"))
+                .transpose()?,
+            stats
+                .contains(&Statistic::Max)
+                .then(|| finite.max().context("Missing maximum for nonempty group"))
+                .transpose()?,
+        )
+    };
+    Ok(Partial::Extrema { count, min, max })
+}
+
+fn apply_extrema(
+    measure: &mut Measures,
+    stats: &[Statistic],
+    count: i64,
+    min: Option<f64>,
+    max: Option<f64>,
+) -> Result<()> {
     if count == 0 {
         return Ok(());
     }
     if stats.contains(&Statistic::Min) {
-        let min = finite.min().context("Missing minimum for nonempty group")?;
+        let min = min.context("Missing minimum for nonempty group")?;
         measure.min = if measure.count == 0 {
             min
         } else {
@@ -199,7 +293,7 @@ fn reduce_extrema(
         };
     }
     if stats.contains(&Statistic::Max) {
-        let max = finite.max().context("Missing maximum for nonempty group")?;
+        let max = max.context("Missing maximum for nonempty group")?;
         measure.max = if measure.count == 0 {
             max
         } else {
