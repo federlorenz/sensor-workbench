@@ -18,6 +18,7 @@ plotters = { version = "0.3.7", default-features = false, features = ["bitmap_ba
 png = "0.18"
 polars = { version = "0.46", default-features = false, features = ["parquet"] }
 rayon = "1"
+rustc-hash = "2.1"
 regex = "1"
 rusqlite = { version = "0.34", features = ["bundled"] }
 rfd = "0.18"

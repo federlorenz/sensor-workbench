@@ -11,8 +11,13 @@ use std::{
 use tempfile::TempDir;
 
 const MEMORY_FILE_LIMIT: usize = 8 * 1024 * 1024;
-const MEMORY_CACHE_LIMIT: usize = 64 * 1024 * 1024;
-const MAX_CACHED_FILES: usize = 128;
+/// Shards kept in memory once read. A scan reads every shard in order, so a
+/// cache smaller than the dataset keeps none of them for the next scan.
+const MEMORY_CACHE_LIMIT: usize = 256 * 1024 * 1024;
+const MAX_CACHED_FILES: usize = 4096;
+/// Further read-only connections, so shards can be read and verified on
+/// several cores at once.
+const MAX_READERS: usize = 8;
 
 type Stores = Mutex<BTreeMap<PathBuf, Weak<Backing>>>;
 fn stores() -> &'static Stores {
@@ -55,8 +60,12 @@ impl ProjectWorkspace {
         fingerprint: blake3::Hash,
     ) -> Result<Self> {
         let mut workspace = Self::local(directory)?;
+        let readers = (1..rayon::current_num_threads().min(MAX_READERS))
+            .filter_map(|_| reader(&path, fingerprint))
+            .collect();
         let backing = Arc::new(Backing {
             path,
+            readers: Mutex::new(readers),
             state: Mutex::new(State {
                 db,
                 fingerprint,
@@ -103,7 +112,39 @@ impl MmapBytesReader for EmbeddedBytes {}
 
 pub(super) struct Backing {
     pub path: PathBuf,
+    /// Idle extra connections. They are opened with the dataset, so they
+    /// read the same file even if it is later replaced by a save.
+    readers: Mutex<Vec<Connection>>,
     state: Mutex<State>,
+}
+
+/// Another read-only connection to the dataset, if it still holds the
+/// payload that was opened.
+fn reader(path: &Path, opened: blake3::Hash) -> Option<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    db.pragma_update(None, "trusted_schema", false).ok()?;
+    (fingerprint(&stored_payload(&db).ok()?) == opened).then_some(db)
+}
+
+/// A shard read from the archive: in memory, or spilled to a file.
+enum Fetched {
+    Memory(Arc<[u8]>),
+    Spilled(File),
+}
+
+/// Read and verify a shard. Oversized shards spill individually to an
+/// anonymous temporary file.
+fn fetch(db: &Connection, workspace: &Path, name: &str) -> Result<Fetched> {
+    let (id, bytes, hash) = shard_header(db, name)?;
+    if bytes > MEMORY_FILE_LIMIT {
+        let mut file = tempfile::tempfile_in(workspace)?;
+        copy_embedded(db, name, id, bytes, &hash, &mut file)?;
+        file.rewind()?;
+        return Ok(Fetched::Spilled(file));
+    }
+    let mut data = Vec::with_capacity(bytes);
+    copy_embedded(db, name, id, bytes, &hash, &mut data)?;
+    Ok(Fetched::Memory(data.into()))
 }
 
 struct State {
@@ -129,28 +170,44 @@ impl Backing {
         Ok(())
     }
 
+    fn cached(state: &mut State, name: &str) -> Option<Arc<[u8]>> {
+        let index = state.files.iter().position(|(key, _)| key == name)?;
+        let entry = state.files.remove(index)?;
+        let bytes = Arc::clone(&entry.1);
+        state.files.push_back(entry);
+        Some(bytes)
+    }
+
     fn open_shard(&self, workspace: &Path, name: &str) -> Result<Box<dyn MmapBytesReader>> {
-        let mut state = self.lock()?;
-        if let Some(index) = state.files.iter().position(|(key, _)| key == name) {
-            let entry = state
-                .files
-                .remove(index)
-                .context("Missing cached Parquet shard")?;
-            let bytes = Arc::clone(&entry.1);
-            state.files.push_back(entry);
+        if let Some(bytes) = Self::cached(&mut *self.lock()?, name) {
             return Ok(Box::new(EmbeddedBytes(Cursor::new(bytes))));
         }
-        let (id, bytes, hash) = shard_header(&state.db, name)?;
-        if bytes > MEMORY_FILE_LIMIT {
-            // Oversized shards spill individually to an anonymous temporary file.
-            let mut file = tempfile::tempfile_in(workspace)?;
-            copy_embedded(&state.db, name, id, bytes, &hash, &mut file)?;
-            file.rewind()?;
-            return Ok(Box::new(file));
+        // Read with an idle extra connection, without holding the cache, so
+        // other shards can be read meanwhile; else with the main connection.
+        let idle = self
+            .readers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Dataset storage is unavailable"))?
+            .pop();
+        let fetched = if let Some(db) = idle {
+            let fetched = fetch(&db, workspace, name);
+            if let Ok(mut readers) = self.readers.lock() {
+                readers.push(db);
+            }
+            fetched?
+        } else {
+            fetch(&self.lock()?.db, workspace, name)?
+        };
+        let data = match fetched {
+            Fetched::Memory(data) => data,
+            Fetched::Spilled(file) => return Ok(Box::new(file)),
+        };
+        let bytes = data.len();
+        let mut state = self.lock()?;
+        if let Some(bytes) = Self::cached(&mut state, name) {
+            // Another thread read it meanwhile.
+            return Ok(Box::new(EmbeddedBytes(Cursor::new(bytes))));
         }
-        let mut data = Vec::with_capacity(bytes);
-        copy_embedded(&state.db, name, id, bytes, &hash, &mut data)?;
-        let data: Arc<[u8]> = data.into();
         while state.bytes + bytes > MEMORY_CACHE_LIMIT || state.files.len() >= MAX_CACHED_FILES {
             let (_, evicted) = state
                 .files
