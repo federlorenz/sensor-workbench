@@ -34,7 +34,8 @@ impl PlotType {
 
     pub fn allows_x(self, kind: FieldKind) -> bool {
         match self {
-            Self::Line => kind == FieldKind::Timestamp,
+            // Datetimes, or numbers such as calendar parts.
+            Self::Line => kind == FieldKind::Timestamp || numerical(kind),
             Self::Scatter => numerical(kind),
             Self::Box | Self::Bar => kind == FieldKind::Text,
             Self::Histogram => false,
@@ -500,11 +501,12 @@ fn parse_limit(text: &str, time: bool) -> anyhow::Result<Option<f64>> {
 pub type Limits = (Option<f64>, Option<f64>);
 
 impl PlotAxes {
-    /// The X limits for a plot type: times for line plots, numbers for
-    /// scatter plots and histograms, and none for categories.
-    pub fn x_limits(&self, plot_type: PlotType) -> anyhow::Result<Limits> {
+    /// The X limits for a plot type: times for line plots over datetimes
+    /// (`time_x`), numbers for other line plots, scatter plots and
+    /// histograms, and none for categories.
+    pub fn x_limits(&self, plot_type: PlotType, time_x: bool) -> anyhow::Result<Limits> {
         let time = match plot_type {
-            PlotType::Line => true,
+            PlotType::Line => time_x,
             PlotType::Scatter | PlotType::Histogram => false,
             PlotType::Box | PlotType::Bar => return Ok((None, None)),
         };

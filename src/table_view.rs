@@ -256,6 +256,19 @@ impl CalendarComponent {
         Self::IsoWeek,
     ];
 
+    /// The part's name as an axis title.
+    pub fn axis_label(self) -> &'static str {
+        match self {
+            Self::Weekday => "Weekday",
+            Self::HourOfDay => "Hour of day",
+            Self::MinuteOfHour => "Minute of hour",
+            Self::SecondOfMinute => "Second of minute",
+            Self::DayOfMonth => "Day of month",
+            Self::MonthOfYear => "Month",
+            Self::IsoWeek => "ISO week",
+        }
+    }
+
     pub fn field(self) -> &'static str {
         match self {
             Self::Weekday => "weekday",

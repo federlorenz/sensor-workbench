@@ -477,6 +477,8 @@ enum XAxis {
     /// Times in milliseconds, ticked as `AutoDateLocator` does.
     Time,
     Numeric,
+    /// Numbers with names, such as weekdays, ticked at named values only.
+    Named(Vec<(f64, &'static str)>),
     /// Categories at 0, 1, 2…, named in order.
     Categories(Vec<String>),
 }
@@ -535,7 +537,8 @@ fn panel_ranges(
     // Limits typed for another plot type, such as times kept after a
     // switch from a line plot, are reported where they can be changed.
     let under_axes = |error: anyhow::Error| anyhow!("{error}. Change it under Axes.");
-    let x_limits = axes.x_limits(plot_type).map_err(under_axes)?;
+    let time_x = matches!(geometry.x_axis, XAxis::Time);
+    let x_limits = axes.x_limits(plot_type, time_x).map_err(under_axes)?;
     let y_limits = axes.y_limits().map_err(under_axes)?;
     // Each panel's ranges: from all series when panels share an axis, or from
     // its own; padded as Matplotlib pads them (not past zero for bars and
@@ -563,7 +566,8 @@ fn panel_ranges(
             anyhow::ensure!(x.0.is_finite() && y.0.is_finite(), "No data to plot");
             let x = match plot_type {
                 // Lines span their readings; a single time gets two seconds.
-                PlotType::Line if x.0 == x.1 => (x.0 - 1000.0, x.1 + 1000.0),
+                PlotType::Line if x.0 == x.1 && time_x => (x.0 - 1000.0, x.1 + 1000.0),
+                PlotType::Line if x.0 == x.1 => (x.0 - 0.5, x.1 + 0.5),
                 PlotType::Line | PlotType::Box | PlotType::Bar => x,
                 PlotType::Scatter | PlotType::Histogram => padded(x),
             };
@@ -674,7 +678,10 @@ fn geometry(
         PlotType::Line => {
             for line in series {
                 records::check_cancelled()?;
-                let (mut x, mut y) = ((i64::MAX, i64::MIN), (f64::INFINITY, f64::NEG_INFINITY));
+                let (mut x, mut y) = (
+                    (f64::INFINITY, f64::NEG_INFINITY),
+                    (f64::INFINITY, f64::NEG_INFINITY),
+                );
                 for (time, value) in line.paths().iter().flatten() {
                     if let Some(value) = value {
                         x = (x.0.min(*time), x.1.max(*time));
@@ -695,15 +702,21 @@ fn geometry(
                     }
                 }
                 // A series without readings has an empty extent.
-                let x = if x.0 <= x.1 {
-                    (x.0 as f64, x.1 as f64)
-                } else {
-                    (f64::INFINITY, f64::NEG_INFINITY)
-                };
                 extents.push((x, y));
                 marks.push(Marks::Lines);
             }
-            (XAxis::Time, false)
+            // Lines over numbers, such as calendar parts, rather than times.
+            // Weekdays and months are named.
+            let axis = if series.iter().all(|line| line.time_x) {
+                XAxis::Time
+            } else {
+                match &plot.general.x[..] {
+                    [x] => sensor_workbench::line_plot::calendar_names(x)
+                        .map_or(XAxis::Numeric, XAxis::Named),
+                    _ => XAxis::Numeric,
+                }
+            };
+            (axis, false)
         }
         PlotType::Scatter => {
             for line in series {
@@ -989,7 +1002,7 @@ impl Window {
 /// the window's edge is cut at it: clamping both ends keeps exactly the part
 /// of the band inside.
 fn band_polygons(
-    path: &[(i64, Option<f64>)],
+    path: &[(f64, Option<f64>)],
     spreads: &[Option<(f64, f64)>],
     window: &Window,
 ) -> Vec<Vec<(f64, f64, f64)>> {
@@ -999,7 +1012,7 @@ fn band_polygons(
     for (&(time, _), spread) in path.iter().zip(spreads) {
         match spread.filter(|(low, high)| low.is_finite() && high.is_finite()) {
             Some((low, high)) => run.push((
-                clamp(time as f64, window.x),
+                clamp(time, window.x),
                 clamp(low, window.y),
                 clamp(high, window.y),
             )),
@@ -1108,9 +1121,19 @@ fn draw_figure<DB: DrawingBackend>(
         [field] => heading(field).to_owned(),
         _ => several.to_owned(),
     };
+    // Calendar parts are titled by name, such as "Hour of day".
+    let calendar = |fields: &[String]| match fields {
+        [field] => sensor_workbench::line_plot::calendar_title(field).map(str::to_owned),
+        _ => None,
+    };
     let automatic_x = match plot_type {
-        PlotType::Line => single(&plot.general.x, "Datetime"),
-        PlotType::Scatter => single(&plot.general.x, "Value"),
+        PlotType::Line => calendar(&plot.general.x).unwrap_or_else(|| {
+            let time = plot.series.iter().all(|line| line.time_x);
+            single(&plot.general.x, if time { "Datetime" } else { "Value" })
+        }),
+        PlotType::Scatter => {
+            calendar(&plot.general.x).unwrap_or_else(|| single(&plot.general.x, "Value"))
+        }
         PlotType::Box | PlotType::Bar => single(&plot.general.x, ""),
         // A histogram's X axis holds the readings.
         PlotType::Histogram => plot.y_label(),
@@ -1366,6 +1389,28 @@ fn draw_figure<DB: DrawingBackend>(
                     let (ticks, minor, labels) = numeric_ticks(x_min, x_max, fits);
                     (ticks, minor, labels, None)
                 }
+                XAxis::Named(names) => {
+                    // Every name that fits: every one, else every second…
+                    let shown: Vec<_> = names
+                        .iter()
+                        .filter(|(value, _)| (x_min..=x_max).contains(value))
+                        .collect();
+                    let pick = |step: usize| {
+                        let picked: Vec<_> = shown.iter().step_by(step).collect();
+                        (
+                            picked.iter().map(|(value, _)| *value).collect::<Vec<_>>(),
+                            picked
+                                .iter()
+                                .map(|(_, name)| (*name).to_owned())
+                                .collect::<Vec<_>>(),
+                        )
+                    };
+                    let (ticks, labels) = (1..=shown.len().max(1))
+                        .map(pick)
+                        .find(|(ticks, labels)| fits(ticks, labels))
+                        .unwrap_or_else(|| pick(shown.len().max(1)));
+                    (ticks, Vec::new(), labels, None)
+                }
                 XAxis::Categories(names) => {
                     let (ticks, labels) = category_ticks(names, fits);
                     (ticks, Vec::new(), labels, None)
@@ -1560,7 +1605,7 @@ fn draw_figure<DB: DrawingBackend>(
                             for segment in path.split(|point| point.1.is_none()) {
                                 let readings: Vec<_> = segment
                                     .iter()
-                                    .filter_map(|(x, y)| y.map(|y| (*x as f64, y)))
+                                    .filter_map(|(x, y)| y.map(|y| (*x, y)))
                                     .collect();
                                 if let [point] = readings[..] {
                                     if window.contains(point) {
@@ -2900,6 +2945,90 @@ mod tests {
             banded > plain * 3 + 1000,
             "{plain} tinted pixels without a band, {banded} with"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lines_over_calendar_parts_use_numeric_or_named_axes() -> Result<()> {
+        use sensor_workbench::{
+            plot_view::{ErrorBand, PlotType},
+            table_view::{
+                Aggregation, CalendarComponent, CalendarGrouping, Statistic, TableEdit,
+                TableHistory, TableLayout,
+            },
+        };
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let pm = "particle-monitor_PM2.5";
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(TableEdit::Aggregate {
+            specification: Aggregation {
+                confidence: 95,
+                time_basis: Default::default(),
+                group_by: vec![],
+                values: vec![pm.into()],
+                statistics: vec![Statistic::Mean, Statistic::CiLow, Statistic::CiHigh],
+                time: None,
+                calendar: Some(CalendarGrouping {
+                    field: "timestamp".into(),
+                    components: vec![CalendarComponent::Weekday, CalendarComponent::HourOfDay],
+                }),
+                completeness: None,
+            },
+        })?;
+        let table = history.settings()?;
+        for (x, group, named) in [
+            ("hour_of_day", "weekday", false),
+            ("weekday", "hour_of_day", true),
+        ] {
+            let settings = PlotSettings {
+                general: PlotGeneral {
+                    plot_type: PlotType::Line,
+                    x: vec![x.into()],
+                    y: vec![format!("{pm}_mean")],
+                },
+                groups: [group.to_owned()].into(),
+                ..PlotSettings::default()
+            };
+            let plot = PreparedPlot::new(
+                prepare_plot(&workspace, &revision, &table, &settings)?,
+                settings.general.clone(),
+                vec![None],
+            );
+            let components = PlotComponents {
+                band: ErrorBand::Ci,
+                ..PlotComponents::default()
+            };
+            let shape = plot.geometry(&components, &panels(&plot.series, &[]), &[])?;
+            match (&shape.x_axis, named) {
+                (XAxis::Named(names), true) => assert_eq!(names[6], (6.0, "Sun")),
+                (XAxis::Numeric, false) => {}
+                (axis, _) => panic!("{x}: {}", matches!(axis, XAxis::Time)),
+            }
+            let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+            render_bitmap(
+                &Figure {
+                    plot: &plot,
+                    legend: &settings.legend,
+                    visual: &settings.visual,
+                    canvas: &settings.canvas,
+                    panel_variables: &[],
+                    colors: &colors,
+                    components: &components,
+                    axes: &PlotAxes {
+                        x_min: "1".into(),
+                        x_max: "5".into(),
+                        ..PlotAxes::default()
+                    },
+                },
+                96.0,
+            )?;
+        }
         Ok(())
     }
 }

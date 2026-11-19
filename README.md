@@ -100,7 +100,13 @@ cargo run --locked
    worked out again from this dataset.
    **Save view** keeps applied table and plot edits.
    Choose **Line**, select one or more datetime X columns and numeric Y columns,
-   and apply the settings to draw the plot. Each grouping combination and
+   and apply the settings to draw the plot. A line's X columns can instead be
+   numbers, such as the calendar parts of an aggregation (`hour_of_day`,
+   `weekday`, `month_of_year`), for diurnal, weekly or seasonal profiles: the
+   points are joined in order of X, the axis is numeric and titled by the
+   part's name ("Hour of day"), and weekdays (Monday = 0) and months are
+   labelled Mon–Sun and Jan–Dec. X limits under **Axes** are then numbers.
+   All X columns of a line plot are datetimes, or all numbers. Each grouping combination and
    axis pairing uses one colour and legend entry. A group keeps its colour
    within the view when filters remove other groups, and each plot type and
    set of grouping columns starts from the first palette colour. The Y-axis title includes
