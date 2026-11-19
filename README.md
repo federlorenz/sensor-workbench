@@ -92,13 +92,16 @@ cargo run --locked
    columns starts from the first palette colour. The Y-axis title includes
    the column's unit from the schema; aggregated statistics keep their value
    column's unit, except counts. Each source has its own
-   path, and missing readings break paths. Datetime axes place ticks on whole
-   calendar units (for example every 15 minutes, 6 hours, or the 1st, 8th,
-   15th and 22nd of each month), choosing the finest step whose labels fit.
-   Labels show only what changes, naming the next larger unit where it rolls
-   over (`Mar-02` at midnight, `Apr` on the 1st), and the date the whole axis
-   shares appears under its right end. Clear **Concise date labels** under
-   **Visual** to label each tick with the full date and time instead, with no
+   path, and missing readings break paths. Datetime axes place ticks as
+   Matplotlib's `AutoDateLocator` does, with its default limits and intervals
+   (for example every 6 hours over two days, or the 1st, 8th, 15th and 22nd of
+   each month over two months), and label them as its `ConciseDateFormatter`
+   does: only what changes, naming the next larger unit where it rolls over
+   (`Mar-02` at midnight, `Apr` on the 1st), with the shared date under the
+   right end of the axis. Where Matplotlib's labels would overlap, the plot
+   uses fewer ticks, as lowering the locator's `maxticks` and then `minticks`
+   would. Clear **Concise date labels** under **Visual** to label each tick
+   with the full date, and the time when ticks are finer than days, with no
    shared date; longer labels mean fewer ticks fit. Minor gridlines divide
    each step.
    Before drawing, each series keeps only the first, lowest, highest and last
