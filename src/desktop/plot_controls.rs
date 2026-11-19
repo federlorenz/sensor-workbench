@@ -286,10 +286,10 @@ fn choose<T: Copy + PartialEq>(
 }
 
 /// Axis titles, limits and whether panels share their ranges.
-fn axes_controls(ui: &mut egui::Ui, plot_type: PlotType, axes: &mut PlotAxes) {
+fn axes_controls(ui: &mut egui::Ui, plot_type: PlotType, time_x: bool, axes: &mut PlotAxes) {
     let numeric_x = !matches!(plot_type, PlotType::Box | PlotType::Bar);
     let x_hint = match plot_type {
-        PlotType::Line => "2026-03-01 06:30",
+        PlotType::Line if time_x => "2026-03-01 06:30",
         _ => "automatic",
     };
     let width = (ui.available_width() - 70.0).max(80.0);
@@ -321,7 +321,7 @@ fn axes_controls(ui: &mut egui::Ui, plot_type: PlotType, axes: &mut PlotAxes) {
             field(ui, true, "Y from", &mut axes.y_min, "automatic");
             field(ui, true, "Y to", &mut axes.y_max, "automatic");
         });
-    if plot_type == PlotType::Line {
+    if plot_type == PlotType::Line && time_x {
         ui.weak("Times are dates such as 2026-03-01, optionally with a time.");
     }
     ui.separator();
@@ -598,6 +598,19 @@ impl Desktop {
             .ok()
             .map(|(fields, kinds)| validate_plot(fields, kinds, &controls.applied))
             .unwrap_or_default();
+        // Whether the line plot's X axis is time, or numbers such as calendar parts.
+        let time_x = state
+            .selected_columns(revision)
+            .ok()
+            .map(|(fields, kinds)| {
+                controls.applied.general.x.iter().all(|x| {
+                    fields
+                        .iter()
+                        .position(|field| field == x)
+                        .is_some_and(|index| kinds[index] == FieldKind::Timestamp)
+                })
+            })
+            .unwrap_or(true);
         let band_problem = state
             .selected_columns(revision)
             .ok()
@@ -720,8 +733,8 @@ impl Desktop {
                     } else if section == Axes {
                         let plot_type = controls.applied.general.plot_type;
                         let axes = &mut controls.draft.axes;
-                        axes_controls(ui, plot_type, axes);
-                        let valid = axes.x_limits(plot_type).and(axes.y_limits());
+                        axes_controls(ui, plot_type, time_x, axes);
+                        let valid = axes.x_limits(plot_type, time_x).and(axes.y_limits());
                         if let Err(error) = &valid {
                             ui.colored_label(ui.visuals().error_fg_color, error.to_string());
                         }
@@ -1167,7 +1180,7 @@ mod tests {
             kinds: &[Timestamp, Text, Number, Record, Boolean],
         };
         for (plot_type, expected) in [
-            (PlotType::Line, &["timestamp"][..]),
+            (PlotType::Line, &["timestamp", "pm25", "pm25_count"][..]),
             (PlotType::Box, &["site"]),
             (PlotType::Scatter, &["pm25", "pm25_count"]),
             (PlotType::Histogram, &[]),

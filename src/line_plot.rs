@@ -34,7 +34,7 @@ pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
     let mut issues = PlotIssues::default();
     let plot_type = plot.general.plot_type;
     let x_expected = match plot_type {
-        PlotType::Line => "datetime",
+        PlotType::Line => "datetime or numeric",
         PlotType::Scatter => "numeric",
         PlotType::Box | PlotType::Bar => "text",
         PlotType::Histogram => "",
@@ -67,6 +67,16 @@ pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
                 .push(format!("X axis: {column} must be {x_expected}.")),
             _ => {}
         }
+    }
+    let times = x_columns
+        .iter()
+        .filter_map(|column| kind(column))
+        .map(|kind| kind == FieldKind::Timestamp)
+        .collect::<std::collections::BTreeSet<_>>();
+    if plot_type == PlotType::Line && times.len() > 1 {
+        issues
+            .general
+            .push("Line plot X columns must all be datetimes, or all numbers.".to_owned());
     }
     if plot.general.y.is_empty() {
         issues
@@ -105,7 +115,9 @@ pub struct LineIdentity {
 #[derive(Debug)]
 pub enum SeriesData {
     /// Line paths, each using None entries to mark breaks between segments.
-    Paths(Vec<Vec<(i64, Option<f64>)>>),
+    /// X is a time in milliseconds (exact in an f64) or a number; see
+    /// [`PlotSeries::time_x`].
+    Paths(Vec<Vec<(f64, Option<f64>)>>),
     /// Scatter points.
     Points(Vec<(f64, f64)>),
     /// The readings in each category, in category order, for box, bar and
@@ -122,6 +134,8 @@ pub struct PlotSeries {
     /// Lower and upper ends of each band around a line, aligned with its
     /// paths. Empty for other plot types, and for bands the table lacks.
     pub bands: Bands,
+    /// Whether a line's X values are times rather than numbers.
+    pub time_x: bool,
 }
 
 /// A band's (lower, upper) ends for each point of one path of a line.
@@ -225,7 +239,7 @@ pub fn band_issue(names: &[String], y: &[String], band: ErrorBand) -> Option<Str
 
 impl PlotSeries {
     /// Line paths, or none for other plot types.
-    pub fn paths(&self) -> &[Vec<(i64, Option<f64>)>] {
+    pub fn paths(&self) -> &[Vec<(f64, Option<f64>)>] {
         match &self.data {
             SeriesData::Paths(paths) => paths,
             _ => &[],
@@ -238,7 +252,29 @@ fn axis_label(field: &str) -> &str {
         "timestamp" => "Datetime",
         "timestamp_utc" => "Datetime (UTC)",
         "window_start" => "Window start",
-        _ => field,
+        _ => calendar_title(field).unwrap_or(field),
+    }
+}
+
+/// A calendar part's axis title, such as "Hour of day" for `hour_of_day`.
+pub fn calendar_title(field: &str) -> Option<&'static str> {
+    crate::table_view::CalendarComponent::ALL
+        .into_iter()
+        .find(|component| component.field() == field)
+        .map(|component| component.axis_label())
+}
+
+/// Names for the values of a calendar part on an axis: weekdays (Monday is 0)
+/// and months (January is 1). Other parts are labelled with their numbers.
+pub fn calendar_names(field: &str) -> Option<Vec<(f64, &'static str)>> {
+    const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    match field {
+        "weekday" => Some((0..).map(f64::from).zip(WEEKDAYS).collect()),
+        "month_of_year" => Some((1..).map(f64::from).zip(MONTHS).collect()),
+        _ => None,
     }
 }
 
@@ -319,6 +355,13 @@ pub fn prepare_plot(
     if plot.general.plot_type != PlotType::Line {
         return prepare_values(workspace, revision, table, plot);
     }
+    // Lines are drawn over datetimes, or over numbers such as calendar parts.
+    let time_x = plot.general.x.iter().all(|x| {
+        view.selected
+            .iter()
+            .position(|name| name == x)
+            .is_some_and(|index| kinds[index] == FieldKind::Timestamp)
+    });
 
     let mut fields = Vec::new();
     let mut include = |name: &str| {
@@ -364,7 +407,7 @@ pub fn prepare_plot(
     let window_ms = table.aggregation_time_bin().map(|bin| bin.width_ms());
     type Band = [Option<(f64, f64)>; 3];
     type Paths =
-        BTreeMap<(Value, Option<usize>, Option<i64>), (Vec<(i64, Option<f64>)>, Vec<Band>)>;
+        BTreeMap<(Value, Option<usize>, Option<i64>), (Vec<(f64, Option<f64>)>, Vec<Band>)>;
     // Intern grouping values once per row and retain an independent path map
     // for each axis pairing. Rows without valid measurements never form a legend item.
     let mut groups: BTreeMap<Vec<Value>, Vec<Paths>> = BTreeMap::new();
@@ -397,10 +440,13 @@ pub fn prepare_plot(
             if offset % 1024 == 0 {
                 check_cancelled()?;
             }
-            if !x_slots
-                .iter()
-                .any(|&slot| matches!(row[slot], Value::Timestamp(_)))
-            {
+            let x_value = |value: &Value| match *value {
+                Value::Timestamp(time) if time_x => Some(time as f64),
+                Value::Number(number) if !time_x && number.is_finite() => Some(number),
+                Value::Record(number) if !time_x => Some(number as f64),
+                _ => None,
+            };
+            if !x_slots.iter().any(|&slot| x_value(&row[slot]).is_some()) {
                 continue;
             }
             let key = group_slots.iter().map(|&slot| row[slot].clone()).collect();
@@ -415,7 +461,7 @@ pub fn prepare_plot(
                 .zip(&x_slots)
                 .zip(pairs.chunks_mut(y_slots.len()))
             {
-                let Value::Timestamp(time) = row[x_slot] else {
+                let Some(time) = x_value(&row[x_slot]) else {
                     continue;
                 };
                 for (y_index, (&y_slot, paths)) in y_slots.iter().zip(pairs).enumerate() {
@@ -425,6 +471,7 @@ pub fn prepare_plot(
                         _ => None,
                     };
                     let interval = match x.as_str() {
+                        _ if !time_x => None,
                         WINDOW_START => window_ms,
                         "timestamp" | "timestamp_utc" => {
                             intervals.and_then(|(_, intervals)| intervals[y_index])
@@ -474,18 +521,19 @@ pub fn prepare_plot(
                 .into_iter()
                 .filter(|(_, (path, _))| path.iter().any(|point| point.1.is_some()))
                 .map(|((_, _, interval), (mut path, mut band))| {
-                    if !path.is_sorted_by_key(|point| point.0) {
+                    if !path.is_sorted_by(|a, b| a.0 <= b.0) {
                         let mut order: Vec<_> = path.into_iter().zip(band).collect();
-                        order.sort_by_key(|(point, _)| point.0);
+                        // Stable, so readings at one X keep their table order.
+                        order.sort_by(|(a, _), (b, _)| a.0.total_cmp(&b.0));
                         (path, band) = order.into_iter().unzip();
                     }
                     if let Some(interval) = interval {
-                        let max_gap = interval.saturating_add((interval / 4).max(1));
-                        let mut previous: Option<i64> = None;
+                        let max_gap = interval.saturating_add((interval / 4).max(1)) as f64;
+                        let mut previous: Option<f64> = None;
                         let mut with_breaks = Vec::with_capacity(path.len());
                         let mut band_breaks = Vec::with_capacity(band.len());
                         for (point, spread) in path.into_iter().zip(band) {
-                            if previous.is_some_and(|time| point.0.saturating_sub(time) > max_gap) {
+                            if previous.is_some_and(|time| point.0 - time > max_gap) {
                                 with_breaks.push((point.0, None));
                                 band_breaks.push([None; 3]);
                             }
@@ -520,6 +568,7 @@ pub fn prepare_plot(
                     label: identity.label(&plot.general),
                     identity,
                     data: SeriesData::Paths(paths),
+                    time_x,
                     bands: Bands {
                         sd: band(0, slots[0].is_some()),
                         se: band(1, slots[1].is_some()),
@@ -639,6 +688,7 @@ fn prepare_values(
                 let identity = identity(&key, Some(x), y);
                 series.push(PlotSeries {
                     bands: Bands::default(),
+                    time_x: false,
                     label: identity.label(&plot.general),
                     identity,
                     data: SeriesData::Points(points),
@@ -652,6 +702,7 @@ fn prepare_values(
                 let identity = identity(&key, category_field, y);
                 series.push(PlotSeries {
                     bands: Bands::default(),
+                    time_x: false,
                     label: identity.label(&plot.general),
                     identity,
                     data: SeriesData::Values(categories.into_iter().collect()),
@@ -994,7 +1045,7 @@ mod tests {
                         .iter()
                         .find(|row| {
                             row[0] == *line.identity.group_value("room").unwrap()
-                                && row[1] == Value::Timestamp(time)
+                                && row[1] == Value::Timestamp(time as i64)
                         })
                         .unwrap();
                     assert_eq!(row[mean], Value::Number(value));
@@ -1013,6 +1064,79 @@ mod tests {
             }
         }
         assert!(checked > 10);
+        Ok(())
+    }
+
+    #[test]
+    fn lines_can_run_over_calendar_parts_and_other_numbers() -> Result<()> {
+        use crate::table_view::{CalendarComponent, CalendarGrouping};
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let pm = "particle-monitor_PM2.5";
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(TableEdit::Aggregate {
+            specification: Aggregation {
+                confidence: 95,
+                time_basis: Default::default(),
+                group_by: vec!["room".into()],
+                values: vec![pm.into()],
+                statistics: vec![Statistic::Mean, Statistic::CiLow, Statistic::CiHigh],
+                time: None,
+                calendar: Some(CalendarGrouping {
+                    field: "timestamp".into(),
+                    components: vec![CalendarComponent::HourOfDay],
+                }),
+                completeness: None,
+            },
+        })?;
+        let table = history.settings()?;
+        let plot = |x: &str| PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Line,
+                x: vec![x.into()],
+                y: vec![format!("{pm}_mean")],
+            },
+            groups: ["room".to_owned()].into(),
+            ..PlotSettings::default()
+        };
+        let series = prepare_plot(&workspace, &revision, &table, &plot("hour_of_day"))?;
+        assert!(!series.is_empty());
+        for line in &series {
+            assert!(!line.time_x);
+            for path in line.paths() {
+                // Joined in order of the hour, without gaps for missing hours.
+                assert!(path.windows(2).all(|pair| pair[0].0 < pair[1].0));
+                assert!(path
+                    .iter()
+                    .all(|(hour, value)| (0.0..24.0).contains(hour) && value.is_some()));
+            }
+            assert!(line.bands.get(ErrorBand::Ci).is_some());
+        }
+        assert_eq!(axis_label("hour_of_day"), "Hour of day");
+        assert_eq!(calendar_names("weekday").unwrap()[0], (0.0, "Mon"));
+        assert_eq!(calendar_names("month_of_year").unwrap()[11], (12.0, "Dec"));
+        assert!(calendar_names("hour_of_day").is_none());
+
+        // Datetimes still draw as times; mixing the two is refused.
+        let raw = TableHistory::new(TableLayout::Full).settings()?;
+        let mut readings = plot("timestamp");
+        readings.general.y = vec![pm.into()];
+        let over_time = prepare_plot(&workspace, &revision, &raw, &readings)?;
+        assert!(!over_time.is_empty() && over_time.iter().all(|line| line.time_x));
+        let mut mixed = readings.clone();
+        mixed.general.x.push(pm.into());
+        let view = view_columns(&revision, &raw);
+        let kinds = table_field_kinds(&revision, &raw, &view.selected)?;
+        let issues = validate_plot(&view.selected, &kinds, &mixed);
+        assert!(issues
+            .general
+            .iter()
+            .any(|issue| issue.contains("all be datetimes, or all numbers")));
         Ok(())
     }
 
