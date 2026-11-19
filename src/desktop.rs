@@ -1740,7 +1740,7 @@ impl Desktop {
                          saved with the dataset were used: {error:#}"
                     );
                 }
-                self.error = evaluation.columns.is_empty();
+                self.error = evaluation.columns.is_empty() && evaluation.reading_columns.is_empty();
                 self.status = status;
             }
             Err(error) => self.show_error(error),

@@ -176,34 +176,9 @@ pub fn edit_sources(
             definitions,
             assignments,
         } => {
-            for definition in *definitions {
-                for column in &definition.columns {
-                    let unit = column.unit.clone();
-                    match columns
-                        .schema
-                        .fields
-                        .iter_mut()
-                        .find(|field| field.name == column.name)
-                    {
-                        Some(field) => {
-                            field.kind = Kind::Number;
-                            field.unit = unit;
-                        }
-                        None => {
-                            validate_tag_name(&columns, &column.name, None)?;
-                            columns.schema.fields.push(Field {
-                                name: column.name.clone(),
-                                source: column.name.clone(),
-                                kind: Kind::Number,
-                                optional: true,
-                                simplified_view: false,
-                                unit,
-                                sampling_seconds: None,
-                            });
-                        }
-                    }
-                }
-            }
+            // Per-source calculations are metadata columns. Per-reading ones
+            // become measurement columns when the dataset columns are built.
+            let mut registered = std::collections::BTreeSet::new();
             for source in &mut revision.sources {
                 let Some(definition) = definitions.iter().find(|definition| {
                     definition.schema == source.schema.id
@@ -212,7 +187,32 @@ pub fn edit_sources(
                     continue;
                 };
                 source.schema.calculated_columns = definition.columns.clone();
-                for column in &definition.columns {
+                for column in crate::calculated::per_source(&source.schema) {
+                    if registered.insert(column.name.clone()) {
+                        match columns
+                            .schema
+                            .fields
+                            .iter_mut()
+                            .find(|field| field.name == column.name)
+                        {
+                            Some(field) => {
+                                field.kind = Kind::Number;
+                                field.unit = column.unit.clone();
+                            }
+                            None => {
+                                validate_tag_name(&columns, &column.name, None)?;
+                                columns.schema.fields.push(Field {
+                                    name: column.name.clone(),
+                                    source: column.name.clone(),
+                                    kind: Kind::Number,
+                                    optional: true,
+                                    simplified_view: false,
+                                    unit: column.unit.clone(),
+                                    sampling_seconds: None,
+                                });
+                            }
+                        }
+                    }
                     source.tags.entry(column.name.clone()).or_default();
                     source.tag_types.insert(
                         column.name.clone(),
@@ -734,12 +734,23 @@ pub(crate) enum ShardField<'a> {
     Constant(Value),
     Column(&'a str),
     LocalTimestamp(SourceTimeZone),
+    /// A per-reading calculated column, computed from other fields of the
+    /// same source and shard.
+    Calculated(Box<CalculatedField<'a>>),
+}
+
+pub(crate) struct CalculatedField<'a> {
+    pub calculation: crate::query::RowCalculation,
+    /// One field per input of the calculation, in its order.
+    pub inputs: Vec<ShardField<'a>>,
 }
 
 pub(crate) enum BoundShardField<'a> {
     Constant(&'a Value),
     Column(&'a str, &'a Column),
     LocalTimestamp(SourceTimeZone, &'a Column),
+    /// A calculated column, one value per row of the frame.
+    Computed(Column),
     Missing,
 }
 
@@ -757,6 +768,8 @@ impl ShardField<'_> {
                 .map_or(BoundShardField::Missing, |column| {
                     BoundShardField::Column(name, column)
                 }),
+            Self::Calculated(field) => crate::query::compute_calculated(field, frame)
+                .map_or(BoundShardField::Missing, BoundShardField::Computed),
         }
     }
 
@@ -770,6 +783,7 @@ impl BoundShardField<'_> {
         let (name, column) = match *self {
             Self::Constant(value) => return Ok(value.clone()),
             Self::Column(name, column) => (name, column),
+            Self::Computed(ref column) => ("", column),
             Self::LocalTimestamp(zone, column) => {
                 return Ok(match column.get(row)? {
                     AnyValue::Int64(value) => Value::Timestamp(zone.wall_time(value)),
@@ -849,6 +863,10 @@ pub(crate) fn resolve_field<'a>(
     if let Some(value) = source.tags.get(field) {
         return ShardField::Constant(metadata_value(columns, field, value));
     }
+    if let Some(name) = columns.calculated_field(source, field) {
+        return calculated_field(columns, source, shard, name)
+            .unwrap_or(ShardField::Constant(Value::Missing));
+    }
     if let Some(name) = columns.original_field(source, field) {
         if shard
             .columns
@@ -866,6 +884,70 @@ pub(crate) fn resolve_field<'a>(
         }
     }
     ShardField::Constant(Value::Missing)
+}
+
+/// Bind a source's per-reading calculated column to its inputs: metadata
+/// values (which take precedence over a measurement of the same name),
+/// measurement columns, and earlier calculated columns.
+fn calculated_field<'a>(
+    columns: &'a DatasetColumns,
+    source: &'a Source,
+    shard: &'a Shard,
+    name: &str,
+) -> Option<ShardField<'a>> {
+    let schema = &source.schema;
+    let position = schema
+        .calculated_columns
+        .iter()
+        .position(|column| column.name == name)?;
+    let metadata = crate::calculated::input_kinds([source]);
+    let calculation = crate::query::RowCalculation::parse(
+        &schema.calculated_columns[position].expression,
+        |input| {
+            Ok(metadata
+                .get(input)
+                .copied()
+                .or_else(|| {
+                    schema
+                        .fields
+                        .iter()
+                        .find(|field| field.name == input)
+                        .map(|field| match field.kind {
+                            Kind::Number => FieldKind::Number,
+                            Kind::Text => FieldKind::Text,
+                        })
+                })
+                .unwrap_or(FieldKind::Number))
+        },
+    )
+    .ok()?;
+    let inputs = calculation
+        .inputs()
+        .iter()
+        .map(|input| {
+            if source.tags.contains_key(input) {
+                return resolve_field(columns, source, shard, input);
+            }
+            // Only calculated columns defined earlier, so binding ends.
+            let earlier = schema.calculated_columns[..position]
+                .iter()
+                .any(|column| &column.name == input);
+            let calculated = schema
+                .calculated_columns
+                .iter()
+                .any(|column| &column.name == input);
+            match columns.dataset_name(source, input) {
+                Some(dataset) if earlier || !calculated => {
+                    resolve_field(columns, source, shard, dataset)
+                }
+                _ => ShardField::Constant(Value::Missing),
+            }
+        })
+        .collect();
+    Some(ShardField::Calculated(Box::new(CalculatedField {
+        calculation,
+        inputs,
+    })))
 }
 
 impl Dataset {

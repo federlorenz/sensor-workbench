@@ -249,11 +249,12 @@ applied. `start` and `end` are read-only and skipped, columns with blank or
 reserved names are ignored, and the status line reports added columns and rows
 with unknown identifiers.
 
-Calculated metadata columns (see `calculated_columns` under Import options)
-are filled in when sources are scanned, from the metadata known then. After
-entering or importing the metadata they use, choose **Dataset → Evaluate
-columns** to recompute them for every source, as one change that **Save
-dataset** keeps. It also uses the calculations in the schemas chosen in the
+Per-source calculated columns (see `calculated_columns` under Import
+options) are filled in when sources are scanned, from the metadata known
+then. After entering or importing the metadata they use, choose **Dataset →
+Evaluate columns** to recompute them for every source, as one change that
+**Save dataset** keeps. Per-reading calculated columns need no evaluation:
+they are computed as the data is read. It also uses the calculations in the schemas chosen in the
 scan dialog, matched by schema ID and version, so a calculation added to or
 changed in a schema file after scanning applies without a rescan. The status
 line reports how many values were calculated, how many were left blank, and
@@ -340,32 +341,54 @@ backend that supports file selection, with Zenity available as a fallback.
   not repeat a folder tag level or scan tag, and cannot use reserved names such
   as `identifier`, `start` or `end`.
 - Set `[[calculated_columns]]` (`[[schemas.calculated_columns]]` in a
-  combined file) to add number metadata columns computed from a source's
-  other metadata: schema `metadata_columns`, header metadata, folder and scan
-  tags, or columns added later. Expressions use the same syntax as
-  **Calculate column values**, without whole-column statistics. For example,
-  a UPAS gravimetric concentration in µg/m³ from filter weights in mg and
-  sampled volume in m³:
+  combined file) to add number columns computed from others. Expressions use
+  the same syntax as **Calculate column values**, without whole-column
+  statistics. What a calculation uses decides what it gives:
 
-  ```toml
-  [[calculated_columns]]
-  name = "gravimetric"
-  expression = "((col('post_weight [mg]') - col('pre_weight [mg]')) / col('sampled volume [m3]')) * 1000"
-  unit = "ug*m^-3"
-  ```
+  - **One value per source** when it uses only source metadata: schema
+    `metadata_columns`, header metadata, folder and scan tags, or columns
+    added later. The result is a metadata column, shown in **Sources**. It is
+    calculated when sources are scanned and again on **Dataset → Evaluate
+    columns**. For example, a UPAS gravimetric concentration in µg/m³ from
+    filter weights in mg and sampled volume in m³:
 
-  Columns are calculated in order, and each can use the ones before it. A
-  blank or missing input, or a result that is not a finite number (such as a
-  division by a zero volume), leaves the value empty. Numbers declared in the
-  schema, and columns whose filled-in values are all numbers, read as
-  numbers; other columns read as text. Calculations always read metadata: a
-  header row or metadata column that shares its name with a measurement (UPAS
-  logs have `SampledVolumeOffset` in both) gives its metadata value. A
-  calculation that refers only to a measurement's name, to itself or a later
-  calculated column, or that does not give numbers, is reported when the
-  schema loads. Calculated numbers are kept to 15 significant digits. Evaluation never overwrites
-  values entered in an existing column of the same name. Removing or renaming
-  a calculated column in **Sources** removes or renames its calculation.
+    ```toml
+    [[calculated_columns]]
+    name = "gravimetric"
+    expression = "((col('post_weight [mg]') - col('pre_weight [mg]')) / col('sampled volume [m3]')) * 1000"
+    unit = "ug*m^-3"
+    ```
+
+  - **One value per reading** when it uses a measurement. The result is a
+    measurement column named like the schema's others (`upas_PM2_5_corrected`),
+    computed whenever the data is read, so it follows metadata edits without
+    re-evaluating or rescanning. It can mix measurements with the source's
+    metadata, and works in tables, filters, sorting, aggregations and plots.
+    Line plots use the cadence of the measurement it is calculated from. Set
+    `simplified_view = true` to show it in Simplified tables:
+
+    ```toml
+    [[calculated_columns]]
+    name = "PM2_5_corrected"
+    expression = "col('PM2_5MC') * col('correction_factor')"
+    unit = "ug*m^-3"
+    simplified_view = true
+    ```
+
+  Columns are calculated in order, and each can use the ones before it; one
+  that uses a per-reading column gives a value per reading too. A blank or
+  missing input, or a result that is not a finite number (such as a division
+  by a zero volume), leaves the value empty. Numbers declared in the schema,
+  and metadata columns whose filled-in values are all numbers, read as
+  numbers; other metadata reads as text. Metadata takes precedence over a
+  measurement of the same name: a header row or metadata column such as UPAS
+  `SampledVolumeOffset`, which is also a measurement in the log, gives its
+  metadata value. A calculation that refers to itself or a later calculated
+  column, or does not give numbers, and a per-reading column named like a
+  measurement, are reported when the schema loads. Per-source values are kept
+  to 15 significant digits. Evaluation never overwrites values entered in an
+  existing column of the same name. Removing or renaming a per-source
+  calculated column in **Sources** removes or renames its calculation.
 - A CSV schema can capture file header rows as metadata. Add a
   `[csv.header_metadata]` table (`[schemas.csv.header_metadata]` in a combined
   file) for logs whose rows above the header row look like

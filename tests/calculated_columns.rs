@@ -252,7 +252,7 @@ fn calculations_do_not_overwrite_entered_values() -> anyhow::Result<()> {
 fn schemas_with_unusable_calculations_are_refused() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     for (index, (expression, expected)) in [
-        ("col('PM2.5') * 2", "is a measurement"),
+        ("col('PM2.5') > 2", "must give numbers"),
         ("col('result') + 1", "calculated here"),
         ("col('later') + 1", "calculated later"),
         (
@@ -284,5 +284,258 @@ fn schemas_with_unusable_calculations_are_refused() -> anyhow::Result<()> {
     let clash = "[[calculated_columns]]\nname = \"operator\"\nexpression = \"1\"\n";
     let error = config(temp.path(), "clash", clash).unwrap_err();
     assert!(format!("{error:#}").contains("repeats a metadata column name"));
+    Ok(())
+}
+
+#[test]
+fn calculations_on_measurements_give_a_value_per_reading() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        dataset::{Condition, Value},
+        line_plot,
+        plot_view::{PlotGeneral, PlotSettings, PlotType},
+        query::ViewIndex,
+        table_view::{
+            Aggregation, OwnedFilter, Sort, Statistic, TableEdit, TableHistory, TableLayout,
+        },
+    };
+    let temp = tempfile::tempdir()?;
+    let calculations = "[[calculated_columns]]\nname = \"corrected\"\n\
+        expression = \"col('PM2.5') * col('sampled volume [m3]')\"\nunit = \"ug\"\n\
+        simplified_view = true\n\
+        [[calculated_columns]]\nname = \"doubled\"\nexpression = \"col('corrected') * 2\"\n\
+        [[calculated_columns]]\nname = \"runtime_minutes\"\nexpression = \"col('Runtime') * 60\"\n";
+    let config = self::config(temp.path(), "schemas", calculations)?;
+    let schema = &config.schemas[0];
+    assert_eq!(calculated::per_reading(schema), [true, true, false]);
+    let (cache, revision) = scan(temp.path(), &config)?;
+
+    // Per-reading columns are measurement columns, not metadata.
+    let source = &revision.sources[0];
+    assert!(!source.tags.contains_key("corrected"));
+    assert_eq!(source.tags["runtime_minutes"], "1440");
+    let columns = DatasetColumns::new(&revision);
+    let field = |name: &str| {
+        columns
+            .schema
+            .fields
+            .iter()
+            .find(|field| field.name == name)
+    };
+    let corrected = field("upas_corrected").expect("calculated measurement column");
+    assert_eq!(
+        (&corrected.kind, corrected.unit.as_str()),
+        (&Kind::Number, "ug")
+    );
+    assert!(corrected.simplified_view);
+    assert!(field("upas_doubled").is_some());
+    assert!(field("corrected").is_none());
+
+    let read = |revision: &Revision, history: &TableHistory| -> anyhow::Result<Vec<Vec<Value>>> {
+        let index = ViewIndex::new(&cache, revision, &history.settings()?)?;
+        let fields = index.fields().to_vec();
+        let wanted: Vec<_> = ["upas_PM2.5", "upas_corrected", "upas_doubled"]
+            .iter()
+            .filter_map(|name| fields.iter().position(|field| field == name))
+            .collect();
+        let rows = index.read_columns(&cache, revision, 0..index.row_count(), 0..fields.len())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| wanted.iter().map(|&column| row[column].clone()).collect())
+            .collect())
+    };
+    let full = TableHistory::new(TableLayout::Full);
+    // The volume is not entered yet, so nothing can be calculated.
+    let rows = read(&revision, &full)?;
+    assert_eq!(rows.len(), 4);
+    assert!(rows
+        .iter()
+        .all(|row| row[1] == Value::Missing && row[2] == Value::Missing));
+
+    // Entering the volume changes the readings at once, without evaluating.
+    let keys: Vec<_> = revision
+        .sources
+        .iter()
+        .map(|source| source.key.clone())
+        .collect();
+    let volumes: Vec<_> = keys
+        .iter()
+        .zip(["1.5", "2"])
+        .map(|(key, volume)| (key.as_str(), "sampled volume [m3]", volume))
+        .collect();
+    let revision = edit_sources(
+        &cache,
+        &revision,
+        SourceEdit::SetMetadata {
+            new_columns: &[],
+            assignments: &volumes,
+        },
+    )?;
+    let mut rows = read(&revision, &full)?;
+    rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let numbers = |rows: &[Vec<Value>]| -> Vec<Vec<f64>> {
+        rows.iter()
+            .map(|row| {
+                row.iter()
+                    .map(|value| match value {
+                        Value::Number(number) => *number,
+                        other => panic!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    assert_eq!(
+        numbers(&rows),
+        [
+            [1.0, 1.5, 3.0],
+            [1.0, 2.0, 4.0],
+            [2.0, 3.0, 6.0],
+            [2.0, 4.0, 8.0]
+        ]
+    );
+
+    // Filters and sorting use the calculated readings.
+    let mut filtered = TableHistory::new(TableLayout::Full);
+    filtered.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: "upas_corrected".into(),
+            condition: Condition::Gt(Value::Number(2.5)),
+        },
+    })?;
+    filtered.push(TableEdit::Sort {
+        by: Some(Sort {
+            field: "upas_corrected".into(),
+            descending: true,
+        }),
+    })?;
+    assert_eq!(
+        numbers(&read(&revision, &filtered)?),
+        [[2.0, 4.0, 8.0], [2.0, 3.0, 6.0]]
+    );
+
+    // Table calculations and filters on calculated values can use it.
+    let mut edited = TableHistory::new(TableLayout::Full);
+    edited.push(TableEdit::ColumnValues {
+        edit: sensor_workbench::table_view::ColumnEdit::Calculate {
+            target: "plus_one".into(),
+            expression: "col('upas_corrected') + 1".into(),
+            kind: sensor_workbench::table_view::ColumnKind::Number,
+        },
+    })?;
+    edited.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: "plus_one".into(),
+            condition: Condition::Ge(Value::Number(4.0)),
+        },
+    })?;
+    let index = ViewIndex::new(&cache, &revision, &edited.settings()?)?;
+    assert_eq!(index.row_count(), 2);
+
+    // A Simplified table starts with it.
+    let simplified = ViewIndex::new(
+        &cache,
+        &revision,
+        &TableHistory::new(TableLayout::Simplified).settings()?,
+    )?;
+    assert!(simplified
+        .fields()
+        .iter()
+        .any(|field| field == "upas_corrected"));
+
+    // Aggregations read it like any measurement.
+    let mut aggregated = TableHistory::new(TableLayout::Full);
+    aggregated.push(TableEdit::Aggregate {
+        specification: Aggregation {
+            time_basis: Default::default(),
+            group_by: vec!["site".into()],
+            values: vec!["upas_corrected".into()],
+            statistics: vec![Statistic::Mean, Statistic::Count],
+            time: None,
+            calendar: None,
+            completeness: None,
+        },
+    })?;
+    let index = ViewIndex::new(&cache, &revision, &aggregated.settings()?)?;
+    let rows = index.read_columns(&cache, &revision, 0..index.row_count(), 0..3)?;
+    let means: Vec<_> = rows.iter().map(|row| row[1].clone()).collect();
+    assert_eq!(means, [Value::Number(2.25), Value::Number(3.0)]);
+
+    // And line plots draw it.
+    let plot = PlotSettings {
+        general: PlotGeneral {
+            plot_type: PlotType::Line,
+            x: vec!["timestamp".into()],
+            y: vec!["upas_corrected".into()],
+        },
+        ..PlotSettings::default()
+    };
+    let series = line_plot::prepare_plot(&cache, &revision, &full.settings()?, &plot)?;
+    let points: usize = series
+        .iter()
+        .flat_map(|series| series.paths())
+        .map(Vec::len)
+        .sum();
+    assert_eq!(points, 4);
+
+    // Evaluate columns stores only the per-source values, and says which
+    // columns are computed per reading.
+    let evaluation = calculated::plan(&revision, None)?;
+    assert_eq!(evaluation.columns, ["runtime_minutes"]);
+    assert_eq!(evaluation.reading_columns, ["corrected", "doubled"]);
+    assert!(evaluation.summary().contains("computed per reading"));
+    Ok(())
+}
+
+#[test]
+fn per_reading_calculations_added_after_scanning_need_no_rescan() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let config = self::config(temp.path(), "schemas", "")?;
+    let (cache, revision) = scan(temp.path(), &config)?;
+    let updated = self::config(
+        temp.path(),
+        "updated",
+        "[[calculated_columns]]\nname = \"tenfold\"\nexpression = \"col('PM2.5') * 10\"\n",
+    )?;
+    let (revision, evaluation) = evaluate(&cache, &revision, Some(&updated))?;
+    assert!(evaluation.columns.is_empty());
+    assert_eq!(evaluation.reading_columns, ["tenfold"]);
+    assert!(DatasetColumns::new(&revision)
+        .schema
+        .fields
+        .iter()
+        .any(|field| field.name == "upas_tenfold"));
+    let index = sensor_workbench::query::ViewIndex::new(
+        &cache,
+        &revision,
+        &sensor_workbench::table_view::TableHistory::new(
+            sensor_workbench::table_view::TableLayout::Full,
+        )
+        .settings()?,
+    )?;
+    let column = index
+        .fields()
+        .iter()
+        .position(|field| field == "upas_tenfold")
+        .unwrap();
+    let rows = index.read_columns(
+        &cache,
+        &revision,
+        0..index.row_count(),
+        0..index.fields().len(),
+    )?;
+    let mut values: Vec<_> = rows
+        .iter()
+        .map(|row| match row[column] {
+            sensor_workbench::dataset::Value::Number(number) => number,
+            ref other => panic!("{other:?}"),
+        })
+        .collect();
+    values.sort_by(f64::total_cmp);
+    assert_eq!(values, [10.0, 10.0, 20.0, 20.0]);
+
+    // A per-reading column cannot share its name with a measurement.
+    let clash = "[[calculated_columns]]\nname = \"PM2.5\"\nexpression = \"col('PM2.5') * 10\"\n";
+    let error = self::config(temp.path(), "clash", clash).unwrap_err();
+    assert!(format!("{error:#}").contains("share its name with a measurement"));
     Ok(())
 }
