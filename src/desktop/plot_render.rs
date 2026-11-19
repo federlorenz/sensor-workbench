@@ -10,6 +10,7 @@ use plotters::{
     coord::{
         cartesian::MeshLine,
         ranged1d::{BoldPoints, LightPoints, Ranged},
+        types::RangedCoordf64,
         Shift,
     },
     prelude::*,
@@ -462,10 +463,6 @@ fn draw_figure<DB: DrawingBackend>(
     let gap = px(10);
     let stroke = px(2).max(1) as u32;
     let hairline = px(1).max(1) as u32;
-    let tick_extra = visual.tick_label_size.saturating_sub(17);
-    let axis_extra = visual.axis_label_size.saturating_sub(20);
-    let x_area = px(57 + tick_extra + axis_extra);
-    let y_area = px(96 + 6 * tick_extra + axis_extra);
     let (mut x_min, mut x_max, mut y_min, mut y_max) =
         (i64::MAX, i64::MIN, f64::INFINITY, f64::NEG_INFINITY);
     for (index, (x, y)) in series
@@ -508,6 +505,55 @@ fn draw_figure<DB: DrawingBackend>(
         _ => "Datetime",
     };
     let y_label = plot.y_label();
+
+    // Axis layout, measured from the text it holds. Plotters puts tick labels
+    // two tick lengths from the axis; below the X tick labels comes the shared
+    // date when it is shown, then the axis title, each a small gap apart.
+    let tick_font = (family, px(visual.tick_label_size)).into_font();
+    let title_font = (family, px(visual.axis_label_size)).into_font();
+    let text_size = |font: &FontDesc, text: &str| {
+        font.box_size(text)
+            .map(|(width, height)| (width as i32, height as i32))
+            .map_err(|error| anyhow!("Could not measure axis text. {error:?}"))
+    };
+    let tick_mark = px(5);
+    let label_distance = 2 * tick_mark;
+    let title_gap = px(6);
+    let row_gap = px(3);
+    let tick_height = text_size(&tick_font, "0123456789:-")?.1;
+    let format_y = |value: f64| {
+        let y = value * scale;
+        if y != 0.0 && (y.abs() < 0.01 || y.abs() >= 1e5) {
+            format!("{y:.2e}")
+        } else {
+            format!("{y:.3}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned()
+        }
+    };
+    let y_range = (low - padding)..(high + padding);
+    let y_ticks = 6;
+    let widest_y_label = RangedCoordf64::from(y_range.clone())
+        .key_points(y_ticks)
+        .into_iter()
+        .map(|value| text_size(&tick_font, &format_y(value)).map(|(width, _)| width))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    let x_title_height = text_size(&title_font, x_label)?.1;
+    let y_title_height = text_size(&title_font, &y_label)?.1;
+    // Where the X title starts below the axis, with or without the shared date.
+    let x_title_top = |offset_row: bool| {
+        label_distance
+            + tick_height
+            + if offset_row { row_gap + tick_height } else { 0 }
+            + title_gap
+    };
+    let x_area_for = |offset_row: bool| x_title_top(offset_row) + x_title_height + px(2);
+    let x_area = x_area_for(visual.concise_dates && visual.date_offset);
+    let y_area = label_distance + widest_y_label + title_gap + y_title_height + px(2);
     let all_entries = legend_entries(plot, colors, panel_variables, 0..series.len());
     let font = (family, px(visual.legend_size)).into_font();
     use LegendPosition::*;
@@ -613,18 +659,19 @@ fn draw_figure<DB: DrawingBackend>(
                 chart_area = chart_area.margin(top + height as i32 + padding, 0, 0, 0);
                 title_row = Some((title, font, width as i32, offset.1 + top));
             }
-            let y_range = (low - padding)..(high + padding);
-            let chart_builder = |x_axis| {
+            let chart_builder = |x_axis, x_area| {
                 ChartBuilder::on(&chart_area)
-                    .margin(px(18))
+                    .margin_top(px(18))
+                    .margin_right(px(18))
+                    .margin_left(px(6))
+                    .margin_bottom(px(6))
                     .x_label_area_size(x_area)
                     .y_label_area_size(y_area)
                     .build_cartesian_2d(x_axis, y_range.clone())
                     .map_err(draw_error)
             };
-            let tick_font = (family, px(visual.tick_label_size)).into_font();
             // Measure the plotting width first, then choose the ticks.
-            let (x_pixels, _) = chart_builder((x_min..x_max).with_key_points(Vec::new()))?
+            let (x_pixels, _) = chart_builder((x_min..x_max).with_key_points(Vec::new()), x_area)?
                 .plotting_area()
                 .get_pixel_range();
             let axis_width = x_pixels.end - x_pixels.start;
@@ -652,10 +699,14 @@ fn draw_figure<DB: DrawingBackend>(
                     })
             });
             let x_ticks = time_axis.ticks.len().max(1);
+            // The X label area holds a row for the shared date only when
+            // there is one to show.
+            let shared_date = time_axis.offset.as_ref().filter(|_| visual.date_offset);
             let mut chart = chart_builder(
                 (x_min..x_max)
                     .with_key_points(time_axis.ticks.clone())
                     .with_light_points(time_axis.minor.clone()),
+                x_area_for(shared_date.is_some()),
             )?;
             let (x_pixels, y_pixels) = chart.plotting_area().get_pixel_range();
             if let Some((title, font, width, top)) = title_row {
@@ -671,7 +722,6 @@ fn draw_figure<DB: DrawingBackend>(
                 area.draw_text(title, &style, (centre, top))
                     .map_err(draw_error)?;
             }
-            let y_ticks = 6;
             let coords = chart.as_coord_spec();
             fn endpoints<X: Ranged, Y: Ranged>(
                 line: MeshLine<'_, X, Y>,
@@ -730,47 +780,53 @@ fn draw_figure<DB: DrawingBackend>(
                 .x_labels(x_ticks)
                 .y_labels(y_ticks)
                 .label_style(tick_font.color(&foreground))
-                .axis_desc_style(
-                    (family, px(visual.axis_label_size))
-                        .into_font()
-                        .color(&foreground),
-                )
-                .x_desc(x_label)
-                .y_desc(&y_label)
                 .disable_mesh()
                 // Plotters sizes tick marks in backend pixels; scale them with
                 // the rest of the figure so they keep their length at any DPI.
-                .set_all_tick_mark_size(px(5))
+                .set_all_tick_mark_size(tick_mark)
                 .axis_style(foreground.stroke_width(hairline))
                 .x_label_formatter(&|value| time_axis.label(*value).to_owned())
-                .y_label_formatter(&|value| {
-                    let y = value * scale;
-                    if y != 0.0 && (y.abs() < 0.01 || y.abs() >= 1e5) {
-                        format!("{y:.2e}")
-                    } else {
-                        format!("{y:.3}")
-                            .trim_end_matches('0')
-                            .trim_end_matches('.')
-                            .to_owned()
-                    }
-                })
+                .y_label_formatter(&|value| format_y(*value))
                 .draw()
                 .map_err(draw_error)?;
-            if let Some(offset) = time_axis.offset.as_ref().filter(|_| visual.date_offset) {
-                // The shared date context, under the right end of the tick labels.
-                let tick_height = tick_font
-                    .box_size("0")
-                    .map_or(0, |(_, height)| height as i32);
+            if let Some(shared_date) = shared_date {
+                // The shared date, under the right end of the tick labels.
                 let style = TextStyle::from(tick_font.clone())
                     .color(&foreground)
                     .pos(Pos::new(HPos::Right, VPos::Top));
-                area.draw_text(
-                    offset,
-                    &style,
-                    (x_pixels.end, y_pixels.end + px(16) + tick_height),
-                )
-                .map_err(draw_error)?;
+                let top = y_pixels.end + label_distance + tick_height + row_gap;
+                area.draw_text(shared_date, &style, (x_pixels.end, top))
+                    .map_err(draw_error)?;
             }
+            // Axis titles sit just beyond the tick labels, centred on the box.
+            let x_title = TextStyle::from(title_font.clone())
+                .color(&foreground)
+                .pos(Pos::new(HPos::Center, VPos::Top));
+            area.draw_text(
+                x_label,
+                &x_title,
+                (
+                    (x_pixels.start + x_pixels.end) / 2,
+                    y_pixels.end + x_title_top(shared_date.is_some()),
+                ),
+            )
+            .map_err(draw_error)?;
+            let y_title = TextStyle::from(title_font.clone().transform(FontTransform::Rotate270))
+                .color(&foreground)
+                .pos(Pos::new(HPos::Center, VPos::Center));
+            area.draw_text(
+                &y_label,
+                &y_title,
+                (
+                    x_pixels.start
+                        - label_distance
+                        - widest_y_label
+                        - title_gap
+                        - y_title_height / 2,
+                    (y_pixels.start + y_pixels.end) / 2,
+                ),
+            )
+            .map_err(draw_error)?;
             for &index in &panel.series {
                 let line = &series[index];
                 let color = colors[index];
@@ -981,14 +1037,20 @@ mod tests {
             let pixel = outside_image.pixels[y * width + x];
             u32::from(pixel.r()) + u32::from(pixel.g()) + u32::from(pixel.b()) < 3 * 128
         };
-        for half in [0..width / 2, width / 2..width] {
+        // The second range starts a little left of centre so that it holds the
+        // whole of the right-hand box.
+        for half in [0..width / 2, width / 2 - 40..width] {
             let (frame_row, frame) = (0..height)
                 .find_map(|y| {
-                    let run: Vec<_> = half.clone().filter(|&x| dark(x, y)).collect();
-                    (run.len() > 100).then(|| (y, (run[0], run[run.len() - 1])))
+                    // The first unbroken dark run: the top edge of this box,
+                    // not the start of the next panel's.
+                    let start = half.clone().find(|&x| dark(x, y))?;
+                    let end = (start..half.end).take_while(|&x| dark(x, y)).last()?;
+                    (end - start > 100).then_some((y, (start, end)))
                 })
                 .expect("a plotting box");
-            let title: Vec<_> = (0..frame_row)
+            // Rows well above the frame, clear of the top Y tick label.
+            let title: Vec<_> = (0..frame_row.saturating_sub(12))
                 .flat_map(|y| half.clone().filter(move |&x| dark(x, y)))
                 .collect();
             let (left, right) = (title.iter().min().unwrap(), title.iter().max().unwrap());
@@ -1317,8 +1379,8 @@ mod tests {
         assert_eq!(render_bitmap(&figure, 192.0)?.size, [1228, 922]);
         assert_eq!(render_bitmap(&figure, 48.0)?.size, [307, 231]);
         let image = render_bitmap(&figure, 96.0)?;
-        // Without the shared date, only the corner under the axis's right end
-        // changes: the ticks and their labels stay.
+        // Axis titles sit just beyond the tick labels. Without the shared date,
+        // the X labels take one row less, so the plotting box grows into it.
         let no_offset = PlotVisual {
             date_offset: false,
             ..settings.visual.clone()
@@ -1330,19 +1392,59 @@ mod tests {
             },
             96.0,
         )?;
-        let [width, height] = image.size;
-        let changed: Vec<_> = (0..image.pixels.len())
-            .filter(|index| image.pixels[*index] != plain.pixels[*index])
-            .map(|index| (index % width, index / width))
-            .collect();
-        assert!(!changed.is_empty());
-        assert!(
-            changed
-                .iter()
-                .all(|(x, y)| *x > width / 2 && *y > height * 4 / 5),
-            "{:?}",
-            changed.iter().min()
-        );
+        let layout = |image: &egui::ColorImage| {
+            let [width, height] = image.size;
+            let dark = |x: usize, y: usize| {
+                let pixel = image.pixels[y * width + x];
+                u32::from(pixel.r()) + u32::from(pixel.g()) + u32::from(pixel.b()) < 3 * 128
+            };
+            // The frame's bottom row and left column are the longest dark lines.
+            let bottom = (0..height)
+                .filter(|&y| (0..width).filter(|&x| dark(x, y)).count() > 200)
+                .max()
+                .unwrap();
+            let left = (0..width)
+                .filter(|&x| (0..height).filter(|&y| dark(x, y)).count() > 200)
+                .min()
+                .unwrap();
+            // Runs of rows (or columns) holding any dark pixel: tick marks and
+            // labels first, then the title furthest out.
+            let runs = |lines: Vec<bool>| {
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                for (index, inked) in lines.into_iter().enumerate() {
+                    match runs.last_mut() {
+                        Some(run) if inked && run.1 + 1 == index => run.1 = index,
+                        _ if inked => runs.push((index, index)),
+                        _ => {}
+                    }
+                }
+                runs
+            };
+            let below = runs(
+                (bottom + 1..height)
+                    .map(|y| (0..width).any(|x| dark(x, y)))
+                    .collect(),
+            );
+            let beside = runs(
+                (0..left)
+                    .map(|x| (bottom / 4..bottom).any(|y| dark(x, y)))
+                    .collect(),
+            );
+            let x_gap = below[below.len() - 1].0 - below[below.len() - 2].1;
+            let y_gap = beside[1].0 - beside[0].1;
+            (bottom, below.len(), x_gap, y_gap)
+        };
+        let (bottom, rows, x_gap, y_gap) = layout(&image);
+        let (plain_bottom, plain_rows, plain_x_gap, plain_y_gap) = layout(&plain);
+        // Tick marks, tick labels, shared date and title; one row less without.
+        assert_eq!((rows, plain_rows), (4, 3));
+        assert!(plain_bottom > bottom + 10, "{bottom} {plain_bottom}");
+        for gap in [x_gap, y_gap, plain_x_gap, plain_y_gap] {
+            assert!(
+                (3..=12).contains(&gap),
+                "{x_gap} {y_gap} {plain_x_gap} {plain_y_gap}"
+            );
+        }
         assert_eq!(image.size, [614, 461]);
         // Supersampling leaves blends between each line colour and the white
         // background, which a bitmap drawn without anti-aliasing never has.
