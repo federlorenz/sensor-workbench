@@ -8,7 +8,7 @@ use anyhow::Result;
 use eframe::egui;
 use sensor_workbench::{
     line_plot::{column_unit, prepare_plot, validate_plot},
-    plot_view::{PlotCanvas, PlotComponents, PlotLegend, PlotSettings, PlotVisual},
+    plot_view::{PlotAxes, PlotCanvas, PlotComponents, PlotLegend, PlotSettings, PlotVisual},
     records::ReadCancellation,
 };
 use std::{
@@ -38,6 +38,7 @@ struct Appearance {
     canvas: PlotCanvas,
     panel_variables: Vec<String>,
     components: PlotComponents,
+    axes: PlotAxes,
 }
 
 impl Appearance {
@@ -54,6 +55,7 @@ impl Appearance {
             panel_variables: &self.panel_variables,
             colors,
             components: &self.components,
+            axes: &self.axes,
         }
     }
 
@@ -235,6 +237,7 @@ impl PlotDisplay {
             canvas: settings.canvas.clone(),
             panel_variables: settings.panel_variables().cloned().collect(),
             components: settings.components.clone(),
+            axes: settings.axes.clone(),
             visual: PlotVisual {
                 resize_preview: true,
                 ..settings.visual.clone()

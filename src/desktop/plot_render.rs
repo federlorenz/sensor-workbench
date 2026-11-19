@@ -2,8 +2,8 @@ use super::{
     plot_fonts,
     plot_legend::{self, LegendKey, LegendLayout},
     plot_marks::{
-        bar_value, bin_edges, category_ticks, error_bar, format_number, histogram, numeric_ticks,
-        BoxStats,
+        bar_value, bin_edges, category_ticks, error_bar, format_number, histogram, normalise,
+        numeric_ticks, BoxStats,
     },
     table_controls::heading,
     time_ticks::TimeAxis,
@@ -24,8 +24,8 @@ use sensor_workbench::{
     dataset::Value,
     line_plot::{LineIdentity, PlotSeries as PreparedSeries, SeriesData},
     plot_view::{
-        BarStatistic, HistogramLayout, LegendPosition, PlotCanvas, PlotComponents, PlotGeneral,
-        PlotLegend, PlotType, PlotVisual,
+        BarStatistic, HistogramLayout, LegendPosition, PlotAxes, PlotCanvas, PlotComponents,
+        PlotGeneral, PlotLegend, PlotType, PlotVisual,
     },
     query::display_view_cell,
     records,
@@ -101,6 +101,7 @@ pub(super) struct PreparedPlot {
     series: Vec<PreparedSeries>,
     /// The unit of each Y column, where the schema gives one.
     y_units: Vec<Option<String>>,
+    geometry: std::sync::Mutex<Option<(GeometryKey, std::sync::Arc<Geometry>)>>,
 }
 
 impl PreparedPlot {
@@ -113,6 +114,7 @@ impl PreparedPlot {
             general,
             series,
             y_units,
+            geometry: std::sync::Mutex::new(None),
         }
     }
 
@@ -297,6 +299,7 @@ pub(super) struct Figure<'a> {
     /// A colour for each series, from [`series_colors`].
     pub colors: &'a [RGBColor],
     pub components: &'a PlotComponents,
+    pub axes: &'a PlotAxes,
 }
 
 /// Render at the visual settings' DPI, as a PNG export does.
@@ -318,6 +321,7 @@ pub(super) fn render_line(
         panel_variables,
         colors: &colors,
         components: &PlotComponents::default(),
+        axes: &PlotAxes::default(),
     };
     render_bitmap(&figure, f64::from(visual.dpi))
 }
@@ -471,29 +475,34 @@ struct Bar {
 
 enum XAxis {
     /// Times in milliseconds, ticked as `AutoDateLocator` does.
-    Time {
-        first: i64,
-        last: i64,
-    },
+    Time,
     Numeric,
     /// Categories at 0, 1, 2…, named in order.
     Categories(Vec<String>),
 }
 
-/// The axes and marks of a figure, shared by all its panels.
+/// The marks of a figure and the extent of each series, shared by all its
+/// panels. Building it reads every value, so it is cached on the prepared plot
+/// for the settings it depends on.
 struct Geometry {
     x_axis: XAxis,
-    /// The X range shown.
-    x: (f64, f64),
-    /// The extent of the marks along Y, before padding.
-    y: (f64, f64),
+    marks: Vec<Marks>,
+    /// Each series' extent along X and along Y, in data units.
+    extents: Vec<Extent>,
     /// Bars and histograms rest on zero, so Y is not padded past it.
     zero_based: bool,
-    marks: Vec<Marks>,
     /// Each series' offset from its category's centre, and the width it may
     /// use, for side-by-side boxes and bars.
     slots: Vec<(f64, f64)>,
     edges: Vec<f64>,
+}
+
+/// What a cached geometry was built for: the mark settings and the panels,
+/// which decide stacking, side-by-side slots and histogram denominators.
+#[derive(Clone, PartialEq)]
+struct GeometryKey {
+    components: PlotComponents,
+    panel_variables: Vec<String>,
 }
 
 /// 4% of a span on each side, or a small fixed margin around a single value.
@@ -506,17 +515,120 @@ fn padded((low, high): (f64, f64)) -> (f64, f64) {
     (low - padding, high + padding)
 }
 
+/// The X and Y range of some marks, each low then high. Empty marks have
+/// infinite ends the wrong way round.
+type Extent = ((f64, f64), (f64, f64));
+
+fn union(extents: impl Iterator<Item = (f64, f64)>) -> (f64, f64) {
+    extents.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (a, b)| {
+        (low.min(a), high.max(b))
+    })
+}
+
+/// Each panel's X and Y ranges, in plot units.
+fn panel_ranges(
+    plot_type: PlotType,
+    geometry: &Geometry,
+    panels: &[Panel],
+    axes: &PlotAxes,
+) -> Result<Vec<Extent>> {
+    // Limits typed for another plot type, such as times kept after a
+    // switch from a line plot, are reported where they can be changed.
+    let under_axes = |error: anyhow::Error| anyhow!("{error}. Change it under Axes.");
+    let x_limits = axes.x_limits(plot_type).map_err(under_axes)?;
+    let y_limits = axes.y_limits().map_err(under_axes)?;
+    // Each panel's ranges: from all series when panels share an axis, or from
+    // its own; padded as Matplotlib pads them (not past zero for bars and
+    // histograms, whose sticky edges keep them on it); then any typed limits.
+    let all_series: Vec<usize> = (0..geometry.extents.len()).collect();
+    let extent = |members: &[usize], axis: fn(&Extent) -> (f64, f64)| {
+        let range = union(members.iter().map(|&index| axis(&geometry.extents[index])));
+        // A panel with no readings of its own keeps the shared range.
+        if range.0 <= range.1 {
+            range
+        } else {
+            union(
+                all_series
+                    .iter()
+                    .map(|&index| axis(&geometry.extents[index])),
+            )
+        }
+    };
+    panels
+        .iter()
+        .map(|panel| {
+            let members = |shared: bool| if shared { &all_series } else { &panel.series };
+            let x = extent(members(axes.share_x), |extent| extent.0);
+            let y = extent(members(axes.share_y), |extent| extent.1);
+            anyhow::ensure!(x.0.is_finite() && y.0.is_finite(), "No data to plot");
+            let x = match plot_type {
+                // Lines span their readings; a single time gets two seconds.
+                PlotType::Line if x.0 == x.1 => (x.0 - 1000.0, x.1 + 1000.0),
+                PlotType::Line | PlotType::Box | PlotType::Bar => x,
+                PlotType::Scatter | PlotType::Histogram => padded(x),
+            };
+            let padded_y = padded(y);
+            let y = (
+                if geometry.zero_based && y.0 >= 0.0 {
+                    y.0
+                } else {
+                    padded_y.0
+                },
+                if geometry.zero_based && y.1 <= 0.0 {
+                    y.1
+                } else {
+                    padded_y.1
+                },
+            );
+            let x = (x_limits.0.unwrap_or(x.0), x_limits.1.unwrap_or(x.1));
+            let y = (y_limits.0.unwrap_or(y.0), y_limits.1.unwrap_or(y.1));
+            anyhow::ensure!(
+                x.0 < x.1,
+                "The X limits leave no range: set the other limit too"
+            );
+            anyhow::ensure!(
+                y.0 < y.1,
+                "The Y limits leave no range: set the other limit too"
+            );
+            Ok((x, y))
+        })
+        .collect()
+}
+
+impl PreparedPlot {
+    /// The geometry for these settings, built once and reused by redraws
+    /// that change only the legend, appearance, axes or resolution.
+    fn geometry(
+        &self,
+        components: &PlotComponents,
+        panels: &[Panel],
+        panel_variables: &[String],
+    ) -> Result<std::sync::Arc<Geometry>> {
+        let key = GeometryKey {
+            components: components.clone(),
+            panel_variables: panel_variables.to_vec(),
+        };
+        let mut cache = self
+            .geometry
+            .lock()
+            .map_err(|_| anyhow!("The plot cache is unavailable"))?;
+        if let Some((cached, geometry)) = cache.as_ref() {
+            if *cached == key {
+                return Ok(geometry.clone());
+            }
+        }
+        let geometry = std::sync::Arc::new(geometry(self, components, panels)?);
+        *cache = Some((key, geometry.clone()));
+        Ok(geometry)
+    }
+}
+
 fn geometry(
     plot: &PreparedPlot,
     components: &PlotComponents,
     panels: &[Panel],
 ) -> Result<Geometry> {
     let series = &plot.series;
-    let mut y = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut extend = |value: f64| {
-        y.0 = y.0.min(value);
-        y.1 = y.1.max(value);
-    };
     fn values(line: &PreparedSeries) -> &[(Value, Vec<f64>)] {
         match &line.data {
             SeriesData::Values(categories) => categories,
@@ -543,12 +655,10 @@ fn geometry(
             (Some(field), value) => display_view_cell(field, (*value).clone()),
         })
         .collect();
+    let categories = (-0.5, category_names.len() as f64 - 0.5);
     // Side-by-side slots within each category, among a panel's series.
     let mut slots = vec![(0.0, 0.8); series.len()];
-    let stacked = match plot.general.plot_type {
-        PlotType::Bar => components.stacked_bars,
-        _ => false,
-    };
+    let stacked = plot.general.plot_type == PlotType::Bar && components.stacked_bars;
     if matches!(plot.general.plot_type, PlotType::Box | PlotType::Bar) && !stacked {
         for panel in panels {
             let width = 0.8 / panel.series.len() as f64;
@@ -559,67 +669,77 @@ fn geometry(
     }
     let mut edges = Vec::new();
     let mut marks: Vec<Marks> = Vec::with_capacity(series.len());
-    let (x_axis, x, zero_based) = match plot.general.plot_type {
+    let mut extents = Vec::with_capacity(series.len());
+    let (x_axis, zero_based) = match plot.general.plot_type {
         PlotType::Line => {
-            let mut x = (i64::MAX, i64::MIN);
-            for (index, (time, value)) in series
-                .iter()
-                .flat_map(|line| line.paths())
-                .flatten()
-                .enumerate()
-            {
-                if index % 8192 == 0 {
-                    records::check_cancelled()?;
-                }
-                if let Some(value) = value {
-                    x = (x.0.min(*time), x.1.max(*time));
-                    extend(*value);
-                }
-            }
-            marks.extend(series.iter().map(|_| Marks::Lines));
-            let (first, last) = x;
-            let shown = if first == last {
-                (first.saturating_sub(1000), last.saturating_add(1000))
-            } else {
-                x
-            };
-            (
-                XAxis::Time { first, last },
-                (shown.0 as f64, shown.1 as f64),
-                false,
-            )
-        }
-        PlotType::Scatter => {
-            let mut x = (f64::INFINITY, f64::NEG_INFINITY);
             for line in series {
-                if let SeriesData::Points(points) = &line.data {
-                    for (px, py) in points {
-                        x = (x.0.min(*px), x.1.max(*px));
-                        extend(*py);
+                records::check_cancelled()?;
+                let (mut x, mut y) = ((i64::MAX, i64::MIN), (f64::INFINITY, f64::NEG_INFINITY));
+                for (time, value) in line.paths().iter().flatten() {
+                    if let Some(value) = value {
+                        x = (x.0.min(*time), x.1.max(*time));
+                        y = (y.0.min(*value), y.1.max(*value));
                     }
                 }
+                // A series without readings has an empty extent.
+                let x = if x.0 <= x.1 {
+                    (x.0 as f64, x.1 as f64)
+                } else {
+                    (f64::INFINITY, f64::NEG_INFINITY)
+                };
+                extents.push((x, y));
+                marks.push(Marks::Lines);
+            }
+            (XAxis::Time, false)
+        }
+        PlotType::Scatter => {
+            for line in series {
+                let points = match &line.data {
+                    SeriesData::Points(points) => points.as_slice(),
+                    _ => &[],
+                };
+                extents.push((
+                    union(points.iter().map(|(x, _)| (*x, *x))),
+                    union(points.iter().map(|(_, y)| (*y, *y))),
+                ));
                 marks.push(Marks::Points);
             }
-            (XAxis::Numeric, padded(x), false)
+            (XAxis::Numeric, false)
         }
         PlotType::Histogram => {
-            let mut range = (f64::INFINITY, f64::NEG_INFINITY);
-            for (_, readings) in series.iter().flat_map(values) {
-                for value in readings {
-                    range = (range.0.min(*value), range.1.max(*value));
-                }
-            }
+            let range = union(
+                series
+                    .iter()
+                    .flat_map(values)
+                    .flat_map(|(_, readings)| readings.iter().map(|value| (*value, *value))),
+            );
             anyhow::ensure!(range.0.is_finite(), "No data to plot");
             edges = bin_edges(range.0, range.1, components.bins as usize);
-            let heights: Vec<Vec<f64>> = series
+            let counts: Vec<Vec<f64>> = series
                 .iter()
                 .map(|line| {
                     let readings: Vec<f64> = values(line)
                         .iter()
                         .flat_map(|(_, readings)| readings.iter().copied())
                         .collect();
-                    histogram(&readings, &edges, components.scale)
+                    histogram(&readings, &edges)
                 })
+                .collect();
+            // Percentages and densities are of each series' readings, or of
+            // all readings in its panel.
+            let mut totals: Vec<f64> = counts.iter().map(|counts| counts.iter().sum()).collect();
+            if components.basis.whole_panel(components.histogram) {
+                for panel in panels {
+                    let total: f64 = panel.series.iter().map(|&index| totals[index]).sum();
+                    for &index in &panel.series {
+                        totals[index] = total;
+                    }
+                }
+            }
+            let heights: Vec<Vec<f64>> = counts
+                .iter()
+                .zip(&totals)
+                .map(|(counts, total)| normalise(counts, *total, &edges, components.scale))
                 .collect();
             let mut bottoms = vec![vec![0.0; edges.len() - 1]; series.len()];
             if components.histogram == HistogramLayout::Stacked {
@@ -633,22 +753,23 @@ fn geometry(
                     }
                 }
             }
-            extend(0.0);
             for (bottoms, heights) in bottoms.into_iter().zip(heights) {
                 let tops: Vec<f64> = bottoms.iter().zip(&heights).map(|(b, h)| b + h).collect();
-                tops.iter().copied().for_each(&mut extend);
+                extents.push((
+                    (edges[0], edges[edges.len() - 1]),
+                    union(std::iter::once((0.0, 0.0)).chain(tops.iter().map(|top| (*top, *top)))),
+                ));
                 marks.push(Marks::Bins { bottoms, tops });
             }
-            (
-                XAxis::Numeric,
-                padded((edges[0], edges[edges.len() - 1])),
-                true,
-            )
+            (XAxis::Numeric, true)
         }
         PlotType::Box => {
             for line in series {
                 let mut boxes = Vec::new();
+                let mut y = (f64::INFINITY, f64::NEG_INFINITY);
+                let mut extend = |value: f64| y = (y.0.min(value), y.1.max(value));
                 for (category, readings) in values(line) {
+                    records::check_cancelled()?;
                     if let Some(stats) = BoxStats::new(readings) {
                         extend(stats.low_whisker);
                         extend(stats.high_whisker);
@@ -661,14 +782,10 @@ fn geometry(
                         boxes.push((category_index(category), stats));
                     }
                 }
+                extents.push((categories, y));
                 marks.push(Marks::Boxes(boxes));
             }
-            let count = category_names.len() as f64;
-            (
-                XAxis::Categories(category_names),
-                (-0.5, count - 0.5),
-                false,
-            )
+            (XAxis::Categories(category_names), false)
         }
         PlotType::Bar => {
             let mut bars: Vec<Vec<Bar>> = series
@@ -712,28 +829,22 @@ fn geometry(
                     }
                 }
             }
-            extend(0.0);
             for bars in bars {
-                for bar in &bars {
-                    extend(bar.top);
-                    if let Some(error) = bar.error {
-                        extend(bar.top - error);
-                        extend(bar.top + error);
-                    }
-                }
+                let y = union(std::iter::once((0.0, 0.0)).chain(bars.iter().map(|bar| {
+                    let error = bar.error.unwrap_or(0.0);
+                    (bar.top - error, bar.top + error)
+                })));
+                extents.push((categories, y));
                 marks.push(Marks::Bars(bars));
             }
-            let count = category_names.len() as f64;
-            (XAxis::Categories(category_names), (-0.5, count - 0.5), true)
+            (XAxis::Categories(category_names), true)
         }
     };
-    anyhow::ensure!(y.0.is_finite() && x.0.is_finite(), "No data to plot");
     Ok(Geometry {
         x_axis,
-        x,
-        y,
-        zero_based,
         marks,
+        extents,
+        zero_based,
         slots,
         edges,
     })
@@ -769,17 +880,114 @@ impl Ranged for GivenTicks {
 }
 
 /// A vertical line between two points, with caps `cap` pixels to each side.
+/// The data a panel shows, in plot units. Manual limits can leave readings
+/// outside it, and marks are clipped here so nothing is drawn beyond the
+/// plotting box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Window {
+    x: (f64, f64),
+    y: (f64, f64),
+}
+
+impl Window {
+    fn contains(&self, (x, y): (f64, f64)) -> bool {
+        (self.x.0..=self.x.1).contains(&x) && (self.y.0..=self.y.1).contains(&y)
+    }
+
+    /// Whether everything within `extent` shows, so no clipping is needed.
+    fn covers(&self, ((x0, x1), (y0, y1)): Extent) -> bool {
+        // An empty extent (no readings) has its ends the wrong way round.
+        x0 > x1 || y0 > y1 || (self.contains((x0, y0)) && self.contains((x1, y1)))
+    }
+
+    /// The visible part of an axis-aligned rectangle, if any.
+    fn rectangle(&self, a: (f64, f64), b: (f64, f64)) -> Option<[(f64, f64); 2]> {
+        let x = (a.0.min(b.0).max(self.x.0), a.0.max(b.0).min(self.x.1));
+        let y = (a.1.min(b.1).max(self.y.0), a.1.max(b.1).min(self.y.1));
+        (x.0 < x.1 && y.0 < y.1).then_some([(x.0, y.1), (x.1, y.0)])
+    }
+
+    /// The visible part of a line segment (Liang–Barsky). Ends that show are
+    /// returned unchanged.
+    fn segment(&self, a: (f64, f64), b: (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
+        for (p, q) in [
+            (-dx, a.0 - self.x.0),
+            (dx, self.x.1 - a.0),
+            (-dy, a.1 - self.y.0),
+            (dy, self.y.1 - a.1),
+        ] {
+            if p == 0.0 {
+                if q < 0.0 {
+                    return None;
+                }
+            } else {
+                let t = q / p;
+                if p < 0.0 {
+                    enter = enter.max(t);
+                } else {
+                    leave = leave.min(t);
+                }
+            }
+        }
+        if enter > leave {
+            return None;
+        }
+        let at = |t: f64| match t {
+            0.0 => a,
+            1.0 => b,
+            t => (a.0 + t * dx, a.1 + t * dy),
+        };
+        Some((at(enter), at(leave)))
+    }
+
+    /// Split a polyline into the pieces that show.
+    fn polyline(&self, points: &[(f64, f64)]) -> Vec<Vec<(f64, f64)>> {
+        let mut pieces = Vec::new();
+        let mut piece = Vec::new();
+        for pair in points.windows(2) {
+            match self.segment(pair[0], pair[1]) {
+                Some((start, end)) => {
+                    if piece.is_empty() || start != pair[0] {
+                        if !piece.is_empty() {
+                            pieces.push(std::mem::take(&mut piece));
+                        }
+                        piece.push(start);
+                    }
+                    piece.push(end);
+                    if end != pair[1] {
+                        pieces.push(std::mem::take(&mut piece));
+                    }
+                }
+                None if !piece.is_empty() => pieces.push(std::mem::take(&mut piece)),
+                None => {}
+            }
+        }
+        if !piece.is_empty() {
+            pieces.push(piece);
+        }
+        pieces
+    }
+}
+
+/// How opaque `count` coincident markers of `opacity` look together: each
+/// covers that fraction of what shows through the ones beneath it.
+fn stacked_opacity(opacity: f64, count: u32) -> f64 {
+    1.0 - (1.0 - opacity).powi(count.min(i32::MAX as u32) as i32)
+}
+
 fn draw_error_bar<DB: DrawingBackend>(
     area: &DrawingArea<DB, Shift>,
     [from, to]: [(i32, i32); 2],
-    cap: i32,
+    caps: [i32; 2],
     style: ShapeStyle,
 ) -> Result<()> {
     let draw_error = |error| anyhow!("{error}");
     area.draw(&PathElement::new([from, to], style))
         .map_err(draw_error)?;
-    if cap > 0 {
-        for (x, y) in [from, to] {
+    for ((x, y), cap) in [from, to].into_iter().zip(caps) {
+        if cap > 0 {
             area.draw(&PathElement::new([(x - cap, y), (x + cap, y)], style))
                 .map_err(draw_error)?;
         }
@@ -802,6 +1010,7 @@ fn draw_figure<DB: DrawingBackend>(
         panel_variables,
         colors,
         components,
+        axes,
     } = *figure;
     let [r, g, b] = canvas.background;
     let background = RGBColor(r, g, b);
@@ -816,41 +1025,45 @@ fn draw_figure<DB: DrawingBackend>(
     let gap = px(10);
     let stroke = px(2).max(1) as u32;
     let hairline = px(1).max(1) as u32;
-    let geometry = geometry(plot, components, &panels)?;
-    let (x_min, x_max) = geometry.x;
-    let (y_min, y_max) = geometry.y;
-    let magnitude = y_min.abs().max(y_max.abs());
-    anyhow::ensure!(magnitude.is_finite(), "No data to plot");
+    let geometry = plot.geometry(components, &panels, panel_variables)?;
+    let plot_type = plot.general.plot_type;
+    let ranges = panel_ranges(plot_type, &geometry, &panels, axes)?;
+    let magnitude = ranges
+        .iter()
+        .map(|(_, y)| y.0.abs().max(y.1.abs()))
+        .fold(0.0, f64::max);
     // Keep tick generation in range for extreme magnitudes.
     let scale = if magnitude != 0.0 && !(1.0e-250..1.0e280).contains(&magnitude) {
         magnitude
     } else {
         1.0
     };
-    let (low, high) = (y_min / scale, y_max / scale);
-    let padding = if low == high {
-        (low.abs() * 0.05).max(0.01)
-    } else {
-        (high - low) * 0.04
-    };
-    let plot_type = plot.general.plot_type;
     let single = |fields: &[String], several: &str| match fields {
         [field] => heading(field).to_owned(),
         _ => several.to_owned(),
     };
-    let x_label = match plot_type {
+    let automatic_x = match plot_type {
         PlotType::Line => single(&plot.general.x, "Datetime"),
         PlotType::Scatter => single(&plot.general.x, "Value"),
         PlotType::Box | PlotType::Bar => single(&plot.general.x, ""),
         // A histogram's X axis holds the readings.
         PlotType::Histogram => plot.y_label(),
     };
-    let y_label = match plot_type {
+    let automatic_y = match plot_type {
         PlotType::Histogram => components.scale.label().to_owned(),
         PlotType::Bar if components.statistic == BarStatistic::Count => "Count".to_owned(),
         PlotType::Bar => format!("{} {}", components.statistic.label(), plot.y_label()),
         _ => plot.y_label(),
     };
+    let titled = |typed: &str, automatic: String| {
+        if typed.trim().is_empty() {
+            automatic
+        } else {
+            typed.trim().to_owned()
+        }
+    };
+    let x_label = titled(&axes.x_title, automatic_x);
+    let y_label = titled(&axes.y_title, automatic_y);
     let legend_key = match plot_type {
         PlotType::Line => LegendKey::Line,
         PlotType::Scatter => LegendKey::Marker,
@@ -873,24 +1086,11 @@ fn draw_figure<DB: DrawingBackend>(
     let row_gap = px(3);
     let tick_height = text_size(&tick_font, "0123456789:-")?.1;
     let format_y = |value: f64| format_number(value * scale);
-    // Bars and histograms start at zero, as Matplotlib's sticky edges keep them.
-    let y_range = {
-        let lower = if geometry.zero_based && low >= 0.0 {
-            low
-        } else {
-            low - padding
-        };
-        let upper = if geometry.zero_based && high <= 0.0 {
-            high
-        } else {
-            high + padding
-        };
-        lower..upper
-    };
     let y_ticks = 6;
-    let widest_y_label = RangedCoordf64::from(y_range.clone())
-        .key_points(y_ticks)
-        .into_iter()
+    // The widest Y tick label of any panel sets the label area for all.
+    let widest_y_label = ranges
+        .iter()
+        .flat_map(|(_, y)| RangedCoordf64::from(y.0 / scale..y.1 / scale).key_points(y_ticks))
         .map(|value| text_size(&tick_font, &format_y(value)).map(|(width, _)| width))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
@@ -1001,6 +1201,12 @@ fn draw_figure<DB: DrawingBackend>(
                 chart_offset.1 + (index / columns) as i32 * cell_height,
             );
             let mut chart_area = area.clone().shrink(offset, (cell_width, cell_height));
+            let ((x_min, x_max), (y_low, y_high)) = ranges[index];
+            let y_range = y_low / scale..y_high / scale;
+            let window = Window {
+                x: (x_min, x_max),
+                y: (y_low, y_high),
+            };
             // A panel title is drawn once the plotting box is known, so that it
             // can be centred on the box rather than on the whole cell, which
             // includes the Y-axis labels. Here its row is reserved.
@@ -1072,13 +1278,14 @@ fn draw_figure<DB: DrawingBackend>(
                     })
             };
             let (x_ticks_at, x_minor, x_tick_labels, shared_offset) = match &geometry.x_axis {
-                XAxis::Time { first, last } => {
+                XAxis::Time => {
                     let choose = if visual.concise_dates {
                         TimeAxis::new
                     } else {
                         TimeAxis::full
                     };
-                    let axis = choose(*first, *last, |ticks: &[i64], labels: &[String]| {
+                    let (first, last) = (x_min.round() as i64, x_max.round() as i64);
+                    let axis = choose(first, last, |ticks: &[i64], labels: &[String]| {
                         let ticks: Vec<_> = ticks.iter().map(|tick| *tick as f64).collect();
                         fits(&ticks, labels)
                     });
@@ -1243,63 +1450,87 @@ fn draw_figure<DB: DrawingBackend>(
                 let (offset, slot) = geometry.slots[index];
                 match &geometry.marks[index] {
                     Marks::Lines => {
+                        let clip = !window.covers(geometry.extents[index]);
+                        // Draw contiguous chunks with one shared endpoint so
+                        // cancellation can interrupt large paths without
+                        // introducing visible breaks.
+                        let draw_path = |path: &[(f64, f64)]| -> Result<()> {
+                            for start in (0..path.len().saturating_sub(1)).step_by(8192) {
+                                records::check_cancelled()?;
+                                let mut points: Vec<_> = path
+                                    [start..(start + 8193).min(path.len())]
+                                    .iter()
+                                    .map(|&(x, y)| to_pixel(x, y))
+                                    .collect();
+                                points.dedup();
+                                draw_line_chunk(area, &thin_to_columns(&points), color, stroke)?;
+                            }
+                            Ok(())
+                        };
                         for path in line.paths() {
                             // Split at missing readings as well as between source identifiers.
                             for segment in path.split(|point| point.1.is_none()) {
-                                if let [(x, Some(y))] = segment {
-                                    area.draw(&Circle::new(
-                                        to_pixel(*x as f64, *y),
-                                        px(3),
-                                        color.filled(),
-                                    ))
-                                    .map_err(draw_error)?;
-                                } else if !segment.is_empty() {
-                                    // Draw contiguous chunks with one shared endpoint so cancellation
-                                    // can interrupt large paths without introducing visible breaks.
-                                    for start in (0..segment.len() - 1).step_by(8192) {
-                                        records::check_cancelled()?;
-                                        let mut points: Vec<_> = segment
-                                            [start..(start + 8193).min(segment.len())]
-                                            .iter()
-                                            .filter_map(|(x, y)| {
-                                                y.map(|y| {
-                                                    chart
-                                                        .plotting_area()
-                                                        .map_coordinate(&(*x as f64, y / scale))
-                                                })
-                                            })
-                                            .collect();
-                                        points.dedup();
-                                        draw_line_chunk(
-                                            area,
-                                            &thin_to_columns(&points),
-                                            color,
-                                            stroke,
-                                        )?;
+                                let readings: Vec<_> = segment
+                                    .iter()
+                                    .filter_map(|(x, y)| y.map(|y| (*x as f64, y)))
+                                    .collect();
+                                if let [point] = readings[..] {
+                                    if window.contains(point) {
+                                        area.draw(&Circle::new(
+                                            to_pixel(point.0, point.1),
+                                            px(3),
+                                            color.filled(),
+                                        ))
+                                        .map_err(draw_error)?;
                                     }
+                                } else if clip {
+                                    for piece in window.polyline(&readings) {
+                                        draw_path(&piece)?;
+                                    }
+                                } else {
+                                    draw_path(&readings)?;
                                 }
                             }
                         }
                     }
                     Marks::Points => {
-                        // One marker per screen position: denser readings would
-                        // only paint over it.
+                        // One marker per screen position. Opaque markers at
+                        // one position look the same however many there are,
+                        // but translucent ones darken as they pile up: the
+                        // marker is drawn once, as opaque as all of them would
+                        // be together.
                         let radius = px(components.marker_size).max(1);
-                        let style = color
-                            .mix(f64::from(components.marker_opacity) / 100.0)
-                            .filled();
-                        let mut drawn = std::collections::HashSet::new();
+                        let opacity = f64::from(components.marker_opacity) / 100.0;
+                        let clip = !window.covers(geometry.extents[index]);
+                        let mut order = Vec::new();
+                        let mut counts = std::collections::HashMap::new();
                         if let SeriesData::Points(points) = &line.data {
-                            for (count, (x, y)) in points.iter().enumerate() {
+                            for (count, &(x, y)) in points.iter().enumerate() {
                                 if count % 8192 == 0 {
                                     records::check_cancelled()?;
                                 }
-                                let point = to_pixel(*x, *y);
-                                if drawn.insert(point) {
-                                    area.draw(&Circle::new(point, radius, style))
-                                        .map_err(draw_error)?;
+                                if clip && !window.contains((x, y)) {
+                                    continue;
                                 }
+                                let point = to_pixel(x, y);
+                                let seen = counts.entry(point).or_insert(0_u32);
+                                if *seen == 0 {
+                                    order.push(point);
+                                }
+                                *seen += 1;
                             }
+                        }
+                        for (count, point) in order.into_iter().enumerate() {
+                            if count % 8192 == 0 {
+                                records::check_cancelled()?;
+                            }
+                            let alpha = if opacity >= 1.0 {
+                                1.0
+                            } else {
+                                stacked_opacity(opacity, counts[&point])
+                            };
+                            area.draw(&Circle::new(point, radius, color.mix(alpha).filled()))
+                                .map_err(draw_error)?;
                         }
                     }
                     Marks::Bins { bottoms, tops } => {
@@ -1315,47 +1546,59 @@ fn draw_figure<DB: DrawingBackend>(
                             geometry.edges.windows(2).zip(bottoms).zip(tops)
                         {
                             if layout == HistogramLayout::Step {
-                                outline.push(to_pixel(edge[0], *top));
-                                outline.push(to_pixel(edge[1], *top));
+                                outline.push((edge[0], *top));
+                                outline.push((edge[1], *top));
                             } else if top > bottom {
-                                area.draw(&Rectangle::new(
-                                    [to_pixel(edge[0], *top), to_pixel(edge[1], *bottom)],
-                                    fill,
-                                ))
-                                .map_err(draw_error)?;
+                                if let Some([a, b]) =
+                                    window.rectangle((edge[0], *top), (edge[1], *bottom))
+                                {
+                                    area.draw(&Rectangle::new(
+                                        [to_pixel(a.0, a.1), to_pixel(b.0, b.1)],
+                                        fill,
+                                    ))
+                                    .map_err(draw_error)?;
+                                }
                             }
                         }
                         if layout == HistogramLayout::Step {
                             let (first, last) =
                                 (geometry.edges[0], geometry.edges[geometry.edges.len() - 1]);
-                            outline.insert(0, to_pixel(first, 0.0));
-                            outline.push(to_pixel(last, 0.0));
-                            area.draw(&PathElement::new(outline, color.stroke_width(stroke)))
-                                .map_err(draw_error)?;
+                            outline.insert(0, (first, 0.0));
+                            outline.push((last, 0.0));
+                            for piece in window.polyline(&outline) {
+                                let piece: Vec<_> =
+                                    piece.into_iter().map(|(x, y)| to_pixel(x, y)).collect();
+                                area.draw(&PathElement::new(piece, color.stroke_width(stroke)))
+                                    .map_err(draw_error)?;
+                            }
                         }
                     }
                     Marks::Bars(bars) => {
                         let half = slot / 2.0;
                         for bar in bars {
                             let centre = bar.category as f64 + offset;
-                            area.draw(&Rectangle::new(
-                                [
-                                    to_pixel(centre - half, bar.top),
-                                    to_pixel(centre + half, bar.bottom),
-                                ],
-                                color.filled(),
-                            ))
-                            .map_err(draw_error)?;
+                            if let Some([a, b]) = window
+                                .rectangle((centre - half, bar.top), (centre + half, bar.bottom))
+                            {
+                                area.draw(&Rectangle::new(
+                                    [to_pixel(a.0, a.1), to_pixel(b.0, b.1)],
+                                    color.filled(),
+                                ))
+                                .map_err(draw_error)?;
+                            }
                             if let Some(error) = bar.error {
-                                draw_error_bar(
-                                    area,
-                                    [
-                                        to_pixel(centre, bar.top - error),
-                                        to_pixel(centre, bar.top + error),
-                                    ],
-                                    px(4),
-                                    foreground.stroke_width(hairline),
-                                )?;
+                                let ends = [(centre, bar.top - error), (centre, bar.top + error)];
+                                if let Some((from, to)) = window.segment(ends[0], ends[1]) {
+                                    // A cap marks the end of the interval, so
+                                    // a clipped end gets none.
+                                    let cap = |end, shown| if end == shown { px(4) } else { 0 };
+                                    draw_error_bar(
+                                        area,
+                                        [to_pixel(from.0, from.1), to_pixel(to.0, to.1)],
+                                        [cap(ends[0], from), cap(ends[1], to)],
+                                        foreground.stroke_width(hairline),
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -1366,14 +1609,15 @@ fn draw_figure<DB: DrawingBackend>(
                         let edge = foreground.stroke_width(hairline);
                         for (category, stats) in boxes {
                             let centre = *category as f64 + offset;
-                            let corners = [
-                                to_pixel(centre - half, stats.q3),
-                                to_pixel(centre + half, stats.q1),
-                            ];
-                            area.draw(&Rectangle::new(corners, color.mix(0.8).filled()))
-                                .map_err(draw_error)?;
-                            area.draw(&Rectangle::new(corners, edge))
-                                .map_err(draw_error)?;
+                            if let Some([a, b]) = window
+                                .rectangle((centre - half, stats.q3), (centre + half, stats.q1))
+                            {
+                                let corners = [to_pixel(a.0, a.1), to_pixel(b.0, b.1)];
+                                area.draw(&Rectangle::new(corners, color.mix(0.8).filled()))
+                                    .map_err(draw_error)?;
+                                area.draw(&Rectangle::new(corners, edge))
+                                    .map_err(draw_error)?;
+                            }
                             let cap = (to_pixel(centre + half / 2.0, 0.0).0
                                 - to_pixel(centre, 0.0).0)
                                 .max(1);
@@ -1381,34 +1625,47 @@ fn draw_figure<DB: DrawingBackend>(
                                 (stats.q3, stats.high_whisker),
                                 (stats.q1, stats.low_whisker),
                             ] {
+                                let Some((shown_from, shown_to)) =
+                                    window.segment((centre, from), (centre, to))
+                                else {
+                                    continue;
+                                };
+                                // The whisker's cap marks its end, so only an
+                                // end that shows gets one.
+                                let end_cap = if shown_to.1 == to { cap } else { 0 };
                                 draw_error_bar(
                                     area,
-                                    [to_pixel(centre, from), to_pixel(centre, to)],
-                                    0,
+                                    [
+                                        to_pixel(shown_from.0, shown_from.1),
+                                        to_pixel(shown_to.0, shown_to.1),
+                                    ],
+                                    [0, end_cap],
                                     edge,
                                 )?;
-                                let end = to_pixel(centre, to);
+                            }
+                            if window.contains((centre, stats.median)) {
                                 area.draw(&PathElement::new(
-                                    [(end.0 - cap, end.1), (end.0 + cap, end.1)],
-                                    edge,
+                                    [
+                                        to_pixel(centre - half, stats.median),
+                                        to_pixel(centre + half, stats.median),
+                                    ],
+                                    foreground.stroke_width(stroke),
                                 ))
                                 .map_err(draw_error)?;
                             }
-                            area.draw(&PathElement::new(
-                                [
-                                    to_pixel(centre - half, stats.median),
-                                    to_pixel(centre + half, stats.median),
-                                ],
-                                foreground.stroke_width(stroke),
-                            ))
-                            .map_err(draw_error)?;
                             if components.outliers {
-                                for value in &stats.outliers {
-                                    area.draw(&Circle::new(to_pixel(centre, *value), px(3), edge))
+                                for &value in &stats.outliers {
+                                    if window.contains((centre, value)) {
+                                        area.draw(&Circle::new(
+                                            to_pixel(centre, value),
+                                            px(3),
+                                            edge,
+                                        ))
                                         .map_err(draw_error)?;
+                                    }
                                 }
                             }
-                            if components.means {
+                            if components.means && window.contains((centre, stats.mean)) {
                                 let point = to_pixel(centre, stats.mean);
                                 area.draw(&Circle::new(point, px(3), background.filled()))
                                     .map_err(draw_error)?;
@@ -1938,6 +2195,7 @@ mod tests {
             panel_variables: &[],
             colors: &colors,
             components: &PlotComponents::default(),
+            axes: &PlotAxes::default(),
         };
         // The canvas is 614 × 461 reference pixels: a screen with two pixels per
         // point needs twice that, and a half-size preview half of it.
@@ -2162,6 +2420,7 @@ mod tests {
                 panel_variables: &[],
                 colors: &colors,
                 components: &components,
+                axes: &PlotAxes::default(),
             };
             let image = render_bitmap(&figure, 96.0)?;
             // Every series shows in its colour, in the plot and the legend.
@@ -2193,7 +2452,255 @@ mod tests {
         };
         let tops: Vec<_> = bars.iter().map(|bar| bar.top).collect();
         assert_eq!(tops, [19.5, 14.5]);
-        assert!(shape.zero_based && shape.y.0 == 0.0);
+        assert!(shape.zero_based);
+        assert_eq!(union(shape.extents.iter().map(|extent| extent.1)).0, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_clip_marks_to_the_plotting_box() {
+        let window = Window {
+            x: (0.0, 10.0),
+            y: (0.0, 10.0),
+        };
+        // A line through the box keeps its middle; one beside it shows nothing.
+        assert_eq!(
+            window.segment((-5.0, 5.0), (15.0, 5.0)),
+            Some(((0.0, 5.0), (10.0, 5.0)))
+        );
+        assert_eq!(window.segment((-5.0, 11.0), (15.0, 11.0)), None);
+        assert_eq!(
+            window.segment((2.0, 2.0), (4.0, 4.0)),
+            Some(((2.0, 2.0), (4.0, 4.0)))
+        );
+        // A polyline that leaves and comes back splits in two.
+        let pieces = window.polyline(&[(1.0, 1.0), (5.0, 20.0), (9.0, 1.0)]);
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0][0], (1.0, 1.0));
+        assert_eq!(pieces[1].last(), Some(&(9.0, 1.0)));
+        assert_eq!(
+            window.polyline(&[(1.0, 1.0), (2.0, 2.0), (3.0, 1.0)]),
+            [vec![(1.0, 1.0), (2.0, 2.0), (3.0, 1.0)]]
+        );
+        assert_eq!(
+            window.rectangle((-1.0, 20.0), (3.0, 4.0)),
+            Some([(0.0, 10.0), (3.0, 4.0)])
+        );
+        assert_eq!(window.rectangle((11.0, 1.0), (12.0, 2.0)), None);
+        assert!(window.covers(((1.0, 9.0), (0.0, 10.0))));
+        assert!(!window.covers(((1.0, 11.0), (0.0, 10.0))));
+        // Translucent markers build up as Matplotlib's do.
+        assert!((stacked_opacity(0.8, 1) - 0.8).abs() < 1e-12);
+        assert!((stacked_opacity(0.5, 2) - 0.75).abs() < 1e-12);
+        assert!(stacked_opacity(0.2, 100) > 0.999);
+    }
+
+    #[test]
+    fn axes_basis_density_and_cached_geometry() -> Result<()> {
+        use sensor_workbench::plot_view::{
+            HistogramBasis, HistogramLayout, HistogramScale, PlotType,
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        for (room, offset) in [("Kitchen", 0.0), ("Bedroom", 50.0)] {
+            let folder = root.join("House").join(room);
+            std::fs::create_dir_all(&folder)?;
+            let mut body = String::from("timestamp,pm25,temperature_c\n");
+            // The kitchen has twice the readings of the bedroom.
+            let minutes = if room == "Kitchen" { 200 } else { 100 };
+            for minute in 0..minutes {
+                let value = offset + 10.0 + f64::from(minute % 10);
+                body.push_str(&format!(
+                    "2026-10-01T{:02}:{:02}:00Z,{value:.2},{:.1}\n",
+                    minute / 60,
+                    minute % 60,
+                    18.0 + f64::from(minute % 7)
+                ));
+            }
+            std::fs::write(folder.join("measure.csv"), body)?;
+        }
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            &root,
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let pm = "particle-monitor_PM2.5".to_owned();
+        let temperature = "particle-monitor_Temperature".to_owned();
+        let settings = |plot_type, x: Vec<String>| PlotSettings {
+            general: PlotGeneral {
+                plot_type,
+                x,
+                y: vec![pm.clone()],
+            },
+            groups: ["room".to_owned()].into(),
+            ..PlotSettings::default()
+        };
+
+        // Stacked percentages are of the whole panel, so the stack reaches
+        // 100%; per group, each group's bars add to 100% on their own.
+        let histogram = settings(PlotType::Histogram, Vec::new());
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &histogram)?,
+            histogram.general.clone(),
+            vec![None],
+        );
+        assert_eq!(plot.series.len(), 2);
+        let single = panels(&plot.series, &[]);
+        let totals = |components: &PlotComponents| -> Result<Vec<f64>> {
+            let shape = plot.geometry(components, &single, &[])?;
+            Ok(shape
+                .marks
+                .iter()
+                .map(|marks| match marks {
+                    Marks::Bins { bottoms, tops } => tops
+                        .iter()
+                        .zip(bottoms)
+                        .map(|(top, bottom)| top - bottom)
+                        .sum(),
+                    _ => f64::NAN,
+                })
+                .collect())
+        };
+        let stacked = PlotComponents {
+            histogram: HistogramLayout::Stacked,
+            scale: HistogramScale::Percent,
+            ..PlotComponents::default()
+        };
+        let shares = totals(&stacked)?;
+        assert!(
+            (shares.iter().sum::<f64>() - 100.0).abs() < 1e-9,
+            "{shares:?}"
+        );
+        let per_group = totals(&PlotComponents {
+            basis: HistogramBasis::Group,
+            ..stacked.clone()
+        })?;
+        assert!(per_group.iter().all(|sum| (sum - 100.0).abs() < 1e-9));
+        // Overlaid histograms compare each group's shape by default.
+        let overlaid = totals(&PlotComponents {
+            histogram: HistogramLayout::Overlay,
+            ..stacked.clone()
+        })?;
+        assert_eq!(overlaid, per_group);
+        // A stacked density has unit area in all.
+        let density = PlotComponents {
+            scale: HistogramScale::Density,
+            ..stacked.clone()
+        };
+        let shape = plot.geometry(&density, &single, &[])?;
+        let width = shape.edges[1] - shape.edges[0];
+        let Marks::Bins { tops, .. } = shape.marks.last().unwrap() else {
+            panic!("bins")
+        };
+        assert!((tops.iter().sum::<f64>() * width - 1.0).abs() < 1e-9);
+
+        // Geometry is cached by its statistical settings, and rebuilt when
+        // they change.
+        let first = plot.geometry(&stacked, &single, &[])?;
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            &plot.geometry(&stacked, &single, &[])?
+        ));
+        let more_bins = PlotComponents {
+            bins: 10,
+            ..stacked.clone()
+        };
+        assert!(!std::sync::Arc::ptr_eq(
+            &first,
+            &plot.geometry(&more_bins, &single, &[])?
+        ));
+
+        // Panels share their ranges, or fit their own; typed limits apply to
+        // every panel.
+        let scatter = settings(PlotType::Scatter, vec![temperature.clone()]);
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &scatter)?,
+            scatter.general.clone(),
+            vec![None],
+        );
+        let by_room = vec!["room".to_owned()];
+        let rooms = panels(&plot.series, &by_room);
+        assert_eq!(rooms.len(), 2);
+        let shape = plot.geometry(&PlotComponents::default(), &rooms, &by_room)?;
+        let ranges = |axes: &PlotAxes| panel_ranges(PlotType::Scatter, &shape, &rooms, axes);
+        let shared = ranges(&PlotAxes::default())?;
+        assert_eq!(shared[0], shared[1]);
+        let own = ranges(&PlotAxes {
+            share_y: false,
+            ..PlotAxes::default()
+        })?;
+        assert_eq!(own[0].0, own[1].0);
+        assert!(own[0].1 .1 < 30.0 || own[1].1 .1 < 30.0, "{own:?}");
+        assert_ne!(own[0].1, own[1].1);
+        let typed = ranges(&PlotAxes {
+            y_min: "12".into(),
+            y_max: "15".into(),
+            x_max: "20".into(),
+            share_y: false,
+            ..PlotAxes::default()
+        })?;
+        assert!(typed.iter().all(|(x, y)| x.1 == 20.0 && *y == (12.0, 15.0)));
+        assert!(ranges(&PlotAxes {
+            y_min: "1000".into(),
+            ..PlotAxes::default()
+        })
+        .is_err());
+
+        // Clipped marks and typed titles still draw, and translucent markers
+        // that coincide darken: each position holds several readings here.
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+        let components = PlotComponents {
+            marker_opacity: 40,
+            ..PlotComponents::default()
+        };
+        // Without the legend, whose markers are solid.
+        let legend = PlotLegend {
+            show: false,
+            ..scatter.legend.clone()
+        };
+        let draw = |axes: &PlotAxes, components: &PlotComponents| {
+            render_bitmap(
+                &Figure {
+                    plot: &plot,
+                    legend: &legend,
+                    visual: &scatter.visual,
+                    canvas: &scatter.canvas,
+                    panel_variables: &[],
+                    colors: &colors,
+                    components,
+                    axes,
+                },
+                96.0,
+            )
+        };
+        let image = draw(&PlotAxes::default(), &components)?;
+        let darkest = image
+            .pixels
+            .iter()
+            .flat_map(|pixel| {
+                colors.iter().map(|RGBColor(r, g, b)| {
+                    (i32::from(pixel.r()) - i32::from(*r)).abs()
+                        + (i32::from(pixel.g()) - i32::from(*g)).abs()
+                        + (i32::from(pixel.b()) - i32::from(*b)).abs()
+                })
+            })
+            .min()
+            .unwrap();
+        // One marker at 40% leaves 60% of the white showing, about 260 away
+        // from the series colour, and neighbours overlapping it about 120;
+        // three readings at one position leave a fifth of it.
+        assert!(darkest < 80, "closest pixel is {darkest} away");
+        draw(
+            &PlotAxes {
+                x_title: "Temperature (°C)".into(),
+                y_min: "12".into(),
+                y_max: "15".into(),
+                ..PlotAxes::default()
+            },
+            &components,
+        )?;
         Ok(())
     }
 }
