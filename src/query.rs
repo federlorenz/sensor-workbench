@@ -19,6 +19,7 @@ use std::path::Path;
 use std::time::Instant;
 
 mod aggregation;
+pub use aggregation::forget_cached as forget_cached_aggregations;
 mod columnar;
 mod edited;
 mod expression;
@@ -1235,7 +1236,7 @@ pub struct ViewIndex {
     page_cache: PageCache,
     count: usize,
     edited: Option<edited::EditedTable>,
-    aggregate_rows: Option<Rows>,
+    aggregate_rows: Option<std::sync::Arc<Rows>>,
     time_basis: TimeBasis,
 }
 

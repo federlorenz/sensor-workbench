@@ -78,7 +78,13 @@ cargo run --locked
    The display icon beside **Undo** and **Redo** cycles through **Nothing**,
    **Table**, and **Plot**. Display modes belong to the open tab. The sidebar
    controls still work with the central pane hidden. Table preparation and
-   viewport reads run only while **Table** is shown. **Plot** mode shows the
+   viewport reads run only while **Table** is shown. A prepared table and a
+   prepared plot are kept while hidden, so switching between **Table** and
+   **Plot** shows them again at once unless the view's settings changed
+   meanwhile. Recent aggregation results are also kept and shared: the table
+   and its plot aggregate once, and edits after an aggregation (filters,
+   sorting, calculated columns) reuse its result rather than aggregating
+   the source data again. **Plot** mode shows the
    **General**, **Grouping**, **Axes**, **Legend**, **Visual**, **Canvas**, **Components**, **Panel**, and **History**
    sections in the right sidebar. Use **General** to choose a plot type and
    axes from the active view's columns. Use **Grouping** to select any of

@@ -138,6 +138,16 @@ pub(super) struct PlotDisplay {
 }
 
 impl PlotDisplay {
+    /// Drop a plot prepared for other table or plot settings.
+    pub(super) fn forget_stale(&mut self, table: u64, settings: u64) {
+        if self
+            .key
+            .is_some_and(|key| key.table != table || key.settings != settings)
+        {
+            self.hide();
+        }
+    }
+
     pub(super) fn hide(&mut self) {
         self.key = None;
         self.pending = None;

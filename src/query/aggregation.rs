@@ -3,7 +3,7 @@ use crate::table_view::{AggregateStage, Statistic, TimeBin, WINDOW_START};
 
 mod completeness;
 mod grouped;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) fn field_kind(
     columns: &DatasetColumns,
@@ -232,7 +232,82 @@ fn raw_numeric_summary(
     Ok(Some(vec![result]))
 }
 
+/// A recent aggregation result.
+struct Cached {
+    workspace: std::path::PathBuf,
+    revision: String,
+    stage: AggregateStage,
+    rows: Arc<Rows>,
+}
+
+/// Aggregations kept for reuse, most recent first. A table and its plot read
+/// the same stage, and edits after an aggregation (filters, calculated
+/// columns, sorting) leave it unchanged, so neither switching between table
+/// and plot nor those edits need to aggregate the source data again.
+static RECENT: std::sync::Mutex<Vec<Cached>> = std::sync::Mutex::new(Vec::new());
+const CACHED_STAGES: usize = 4;
+/// About 250 MB of values in all; larger results are not kept.
+const CACHED_CELLS: usize = 8_000_000;
+
+fn cells(rows: &Rows) -> usize {
+    rows.len() * rows.first().map_or(0, Vec::len)
+}
+
+/// Forget kept aggregations, such as when another dataset opens.
+pub fn forget_cached() {
+    if let Ok(mut recent) = RECENT.lock() {
+        recent.clear();
+    }
+}
+
+/// Aggregate a stage, reusing a recent result for the same input.
 pub(super) fn execute(
+    workspace: &Path,
+    revision: &Revision,
+    columns: &DatasetColumns,
+    stage: &AggregateStage,
+) -> Result<Arc<Rows>> {
+    let matches = |cached: &Cached| {
+        cached.revision == revision.id && cached.workspace == workspace && cached.stage == *stage
+    };
+    if let Ok(mut recent) = RECENT.lock() {
+        if let Some(position) = recent.iter().position(matches) {
+            let cached = recent.remove(position);
+            let rows = Arc::clone(&cached.rows);
+            recent.insert(0, cached);
+            return Ok(rows);
+        }
+    }
+    // Cancelled or failed aggregations return early and are not kept.
+    let rows = Arc::new(compute(workspace, revision, columns, stage)?);
+    if cells(&rows) <= CACHED_CELLS {
+        if let Ok(mut recent) = RECENT.lock() {
+            recent.retain(|cached| !matches(cached));
+            recent.insert(
+                0,
+                Cached {
+                    workspace: workspace.to_owned(),
+                    revision: revision.id.clone(),
+                    stage: stage.clone(),
+                    rows: Arc::clone(&rows),
+                },
+            );
+            let mut total = 0;
+            let mut keep = 0;
+            for cached in recent.iter() {
+                total += cells(&cached.rows);
+                if keep == CACHED_STAGES || total > CACHED_CELLS {
+                    break;
+                }
+                keep += 1;
+            }
+            recent.truncate(keep.max(1));
+        }
+    }
+    Ok(rows)
+}
+
+fn compute(
     workspace: &Path,
     revision: &Revision,
     columns: &DatasetColumns,
@@ -485,5 +560,88 @@ fn log_timing(started: Instant, index: &ViewIndex, rows: &Rows) {
             rows.len(),
             index.fields().len()
         );
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::{
+        dataset::Condition,
+        ingest,
+        model::Config,
+        table_view::{
+            Aggregation, OwnedFilter, Sort, Statistic, TableEdit, TableHistory, TableLayout,
+            TimeUnit,
+        },
+    };
+
+    fn newest() -> Arc<Rows> {
+        Arc::clone(&RECENT.lock().unwrap()[0].rows)
+    }
+
+    #[test]
+    fn table_plot_and_later_edits_reuse_an_aggregation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let pm = "particle-monitor_PM2.5";
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(TableEdit::Aggregate {
+            specification: Aggregation {
+                time_basis: Default::default(),
+                group_by: Vec::new(),
+                values: vec![pm.into()],
+                statistics: vec![Statistic::Mean, Statistic::Count],
+                time: Some(TimeBin {
+                    field: "timestamp".into(),
+                    amount: 1,
+                    unit: TimeUnit::Hour,
+                }),
+                calendar: None,
+                completeness: None,
+            },
+        })?;
+        let settings = history.settings()?;
+        let table = ViewIndex::new(&workspace, &revision, &settings)?;
+        let rows = newest();
+        assert!(!rows.is_empty());
+        // Nothing follows the aggregation, so the table shares its rows.
+        assert!(Arc::ptr_eq(table.aggregate_rows.as_ref().unwrap(), &rows));
+
+        // A plot reads fewer columns and no sort from the same aggregation.
+        let mut plot = settings.clone();
+        plot.fields = Some(vec![WINDOW_START.into(), format!("{pm}_mean")]);
+        plot.sort = None;
+        let plotted = ViewIndex::new(&workspace, &revision, &plot)?;
+        assert_eq!(plotted.row_count(), table.row_count());
+        assert!(Arc::ptr_eq(&newest(), &rows));
+
+        // Filters and sorting after the aggregation reuse it too.
+        history.push(TableEdit::AddFilter {
+            filter: OwnedFilter {
+                field: format!("{pm}_count"),
+                condition: Condition::Gt(Value::Record(1)),
+            },
+        })?;
+        history.push(TableEdit::Sort {
+            by: Some(Sort {
+                field: format!("{pm}_mean"),
+                descending: true,
+            }),
+        })?;
+        let filtered = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+        assert!(filtered.row_count() <= table.row_count());
+        assert!(Arc::ptr_eq(&newest(), &rows));
+
+        // Another dataset starts afresh.
+        forget_cached();
+        ViewIndex::new(&workspace, &revision, &settings)?;
+        assert!(!Arc::ptr_eq(&newest(), &rows));
+        Ok(())
     }
 }

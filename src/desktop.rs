@@ -902,6 +902,13 @@ impl Desktop {
     }
 
     fn start_document(&mut self, doc: Document, revision: Revision) {
+        if self
+            .revision
+            .as_ref()
+            .is_none_or(|open| open.id != revision.id)
+        {
+            sensor_workbench::query::forget_cached_aggregations();
+        }
         self.latest_scan = None;
         self.plot_section = None;
         self.discard_table_display();
@@ -922,6 +929,7 @@ impl Desktop {
     }
 
     fn close_dataset(&mut self) {
+        sensor_workbench::query::forget_cached_aggregations();
         self.plot_section = None;
         self.discard_table_display();
         self.table_state = None;
@@ -2114,14 +2122,23 @@ impl Desktop {
         let next = self.table_display().next();
         self.view_displays.insert(view, next);
         if next != ViewDisplay::Table {
-            self.discard_table_display();
+            self.hide_table_display();
         }
     }
 
+    /// Forget the prepared table, as when the dataset changes.
     fn discard_table_display(&mut self) {
-        // Dropping the grid cancels its in-flight viewport read and releases its cache.
-        self.table = None;
+        self.hide_table_display();
         self.prepared_table = None;
+    }
+
+    /// Stop showing the table. A finished preparation is kept, so switching
+    /// back to the table shows it at once while its settings are unchanged;
+    /// one still running is cancelled, so it does not hold up the plot.
+    fn hide_table_display(&mut self) {
+        // Dropping the raw grid cancels its in-flight viewport read and
+        // releases its cache. It is quick to open again.
+        self.table = None;
         if std::mem::take(&mut self.preparing_table) {
             if let Some(token) = self.query_job.take() {
                 token.cancel();
@@ -3014,11 +3031,16 @@ impl eframe::App for Desktop {
         }) {
             self.right_sidebar_open = !self.right_sidebar_open;
         }
+        // A hidden plot keeps its prepared series and bitmap, and one still
+        // being prepared finishes in the background, so switching back shows
+        // it at once. Once the table or plot settings change it is out of
+        // date, and is dropped.
         if display != ViewDisplay::Plot {
-            self.plot_display.hide();
+            self.plot_display
+                .forget_stale(self.table_session, self.plot_generation);
         }
         if display != ViewDisplay::Table {
-            self.discard_table_display();
+            self.hide_table_display();
         } else if self.prepared_table.as_ref().is_some_and(|prepared| {
             self.document
                 .as_ref()
