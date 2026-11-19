@@ -55,6 +55,15 @@ fn visual_controls(ui: &mut egui::Ui, visual: &mut PlotVisual) {
              under the right end of the axis. Clear to label each tick with the full date \
              and time.",
         );
+    ui.add_enabled_ui(visual.concise_dates, |ui| {
+        ui.indent("date_offset", |ui| {
+            ui.checkbox(&mut visual.date_offset, "Show shared date")
+                .on_hover_text(
+                    "Draw the date the ticks share (such as 2026-Mar-02) under the right end \
+                     of the axis. The ticks and their labels stay the same.",
+                );
+        });
+    });
     for (label, value, range) in [
         ("Canvas width", &mut visual.width, PlotVisual::WIDTH),
         ("Canvas height", &mut visual.height, PlotVisual::HEIGHT),

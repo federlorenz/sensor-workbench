@@ -98,7 +98,9 @@ cargo run --locked
    each month over two months), and label them as its `ConciseDateFormatter`
    does: only what changes, naming the next larger unit where it rolls over
    (`Mar-02` at midnight, `Apr` on the 1st), with the shared date under the
-   right end of the axis. Where Matplotlib's labels would overlap, the plot
+   right end of the axis. Clear **Show shared date** under **Visual** to
+   leave that out; the ticks and labels stay the same. Where Matplotlib's
+   labels would overlap, the plot
    uses fewer ticks, as lowering the locator's `maxticks` and then `minticks`
    would. Clear **Concise date labels** under **Visual** to label each tick
    with the full date, and the time when ticks are finer than days, with no
