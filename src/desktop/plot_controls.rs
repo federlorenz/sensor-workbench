@@ -11,10 +11,10 @@ use sensor_workbench::{
     dataset::FieldKind,
     line_plot::{band_issue, validate_plot},
     plot_view::{
-        numerical, BarStatistic, ErrorBand, ErrorBars, HistogramBasis, HistogramLayout,
-        HistogramScale, LegendPosition, LineStyle, PlotAxes, PlotComponents, PlotEdit, PlotFont,
-        PlotLegend, PlotReferences, PlotSettings, PlotType, PlotVisual, ReferenceAxis,
-        ReferenceLine, ScatterFit, ScatterView,
+        heatmap_axis, numerical, BarStatistic, Colormap, ErrorBand, ErrorBars, HistogramBasis,
+        HistogramLayout, HistogramScale, LegendPosition, LineStyle, PlotAxes, PlotComponents,
+        PlotEdit, PlotFont, PlotLegend, PlotReferences, PlotSettings, PlotType, PlotVisual,
+        ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
     },
     table_view::TableEdit,
 };
@@ -211,8 +211,33 @@ impl Controls {
             x.retain(|field| allowed.contains(field));
             x.truncate(*plot_type.x_columns().end());
         }
+        if plot_type == PlotType::Heatmap {
+            required_picker(
+                ui,
+                "Columns (X axis)",
+                columns.matching(heatmap_axis),
+                &mut self.draft.general.x,
+            );
+            required_picker(
+                ui,
+                "Rows (Y axis)",
+                columns.matching(heatmap_axis),
+                &mut self.draft.general.rows,
+            );
+            multi_picker(
+                ui,
+                "Colour by",
+                columns.matching(numerical),
+                &mut self.draft.general.y,
+            );
+            ui.weak(
+                "Each cell shows a statistic of the readings with its column and row values. \
+                 Each group and colour column gets its own panel.",
+            );
+            return;
+        }
         match plot_type {
-            PlotType::Histogram => {}
+            PlotType::Histogram | PlotType::Heatmap => {}
             PlotType::Box | PlotType::Bar => single_picker(
                 ui,
                 "Categories (X axis)",
@@ -271,6 +296,29 @@ fn single_picker<'a>(
         });
 }
 
+/// One column that must be chosen, such as a heatmap's rows.
+fn required_picker<'a>(
+    ui: &mut egui::Ui,
+    label: &str,
+    choices: impl Iterator<Item = &'a String>,
+    selected: &mut Vec<String>,
+) {
+    ui.label(label);
+    let caption = selected
+        .first()
+        .map_or("Choose a column", |field| heading(field));
+    egui::ComboBox::from_id_salt(label)
+        .selected_text(caption)
+        .show_ui(ui, |ui| {
+            for field in choices {
+                let chosen = selected.first() == Some(field);
+                if ui.selectable_label(chosen, heading(field)).clicked() {
+                    *selected = vec![field.clone()];
+                }
+            }
+        });
+}
+
 fn choose<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     label: &str,
@@ -292,7 +340,8 @@ fn choose<T: Copy + PartialEq>(
 
 /// Axis titles, limits and whether panels share their ranges.
 fn axes_controls(ui: &mut egui::Ui, plot_type: PlotType, time_x: bool, axes: &mut PlotAxes) {
-    let numeric_x = !matches!(plot_type, PlotType::Box | PlotType::Bar);
+    let numeric_x = !plot_type.categorical_x();
+    let numeric_y = plot_type != PlotType::Heatmap;
     let x_hint = match plot_type {
         PlotType::Line if time_x => "2026-03-01 06:30",
         _ => "automatic",
@@ -323,8 +372,8 @@ fn axes_controls(ui: &mut egui::Ui, plot_type: PlotType, time_x: bool, axes: &mu
         .show(ui, |ui| {
             field(ui, numeric_x, "X from", &mut axes.x_min, x_hint);
             field(ui, numeric_x, "X to", &mut axes.x_max, x_hint);
-            field(ui, true, "Y from", &mut axes.y_min, "automatic");
-            field(ui, true, "Y to", &mut axes.y_max, "automatic");
+            field(ui, numeric_y, "Y from", &mut axes.y_min, "automatic");
+            field(ui, numeric_y, "Y to", &mut axes.y_max, "automatic");
         });
     if plot_type == PlotType::Line && time_x {
         ui.weak("Times are dates such as 2026-03-01, optionally with a time.");
@@ -541,6 +590,45 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                  panel add up to 100%; bars of each group compare their shapes.",
             )
             .on_disabled_hover_text("Counts are not divided.");
+        }
+        PlotType::Heatmap => {
+            choose(
+                ui,
+                "Cell statistic",
+                &mut components.cell_statistic,
+                BarStatistic::ALL,
+                BarStatistic::label,
+            );
+            choose(
+                ui,
+                "Colour map",
+                &mut components.colormap,
+                Colormap::ALL,
+                Colormap::label,
+            );
+            let width = (ui.available_width() - 70.0).max(80.0);
+            egui::Grid::new("color_limits")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (label, value) in [
+                        ("Colour from", &mut components.color_min),
+                        ("Colour to", &mut components.color_max),
+                    ] {
+                        ui.label(label);
+                        ui.add(
+                            egui::TextEdit::singleline(value)
+                                .hint_text("automatic")
+                                .desired_width(width),
+                        );
+                        ui.end_row();
+                    }
+                });
+            ui.weak(
+                "The scale spans every panel's cells; values beyond typed limits take the \
+                 end colours.",
+            );
+            ui.checkbox(&mut components.cell_values, "Write values in cells")
+                .on_hover_text("Three significant figures, where every value fits its cell.");
         }
         PlotType::Bar => {
             choose(
@@ -796,6 +884,12 @@ impl Desktop {
                 }
                 ui.add_enabled_ui(idle, |ui| {
                     let edit = if section == Legend {
+                        if controls.applied.general.plot_type == PlotType::Heatmap {
+                            ui.weak(
+                                "Heatmaps show a colour bar at the right instead of a legend, \
+                                 while Show legend is ticked.",
+                            );
+                        }
                         legend_controls(ui, &mut controls.draft.legend);
                         ui.add_enabled(
                             controls.draft.legend != controls.applied.legend,
@@ -858,7 +952,9 @@ impl Desktop {
                         let plot_type = controls.applied.general.plot_type;
                         let axes = &mut controls.draft.axes;
                         axes_controls(ui, plot_type, time_x, axes);
-                        let valid = axes.x_limits(plot_type, time_x).and(axes.y_limits());
+                        let valid = axes
+                            .x_limits(plot_type, time_x)
+                            .and(axes.y_limits_for(plot_type));
                         if let Err(error) = &valid {
                             ui.colored_label(ui.visuals().error_fg_color, error.to_string());
                         }

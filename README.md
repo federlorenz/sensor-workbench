@@ -177,6 +177,27 @@ cargo run --locked
      panel, so the stack reaches 100% (or a density of unit area), and
      overlaid and step histograms divide by each group, to compare their
      shapes.
+   - **Heatmap** colours a grid of cells: **Columns (X axis)** and **Rows
+     (Y axis)** each take a text, number or datetime column, and each cell
+     shows a statistic (**Cell statistic**: mean by default, or median, sum,
+     count, minimum or maximum) of the readings of the **Colour by** column
+     that have its column and row values. Aggregating by calendar parts
+     first gives the familiar patterns: hour of day against weekday, or a
+     one-day time bin's **Window start** against hour of day. Weekdays and
+     months are named, and datetimes that all fall at midnight are labelled
+     by date. Rows run down from the first, as in Matplotlib's `imshow` and
+     seaborn's `heatmap`; cells without readings are left blank. A colour
+     bar at the right (shown while **Show legend** is ticked) replaces the
+     legend, and its scale spans every panel's cells, or the typed **Colour
+     from** and **Colour to**, beyond which cells take the end colours. The
+     colour maps are Matplotlib's Viridis (the default), Magma, Cividis,
+     Greys and the diverging Coolwarm, sampled from its lookup tables.
+     **Write values in cells** writes each cell's value to three
+     significant figures, in dark or light text to suit the cell, when every
+     value fits its cell. Each group and each colour column gets its own
+     titled panel, as cells would otherwise cover each other. An axis shows
+     at most 1,000 distinct values; aggregate first for more. Axis limits and
+     reference lines do not apply to heatmaps, whose axes hold categories.
    Groups sit side by side within each category of box and bar plots, and
    categories get no vertical gridlines. Statistics such as box quartiles
    and histogram counts are kept with the plot, so a legend, axes or other

@@ -4,7 +4,7 @@
 use crate::{
     dataset::{FieldKind, Value},
     model::{catalog, DatasetColumns, Kind, Revision, Source, IDENTIFIER},
-    plot_view::{numerical, ErrorBand, PlotGeneral, PlotSettings, PlotType},
+    plot_view::{heatmap_axis, numerical, ErrorBand, PlotGeneral, PlotSettings, PlotType},
     query::{display_view_cell, table_field_kinds, view_columns, ViewIndex},
     records::check_cancelled,
     table_view::{Statistic, TableSettings, WINDOW_START},
@@ -38,6 +38,7 @@ pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
         PlotType::Scatter => "numeric",
         PlotType::Box | PlotType::Bar => "text",
         PlotType::Histogram => "",
+        PlotType::Heatmap => "text, numeric or datetime",
     };
     let x_count = plot_type.x_columns();
     // Histograms ignore any X columns kept from another plot type.
@@ -78,19 +79,43 @@ pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
             .general
             .push("Line plot X columns must all be datetimes, or all numbers.".to_owned());
     }
+    let heatmap = plot_type == PlotType::Heatmap;
+    if heatmap {
+        match plot.general.rows.as_slice() {
+            [] => issues
+                .general
+                .push(format!("Select a {x_expected} row column (Y axis).")),
+            [column] => match kind(column) {
+                None => issues.general.push(format!(
+                    "Rows: {column} is unavailable in the current view."
+                )),
+                Some(kind) if !heatmap_axis(kind) => issues
+                    .general
+                    .push(format!("Rows: {column} must be {x_expected}.")),
+                _ => {}
+            },
+            _ => issues
+                .general
+                .push("Heatmaps take one row column.".to_owned()),
+        }
+    }
+    // A heatmap colours its cells by its Y columns.
+    let values = if heatmap { "Colour" } else { "Y axis" };
     if plot.general.y.is_empty() {
-        issues
-            .general
-            .push("Select a numeric Y-axis column.".to_owned());
+        issues.general.push(if heatmap {
+            "Select a numeric column to colour the cells by.".to_owned()
+        } else {
+            "Select a numeric Y-axis column.".to_owned()
+        });
     }
     for column in &plot.general.y {
         match kind(column) {
             None => issues.general.push(format!(
-                "Y axis: {column} is unavailable in the current view."
+                "{values}: {column} is unavailable in the current view."
             )),
             Some(kind) if !numerical(kind) => issues
                 .general
-                .push(format!("Y axis: {column} must be numeric.")),
+                .push(format!("{values}: {column} must be numeric.")),
             _ => {}
         }
     }
@@ -124,7 +149,14 @@ pub enum SeriesData {
     /// histogram plots. Histograms, and plots without a category column, have
     /// one category: `Value::Missing`.
     Values(Vec<(Value, Vec<f64>)>),
+    /// The readings in each heatmap cell, keyed by its column (X) and row
+    /// values, in that order. Cells without readings are left out.
+    Cells(Vec<((Value, Value), Vec<f64>)>),
 }
+
+/// The most distinct values a heatmap axis shows: more cells than this
+/// would be thinner than a pixel on a typical canvas.
+pub const MAX_HEATMAP_VALUES: usize = 1000;
 
 #[derive(Debug)]
 pub struct PlotSeries {
@@ -598,6 +630,7 @@ fn prepare_values(
     plot: &PlotSettings,
 ) -> Result<Vec<PlotSeries>> {
     let scatter = plot.general.plot_type == PlotType::Scatter;
+    let heatmap = plot.general.plot_type == PlotType::Heatmap;
     // Histograms ignore any X columns kept from another plot type.
     let x_fields: &[String] = if plot.general.plot_type == PlotType::Histogram {
         &[]
@@ -615,6 +648,9 @@ fn prepare_values(
     let group_slots: Vec<_> = plot.groups.iter().map(|name| include(name)).collect();
     let x_slots: Vec<_> = x_fields.iter().map(|name| include(name)).collect();
     let y_slots: Vec<_> = plot.general.y.iter().map(|name| include(name)).collect();
+    let row_slot = heatmap
+        .then(|| plot.general.rows.first().map(|name| include(name)))
+        .flatten();
     let mut projection = table.clone();
     projection.sort = None;
     projection.fields = Some(fields);
@@ -628,13 +664,31 @@ fn prepare_values(
     type Categories = BTreeMap<Value, Vec<f64>>;
     let mut points: BTreeMap<Vec<Value>, Vec<Points>> = BTreeMap::new();
     let mut values: BTreeMap<Vec<Value>, Vec<Categories>> = BTreeMap::new();
+    type Cells = BTreeMap<(Value, Value), Vec<f64>>;
+    let mut cells: BTreeMap<Vec<Value>, Vec<Cells>> = BTreeMap::new();
     index.for_each_batch(workspace, revision, |_, batch| {
         for (offset, row) in batch.into_iter().enumerate() {
             if offset % 1024 == 0 {
                 check_cancelled()?;
             }
             let key: Vec<_> = group_slots.iter().map(|&slot| row[slot].clone()).collect();
-            if scatter {
+            if let (Some(row_slot), Some(&x_slot)) = (row_slot, x_slots.first()) {
+                // Rows without a column or row value fall in no cell.
+                if row[x_slot] == Value::Missing || row[row_slot] == Value::Missing {
+                    continue;
+                }
+                let series = cells
+                    .entry(key)
+                    .or_insert_with(|| vec![Cells::new(); y_slots.len()]);
+                for (y_index, &y_slot) in y_slots.iter().enumerate() {
+                    if let Some(y) = number(&row[y_slot]) {
+                        series[y_index]
+                            .entry((row[x_slot].clone(), row[row_slot].clone()))
+                            .or_default()
+                            .push(y);
+                    }
+                }
+            } else if scatter {
                 let series = points
                     .entry(key)
                     .or_insert_with(|| vec![Points::new(); pairs]);
@@ -667,6 +721,30 @@ fn prepare_values(
         Ok(())
     })?;
 
+    // Heatmap axes: the distinct values across every series and panel.
+    for (axis, field, pick) in [
+        (
+            "columns",
+            x_fields.first(),
+            (|key| &key.0) as fn(&(Value, Value)) -> &Value,
+        ),
+        ("rows", plot.general.rows.first(), |key| &key.1),
+    ] {
+        let distinct: std::collections::BTreeSet<&Value> = cells
+            .values()
+            .flatten()
+            .flat_map(|series| series.keys().map(pick))
+            .collect();
+        ensure!(
+            distinct.len() <= MAX_HEATMAP_VALUES,
+            "The heatmap has {} {axis} ({} distinct values of {}); it shows at most {}. \
+             Aggregate first, such as by a time bin or calendar parts.",
+            distinct.len(),
+            distinct.len(),
+            field.map_or("", String::as_str),
+            MAX_HEATMAP_VALUES
+        );
+    }
     let category_field = if scatter { None } else { x_fields.first() };
     let identity = |values: &[Value], x: Option<&String>, y: &String| LineIdentity {
         x: x.cloned().unwrap_or_default(),
@@ -692,6 +770,20 @@ fn prepare_values(
                     label: identity.label(&plot.general),
                     identity,
                     data: SeriesData::Points(points),
+                });
+            }
+        }
+    }
+    for (key, pairs) in cells {
+        for (y, cells) in plot.general.y.iter().zip(pairs) {
+            if !cells.is_empty() {
+                let identity = identity(&key, category_field, y);
+                series.push(PlotSeries {
+                    bands: Bands::default(),
+                    time_x: false,
+                    label: identity.label(&plot.general),
+                    identity,
+                    data: SeriesData::Cells(cells.into_iter().collect()),
                 });
             }
         }
@@ -865,6 +957,7 @@ mod tests {
                 plot_type: PlotType::Line,
                 x: vec!["timestamp".into()],
                 y: vec![pm.into()],
+                rows: Vec::new(),
             },
             groups: [status.into(), "room".into()].into(),
             ..PlotSettings::default()
@@ -1012,6 +1105,7 @@ mod tests {
                 plot_type: PlotType::Line,
                 x: vec![WINDOW_START.into()],
                 y: vec![format!("{pm}_mean")],
+                rows: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -1100,6 +1194,7 @@ mod tests {
                 plot_type: PlotType::Line,
                 x: vec![x.into()],
                 y: vec![format!("{pm}_mean")],
+                rows: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -1141,6 +1236,135 @@ mod tests {
     }
 
     #[test]
+    fn heatmap_cells_hold_the_readings_of_each_column_and_row() -> Result<()> {
+        use crate::table_view::{CalendarComponent, CalendarGrouping};
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let pm = "particle-monitor_PM2.5";
+        let heatmap = |x: &str, rows: &str, y: &str, groups: &[&str]| PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Heatmap,
+                x: vec![x.into()],
+                y: vec![y.into()],
+                rows: vec![rows.into()],
+            },
+            groups: groups.iter().map(|group| group.to_string()).collect(),
+            ..PlotSettings::default()
+        };
+
+        // Over the raw readings, each cell holds every reading of its room and
+        // site, and together they hold all of them.
+        let raw = TableHistory::new(TableLayout::Full).settings()?;
+        let series = prepare_plot(
+            &workspace,
+            &revision,
+            &raw,
+            &heatmap("room", "site", pm, &[]),
+        )?;
+        let [series] = series.as_slice() else {
+            panic!("one heatmap without groups")
+        };
+        let SeriesData::Cells(cells) = &series.data else {
+            panic!("heatmap cells")
+        };
+        let in_cells: usize = cells.iter().map(|(_, readings)| readings.len()).sum();
+        let points = prepare_plot(
+            &workspace,
+            &revision,
+            &raw,
+            &PlotSettings {
+                general: PlotGeneral {
+                    plot_type: PlotType::Histogram,
+                    x: Vec::new(),
+                    y: vec![pm.into()],
+                    rows: Vec::new(),
+                },
+                ..PlotSettings::default()
+            },
+        )?;
+        let readings: usize = points
+            .iter()
+            .map(|line| match &line.data {
+                SeriesData::Values(values) => values.iter().map(|(_, v)| v.len()).sum(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(in_cells, readings);
+        assert!(cells
+            .iter()
+            .all(|((room, site), _)| matches!((room, site), (Value::Text(_), Value::Text(_)))));
+
+        // After aggregating by weekday and hour, each cell holds one mean,
+        // with a heatmap for each room.
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(TableEdit::Aggregate {
+            specification: Aggregation {
+                confidence: 95,
+                time_basis: Default::default(),
+                group_by: vec!["room".into()],
+                values: vec![pm.into()],
+                statistics: vec![Statistic::Mean],
+                time: None,
+                calendar: Some(CalendarGrouping {
+                    field: "timestamp".into(),
+                    components: vec![CalendarComponent::Weekday, CalendarComponent::HourOfDay],
+                }),
+                completeness: None,
+            },
+        })?;
+        let table = history.settings()?;
+        let mean = format!("{pm}_mean");
+        let series = prepare_plot(
+            &workspace,
+            &revision,
+            &table,
+            &heatmap("hour_of_day", "weekday", &mean, &["room"]),
+        )?;
+        assert!(!series.is_empty());
+        for line in &series {
+            let SeriesData::Cells(cells) = &line.data else {
+                panic!("heatmap cells")
+            };
+            for ((hour, weekday), readings) in cells {
+                assert_eq!(readings.len(), 1);
+                let (Value::Record(hour), Value::Record(weekday)) = (hour, weekday) else {
+                    panic!("calendar parts are whole numbers: {hour:?} {weekday:?}")
+                };
+                assert!((0..24).contains(hour) && (0..7).contains(weekday));
+            }
+        }
+
+        // A heatmap needs one row column of a kind it can show.
+        let view = view_columns(&revision, &table);
+        let kinds = table_field_kinds(&revision, &table, &view.selected)?;
+        let mut no_rows = heatmap("hour_of_day", "weekday", &mean, &[]);
+        no_rows.general.rows.clear();
+        let issues = validate_plot(&view.selected, &kinds, &no_rows);
+        assert!(issues
+            .general
+            .iter()
+            .any(|issue| issue.contains("row column")));
+        let missing = heatmap("hour_of_day", "nowhere", &mean, &[]);
+        let issues = validate_plot(&view.selected, &kinds, &missing);
+        assert!(issues
+            .general
+            .iter()
+            .any(|issue| issue.starts_with("Rows: nowhere")));
+        let text_values = heatmap("hour_of_day", "weekday", "room", &[]);
+        let issues = validate_plot(&view.selected, &kinds, &text_values);
+        assert!(issues
+            .general
+            .iter()
+            .any(|issue| issue.starts_with("Colour: room")));
+        Ok(())
+    }
+
+    #[test]
     fn each_plot_type_takes_its_own_x_columns() {
         use crate::plot_view::PlotType;
         use FieldKind::*;
@@ -1152,6 +1376,7 @@ mod tests {
                     plot_type,
                     x: x.iter().map(|field| field.to_string()).collect(),
                     y: vec!["pm".into()],
+                    rows: Vec::new(),
                 },
                 ..PlotSettings::default()
             };
@@ -1227,6 +1452,7 @@ sampling_seconds = 120
                 plot_type: PlotType::Line,
                 x: vec!["timestamp".into()],
                 y: vec!["test_inferred".into(), "test_configured".into()],
+                rows: Vec::new(),
             },
             ..PlotSettings::default()
         };

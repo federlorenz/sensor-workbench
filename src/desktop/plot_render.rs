@@ -30,7 +30,7 @@ use sensor_workbench::{
     },
     query::display_view_cell,
     records,
-    scatter_fit::{agreement_point, Agreement, LinearFit},
+    scatter_fit::{agreement_point, significant_figures, Agreement, LinearFit},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -194,6 +194,20 @@ fn legend_entries(
 struct Panel {
     title: Option<String>,
     series: Vec<usize>,
+}
+
+/// A panel for each heatmap series, which would hide each other in one,
+/// titled when there are several.
+fn heatmap_panels(series: &[PreparedSeries]) -> Vec<Panel> {
+    let titled = series.len() > 1;
+    series
+        .iter()
+        .enumerate()
+        .map(|(index, line)| Panel {
+            title: titled.then(|| line.label.clone()),
+            series: vec![index],
+        })
+        .collect()
 }
 
 fn panels(series: &[PreparedSeries], variables: &[String]) -> Vec<Panel> {
@@ -475,6 +489,8 @@ pub(super) fn export(
 enum Marks {
     Lines,
     Points(Scatter),
+    /// Heatmap cells: column and row positions, and the value coloured.
+    Cells(Vec<(usize, usize, f64)>),
     /// A box for each category that has readings.
     Boxes(Vec<(usize, BoxStats)>),
     Bars(Vec<Bar>),
@@ -527,6 +543,13 @@ struct Geometry {
     /// use, for side-by-side boxes and bars.
     slots: Vec<(f64, f64)>,
     edges: Vec<f64>,
+    /// A heatmap's row names, by position from the bottom.
+    rows: Vec<String>,
+    /// The range of a heatmap's cell values, across every panel.
+    cell_range: Option<(f64, f64)>,
+    /// Whether every heatmap cell holds one reading, such as an aggregated
+    /// mean, so its statistic is that reading.
+    single_readings: bool,
 }
 
 /// What a cached geometry was built for: the mark settings and the panels,
@@ -570,7 +593,7 @@ fn panel_ranges(
     let under_axes = |error: anyhow::Error| anyhow!("{error}. Change it under Axes.");
     let time_x = matches!(geometry.x_axis, XAxis::Time);
     let x_limits = axes.x_limits(plot_type, time_x).map_err(under_axes)?;
-    let y_limits = axes.y_limits().map_err(under_axes)?;
+    let y_limits = axes.y_limits_for(plot_type).map_err(under_axes)?;
     // Each panel's ranges: from all series when panels share an axis, or from
     // its own; padded as Matplotlib pads them (not past zero for bars and
     // histograms, whose sticky edges keep them on it); then any typed limits.
@@ -610,22 +633,27 @@ fn panel_ranges(
                 // Lines span their readings; a single time gets two seconds.
                 PlotType::Line if x.0 == x.1 && time_x => (x.0 - 1000.0, x.1 + 1000.0),
                 PlotType::Line if x.0 == x.1 => (x.0 - 0.5, x.1 + 0.5),
-                PlotType::Line | PlotType::Box | PlotType::Bar => x,
+                PlotType::Line | PlotType::Box | PlotType::Bar | PlotType::Heatmap => x,
                 PlotType::Scatter | PlotType::Histogram => padded(x),
             };
             let padded_y = padded(y);
-            let y = (
-                if geometry.zero_based && y.0 >= 0.0 {
-                    y.0
-                } else {
-                    padded_y.0
-                },
-                if geometry.zero_based && y.1 <= 0.0 {
-                    y.1
-                } else {
-                    padded_y.1
-                },
-            );
+            // Heatmap rows span exactly their cells.
+            let y = if plot_type == PlotType::Heatmap {
+                y
+            } else {
+                (
+                    if geometry.zero_based && y.0 >= 0.0 {
+                        y.0
+                    } else {
+                        padded_y.0
+                    },
+                    if geometry.zero_based && y.1 <= 0.0 {
+                        y.1
+                    } else {
+                        padded_y.1
+                    },
+                )
+            };
             let x = (x_limits.0.unwrap_or(x.0), x_limits.1.unwrap_or(x.1));
             let y = (y_limits.0.unwrap_or(y.0), y_limits.1.unwrap_or(y.1));
             anyhow::ensure!(
@@ -714,6 +742,9 @@ fn geometry(
         }
     }
     let mut edges = Vec::new();
+    let mut rows = Vec::new();
+    let mut cell_range = None;
+    let mut single_readings = false;
     let mut marks: Vec<Marks> = Vec::with_capacity(series.len());
     let mut extents = Vec::with_capacity(series.len());
     let (x_axis, zero_based) = match plot.general.plot_type {
@@ -793,6 +824,63 @@ fn geometry(
                 }));
             }
             (XAxis::Numeric, false)
+        }
+        PlotType::Heatmap => {
+            fn cells(line: &PreparedSeries) -> &[((Value, Value), Vec<f64>)] {
+                match &line.data {
+                    SeriesData::Cells(cells) => cells,
+                    _ => &[],
+                }
+            }
+            let positions = |pick: fn(&(Value, Value)) -> &Value| {
+                let values: BTreeSet<&Value> = series
+                    .iter()
+                    .flat_map(|line| cells(line).iter().map(move |(key, _)| pick(key)))
+                    .collect();
+                values.into_iter().collect::<Vec<_>>()
+            };
+            let columns = positions(|key| &key.0);
+            let row_values = positions(|key| &key.1);
+            let column_at: BTreeMap<&Value, usize> =
+                columns.iter().enumerate().map(|(i, v)| (*v, i)).collect();
+            // The first row is drawn at the top, as Matplotlib's imshow and
+            // seaborn's heatmap draw it.
+            let row_at: BTreeMap<&Value, usize> = row_values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (*v, row_values.len() - 1 - i))
+                .collect();
+            let mut range = (f64::INFINITY, f64::NEG_INFINITY);
+            for line in series {
+                records::check_cancelled()?;
+                let mut drawn = Vec::new();
+                for ((column, row), readings) in cells(line) {
+                    if let Some(value) = bar_value(readings, components.cell_statistic) {
+                        if value.is_finite() {
+                            range = (range.0.min(value), range.1.max(value));
+                            drawn.push((column_at[column], row_at[row], value));
+                        }
+                    }
+                }
+                extents.push((
+                    (-0.5, columns.len() as f64 - 0.5),
+                    (-0.5, row_values.len() as f64 - 0.5),
+                ));
+                marks.push(Marks::Cells(drawn));
+            }
+            anyhow::ensure!(range.0 <= range.1, "No data to plot");
+            cell_range = Some(range);
+            single_readings = series
+                .iter()
+                .flat_map(cells)
+                .all(|(_, readings)| readings.len() == 1);
+            let row_field = plot.general.rows.first();
+            rows = heatmap_names(row_field, &row_values);
+            rows.reverse();
+            (
+                XAxis::Categories(heatmap_names(plot.general.x.first(), &columns)),
+                false,
+            )
         }
         PlotType::Histogram => {
             let range = union(
@@ -935,7 +1023,43 @@ fn geometry(
         zero_based,
         slots,
         edges,
+        rows,
+        cell_range,
+        single_readings,
     })
+}
+
+/// Names for the values along a heatmap axis: weekday and month names for
+/// those calendar parts, dates alone for datetimes that all fall at
+/// midnight (such as daily windows), and the table's own text otherwise.
+fn heatmap_names(field: Option<&String>, values: &[&Value]) -> Vec<String> {
+    let field = field.map_or("", String::as_str);
+    let calendar = sensor_workbench::line_plot::calendar_names(field);
+    let daily = values
+        .iter()
+        .all(|value| matches!(value, Value::Timestamp(time) if time.rem_euclid(86_400_000) == 0));
+    values
+        .iter()
+        .map(|value| match value {
+            Value::Number(_) | Value::Record(_) if calendar.is_some() => {
+                let number = match value {
+                    Value::Number(number) => *number,
+                    Value::Record(number) => *number as f64,
+                    _ => f64::NAN,
+                };
+                calendar
+                    .as_ref()
+                    .and_then(|names| names.iter().find(|(at, _)| *at == number))
+                    .map_or_else(
+                        || display_view_cell(field, (*value).clone()),
+                        |(_, name)| (*name).to_owned(),
+                    )
+            }
+            Value::Timestamp(time) if daily => chrono::DateTime::from_timestamp_millis(*time)
+                .map_or_else(String::new, |time| time.format("%Y-%m-%d").to_string()),
+            value => display_view_cell(field, (*value).clone()),
+        })
+        .collect()
 }
 
 /// A numeric axis with its ticks given: Plotters' `WithKeyPoints` over an
@@ -1243,7 +1367,12 @@ fn draw_figure<DB: DrawingBackend>(
     let luminance = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
     let foreground = if luminance < 128_000 { WHITE } else { BLACK };
     let series = &plot.series;
-    let panels = panels(series, panel_variables);
+    let heatmap = plot.general.plot_type == PlotType::Heatmap;
+    let panels = if heatmap {
+        heatmap_panels(series)
+    } else {
+        panels(series, panel_variables)
+    };
     let family = plot_fonts::render_family(visual.font)?;
     let px = |pixels: u32| (f64::from(pixels) * pixel_scale).round() as i32;
     let (width, height) = area.dim_in_pixel();
@@ -1288,6 +1417,9 @@ fn draw_figure<DB: DrawingBackend>(
             calendar(&plot.general.x).unwrap_or_else(|| single(&plot.general.x, "Value"))
         }
         PlotType::Box | PlotType::Bar => single(&plot.general.x, ""),
+        PlotType::Heatmap => {
+            calendar(&plot.general.x).unwrap_or_else(|| single(&plot.general.x, ""))
+        }
         // A histogram's X axis holds the readings.
         PlotType::Histogram => plot.y_label(),
     };
@@ -1298,7 +1430,19 @@ fn draw_figure<DB: DrawingBackend>(
         PlotType::Scatter if components.scatter_view == ScatterView::Agreement => {
             plot.agreement_labels().1
         }
+        PlotType::Heatmap => {
+            calendar(&plot.general.rows).unwrap_or_else(|| single(&plot.general.rows, ""))
+        }
         _ => plot.y_label(),
+    };
+    // A heatmap's colour bar is titled with what the colours show.
+    let color_title = if components.cell_statistic == BarStatistic::Count {
+        "Count".to_owned()
+    } else if geometry.single_readings {
+        // The statistic of one reading is that reading.
+        plot.y_label()
+    } else {
+        format!("{} {}", components.cell_statistic.label(), plot.y_label())
     };
     let titled = |typed: &str, automatic: String| {
         if typed.trim().is_empty() {
@@ -1312,7 +1456,7 @@ fn draw_figure<DB: DrawingBackend>(
     let legend_key = match plot_type {
         PlotType::Line => LegendKey::Line,
         PlotType::Scatter => LegendKey::Marker,
-        PlotType::Box | PlotType::Bar | PlotType::Histogram => LegendKey::Patch,
+        PlotType::Box | PlotType::Bar | PlotType::Histogram | PlotType::Heatmap => LegendKey::Patch,
     };
 
     // Axis layout, measured from the text it holds. Plotters puts tick labels
@@ -1333,10 +1477,18 @@ fn draw_figure<DB: DrawingBackend>(
     let format_y = |value: f64| format_number(value * scale);
     let y_ticks = 6;
     // The widest Y tick label of any panel sets the label area for all.
-    let widest_y_label = ranges
+    let y_labels: Vec<String> = if heatmap {
+        geometry.rows.clone()
+    } else {
+        ranges
+            .iter()
+            .flat_map(|(_, y)| RangedCoordf64::from(y.0 / scale..y.1 / scale).key_points(y_ticks))
+            .map(format_y)
+            .collect()
+    };
+    let widest_y_label = y_labels
         .iter()
-        .flat_map(|(_, y)| RangedCoordf64::from(y.0 / scale..y.1 / scale).key_points(y_ticks))
-        .map(|value| text_size(&tick_font, &format_y(value)).map(|(width, _)| width))
+        .map(|label| text_size(&tick_font, label).map(|(width, _)| width))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .max()
@@ -1361,7 +1513,8 @@ fn draw_figure<DB: DrawingBackend>(
     let font = (family, px(visual.legend_size)).into_font();
     use LegendPosition::*;
     let side = matches!(settings.position, Left | Right);
-    let legend = if settings.inside {
+    // A heatmap shows a colour bar in place of a legend.
+    let legend = if settings.inside || heatmap {
         None
     } else {
         let bounds = if side {
@@ -1413,7 +1566,43 @@ fn draw_figure<DB: DrawingBackend>(
         }
     }
     let count = panels.len();
-    let title_space = if !panel_variables.is_empty() {
+    // The colour bar's ticks, and the strip it takes at the right.
+    let color_range = match (geometry.cell_range, components.color_limits()) {
+        (Some((low, high)), Ok((typed_low, typed_high))) => {
+            let (low, high) = (typed_low.unwrap_or(low), typed_high.unwrap_or(high));
+            anyhow::ensure!(
+                low < high || (typed_low.is_none() && typed_high.is_none()),
+                "The colour limits leave no range: set the other limit too. Change it under \
+                 Components."
+            );
+            // Cells of one value take the middle of the scale.
+            Some(if low == high {
+                (low - 0.5, high + 0.5)
+            } else {
+                (low, high)
+            })
+        }
+        (Some(_), Err(error)) => return Err(anyhow!("{error}. Change it under Components.")),
+        (None, _) => None,
+    };
+    let color_bar = color_range.filter(|_| settings.show).map(|(low, high)| {
+        let ticks: Vec<f64> = RangedCoordf64::from(low..high).key_points(6);
+        let labels: Vec<String> = ticks.iter().copied().map(format_number).collect();
+        (ticks, labels)
+    });
+    if let Some((_, labels)) = &color_bar {
+        let widest = labels
+            .iter()
+            .map(|label| text_size(&tick_font, label).map(|(width, _)| width))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+        let title_height = text_size(&title_font, &color_title)?.1;
+        chart_size.0 -=
+            px(12) + px(15) + tick_mark + px(3) + widest + title_gap + title_height + px(8);
+    }
+    let title_space = if panels.iter().any(|panel| panel.title.is_some()) {
         px(visual.axis_label_size + 10)
     } else {
         0
@@ -1438,6 +1627,8 @@ fn draw_figure<DB: DrawingBackend>(
         let draw_error = |error| anyhow!("{error}");
         area.fill(&background).map_err(draw_error)?;
         let cell_width = chart_size.0 / columns as i32;
+        // The top and bottom of the plotting boxes, which the colour bar spans.
+        let mut plotted_rows = (i32::MAX, i32::MIN);
         let cell_height = chart_size.1 / rows as i32;
         for (index, panel) in panels.iter().enumerate() {
             records::check_cancelled()?;
@@ -1474,7 +1665,7 @@ fn draw_figure<DB: DrawingBackend>(
                 chart_area = chart_area.margin(top + height as i32 + padding, 0, 0, 0);
                 title_row = Some((title, font, width as i32, offset.1 + top));
             }
-            let chart_builder = |x_axis, x_area| {
+            let chart_builder = |x_axis, y_axis, x_area| {
                 ChartBuilder::on(&chart_area)
                     .margin_top(px(18))
                     .margin_right(px(18))
@@ -1482,18 +1673,48 @@ fn draw_figure<DB: DrawingBackend>(
                     .margin_bottom(px(6))
                     .x_label_area_size(x_area)
                     .y_label_area_size(y_area)
-                    .build_cartesian_2d(x_axis, y_range.clone())
+                    .build_cartesian_2d(x_axis, y_axis)
                     .map_err(draw_error)
             };
-            // Measure the plotting width first, then choose the ticks.
+            // Measure the plotting box first, then choose the ticks.
             let given = |major: Vec<f64>, minor: Vec<f64>| GivenTicks {
                 range: (x_min..x_max).into(),
                 major,
                 minor,
             };
-            let (x_pixels, _) = chart_builder(given(Vec::new(), Vec::new()), x_area)?
-                .plotting_area()
-                .get_pixel_range();
+            let given_y = |major: Vec<f64>, minor: Vec<f64>| GivenTicks {
+                range: y_range.clone().into(),
+                major,
+                minor,
+            };
+            let (x_pixels, measured_y) = chart_builder(
+                given(Vec::new(), Vec::new()),
+                given_y(Vec::new(), Vec::new()),
+                x_area,
+            )?
+            .plotting_area()
+            .get_pixel_range();
+            // Y ticks: Plotters' own for numbers, or each heatmap row whose
+            // label has room, every second row's if not, and so on.
+            let (y_major, y_minor) = if heatmap {
+                let rows = geometry.rows.len().max(1);
+                let per_row = f64::from(measured_y.end - measured_y.start) / rows as f64;
+                let needed = f64::from(tick_height + px(2));
+                let step = ((needed / per_row.max(f64::MIN_POSITIVE)).ceil() as usize).max(1);
+                // Count from the top row, so it is always labelled.
+                let major = (0..rows)
+                    .rev()
+                    .step_by(step)
+                    .map(|row| row as f64)
+                    .collect();
+                (major, Vec::new())
+            } else {
+                let axis = RangedCoordf64::from(y_range.clone());
+                (
+                    axis.key_points(y_ticks),
+                    axis.key_points(LightPoints::new(y_ticks, y_ticks * 4)),
+                )
+            };
             let axis_width = x_pixels.end - x_pixels.start;
             let label_width = |label: &String| {
                 tick_font
@@ -1568,7 +1789,17 @@ fn draw_figure<DB: DrawingBackend>(
                     (ticks, Vec::new(), labels, None)
                 }
                 XAxis::Categories(names) => {
-                    let (ticks, labels) = category_ticks(names, fits);
+                    let (mut ticks, mut labels) = category_ticks(names, fits);
+                    if heatmap {
+                        // Many heatmap columns, such as days, tick only the
+                        // labelled ones.
+                        let kept: Vec<_> = ticks
+                            .into_iter()
+                            .zip(labels)
+                            .filter(|(_, label)| !label.is_empty())
+                            .collect();
+                        (ticks, labels) = kept.into_iter().unzip();
+                    }
                     (ticks, Vec::new(), labels, None)
                 }
             };
@@ -1579,9 +1810,14 @@ fn draw_figure<DB: DrawingBackend>(
             let shared_date = shared_offset.as_ref().filter(|_| visual.date_offset);
             let mut chart = chart_builder(
                 given(x_ticks_at.clone(), x_minor),
+                given_y(y_major, y_minor),
                 x_area_for(shared_date.is_some()),
             )?;
             let (x_pixels, y_pixels) = chart.plotting_area().get_pixel_range();
+            plotted_rows = (
+                plotted_rows.0.min(y_pixels.start),
+                plotted_rows.1.max(y_pixels.end),
+            );
             if let Some((title, font, width, top)) = title_row {
                 // Centred on the plotting box, but kept inside the cell when the
                 // title is wider than the box.
@@ -1628,7 +1864,8 @@ fn draw_figure<DB: DrawingBackend>(
                 }
             }
             let mut major_positions = BTreeSet::new();
-            if canvas.major_grid || canvas.minor_grid {
+            // Gridlines would run through a heatmap's cells.
+            if !heatmap && (canvas.major_grid || canvas.minor_grid) {
                 coords.draw_mesh(BoldPoints(y_ticks), BoldPoints(x_ticks), |line| {
                     let (key, start, end) = endpoints(line);
                     major_positions.insert(key);
@@ -1644,7 +1881,7 @@ fn draw_figure<DB: DrawingBackend>(
                     Ok::<_, anyhow::Error>(())
                 })?;
             }
-            if canvas.minor_grid {
+            if !heatmap && canvas.minor_grid {
                 coords.draw_mesh(
                     LightPoints::new(y_ticks, y_ticks * 4),
                     LightPoints::new(x_ticks, x_ticks * 4),
@@ -1689,7 +1926,17 @@ fn draw_figure<DB: DrawingBackend>(
                         .position(|tick| tick == value)
                         .map_or_else(String::new, |index| x_tick_labels[index].clone())
                 })
-                .y_label_formatter(&|value| format_y(*value))
+                .y_label_formatter(&|value| {
+                    if heatmap {
+                        geometry
+                            .rows
+                            .get(value.round() as usize)
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        format_y(*value)
+                    }
+                })
                 .draw()
                 .map_err(draw_error)?;
             if let Some(shared_date) = shared_date {
@@ -1916,6 +2163,58 @@ fn draw_figure<DB: DrawingBackend>(
                                         foreground.stroke_width(hairline),
                                     )?;
                                 }
+                            }
+                        }
+                    }
+                    Marks::Cells(cells) => {
+                        let (low, high) = color_range.unwrap_or((0.0, 1.0));
+                        let texts: Vec<String> = if components.cell_values {
+                            cells
+                                .iter()
+                                .map(|cell| significant_figures(cell.2, 3))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        // Values are written only when every one fits its cell.
+                        let corner = to_pixel(0.0, 0.0);
+                        let next = to_pixel(1.0, 1.0);
+                        let cell_size = ((next.0 - corner.0).abs(), (next.1 - corner.1).abs());
+                        let mut written = !texts.is_empty();
+                        for text in &texts {
+                            let (width, height) = text_size(&tick_font, text)?;
+                            if width + px(4) > cell_size.0 || height + px(2) > cell_size.1 {
+                                written = false;
+                                break;
+                            }
+                        }
+                        for (number, &(column, row, value)) in cells.iter().enumerate() {
+                            if number % 4096 == 0 {
+                                records::check_cancelled()?;
+                            }
+                            let (x, y) = (column as f64, row as f64);
+                            let Some([a, b]) =
+                                window.rectangle((x - 0.5, y + 0.5), (x + 0.5, y - 0.5))
+                            else {
+                                continue;
+                            };
+                            let [r, g, b_] =
+                                components.colormap.color((value - low) / (high - low));
+                            area.draw(&Rectangle::new(
+                                [to_pixel(a.0, a.1), to_pixel(b.0, b.1)],
+                                RGBColor(r, g, b_).filled(),
+                            ))
+                            .map_err(draw_error)?;
+                            if written {
+                                // Dark text on light cells, light on dark.
+                                let light =
+                                    299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b_)
+                                        >= 128_000;
+                                let style = TextStyle::from(tick_font.clone())
+                                    .color(if light { &BLACK } else { &WHITE })
+                                    .pos(Pos::new(HPos::Center, VPos::Center));
+                                area.draw_text(&texts[number], &style, to_pixel(x, y))
+                                    .map_err(draw_error)?;
                             }
                         }
                     }
@@ -2202,7 +2501,7 @@ fn draw_figure<DB: DrawingBackend>(
                     }
                 }
             }
-            if settings.inside {
+            if settings.inside && !heatmap {
                 // Half an em in from the frame, as Matplotlib's borderaxespad.
                 let inset = px(visual.legend_size / 2);
                 let rectangle = (
@@ -2232,6 +2531,57 @@ fn draw_figure<DB: DrawingBackend>(
                     )?;
                 }
             }
+        }
+        if let (Some((ticks, labels)), Some((low, high))) = (&color_bar, color_range) {
+            // Matplotlib's colorbar: the scale from low (bottom) to high,
+            // framed, with ticks and labels on its right and its title
+            // beyond them.
+            let (top, bottom) = plotted_rows;
+            let left = chart_offset.0 + chart_size.0 + px(12);
+            let right = left + px(15);
+            let span = f64::from((bottom - top).max(1));
+            for row in top..bottom {
+                let t = 1.0 - (f64::from(row - top) + 0.5) / span;
+                let [r, g, b] = components.colormap.color(t);
+                area.draw(&Rectangle::new(
+                    [(left, row), (right, row + 1)],
+                    RGBColor(r, g, b).filled(),
+                ))
+                .map_err(draw_error)?;
+            }
+            area.draw(&Rectangle::new(
+                [(left, top), (right, bottom)],
+                foreground.stroke_width(hairline),
+            ))
+            .map_err(draw_error)?;
+            let style = TextStyle::from(tick_font.clone())
+                .color(&foreground)
+                .pos(Pos::new(HPos::Left, VPos::Center));
+            let mut widest = 0;
+            for (tick, label) in ticks.iter().zip(labels) {
+                let y = bottom - ((tick - low) / (high - low) * span).round() as i32;
+                area.draw(&PathElement::new(
+                    [(right, y), (right + tick_mark, y)],
+                    foreground.stroke_width(hairline),
+                ))
+                .map_err(draw_error)?;
+                area.draw_text(label, &style, (right + tick_mark + px(3), y))
+                    .map_err(draw_error)?;
+                widest = widest.max(text_size(&tick_font, label)?.0);
+            }
+            let title_height = text_size(&title_font, &color_title)?.1;
+            let title = TextStyle::from(title_font.clone().transform(FontTransform::Rotate270))
+                .color(&foreground)
+                .pos(Pos::new(HPos::Center, VPos::Center));
+            area.draw_text(
+                &color_title,
+                &title,
+                (
+                    right + tick_mark + px(3) + widest + title_gap + title_height / 2,
+                    (top + bottom) / 2,
+                ),
+            )
+            .map_err(draw_error)?;
         }
         if let (Some(legend), Some(rectangle)) = (&legend, reserved) {
             let position = plot_legend::align(settings.position, rectangle, legend.size());
@@ -2888,6 +3238,7 @@ mod tests {
                 plot_type,
                 x,
                 y: vec![pm.clone()],
+                rows: Vec::new(),
             },
             groups: groups.iter().map(|group| group.to_string()).collect(),
             ..PlotSettings::default()
@@ -3061,6 +3412,7 @@ mod tests {
                 plot_type,
                 x,
                 y: vec![pm.clone()],
+                rows: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -3277,6 +3629,7 @@ mod tests {
                 plot_type: PlotType::Line,
                 x: vec!["window_start".into()],
                 y: vec![format!("{pm}_mean")],
+                rows: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -3388,6 +3741,7 @@ mod tests {
                     plot_type: PlotType::Line,
                     x: vec![x.into()],
                     y: vec![format!("{pm}_mean")],
+                    rows: Vec::new(),
                 },
                 groups: [group.to_owned()].into(),
                 ..PlotSettings::default()
@@ -3465,6 +3819,7 @@ mod tests {
                 plot_type,
                 x: vec![x.to_owned()],
                 y: vec![pm.clone()],
+                rows: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -3633,6 +3988,159 @@ mod tests {
         let error = draw_line(&at("noon")).unwrap_err().to_string();
         assert!(error.contains("Change it under Reference lines"), "{error}");
         assert!(at("2").resolve(PlotType::Box, false)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn heatmaps_colour_cells_by_a_statistic_with_a_colour_bar() -> Result<()> {
+        use sensor_workbench::plot_view::{Colormap, PlotType};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        for (room, offset) in [("Kitchen", 0.0), ("Bedroom", 20.0)] {
+            let folder = root.join("House").join(room);
+            std::fs::create_dir_all(&folder)?;
+            let mut body = String::from("timestamp,pm25,temperature_c\n");
+            for minute in 0..240 {
+                let temperature = 18.0 + f64::from(minute % 12) / 2.0;
+                body.push_str(&format!(
+                    "2026-10-01T{:02}:{:02}:00Z,{:.2},{temperature:.1}\n",
+                    minute / 60,
+                    minute % 60,
+                    offset + temperature + f64::from(minute % 5)
+                ));
+            }
+            std::fs::write(folder.join("measure.csv"), body)?;
+        }
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            &root,
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let pm = "particle-monitor_PM2.5".to_owned();
+        let temperature = "particle-monitor_Temperature".to_owned();
+        let settings = PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Heatmap,
+                x: vec![temperature.clone()],
+                y: vec![pm.clone()],
+                rows: vec!["room".into()],
+            },
+            ..PlotSettings::default()
+        };
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &settings)?,
+            settings.general.clone(),
+            vec![Some("µg/m³".into())],
+        );
+        let shape = geometry(
+            &plot,
+            &PlotComponents::default(),
+            &heatmap_panels(&plot.series),
+        )?;
+        // Rows run down from the first; columns are the 12 temperatures.
+        assert_eq!(shape.rows, ["Kitchen", "Bedroom"]);
+        let XAxis::Categories(columns) = &shape.x_axis else {
+            panic!("heatmap columns are categories")
+        };
+        assert_eq!(columns.len(), 12);
+        assert_eq!((columns[0].as_str(), columns[11].as_str()), ("18", "23.5"));
+        let Marks::Cells(cells) = &shape.marks[0] else {
+            panic!("cells")
+        };
+        assert_eq!(cells.len(), 24);
+        // The kitchen at 18 °C read 18 + (minute % 5) for minutes 0, 12, 24…,
+        // whose remainders cycle through 0, 2, 4, 1, 3: a mean of 20.
+        let kitchen_coldest = cells
+            .iter()
+            .find(|(column, row, _)| (*column, *row) == (0, 0))
+            .unwrap();
+        assert!(
+            (kitchen_coldest.2 - 20.0).abs() < 1e-9,
+            "{kitchen_coldest:?}"
+        );
+        let (low, high) = shape.cell_range.unwrap();
+        assert!((low - 20.0).abs() < 1e-9 && high > 40.0);
+        let counts = PlotComponents {
+            cell_statistic: BarStatistic::Count,
+            ..PlotComponents::default()
+        };
+        let counted = geometry(&plot, &counts, &heatmap_panels(&plot.series))?;
+        assert_eq!(counted.cell_range, Some((20.0, 20.0)));
+
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+        let draw = |components: &PlotComponents| {
+            render_bitmap(
+                &Figure {
+                    plot: &plot,
+                    legend: &settings.legend,
+                    visual: &settings.visual,
+                    canvas: &settings.canvas,
+                    panel_variables: &[],
+                    colors: &colors,
+                    components,
+                    axes: &PlotAxes::default(),
+                    references: &PlotReferences::default(),
+                },
+                96.0,
+            )
+        };
+        let count = |image: &egui::ColorImage, [r, g, b]: [u8; 3]| {
+            image
+                .pixels
+                .iter()
+                .filter(|pixel| **pixel == egui::Color32::from_rgb(r, g, b))
+                .count()
+        };
+        let top = Colormap::Viridis.color(1.0);
+        let image = draw(&PlotComponents::default())?;
+        // The hottest bedroom cell is the top of the scale.
+        let hottest = count(&image, top);
+        assert!(hottest > 500, "{hottest}");
+        // A lower top limit turns more cells to the top colour.
+        let capped = PlotComponents {
+            color_max: "30".into(),
+            ..PlotComponents::default()
+        };
+        assert!(count(&draw(&capped)?, top) > 4 * hottest);
+        // Values are written in the cells where they fit.
+        let written = PlotComponents {
+            cell_values: true,
+            ..PlotComponents::default()
+        };
+        let with_values = draw(&written)?;
+        assert!(
+            image
+                .pixels
+                .iter()
+                .zip(&with_values.pixels)
+                .filter(|(a, b)| a != b)
+                .count()
+                > 500
+        );
+        // Another colour map colours the same cells differently.
+        let magma = PlotComponents {
+            colormap: Colormap::Magma,
+            ..PlotComponents::default()
+        };
+        assert!(count(&draw(&magma)?, Colormap::Magma.color(1.0)) > 500);
+        let inverted = PlotComponents {
+            color_min: "40".into(),
+            color_max: "30".into(),
+            ..PlotComponents::default()
+        };
+        assert!(draw(&inverted).is_err());
+
+        // Grouped heatmaps draw one panel each.
+        let grouped = PlotSettings {
+            groups: ["room".to_owned()].into(),
+            ..settings.clone()
+        };
+        let series = prepare_plot(&workspace, &revision, &table, &grouped)?;
+        let panels = heatmap_panels(&series);
+        assert_eq!(panels.len(), 2);
+        assert!(panels.iter().all(|panel| panel.title.is_some()));
         Ok(())
     }
 }

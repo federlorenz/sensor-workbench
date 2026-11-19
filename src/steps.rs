@@ -233,6 +233,7 @@ mod tests {
                         plot_type: PlotType::Line,
                         x: vec!["window_start".into()],
                         y: vec![format!("{PM}_mean")],
+                        rows: Vec::new(),
                     },
                 },
             },
@@ -333,6 +334,7 @@ mod tests {
                     plot_type: PlotType::Line,
                     x: vec!["timestamp".into()],
                     y: vec!["missing".into()],
+                    rows: Vec::new(),
                 },
             },
         });

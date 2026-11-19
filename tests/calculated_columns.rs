@@ -468,6 +468,7 @@ fn calculations_on_measurements_give_a_value_per_reading() -> anyhow::Result<()>
             plot_type: PlotType::Line,
             x: vec!["timestamp".into()],
             y: vec!["upas_corrected".into()],
+            rows: Vec::new(),
         },
         ..PlotSettings::default()
     };
