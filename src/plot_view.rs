@@ -1,3 +1,4 @@
+pub use crate::colormap::Colormap;
 use crate::dataset::FieldKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -11,15 +12,17 @@ pub enum PlotType {
     Scatter,
     Histogram,
     Bar,
+    Heatmap,
 }
 
 impl PlotType {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Line,
         Self::Box,
         Self::Scatter,
         Self::Histogram,
         Self::Bar,
+        Self::Heatmap,
     ];
 
     pub fn label(self) -> &'static str {
@@ -29,6 +32,7 @@ impl PlotType {
             Self::Scatter => "Scatter",
             Self::Histogram => "Histogram",
             Self::Bar => "Bar",
+            Self::Heatmap => "Heatmap",
         }
     }
 
@@ -39,7 +43,13 @@ impl PlotType {
             Self::Scatter => numerical(kind),
             Self::Box | Self::Bar => kind == FieldKind::Text,
             Self::Histogram => false,
+            Self::Heatmap => heatmap_axis(kind),
         }
+    }
+
+    /// Whether X takes categories, which show in full without limits.
+    pub fn categorical_x(self) -> bool {
+        matches!(self, Self::Box | Self::Bar | Self::Heatmap)
     }
 
     /// Box and bar plots take at most one category column, which may be left
@@ -47,10 +57,20 @@ impl PlotType {
     pub fn x_columns(self) -> std::ops::RangeInclusive<usize> {
         match self {
             Self::Line | Self::Scatter => 1..=usize::MAX,
+            Self::Heatmap => 1..=1,
             Self::Box | Self::Bar => 0..=1,
             Self::Histogram => 0..=0,
         }
     }
+}
+
+/// Heatmap rows and columns are the distinct values of a text, number or
+/// datetime column, such as a site, an hour of day or a day.
+pub fn heatmap_axis(kind: FieldKind) -> bool {
+    matches!(
+        kind,
+        FieldKind::Text | FieldKind::Number | FieldKind::Record | FieldKind::Timestamp
+    )
 }
 
 macro_rules! choice {
@@ -187,6 +207,14 @@ pub struct PlotComponents {
     pub fit: ScatterFit,
     /// Write each fit's equation, R² and count in the plot.
     pub fit_summary: bool,
+    /// What each heatmap cell's colour shows of the readings in it.
+    pub cell_statistic: BarStatistic,
+    pub colormap: Colormap,
+    /// Colour scale limits; empty for the cells' own range.
+    pub color_min: String,
+    pub color_max: String,
+    /// Write each cell's value in it, where it fits.
+    pub cell_values: bool,
 }
 
 impl Default for PlotComponents {
@@ -209,6 +237,11 @@ impl Default for PlotComponents {
             identity_line: false,
             fit: ScatterFit::default(),
             fit_summary: true,
+            cell_statistic: BarStatistic::default(),
+            colormap: Colormap::default(),
+            color_min: String::new(),
+            color_max: String::new(),
+            cell_values: false,
         }
     }
 }
@@ -235,7 +268,13 @@ impl PlotComponents {
             Self::OPACITY.contains(&self.band_opacity),
             "Band opacity must be between 5 and 100 percent"
         );
+        self.color_limits()?;
         Ok(())
+    }
+
+    /// The typed ends of a heatmap's colour scale.
+    pub fn color_limits(&self) -> anyhow::Result<Limits> {
+        PlotAxes::limits("Colour", &self.color_min, &self.color_max, false)
     }
 
     /// Error bars apply to unstacked bars of means.
@@ -316,6 +355,13 @@ pub struct PlotGeneral {
     pub x: Vec<String>,
     #[serde(default, deserialize_with = "axis_columns")]
     pub y: Vec<String>,
+    /// A heatmap's row column (its Y axis); `y` holds the values coloured.
+    #[serde(
+        default,
+        deserialize_with = "axis_columns",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub rows: Vec<String>,
 }
 
 fn axis_columns<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -537,13 +583,22 @@ impl PlotAxes {
         let time = match plot_type {
             PlotType::Line => time_x,
             PlotType::Scatter | PlotType::Histogram => false,
-            PlotType::Box | PlotType::Bar => return Ok((None, None)),
+            PlotType::Box | PlotType::Bar | PlotType::Heatmap => return Ok((None, None)),
         };
         Self::limits("X", &self.x_min, &self.x_max, time)
     }
 
     pub fn y_limits(&self) -> anyhow::Result<Limits> {
         Self::limits("Y", &self.y_min, &self.y_max, false)
+    }
+
+    /// The Y limits for a plot type: none for a heatmap's rows, which show
+    /// in full.
+    pub fn y_limits_for(&self, plot_type: PlotType) -> anyhow::Result<Limits> {
+        if plot_type == PlotType::Heatmap {
+            return Ok((None, None));
+        }
+        self.y_limits()
     }
 
     fn limits(axis: &str, min: &str, max: &str, time: bool) -> anyhow::Result<Limits> {
@@ -621,10 +676,14 @@ impl ReferenceLine {
     /// vertical lines need a numeric or time X axis, which box and bar plots
     /// lack.
     pub fn resolve(&self, plot_type: PlotType, time_x: bool) -> anyhow::Result<Option<Reference>> {
+        if plot_type == PlotType::Heatmap {
+            // Heatmap axes hold categories.
+            return Ok(None);
+        }
         let (axis, time) = match self.axis {
             ReferenceAxis::Y => ("Y", false),
             ReferenceAxis::X => match plot_type {
-                PlotType::Box | PlotType::Bar => return Ok(None),
+                PlotType::Box | PlotType::Bar | PlotType::Heatmap => return Ok(None),
                 PlotType::Line => ("X", time_x),
                 PlotType::Scatter | PlotType::Histogram => ("X", false),
             },

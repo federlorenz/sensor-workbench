@@ -170,21 +170,28 @@ pub fn agreement_point((x, y): (f64, f64)) -> (f64, f64) {
 /// Four significant figures, without trailing zeros or exponent noise, with
 /// a true minus sign in front.
 pub fn significant(value: f64) -> String {
+    significant_figures(value, 4)
+}
+
+/// `figures` significant figures (at least one), as [`significant`] writes
+/// four.
+pub fn significant_figures(value: f64, figures: usize) -> String {
     if value == 0.0 || !value.is_finite() {
         return format!("{}", if value == 0.0 { 0.0 } else { value });
     }
+    let figures = figures.max(1);
     let magnitude = value.abs().log10().floor() as i32;
     let text = if !(-4..6).contains(&magnitude) {
-        let text = format!("{value:.3e}");
+        let text = format!("{value:.precision$e}", precision = figures - 1);
         match text.split_once('e') {
-            Some((mantissa, exponent)) => {
+            Some((mantissa, exponent)) if mantissa.contains('.') => {
                 let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
                 format!("{mantissa}e{exponent}")
             }
-            None => text,
+            _ => text,
         }
     } else {
-        let decimals = (3 - magnitude).max(0) as usize;
+        let decimals = (figures as i32 - 1 - magnitude).max(0) as usize;
         let text = format!("{value:.decimals$}");
         if text.contains('.') {
             text.trim_end_matches('0').trim_end_matches('.').to_owned()
@@ -268,5 +275,8 @@ mod tests {
         assert_eq!(significant(-0.5), "−0.5");
         assert_eq!(significant(1.5e-7), "1.5e-7");
         assert_eq!(significant(0.0), "0");
+        assert_eq!(significant_figures(21.3456, 3), "21.3");
+        assert_eq!(significant_figures(1234.6, 3), "1235");
+        assert_eq!(significant_figures(-0.04567, 2), "−0.046");
     }
 }
