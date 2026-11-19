@@ -864,7 +864,12 @@ pub(crate) fn resolve_field<'a>(
         return ShardField::Constant(metadata_value(columns, field, value));
     }
     if let Some(name) = columns.calculated_field(source, field) {
-        return calculated_field(columns, source, shard, name)
+        return source
+            .schema
+            .calculated_columns
+            .iter()
+            .position(|column| column.name == name)
+            .and_then(|position| calculation_binding(source, &source.schema, shard, position))
             .unwrap_or(ShardField::Constant(Value::Missing));
     }
     if let Some(name) = columns.original_field(source, field) {
@@ -886,23 +891,18 @@ pub(crate) fn resolve_field<'a>(
     ShardField::Constant(Value::Missing)
 }
 
-/// Bind a source's per-reading calculated column to its inputs: metadata
-/// values (which take precedence over a measurement of the same name),
-/// measurement columns, and earlier calculated columns.
-fn calculated_field<'a>(
-    columns: &'a DatasetColumns,
+/// Bind the per-reading calculated column `schema.calculated_columns[position]`
+/// of `source` to its inputs in `shard`. `schema` is the source's own, or one
+/// with calculations loaded from schema files.
+pub(crate) fn calculation_binding<'a>(
     source: &'a Source,
+    schema: &'a crate::model::Schema,
     shard: &'a Shard,
-    name: &str,
+    position: usize,
 ) -> Option<ShardField<'a>> {
-    let schema = &source.schema;
-    let position = schema
-        .calculated_columns
-        .iter()
-        .position(|column| column.name == name)?;
     let metadata = crate::calculated::input_kinds([source]);
     let calculation = crate::query::RowCalculation::parse(
-        &schema.calculated_columns[position].expression,
+        &schema.calculated_columns.get(position)?.expression,
         |input| {
             Ok(metadata
                 .get(input)
@@ -924,30 +924,56 @@ fn calculated_field<'a>(
     let inputs = calculation
         .inputs()
         .iter()
-        .map(|input| {
-            if source.tags.contains_key(input) {
-                return resolve_field(columns, source, shard, input);
-            }
-            // Only calculated columns defined earlier, so binding ends.
-            let earlier = schema.calculated_columns[..position]
-                .iter()
-                .any(|column| &column.name == input);
-            let calculated = schema
-                .calculated_columns
-                .iter()
-                .any(|column| &column.name == input);
-            match columns.dataset_name(source, input) {
-                Some(dataset) if earlier || !calculated => {
-                    resolve_field(columns, source, shard, dataset)
-                }
-                _ => ShardField::Constant(Value::Missing),
-            }
-        })
+        .map(|input| calculation_input(source, schema, shard, input, position))
         .collect();
     Some(ShardField::Calculated(Box::new(CalculatedField {
         calculation,
         inputs,
     })))
+}
+
+/// One input of a calculation in `shard`: a metadata value, which takes
+/// precedence over a measurement of the same name; a measurement column; or
+/// a per-reading calculated column defined before `position`. Anything else
+/// reads as blank.
+pub(crate) fn calculation_input<'a>(
+    source: &'a Source,
+    schema: &'a crate::model::Schema,
+    shard: &'a Shard,
+    input: &str,
+    position: usize,
+) -> ShardField<'a> {
+    if let Some(value) = source.tags.get(input) {
+        let value = value.trim();
+        let number =
+            crate::calculated::input_kinds([source]).get(input) == Some(&FieldKind::Number);
+        return ShardField::Constant(match () {
+            _ if value.is_empty() => Value::Missing,
+            _ if number => value.parse().map_or(Value::Missing, Value::Number),
+            _ => Value::Text(value.into()),
+        });
+    }
+    if let Some(field) = schema.fields.iter().find(|field| field.name == input) {
+        let present = shard
+            .columns
+            .as_ref()
+            .is_none_or(|names| names.contains(&field.name));
+        return if present {
+            ShardField::Column(&field.name)
+        } else {
+            ShardField::Constant(Value::Missing)
+        };
+    }
+    let earlier = schema.calculated_columns[..position.min(schema.calculated_columns.len())]
+        .iter()
+        .position(|column| column.name == input);
+    match earlier {
+        Some(index) if crate::calculated::per_reading(schema)[index] => {
+            calculation_binding(source, schema, shard, index)
+                .unwrap_or(ShardField::Constant(Value::Missing))
+        }
+        _ => ShardField::Constant(Value::Missing),
+    }
 }
 
 impl Dataset {

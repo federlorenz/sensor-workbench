@@ -844,7 +844,8 @@ pub fn table_filter_kind(
 
 /// A restricted column expression over named inputs, evaluated one row at a
 /// time, such as one source's metadata. It uses the same syntax and rules as
-/// table calculations, without whole-column statistics.
+/// table calculations. Whole-column statistics such as `mean()` summarise
+/// one source's readings; see [`source_summaries`].
 pub struct RowCalculation {
     expression: expression::Expression,
     inputs: Vec<String>,
@@ -866,10 +867,6 @@ impl RowCalculation {
             };
             Ok((slot, kind))
         })?;
-        anyhow::ensure!(
-            expression.reductions.is_empty(),
-            "Whole-column statistics such as mean() cannot be used here"
-        );
         Ok(Self {
             expression,
             inputs: inputs.into_inner(),
@@ -878,6 +875,25 @@ impl RowCalculation {
 
     pub fn kind(&self) -> Result<FieldKind> {
         self.expression.expr.kind()
+    }
+
+    /// Whether it uses whole-column statistics such as `mean()`.
+    pub fn has_summaries(&self) -> bool {
+        !self.expression.reductions.is_empty()
+    }
+
+    /// The inputs used outside whole-column statistics.
+    pub fn outer_inputs(&self) -> Vec<&str> {
+        self.expression
+            .outer_slots()
+            .into_iter()
+            .map(|slot| self.inputs[slot].as_str())
+            .collect()
+    }
+
+    /// Evaluate with one value per input and the value of each statistic.
+    pub fn eval_with(&self, values: &[Value], summaries: &[Value]) -> Value {
+        self.expression.expr.eval(values, summaries)
     }
 
     /// The columns the expression reads, in the order `eval` takes them.
@@ -895,6 +911,60 @@ impl RowCalculation {
     pub(crate) fn eval_columns(&self, inputs: &[Column], len: usize) -> Result<Column> {
         self.expression.expr.eval_columns(inputs, &[], len)
     }
+}
+
+/// The whole-column statistics of a source's calculated column
+/// `schema.calculated_columns[position]`, each over all of the source's
+/// readings. Blank readings are left out, as in table calculations.
+pub(crate) fn source_summaries(
+    workspace: &Path,
+    source: &Source,
+    schema: &crate::model::Schema,
+    position: usize,
+    calculation: &RowCalculation,
+) -> Result<Vec<Value>> {
+    use polars::prelude::DataType;
+    let mut summaries: Vec<_> = calculation
+        .expression
+        .reductions
+        .iter()
+        .map(|(operation, _)| expression::Summary::new(*operation))
+        .collect();
+    for shard in &source.shards {
+        check_cancelled()?;
+        let inputs: Vec<_> = calculation
+            .inputs()
+            .iter()
+            .map(|input| crate::dataset::calculation_input(source, schema, shard, input, position))
+            .collect();
+        let mut physical = physical_columns(inputs.iter());
+        if physical.is_empty() {
+            // Statistics of metadata alone still count the readings.
+            physical.push(crate::model::TIME.to_owned());
+        }
+        let frame = read_shard(workspace, shard, None, Some(physical))?;
+        let len = frame.height();
+        let columns = inputs
+            .iter()
+            .map(|input| {
+                Ok(match input.bind(&frame) {
+                    BoundShardField::Constant(value) => columnar::constant(value, len),
+                    BoundShardField::Column(_, column) => column.clone(),
+                    BoundShardField::Computed(column) => column,
+                    BoundShardField::LocalTimestamp(..) | BoundShardField::Missing => {
+                        Column::full_null("".into(), len, &DataType::Float64)
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for ((_, expr), summary) in calculation.expression.reductions.iter().zip(&mut summaries) {
+            summary.update_column(&expr.eval_columns(&columns, &[], len)?)?;
+        }
+    }
+    Ok(summaries
+        .into_iter()
+        .map(expression::Summary::finish)
+        .collect())
 }
 
 /// Compute a per-reading calculated column over every row of `frame`.

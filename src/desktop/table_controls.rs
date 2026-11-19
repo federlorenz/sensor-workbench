@@ -1643,7 +1643,7 @@ mod tests {
 
         // The demo schemas have no calculations yet.
         desktop.use_custom_schemas = false;
-        desktop.evaluate_columns();
+        desktop.evaluate_columns_now();
         assert!(desktop.error);
         assert!(
             desktop.status.contains("No calculated columns"),
@@ -1662,7 +1662,7 @@ mod tests {
         std::fs::write(&schemas, edited)?;
         desktop.use_custom_schemas = true;
         desktop.schemas = schemas.to_string_lossy().into_owned();
-        desktop.evaluate_columns();
+        desktop.evaluate_columns_now();
         assert!(!desktop.error, "{}", desktop.status);
         assert!(
             desktop.status.contains("Evaluated doubled_id_length"),
@@ -1679,7 +1679,7 @@ mod tests {
 
         // A missing schema folder falls back to the saved calculations.
         desktop.schemas = temp.path().join("missing").to_string_lossy().into_owned();
-        desktop.evaluate_columns();
+        desktop.evaluate_columns_now();
         assert!(
             desktop.status.contains("No values changed"),
             "{}",

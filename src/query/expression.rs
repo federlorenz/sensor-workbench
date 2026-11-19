@@ -334,6 +334,28 @@ pub(super) struct Summary {
     value: f64,
 }
 
+impl Expression {
+    /// The input slots used outside whole-column statistics.
+    pub fn outer_slots(&self) -> std::collections::BTreeSet<usize> {
+        fn collect(expr: &Expr, slots: &mut std::collections::BTreeSet<usize>) {
+            match expr {
+                Expr::Field(slot, _) => {
+                    slots.insert(*slot);
+                }
+                Expr::Unary(_, input) | Expr::Math(_, input) => collect(input, slots),
+                Expr::Binary(_, lhs, rhs) => {
+                    collect(lhs, slots);
+                    collect(rhs, slots);
+                }
+                Expr::Literal(_) | Expr::Reduction(_) => {}
+            }
+        }
+        let mut slots = std::collections::BTreeSet::new();
+        collect(&self.expr, &mut slots);
+        slots
+    }
+}
+
 impl Summary {
     pub fn new(operation: Reduce) -> Self {
         Self {
