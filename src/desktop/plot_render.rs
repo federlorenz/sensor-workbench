@@ -580,24 +580,30 @@ fn draw_figure<DB: DrawingBackend>(
     let mut reserved = None;
     if let Some(legend) = &legend {
         let (w, h) = legend.size();
+        // A legend sits a small margin in from the canvas edge. The charts
+        // keep a wider margin at the top and right, for the tick labels that
+        // overhang there, so a legend on the left or below adds its own gap.
+        let edge = px(6);
         match settings.position {
             Left | Right => {
-                chart_size.0 -= w + 2 * gap;
                 let x = if settings.position == Left {
-                    chart_offset.0 = w + 2 * gap;
-                    gap
+                    chart_offset.0 = edge + w + edge;
+                    chart_size.0 -= edge + w + edge;
+                    edge
                 } else {
-                    chart_size.0 + gap
+                    chart_size.0 -= w + edge;
+                    chart_size.0
                 };
                 reserved = Some((x, gap, w, height - 2 * gap));
             }
             position => {
-                chart_size.1 -= h + 2 * gap;
                 let y = if matches!(position, Top | TopLeft | TopRight) {
-                    chart_offset.1 = h + 2 * gap;
-                    gap
+                    chart_offset.1 = edge + h;
+                    chart_size.1 -= edge + h;
+                    edge
                 } else {
-                    chart_size.1 + gap
+                    chart_size.1 -= h + 2 * edge;
+                    chart_size.1 + edge
                 };
                 reserved = Some((gap, y, width - 2 * gap, h));
             }
@@ -860,11 +866,13 @@ fn draw_figure<DB: DrawingBackend>(
                 }
             }
             if settings.inside {
+                // Half an em in from the frame, as Matplotlib's borderaxespad.
+                let inset = px(visual.legend_size / 2);
                 let rectangle = (
-                    x_pixels.start + gap,
-                    y_pixels.start + gap,
-                    x_pixels.end - x_pixels.start - 2 * gap,
-                    y_pixels.end - y_pixels.start - 2 * gap,
+                    x_pixels.start + inset,
+                    y_pixels.start + inset,
+                    x_pixels.end - x_pixels.start - 2 * inset,
+                    y_pixels.end - y_pixels.start - 2 * inset,
                 );
                 let entries =
                     legend_entries(plot, colors, panel_variables, panel.series.iter().copied());
