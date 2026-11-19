@@ -1,0 +1,358 @@
+//! A view's applied table and plot steps as a portable JSON file, so the same
+//! analysis can be kept with a project, compared, or applied to another
+//! dataset whose columns have the same names.
+use crate::{
+    line_plot::validate_plot,
+    model::Revision,
+    query::{table_calculation_kind, table_field_kinds, validate_view, view_columns},
+    table_view::{ColumnEdit, TableEdit, TableHistory, TableLayout},
+};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Identifies a steps file among other JSON files.
+pub const FORMAT: &str = "sensor-workbench-steps";
+/// The newest steps format this build reads and the one it writes.
+pub const VERSION: u32 = 1;
+
+/// The applied steps of one view, in order. Undone steps and sidebar inputs
+/// are not included.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Steps {
+    pub format: String,
+    pub version: u32,
+    /// Which columns a new view starts with.
+    pub layout: TableLayout,
+    pub steps: Vec<TableEdit>,
+}
+
+impl Steps {
+    pub fn from_history(history: &TableHistory) -> Self {
+        Self {
+            format: FORMAT.to_owned(),
+            version: VERSION,
+            layout: history.layout(),
+            steps: history.edits()[..history.cursor()].to_vec(),
+        }
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)? + "\n")
+    }
+
+    pub fn from_json(text: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Header {
+            format: Option<String>,
+            version: Option<u32>,
+        }
+        let header: Header = serde_json::from_str(text).context("This file is not valid JSON")?;
+        ensure!(
+            header.format.as_deref() == Some(FORMAT),
+            "This file is not a Sensor Workbench steps file"
+        );
+        let version = header.version.context("The steps file has no version")?;
+        ensure!(
+            version <= VERSION,
+            "These steps were exported by a newer version of Sensor Workbench \
+             (steps format {version}); this version reads format {VERSION}"
+        );
+        serde_json::from_str(text).context("The steps file is damaged or incomplete")
+    }
+}
+
+/// The outcome of applying steps to a dataset.
+pub struct Applied {
+    /// A history holding every step that applied.
+    pub history: TableHistory,
+    /// How many steps applied, from the start.
+    pub applied: usize,
+    pub total: usize,
+    /// Why the next step could not apply, if one failed. Later steps are not
+    /// tried, because they build on it.
+    pub failure: Option<String>,
+    /// Plot settings that refer to columns the table does not have. The plot
+    /// shows them, as it does for a view whose columns changed.
+    pub plot_issues: Vec<String>,
+}
+
+impl Applied {
+    pub fn is_complete(&self) -> bool {
+        self.failure.is_none()
+    }
+
+    /// One line on what was applied, for a status bar or the command line.
+    pub fn summary(&self) -> String {
+        let mut summary = match &self.failure {
+            None => format!("Applied all {} steps.", self.total),
+            Some(failure) => format!(
+                "Applied {} of {} steps. {failure}",
+                self.applied, self.total
+            ),
+        };
+        if !self.plot_issues.is_empty() {
+            summary.push_str(" Plot: ");
+            summary.push_str(&self.plot_issues.join(" "));
+        }
+        summary
+    }
+}
+
+/// Apply steps one at a time, checking each against the dataset's columns
+/// and the steps before it. Nothing is read from the data, so this is quick;
+/// aggregations run when the table or plot is shown.
+pub fn apply(steps: &Steps, revision: &Revision) -> Applied {
+    let mut history = TableHistory::new(steps.layout);
+    let mut failure = None;
+    let mut applied = 0;
+    for (index, step) in steps.steps.iter().enumerate() {
+        match apply_step(&history, step, revision) {
+            Ok(next) => {
+                history = next;
+                applied += 1;
+            }
+            Err(error) => {
+                failure = Some(format!(
+                    "Step {} ({}) could not be applied: {error:#}",
+                    index + 1,
+                    step.label()
+                ));
+                break;
+            }
+        }
+    }
+    // Only a plot the steps set up is checked: a view without plot steps has
+    // no axes to report on.
+    let plot = history.plot_settings();
+    let plot_issues = (plot.general != Default::default())
+        .then(|| history.settings().ok())
+        .flatten()
+        .and_then(|settings| {
+            let fields = view_columns(revision, &settings).selected;
+            let kinds = table_field_kinds(revision, &settings, &fields).ok()?;
+            let issues = validate_plot(&fields, &kinds, &plot);
+            Some(issues.general.into_iter().chain(issues.grouping).collect())
+        })
+        .unwrap_or_default();
+    Applied {
+        history,
+        applied,
+        total: steps.steps.len(),
+        failure,
+        plot_issues,
+    }
+}
+
+fn apply_step(
+    history: &TableHistory,
+    step: &TableEdit,
+    revision: &Revision,
+) -> Result<TableHistory> {
+    let settings = history.settings()?;
+    // A calculation's result type is worked out from the columns it reads,
+    // which may differ in this dataset.
+    let step = match step {
+        TableEdit::ColumnValues {
+            edit: ColumnEdit::Calculate {
+                target, expression, ..
+            },
+        } => TableEdit::ColumnValues {
+            edit: ColumnEdit::Calculate {
+                target: target.clone(),
+                expression: expression.clone(),
+                kind: table_calculation_kind(revision, &settings, expression)?,
+            },
+        },
+        step => step.clone(),
+    };
+    let mut next = history.clone();
+    next.push(step)?;
+    let settings = next.settings()?;
+    validate_view(revision, &settings)?;
+    let fields = view_columns(revision, &settings).selected;
+    table_field_kinds(revision, &settings, &fields)?;
+    Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        dataset::{Condition, Value},
+        ingest,
+        model::Config,
+        plot_view::{PlotEdit, PlotGeneral, PlotType},
+        query::ViewIndex,
+        table_view::{Aggregation, ColumnKind, OwnedFilter, Sort, Statistic, TimeBin, TimeUnit},
+    };
+    use std::path::Path;
+
+    const PM: &str = "particle-monitor_PM2.5";
+
+    fn steps() -> Vec<TableEdit> {
+        vec![
+            TableEdit::AddFilter {
+                filter: OwnedFilter {
+                    field: PM.into(),
+                    condition: Condition::Gt(Value::Number(5.0)),
+                },
+            },
+            TableEdit::ColumnValues {
+                edit: ColumnEdit::Calculate {
+                    target: "double".into(),
+                    expression: format!("col('{PM}') * 2"),
+                    // Deliberately wrong: importing works the type out again.
+                    kind: ColumnKind::Text,
+                },
+            },
+            TableEdit::Aggregate {
+                specification: Aggregation {
+                    time_basis: Default::default(),
+                    group_by: vec!["room".into()],
+                    values: vec![PM.into(), "double".into()],
+                    statistics: vec![Statistic::Mean, Statistic::Count],
+                    time: Some(TimeBin {
+                        field: "timestamp".into(),
+                        amount: 1,
+                        unit: TimeUnit::Hour,
+                    }),
+                    calendar: None,
+                    completeness: None,
+                },
+            },
+            TableEdit::Sort {
+                by: Some(Sort {
+                    field: format!("{PM}_mean"),
+                    descending: true,
+                }),
+            },
+            TableEdit::Plot {
+                edit: PlotEdit::General {
+                    settings: PlotGeneral {
+                        plot_type: PlotType::Line,
+                        x: vec!["window_start".into()],
+                        y: vec![format!("{PM}_mean")],
+                    },
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn steps_round_trip_and_apply_to_a_dataset() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let mut history = TableHistory::new(TableLayout::Full);
+        for step in steps() {
+            let step = match step {
+                TableEdit::ColumnValues {
+                    edit:
+                        ColumnEdit::Calculate {
+                            target, expression, ..
+                        },
+                } => TableEdit::ColumnValues {
+                    edit: ColumnEdit::Calculate {
+                        target,
+                        expression,
+                        kind: ColumnKind::Number,
+                    },
+                },
+                step => step,
+            };
+            history.push(step)?;
+        }
+        // An undone step is not exported.
+        history.push(TableEdit::ClearFilters)?;
+        history.undo();
+
+        let exported = Steps::from_history(&history);
+        assert_eq!(exported.steps.len(), 5);
+        let json = exported.to_json()?;
+        assert!(json.contains("\"format\": \"sensor-workbench-steps\""));
+        let read = Steps::from_json(&json)?;
+        assert_eq!(read, exported);
+
+        let mut wrong_kind = read.clone();
+        wrong_kind.steps = steps();
+        for steps in [read, wrong_kind] {
+            let applied = apply(&steps, &revision);
+            assert!(applied.is_complete(), "{}", applied.summary());
+            assert_eq!((applied.applied, applied.total), (5, 5));
+            assert!(applied.plot_issues.is_empty());
+            assert!(applied.history.settings()? == history.settings()?);
+            assert_eq!(applied.history.plot_settings(), history.plot_settings());
+        }
+        let table = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+        assert!(table.row_count() > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn steps_stop_at_the_first_that_does_not_fit_the_dataset() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let mut steps = Steps {
+            format: FORMAT.into(),
+            version: VERSION,
+            layout: TableLayout::Full,
+            steps: self::steps(),
+        };
+        // Another dataset might name its monitor's column differently.
+        if let TableEdit::Aggregate { specification } = &mut steps.steps[2] {
+            specification.values[0] = "lascar_CO".into();
+        }
+        let applied = apply(&steps, &revision);
+        assert_eq!((applied.applied, applied.total), (2, 5));
+        let failure = applied.failure.as_deref().unwrap();
+        assert!(
+            failure.starts_with("Step 3 (Aggregate 2 value columns)"),
+            "{failure}"
+        );
+        assert!(failure.contains("lascar_CO"), "{failure}");
+        assert_eq!(applied.history.cursor(), 2);
+
+        // A plot of a column the table lacks is reported, not refused.
+        let mut steps = Steps {
+            steps: self::steps()[..2].to_vec(),
+            ..steps
+        };
+        steps.steps.push(TableEdit::Plot {
+            edit: PlotEdit::General {
+                settings: PlotGeneral {
+                    plot_type: PlotType::Line,
+                    x: vec!["timestamp".into()],
+                    y: vec!["missing".into()],
+                },
+            },
+        });
+        let applied = apply(&steps, &revision);
+        assert!(applied.is_complete());
+        assert!(!applied.plot_issues.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn only_steps_files_this_version_reads_are_accepted() {
+        let error = |text: &str| Steps::from_json(text).unwrap_err().to_string();
+        assert!(error("{").contains("not valid JSON"));
+        assert!(error(r#"{"version": 1}"#).contains("not a Sensor Workbench steps file"));
+        assert!(
+            error(r#"{"format": "sensor-workbench-steps", "version": 99}"#)
+                .contains("newer version")
+        );
+        assert!(
+            error(r#"{"format": "sensor-workbench-steps", "version": 1}"#)
+                .contains("damaged or incomplete")
+        );
+    }
+}

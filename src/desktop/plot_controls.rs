@@ -3,7 +3,7 @@ use super::{
     plot_fonts,
     plot_render::ExportFormat,
     sidebar_sections,
-    table_controls::{heading, history_buttons, show_history, Action},
+    table_controls::{heading, history_buttons, show_history, steps_buttons, Action},
     Desktop, SidebarTabColor,
 };
 use eframe::egui;
@@ -566,6 +566,7 @@ impl Desktop {
                 history_buttons(ui, idle, Some(history))
             })
             .inner;
+        let mut steps_action = None;
         ui.separator();
 
         let controls = self
@@ -612,6 +613,7 @@ impl Desktop {
             |ui, section| {
                 if section == History {
                     show_history(ui, history);
+                    steps_action = steps_buttons(ui, history, idle);
                     return;
                 }
                 let problems = match section {
@@ -771,6 +773,10 @@ impl Desktop {
                 });
             },
         );
+        if let Some(steps) = steps_action {
+            self.run_steps_action(view, steps);
+            return;
+        }
         if let Some(action) = action {
             if let Err(error) = self.apply_table_action(view, action) {
                 self.show_error(error);

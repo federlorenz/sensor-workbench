@@ -90,6 +90,14 @@ cargo run --locked
    axes from the active view's columns. Use **Grouping** to select any of
    those columns. Use **Apply** in each plot section to commit its settings.
    Both sidebars show the same **History** and share **Undo** and **Redo**.
+   **Export steps…** under **History** saves the view's applied table and
+   plot steps, in order, as a JSON steps file; undone steps and sidebar
+   inputs are left out. **Import steps…** applies a steps file to a new view
+   of the open dataset, such as another dataset with the same columns. Each
+   step is checked against the dataset's columns and the steps before it;
+   if one does not fit, the steps before it are kept as a new view and the
+   status bar names the step and the reason. A calculated column's type is
+   worked out again from this dataset.
    **Save view** keeps applied table and plot edits.
    Choose **Line**, select one or more datetime X columns and numeric Y columns,
    and apply the settings to draw the plot. Each grouping combination and
@@ -403,8 +411,13 @@ cargo run --locked -- scan demo/logs demo/schemas sensor-cache demo.swb --verify
 cargo run --locked -- export demo.swb imported-records.csv
 cargo run --locked -- save-dataset sensor-view.json dataset.swb
 cargo run --locked -- verify-dataset dataset.swb
+cargo run --locked -- apply-steps dataset.swb steps.json table.csv
 cargo run --locked -- propose demo/logs/site-a/room-1/particles.csv timestamp
 ```
+
+`apply-steps` applies a steps file exported from a view to a dataset (a
+`.swb` or a JSON view file) and writes the resulting table to CSV. It stops
+with the failing step and the reason if the steps do not fit the dataset.
 
 Set `SENSOR_WORKBENCH_PROFILE_TABLE=1` when launching the app to log the
 query phases for an edited table (raw filters, filters on edited values,

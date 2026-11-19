@@ -1,6 +1,6 @@
 mod desktop;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use sensor_workbench::{ingest, model::*, project, records};
 use std::path::Path;
 
@@ -45,6 +45,26 @@ fn main() -> Result<()> {
             let (doc, revision, _workspace) = project::open_document(Path::new(document))?;
             project::save(Path::new(output), &doc, &revision)
         }
+        [command, dataset, steps, output] if command == "apply-steps" => {
+            let output = Path::new(output);
+            ensure!(output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csv")),
+                "Choose a .csv filename for the resulting table");
+            let text = std::fs::read_to_string(steps)
+                .with_context(|| format!("Could not read steps file {steps}"))?;
+            let steps = sensor_workbench::steps::Steps::from_json(&text)?;
+            let (doc, revision, _workspace) = project::open_document(Path::new(dataset))?;
+            let applied = sensor_workbench::steps::apply(&steps, &revision);
+            ensure!(applied.is_complete(), "{}", applied.summary());
+            let index = sensor_workbench::query::ViewIndex::new(
+                &doc.workspace,
+                &revision,
+                &applied.history.settings()?,
+            )?;
+            index.export_csv(&doc.workspace, &revision, output)?;
+            eprintln!("{}", applied.summary());
+            println!("Wrote {} rows to {}", index.row_count(), output.display());
+            Ok(())
+        }
         [command, path] if command == "verify-dataset" => {
             project::verify(Path::new(path))?;
             println!("Dataset integrity verified");
@@ -54,6 +74,6 @@ fn main() -> Result<()> {
             print!("{}", ingest::propose(Path::new(sample), timestamp, Vec::new(), None, ',')?);
             Ok(())
         }
-        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | verify-dataset DATASET.swb | propose SAMPLE TIMESTAMP_HEADER]"),
+        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv | verify-dataset DATASET.swb | propose SAMPLE TIMESTAMP_HEADER]"),
     }
 }
