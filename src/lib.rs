@@ -10,6 +10,7 @@ pub mod plot_view;
 pub mod project;
 pub mod query;
 pub mod records;
+pub mod steps;
 pub mod upas;
 
 pub mod table_view;

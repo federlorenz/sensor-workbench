@@ -1,7 +1,7 @@
 use super::{
     sidebar_sections, Desktop, Finished, RawTable, SidebarTabColor, Tab, TableRows, ViewDisplay,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use eframe::egui;
 use sensor_workbench::{
     dataset::{Condition, FieldKind, Value},
@@ -340,7 +340,120 @@ pub(super) fn show_history(ui: &mut egui::Ui, history: &TableHistory) {
     }
 }
 
+/// What the History section's step buttons asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StepsAction {
+    Export,
+    Import,
+}
+
+/// Buttons to export the view's applied steps, or import steps as a new view.
+pub(super) fn steps_buttons(
+    ui: &mut egui::Ui,
+    history: &TableHistory,
+    idle: bool,
+) -> Option<StepsAction> {
+    ui.separator();
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(history.cursor() > 0, egui::Button::new("Export steps…"))
+            .on_hover_text("Save this view's applied table and plot steps as a JSON file.")
+            .clicked()
+        {
+            action = Some(StepsAction::Export);
+        }
+        if ui
+            .add_enabled(idle, egui::Button::new("Import steps…"))
+            .on_hover_text("Apply steps from a JSON file to a new view of this dataset.")
+            .clicked()
+        {
+            action = Some(StepsAction::Import);
+        }
+    });
+    action
+}
+
 impl Desktop {
+    pub(super) fn run_steps_action(&mut self, view: u64, action: StepsAction) {
+        let filter = |dialog: rfd::FileDialog| dialog.add_filter("Steps (JSON)", &["json"]);
+        let result = match action {
+            StepsAction::Export => {
+                let picked = filter(rfd::FileDialog::new())
+                    .set_title("Export steps")
+                    .set_file_name(format!("{}-steps.json", self.view_name.replace(' ', "-")))
+                    .save_file();
+                let Some(mut path) = picked else {
+                    return;
+                };
+                if path.extension().is_none() {
+                    path.set_extension("json");
+                }
+                self.export_steps(view, &path)
+            }
+            StepsAction::Import => {
+                let picked = filter(rfd::FileDialog::new())
+                    .set_title("Import steps")
+                    .pick_file();
+                let Some(path) = picked else {
+                    return;
+                };
+                self.import_steps(&path)
+            }
+        };
+        if let Err(error) = result {
+            self.show_error(error);
+        }
+    }
+
+    /// Write the view's applied steps to `path`.
+    pub(super) fn export_steps(&mut self, view: u64, path: &std::path::Path) -> Result<()> {
+        let history = self
+            .document
+            .as_ref()
+            .and_then(|doc| doc.table_history(view))
+            .context("Open a table view to export its steps")?;
+        let steps = sensor_workbench::steps::Steps::from_history(history);
+        std::fs::write(path, steps.to_json()?)
+            .with_context(|| format!("Could not write {}", path.display()))?;
+        self.error = false;
+        self.status = format!(
+            "Exported {} steps to {}.",
+            steps.steps.len(),
+            path.display()
+        );
+        Ok(())
+    }
+
+    /// Apply the steps in `path` to a new view. Steps up to one that cannot
+    /// apply to this dataset are kept, and the reason is shown.
+    pub(super) fn import_steps(&mut self, path: &std::path::Path) -> Result<()> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("Could not read {}", path.display()))?;
+        let steps = sensor_workbench::steps::Steps::from_json(&text)?;
+        let revision = self.revision.clone().context("Open a dataset first")?;
+        let applied = sensor_workbench::steps::apply(&steps, &revision);
+        if applied.applied == 0 && !applied.is_complete() {
+            anyhow::bail!("{} No view was created.", applied.summary());
+        }
+        let doc = self.document.as_mut().context("Open a dataset first")?;
+        let view = doc.add_table(steps.layout)?;
+        *doc.table_history_mut(view)? = applied.history.clone();
+        self.activate_view();
+        self.table_session = self.table_session.wrapping_add(1);
+        let file = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        self.status = format!(
+            "Imported {file} as {}. {}",
+            self.view_name,
+            applied.summary()
+        );
+        self.error = !applied.is_complete() || !applied.plot_issues.is_empty();
+        Ok(())
+    }
+
     pub(super) fn finish_table_categories(
         &mut self,
         version: TableVersion,
@@ -778,6 +891,7 @@ impl Desktop {
         let mut expanded = self.table_controls.section;
         let controls = &mut self.table_controls.drafts;
         let mut action = None;
+        let mut steps_action = None;
         let mut column_edit = None;
         let mut calculation = None;
         let mut aggregation = None;
@@ -1121,7 +1235,10 @@ impl Desktop {
                         action = Some(Action::Edit(TableEdit::Sort { by: None }));
                     }
                 }
-                Section::History => show_history(ui, history),
+                Section::History => {
+                    show_history(ui, history);
+                    steps_action = steps_buttons(ui, history, idle);
+                }
             },
         );
         self.table_controls.section = expanded;
@@ -1170,6 +1287,10 @@ impl Desktop {
                     return;
                 }
             }
+        }
+        if let Some(steps) = steps_action {
+            self.run_steps_action(view, steps);
+            return;
         }
         if let Some(action) = action {
             if let Err(error) = self.apply_table_action(view, action) {
@@ -1504,6 +1625,59 @@ mod tests {
         desktop.activate_view();
         assert_eq!(desktop.selectable_display_view(), None);
         assert_eq!(desktop.table_display(), ViewDisplay::Table);
+        Ok(())
+    }
+
+    #[test]
+    fn exported_steps_import_as_a_new_view() -> Result<()> {
+        use sensor_workbench::{ingest, model::Config};
+        use std::path::Path;
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(Path::new("demo/logs"), &workspace, &config)?;
+        let mut doc = Document::new(workspace, revision.id.clone());
+        let view = doc.add_table(TableLayout::Simplified)?;
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision);
+        for edit in [
+            TableEdit::Sort {
+                by: Some(Sort {
+                    field: "timestamp".into(),
+                    descending: true,
+                }),
+            },
+            TableEdit::Plot {
+                edit: sensor_workbench::plot_view::PlotEdit::Grouping {
+                    columns: ["room".into()].into(),
+                },
+            },
+        ] {
+            desktop.apply_table_action(view, Action::Edit(edit))?;
+        }
+        let path = temp.path().join("steps.json");
+        desktop.export_steps(view, &path)?;
+        assert!(desktop.status.starts_with("Exported 2 steps"));
+
+        desktop.import_steps(&path)?;
+        let doc = desktop.document.as_ref().unwrap();
+        let imported = doc.active_view();
+        assert_ne!(imported, view);
+        let (original, copy) = (
+            doc.table_history(view).unwrap(),
+            doc.table_history(imported).unwrap(),
+        );
+        assert_eq!(copy.layout(), TableLayout::Simplified);
+        assert_eq!(copy.edits(), original.edits());
+        assert!(!desktop.error, "{}", desktop.status);
+        assert!(desktop.status.contains("Applied all 2 steps"));
+
+        // A file that is not a steps file creates nothing.
+        std::fs::write(&path, "{}")?;
+        let views = desktop.document.as_ref().unwrap().views().len();
+        assert!(desktop.import_steps(&path).is_err());
+        assert_eq!(desktop.document.as_ref().unwrap().views().len(), views);
         Ok(())
     }
 
