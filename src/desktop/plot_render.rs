@@ -756,7 +756,7 @@ fn draw_figure<DB: DrawingBackend>(
                 })
                 .draw()
                 .map_err(draw_error)?;
-            if let Some(offset) = &time_axis.offset {
+            if let Some(offset) = time_axis.offset.as_ref().filter(|_| visual.date_offset) {
                 // The shared date context, under the right end of the tick labels.
                 let tick_height = tick_font
                     .box_size("0")
@@ -1125,6 +1125,7 @@ mod tests {
             dpi: 144,
             resize_preview: true,
             concise_dates: false,
+            date_offset: true,
             font: PlotFont::Hack,
             axis_label_size: 30,
             tick_label_size: 24,
@@ -1316,6 +1317,32 @@ mod tests {
         assert_eq!(render_bitmap(&figure, 192.0)?.size, [1228, 922]);
         assert_eq!(render_bitmap(&figure, 48.0)?.size, [307, 231]);
         let image = render_bitmap(&figure, 96.0)?;
+        // Without the shared date, only the corner under the axis's right end
+        // changes: the ticks and their labels stay.
+        let no_offset = PlotVisual {
+            date_offset: false,
+            ..settings.visual.clone()
+        };
+        let plain = render_bitmap(
+            &Figure {
+                visual: &no_offset,
+                ..figure
+            },
+            96.0,
+        )?;
+        let [width, height] = image.size;
+        let changed: Vec<_> = (0..image.pixels.len())
+            .filter(|index| image.pixels[*index] != plain.pixels[*index])
+            .map(|index| (index % width, index / width))
+            .collect();
+        assert!(!changed.is_empty());
+        assert!(
+            changed
+                .iter()
+                .all(|(x, y)| *x > width / 2 && *y > height * 4 / 5),
+            "{:?}",
+            changed.iter().min()
+        );
         assert_eq!(image.size, [614, 461]);
         // Supersampling leaves blends between each line colour and the white
         // background, which a bitmap drawn without anti-aliasing never has.

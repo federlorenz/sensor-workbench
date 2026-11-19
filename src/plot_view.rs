@@ -179,6 +179,10 @@ pub struct PlotVisual {
     /// Matplotlib's concise date formatter draws them. Off, each label names
     /// the whole date and time.
     pub concise_dates: bool,
+    /// With concise labels, draw the shared date under the right end of the
+    /// axis, as `ConciseDateFormatter`'s `show_offset` does. Ticks and labels
+    /// are the same either way.
+    pub date_offset: bool,
     pub font: PlotFont,
     pub axis_label_size: u32,
     pub tick_label_size: u32,
@@ -193,6 +197,7 @@ impl Default for PlotVisual {
             dpi: 100,
             resize_preview: true,
             concise_dates: true,
+            date_offset: true,
             font: PlotFont::default(),
             axis_label_size: 13,
             tick_label_size: 13,
