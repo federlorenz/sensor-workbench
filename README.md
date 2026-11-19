@@ -146,6 +146,21 @@ cargo run --locked
      where readings coincide, as overlapping Matplotlib markers do: readings
      that land on one screen position are drawn as one marker as opaque as
      all of them together, so 100 coincident readings look darker than one.
+     For comparing a sensor with a reference (reference on X, sensor on Y),
+     **1:1 line** draws a dashed line where Y equals X, and **Fitted line**
+     draws a least-squares line through each group's points, either
+     `y = ax + b` or through zero (`y = ax`). **Write equation and R² in the
+     plot** lists each group's equation, R² and point count in its colour in
+     the top-left corner (bottom right when an inside legend takes the top
+     left). R² is the squared correlation for an ordinary fit; for a fit
+     through zero it is measured against zero, as Excel and R's
+     `lm(y ~ 0 + x)` report it. **Show → Bland–Altman** plots each point's
+     mean of X and Y against Y − X instead, with each group's mean difference
+     (bias) as a solid line and its limits of agreement, bias ± 1.96 sample
+     standard deviations of the differences, as dashed lines kept in view;
+     the zero-difference line and fitted line (which shows proportional
+     bias) are optional. The axis titles name the pair, such as "Mean of
+     Sensor and Reference" and "Sensor − Reference".
    - **Box** draws a box for each category of an optional text X column (or
      one per Y column without it): the quartiles, the median, and whiskers to
      the furthest reading within 1.5 times the interquartile range.
@@ -166,6 +181,18 @@ cargo run --locked
    categories get no vertical gridlines. Statistics such as box quartiles
    and histogram counts are kept with the plot, so a legend, axes or other
    appearance change redraws without recomputing them.
+   **Reference lines** adds lines at fixed values, such as a guideline level,
+   to every plot type and panel: horizontal at a Y value, or vertical at an
+   X value (a date and time on a time axis, such as `2026-03-01 06:30`).
+   Vertical lines are left out of box and bar plots, whose X axis holds
+   categories. A value in **To** shades the range between the two values
+   instead. Each has a colour, a style (dashed, solid or dotted, with
+   Matplotlib's dash lengths) and an optional label, written beside the line
+   on a light backing; labels of vertical lines run up the line. As with
+   Matplotlib's `axhline` and `axvspan`, lines and ranges widen the
+   automatic axis range to stay in view, ranges lie beneath the gridlines,
+   and lines are drawn over the data. Reference lines are a plot step, so
+   they are undone, saved and exported with the other steps.
    Use **Axes** to replace the automatic axis titles, and to set axis limits.
    Leave a field empty to keep it automatic. Y limits are numbers; X limits
    are numbers for scatter plots and histograms, and dates such as
