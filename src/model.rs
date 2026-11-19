@@ -95,6 +95,10 @@ pub struct CalculatedColumn {
     pub expression: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unit: String,
+    /// Show a per-reading calculated column in Simplified tables, like a
+    /// measurement field with `simplified_view`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub simplified_view: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1010,6 +1014,10 @@ pub(crate) fn validate_tag_types<'a>(sources: impl IntoIterator<Item = &'a Sourc
 pub struct DatasetColumns {
     pub schema: Schema,
     physical_fields: BTreeMap<String, BTreeMap<String, String>>,
+    /// Per-reading calculated columns: for each source key, the dataset
+    /// column name and the schema's calculated column name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    calculated: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl DatasetColumns {
@@ -1027,9 +1035,127 @@ impl DatasetColumns {
             .map(String::as_str)
     }
 
+    /// The schema's per-reading calculated column behind a dataset column.
+    pub(crate) fn calculated_field(&self, source: &Source, name: &str) -> Option<&str> {
+        self.calculated
+            .get(&source.key)?
+            .get(name)
+            .map(String::as_str)
+    }
+
+    /// The dataset column for a schema field or per-reading calculated
+    /// column of `source`.
+    pub(crate) fn dataset_name(&self, source: &Source, name: &str) -> Option<&str> {
+        fn find<'a>(mapping: Option<&'a BTreeMap<String, String>>, name: &str) -> Option<&'a str> {
+            mapping?
+                .iter()
+                .find(|(_, original)| *original == name)
+                .map(|(dataset, _)| dataset.as_str())
+        }
+        find(self.physical_fields.get(&source.key), name)
+            .or_else(|| find(self.calculated.get(&source.key), name))
+    }
+
+    /// Add each source's per-reading calculated columns as number columns
+    /// named like its measurements (`upas_PM2_5_corrected`), and drop ones
+    /// whose calculation was removed. Columns already added keep their names.
+    fn add_calculated(&mut self, sources: &[Source]) {
+        use std::collections::BTreeSet;
+        let previous: BTreeSet<String> = self
+            .calculated
+            .values()
+            .flat_map(|mapping| mapping.keys().cloned())
+            .collect();
+        let mut assigned = BTreeMap::<(String, String), String>::new();
+        for source in sources {
+            for (dataset, original) in self.calculated.get(&source.key).into_iter().flatten() {
+                assigned.insert(
+                    (source.schema.id.clone(), original.clone()),
+                    dataset.clone(),
+                );
+            }
+        }
+        let mut taken: BTreeSet<String> = self
+            .schema
+            .fields
+            .iter()
+            .map(|field| field.name.clone())
+            .chain(
+                [
+                    TIME,
+                    ROW,
+                    IDENTIFIER,
+                    "timestamp",
+                    "timestamp_utc",
+                    "source",
+                    "source_record",
+                    "group",
+                    "statistics",
+                    "weekday",
+                    "interval_start_utc",
+                ]
+                .map(str::to_owned),
+            )
+            .collect();
+        let mut calculated = BTreeMap::new();
+        let mut current = BTreeSet::new();
+        let mut sorted: Vec<_> = sources.iter().collect();
+        sorted.sort_by_key(|source| (&source.schema.id, source.schema.version, &source.key));
+        for source in sorted {
+            let mut mapping = BTreeMap::new();
+            for column in crate::calculated::per_reading_columns(&source.schema) {
+                let id = &source.schema.id;
+                let name = assigned
+                    .entry((id.clone(), column.name.clone()))
+                    .or_insert_with(|| {
+                        let base = format!("{id}_{}", column.name);
+                        let mut name = base.clone();
+                        let mut suffix = 2;
+                        while !taken.insert(name.clone()) {
+                            name = format!("{base}_{suffix}");
+                            suffix += 1;
+                        }
+                        name
+                    })
+                    .clone();
+                match self
+                    .schema
+                    .fields
+                    .iter_mut()
+                    .find(|field| field.name == name)
+                {
+                    Some(field) => {
+                        field.unit.clone_from(&column.unit);
+                        field.simplified_view |= column.simplified_view;
+                    }
+                    None => self.schema.fields.push(Field {
+                        name: name.clone(),
+                        source: name.clone(),
+                        kind: Kind::Number,
+                        optional: true,
+                        simplified_view: column.simplified_view,
+                        unit: column.unit.clone(),
+                        sampling_seconds: None,
+                    }),
+                }
+                current.insert(name.clone());
+                mapping.insert(name, column.name);
+            }
+            if !mapping.is_empty() {
+                calculated.insert(source.key.clone(), mapping);
+            }
+        }
+        self.schema
+            .fields
+            .retain(|field| !previous.contains(&field.name) || current.contains(&field.name));
+        self.calculated = calculated;
+    }
+
     pub fn new(revision: &Revision) -> Self {
         if let Some(columns) = &revision.columns {
-            return columns.clone();
+            let mut columns = columns.clone();
+            columns.add_calculated(&revision.sources);
+            return columns;
         }
         use std::collections::BTreeSet;
         let mut schema = revision.sources[0].schema.clone();
@@ -1139,10 +1265,13 @@ impl DatasetColumns {
         for field in &mut schema.fields {
             field.simplified_view |= simplified.contains(&field.name);
         }
-        Self {
+        let mut columns = Self {
             schema,
             physical_fields,
-        }
+            calculated: BTreeMap::new(),
+        };
+        columns.add_calculated(&revision.sources);
+        columns
     }
 }
 

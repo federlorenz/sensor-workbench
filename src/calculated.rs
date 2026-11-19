@@ -1,7 +1,10 @@
-//! Metadata columns computed from a source's other metadata, declared in a
-//! schema's `[[calculated_columns]]`. They are evaluated when a source is
+//! Columns computed from others, declared in a schema's
+//! `[[calculated_columns]]`. A calculation that uses only source metadata
+//! gives one value per source: a metadata column, evaluated when a source is
 //! scanned and again on request, after metadata such as filter weights has
-//! been filled in.
+//! been filled in. A calculation that uses a measurement gives one value per
+//! reading: a measurement column computed whenever the data is read, so it
+//! follows metadata edits without rescanning.
 use crate::{
     dataset::{FieldKind, Value},
     model::{CalculatedColumn, Config, Kind, MetadataType, Revision, Schema, Source},
@@ -10,79 +13,129 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The names a schema's calculations can use, with their kinds.
+struct Names {
+    /// Metadata the schema declares: header rows and metadata columns.
+    metadata: BTreeMap<String, FieldKind>,
+    /// Measurements not shadowed by declared metadata of the same name.
+    measurements: BTreeMap<String, FieldKind>,
+}
+
+impl Names {
+    fn new(schema: &Schema) -> Self {
+        let mut metadata = BTreeMap::new();
+        let header = schema.csv.header_metadata.as_ref();
+        if let Some(header) = header {
+            for name in &header.include {
+                metadata.insert(format!("{}{name}", header.prefix), FieldKind::Text);
+            }
+        }
+        for (name, column) in header
+            .into_iter()
+            .flat_map(|header| {
+                header
+                    .columns
+                    .iter()
+                    .map(move |column| (format!("{}{}", header.prefix, column.name()), column))
+            })
+            .chain(
+                schema
+                    .metadata_columns
+                    .iter()
+                    .map(|column| (column.name().to_owned(), column)),
+            )
+        {
+            let kind = match column.kind() {
+                Some(Kind::Number) => FieldKind::Number,
+                _ => FieldKind::Text,
+            };
+            metadata.insert(name, kind);
+        }
+        // A header row or metadata column may share its name with a
+        // measurement (UPAS logs repeat SampledVolumeOffset in both); the
+        // metadata value is the one a calculation reads.
+        let measurements = schema
+            .fields
+            .iter()
+            .filter(|field| !metadata.contains_key(&field.name))
+            .map(|field| {
+                let kind = match field.kind {
+                    Kind::Number => FieldKind::Number,
+                    Kind::Text => FieldKind::Text,
+                };
+                (field.name.clone(), kind)
+            })
+            .collect();
+        Self {
+            metadata,
+            measurements,
+        }
+    }
+}
+
+/// For each of a schema's calculated columns, whether it gives a value per
+/// reading: it uses a measurement, or a per-reading calculated column.
+pub fn per_reading(schema: &Schema) -> Vec<bool> {
+    let names = Names::new(schema);
+    let mut result: Vec<bool> = Vec::with_capacity(schema.calculated_columns.len());
+    for column in &schema.calculated_columns {
+        let reading = std::cell::Cell::new(false);
+        let _ = RowCalculation::parse(&column.expression, |name| {
+            let earlier = schema
+                .calculated_columns
+                .iter()
+                .zip(&result)
+                .find(|(other, _)| other.name == name);
+            if names.measurements.contains_key(name) || earlier.is_some_and(|(_, &per)| per) {
+                reading.set(true);
+            }
+            Ok(FieldKind::Number)
+        });
+        result.push(reading.get());
+    }
+    result
+}
+
 /// Check a schema's calculations against the columns it declares. Columns
 /// that only exist once scanned (folder and scan tags, or columns added
 /// later) are taken to hold numbers here and checked again when evaluated.
 pub fn check_schema(schema: &Schema) -> Result<()> {
-    let mut declared = BTreeMap::new();
-    let header = schema.csv.header_metadata.as_ref();
-    for name in header.into_iter().flat_map(|header| &header.include) {
-        declared.insert(
-            format!("{}{name}", header.map_or("", |header| &header.prefix)),
-            FieldKind::Text,
-        );
-    }
-    for column in header
-        .into_iter()
-        .flat_map(|header| header.columns.iter().map(move |column| (header, column)))
-        .map(|(header, column)| (format!("{}{}", header.prefix, column.name()), column))
-        .chain(
-            schema
-                .metadata_columns
-                .iter()
-                .map(|column| (column.name().to_owned(), column)),
-        )
-    {
-        let (name, column) = column;
-        let kind = match column.kind() {
-            Some(Kind::Number) => FieldKind::Number,
-            _ => FieldKind::Text,
-        };
-        declared.insert(name, kind);
-    }
-    // Calculations read source metadata only. A header row or metadata
-    // column may share its name with a measurement (UPAS logs repeat
-    // SampledVolumeOffset in both); the metadata value is the one used. When
-    // every header row is captured, any name may turn out to be one.
-    let every_header_row = header.is_some_and(|header| header.include.is_empty());
-    let measurements: BTreeSet<_> = schema
-        .fields
-        .iter()
-        .map(|field| field.name.as_str())
-        .filter(|name| !every_header_row && !declared.contains_key(*name))
-        .collect();
+    let names = Names::new(schema);
+    let readings = per_reading(schema);
     let calculated: Vec<_> = schema
         .calculated_columns
         .iter()
         .map(|column| column.name.as_str())
         .collect();
     for (position, column) in schema.calculated_columns.iter().enumerate() {
-        let parsed = RowCalculation::parse(&column.expression, |name| {
-            if measurements.contains(name) {
-                bail!(
-                    "{name:?} is a measurement, not source metadata. Calculated columns \
-                     use source metadata; use Calculate column values in a table for \
-                     calculations on readings"
-                );
-            }
-            match calculated.iter().position(|other| *other == name) {
-                Some(other) if other >= position => bail!(
-                    "{name:?} is calculated {}; a calculation can only use columns \
-                     calculated before it",
-                    if other == position { "here" } else { "later" }
-                ),
-                Some(_) => return Ok(FieldKind::Number),
-                None => {}
-            }
-            Ok(declared.get(name).copied().unwrap_or(FieldKind::Number))
-        })
-        .and_then(|parsed| {
+        let parsed = (|| {
+            ensure!(
+                !readings[position] || !schema.fields.iter().any(|field| field.name == column.name),
+                "It gives a value per reading, so it cannot share its name with a measurement"
+            );
+            let parsed = RowCalculation::parse(&column.expression, |name| {
+                match calculated.iter().position(|other| *other == name) {
+                    Some(other) if other >= position => bail!(
+                        "{name:?} is calculated {}; a calculation can only use columns \
+                         calculated before it",
+                        if other == position { "here" } else { "later" }
+                    ),
+                    Some(_) => return Ok(FieldKind::Number),
+                    None => {}
+                }
+                Ok(names
+                    .metadata
+                    .get(name)
+                    .or_else(|| names.measurements.get(name))
+                    .copied()
+                    .unwrap_or(FieldKind::Number))
+            })?;
             ensure!(
                 matches!(parsed.kind()?, FieldKind::Number | FieldKind::Record),
                 "A calculated column must give numbers"
             );
             Ok(parsed)
-        });
+        })();
         parsed.with_context(|| {
             format!(
                 "Calculated column {:?} in schema {}",
@@ -91,6 +144,57 @@ pub fn check_schema(schema: &Schema) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// A schema's calculated columns that give one value per source.
+pub fn per_source(schema: &Schema) -> Vec<CalculatedColumn> {
+    schema
+        .calculated_columns
+        .iter()
+        .zip(per_reading(schema))
+        .filter(|(_, reading)| !reading)
+        .map(|(column, _)| column.clone())
+        .collect()
+}
+
+/// A schema's calculated columns that give one value per reading.
+pub fn per_reading_columns(schema: &Schema) -> Vec<CalculatedColumn> {
+    schema
+        .calculated_columns
+        .iter()
+        .zip(per_reading(schema))
+        .filter(|(_, reading)| *reading)
+        .map(|(column, _)| column.clone())
+        .collect()
+}
+
+/// The first measurement a per-reading calculated column of `source` is
+/// calculated from, directly or through earlier calculated columns.
+pub fn measured_input(source: &Source, name: &str) -> Option<String> {
+    let schema = &source.schema;
+    let position = schema
+        .calculated_columns
+        .iter()
+        .position(|column| column.name == name)?;
+    let calculation =
+        RowCalculation::parse(&schema.calculated_columns[position].expression, |_| {
+            Ok(FieldKind::Number)
+        })
+        .ok()?;
+    calculation.inputs().iter().find_map(|input| {
+        if source.tags.contains_key(input) {
+            None
+        } else if schema.fields.iter().any(|field| &field.name == input) {
+            Some(input.clone())
+        } else if schema.calculated_columns[..position]
+            .iter()
+            .any(|column| &column.name == input)
+        {
+            measured_input(source, input)
+        } else {
+            None
+        }
+    })
 }
 
 /// How each metadata column reads in calculations: as numbers when declared
@@ -228,7 +332,8 @@ fn declaration(column: &CalculatedColumn) -> MetadataType {
 /// Give a newly scanned source its calculated columns, from the metadata it
 /// has so far.
 pub(crate) fn add_to_source(source: &mut Source) -> Result<()> {
-    let columns = source.schema.calculated_columns.clone();
+    // Per-reading columns are computed as the data is read.
+    let columns = per_source(&source.schema);
     if columns.is_empty() {
         return Ok(());
     }
@@ -276,6 +381,9 @@ pub struct Evaluation {
     pub missing: BTreeMap<String, usize>,
     /// Whether some calculations came from `schemas` rather than the dataset.
     pub from_schemas: bool,
+    /// Calculated columns that give a value per reading, computed as the
+    /// data is read rather than here.
+    pub reading_columns: Vec<String>,
 }
 
 impl Evaluation {
@@ -285,10 +393,31 @@ impl Evaluation {
 
     /// A status line describing the outcome.
     pub fn summary(&self) -> String {
+        let readings = (!self.reading_columns.is_empty()).then(|| {
+            format!(
+                " {} {} computed per reading as the data is read.",
+                self.reading_columns.join(", "),
+                if self.reading_columns.len() == 1 {
+                    "is"
+                } else {
+                    "are"
+                }
+            )
+        });
         if self.columns.is_empty() {
-            return "No calculated columns are defined. Add [[calculated_columns]] to a \
-                    schema, then scan or evaluate again."
-                .into();
+            return match readings {
+                Some(readings) => format!(
+                    "No per-source calculated columns to evaluate.{readings}{}",
+                    if self.changes() {
+                        " Save dataset to keep the calculations."
+                    } else {
+                        ""
+                    }
+                ),
+                None => "No calculated columns are defined. Add [[calculated_columns]] to a \
+                         schema, then scan or evaluate again."
+                    .into(),
+            };
         }
         let mut summary = format!(
             "Evaluated {} for {} sources: {} values, {} blank.",
@@ -310,6 +439,9 @@ impl Evaluation {
         } else {
             " No values changed."
         });
+        if let Some(readings) = readings {
+            summary.push_str(&readings);
+        }
         summary
     }
 }
@@ -342,6 +474,26 @@ pub fn plan(revision: &Revision, schemas: Option<&Config>) -> Result<Evaluation>
         }
         definitions.insert(key, columns);
     }
+    // Only per-source columns are evaluated and stored as metadata.
+    let mut evaluated = BTreeMap::new();
+    let mut readings = BTreeSet::new();
+    for source in &revision.sources {
+        let key = (source.schema.id.clone(), source.schema.version);
+        if evaluated.contains_key(&key) {
+            continue;
+        }
+        let schema = Schema {
+            calculated_columns: definitions[&key].clone(),
+            ..source.schema.clone()
+        };
+        check_schema(&schema)?;
+        for column in per_reading_columns(&schema) {
+            if readings.insert(column.name.clone()) {
+                evaluation.reading_columns.push(column.name);
+            }
+        }
+        evaluated.insert(key, per_source(&schema));
+    }
     let kinds = input_kinds(&revision.sources);
     let existing: BTreeSet<_> = revision
         .sources
@@ -350,7 +502,7 @@ pub fn plan(revision: &Revision, schemas: Option<&Config>) -> Result<Evaluation>
         .collect();
     let mut names = BTreeSet::new();
     for ((schema, version), columns) in &definitions {
-        for column in columns {
+        for column in &evaluated[&(schema.clone(), *version)] {
             if names.insert(column.name.clone()) {
                 evaluation.columns.push(column.name.clone());
                 if !existing.contains(column.name.as_str()) {
@@ -367,7 +519,7 @@ pub fn plan(revision: &Revision, schemas: Option<&Config>) -> Result<Evaluation>
         });
     }
     for source in &revision.sources {
-        let columns = &definitions[&(source.schema.id.clone(), source.schema.version)];
+        let columns = &evaluated[&(source.schema.id.clone(), source.schema.version)];
         if columns.is_empty() {
             continue;
         }

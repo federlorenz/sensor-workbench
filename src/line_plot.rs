@@ -557,7 +557,14 @@ fn field_intervals(
             if table.column_edits.iter().any(|edit| edit.target() == y) {
                 return None;
             }
-            let original = columns.original_field(source, y)?;
+            // A per-reading calculated column follows the cadence of the
+            // measurement it is calculated from.
+            let original = columns
+                .original_field(source, y)
+                .map(str::to_owned)
+                .or_else(|| {
+                    crate::calculated::measured_input(source, columns.calculated_field(source, y)?)
+                })?;
             source
                 .schema
                 .fields

@@ -117,6 +117,7 @@ pub(super) fn project(
             BoundShardField::Constant(value) => constant(value, len),
             BoundShardField::Missing => Column::full_null("".into(), len, &expected),
             BoundShardField::Column(_, column) if column.dtype() == &expected => select(column)?,
+            BoundShardField::Computed(column) => select(&column.cast(&expected)?)?,
             BoundShardField::LocalTimestamp(zone, column) if column.dtype() == &DataType::Int64 => {
                 select(column)?
                     .i64()?

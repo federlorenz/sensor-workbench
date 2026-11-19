@@ -537,16 +537,28 @@ pub fn view_categories(
     Ok(values)
 }
 
-fn physical_columns<'a>(bindings: impl Iterator<Item = &'a ShardField<'a>>) -> Vec<String> {
-    bindings
-        .filter_map(|binding| match binding {
-            ShardField::Column(name) => Some((*name).to_owned()),
-            ShardField::LocalTimestamp(_) => Some(crate::model::TIME.to_owned()),
-            ShardField::Constant(_) => None,
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+fn physical_columns<'a, 'b: 'a>(bindings: impl Iterator<Item = &'a ShardField<'b>>) -> Vec<String> {
+    fn collect(binding: &ShardField<'_>, names: &mut BTreeSet<String>) {
+        match binding {
+            ShardField::Column(name) => {
+                names.insert((*name).to_owned());
+            }
+            ShardField::LocalTimestamp(_) => {
+                names.insert(crate::model::TIME.to_owned());
+            }
+            ShardField::Calculated(field) => {
+                for input in &field.inputs {
+                    collect(input, names);
+                }
+            }
+            ShardField::Constant(_) => {}
+        }
+    }
+    let mut names = BTreeSet::new();
+    for binding in bindings {
+        collect(binding, &mut names);
+    }
+    names.into_iter().collect()
 }
 
 pub(crate) fn select(
@@ -604,6 +616,15 @@ fn select_in_time_basis(
     for (binding, condition, matches) in &row_filters {
         let bound = binding.bind(&frame);
         if let BoundShardField::Column(_, column) = &bound {
+            if let Some(selected) = column_mask(column, condition)? {
+                mask = Some(match mask {
+                    Some(previous) => &previous & &selected,
+                    None => selected,
+                });
+                continue;
+            }
+        }
+        if let BoundShardField::Computed(column) = &bound {
             if let Some(selected) = column_mask(column, condition)? {
                 mask = Some(match mask {
                     Some(previous) => &previous & &selected,
@@ -869,6 +890,36 @@ impl RowCalculation {
     pub fn eval(&self, values: &[Value]) -> Value {
         self.expression.expr.eval(values, &[])
     }
+
+    /// Evaluate a whole column at once, with one column per input.
+    pub(crate) fn eval_columns(&self, inputs: &[Column], len: usize) -> Result<Column> {
+        self.expression.expr.eval_columns(inputs, &[], len)
+    }
+}
+
+/// Compute a per-reading calculated column over every row of `frame`.
+pub(crate) fn compute_calculated(
+    field: &crate::dataset::CalculatedField<'_>,
+    frame: &DataFrame,
+) -> Result<Column> {
+    use polars::prelude::DataType;
+    let len = frame.height();
+    let inputs = field
+        .inputs
+        .iter()
+        .map(|input| {
+            Ok(match input.bind(frame) {
+                BoundShardField::Constant(value) => columnar::constant(value, len),
+                BoundShardField::Column(_, column) => column.clone(),
+                BoundShardField::Computed(column) => column,
+                BoundShardField::LocalTimestamp(..) | BoundShardField::Missing => {
+                    Column::full_null("".into(), len, &DataType::Float64)
+                }
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let column = field.calculation.eval_columns(&inputs, len)?;
+    Ok(column.cast(&DataType::Float64)?)
 }
 
 pub fn table_calculation_kind(
@@ -1173,16 +1224,24 @@ fn selected_numbers(
     Ok(match binding {
         Constant(Value::Number(value)) => Some(Float64Chunked::full("value".into(), *value, len)),
         Constant(Value::Missing) | Missing => Some(Float64Chunked::full_null("value".into(), len)),
-        Column(_, column) => match column.f64() {
-            Ok(column) => Some(match selection {
-                Selection::Rows(offsets) => {
-                    column.take(&IdxCa::new("row".into(), offsets.as_slice()))?
-                }
-                _ => column.clone(),
-            }),
-            Err(_) => None,
-        },
+        Column(_, column) => selected_column_numbers(column, selection)?,
+        Computed(column) => selected_column_numbers(column, selection)?,
         _ => None,
+    })
+}
+
+fn selected_column_numbers(
+    column: &Column,
+    selection: &Selection,
+) -> Result<Option<Float64Chunked>> {
+    Ok(match column.f64() {
+        Ok(column) => Some(match selection {
+            Selection::Rows(offsets) => {
+                column.take(&IdxCa::new("row".into(), offsets.as_slice()))?
+            }
+            _ => column.clone(),
+        }),
+        Err(_) => None,
     })
 }
 
