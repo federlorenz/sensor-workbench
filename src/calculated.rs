@@ -40,10 +40,16 @@ pub fn check_schema(schema: &Schema) -> Result<()> {
         };
         declared.insert(name, kind);
     }
+    // Calculations read source metadata only. A header row or metadata
+    // column may share its name with a measurement (UPAS logs repeat
+    // SampledVolumeOffset in both); the metadata value is the one used. When
+    // every header row is captured, any name may turn out to be one.
+    let every_header_row = header.is_some_and(|header| header.include.is_empty());
     let measurements: BTreeSet<_> = schema
         .fields
         .iter()
         .map(|field| field.name.as_str())
+        .filter(|name| !every_header_row && !declared.contains_key(*name))
         .collect();
     let calculated: Vec<_> = schema
         .calculated_columns
@@ -54,8 +60,9 @@ pub fn check_schema(schema: &Schema) -> Result<()> {
         let parsed = RowCalculation::parse(&column.expression, |name| {
             if measurements.contains(name) {
                 bail!(
-                    "{name:?} is a measurement; calculated columns use source metadata. \
-                     Use Calculate column values in a table for calculations on readings"
+                    "{name:?} is a measurement, not source metadata. Calculated columns \
+                     use source metadata; use Calculate column values in a table for \
+                     calculations on readings"
                 );
             }
             match calculated.iter().position(|other| *other == name) {
@@ -171,7 +178,7 @@ pub fn evaluate(
             })
             .collect();
         let value = match calculation.eval(&values) {
-            Value::Number(number) if number.is_finite() => number.to_string(),
+            Value::Number(number) if number.is_finite() => tidy(number),
             Value::Record(number) => number.to_string(),
             _ => String::new(),
         };
@@ -182,6 +189,33 @@ pub fn evaluate(
         });
     }
     Ok(results)
+}
+
+/// A number as text, rounded to 15 significant digits so floating-point
+/// noise (721.07 / 1000 giving 0.7210700000000001) does not show. Very large
+/// and very small numbers use exponent notation.
+fn tidy(number: f64) -> String {
+    let rounded: f64 = format!("{number:.14e}").parse().unwrap_or(number);
+    if rounded == 0.0 || (1e-6..1e15).contains(&rounded.abs()) {
+        rounded.to_string()
+    } else {
+        format!("{rounded:e}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn calculated_numbers_drop_floating_point_noise() {
+        assert_eq!(super::tidy(721.07 / 1000.0), "0.72107");
+        assert_eq!(super::tidy(720.91 / 1000.0), "0.72091");
+        assert_eq!(super::tidy(0.05 / 0.7211 * 1000.0), "69.3385106087921");
+        assert_eq!(super::tidy(1440.0), "1440");
+        assert_eq!(super::tidy(-2.5e-7), "-2.5e-7");
+        assert_eq!(super::tidy(0.000123), "0.000123");
+        assert_eq!(super::tidy(1.0e300), "1e300");
+        assert_eq!(super::tidy(0.0), "0");
+    }
 }
 
 fn declaration(column: &CalculatedColumn) -> MetadataType {
