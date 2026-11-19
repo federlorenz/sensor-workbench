@@ -127,7 +127,18 @@ choice! {
     }
 }
 
-/// Settings for the marks of each plot type. Line plots have none yet.
+choice! {
+    /// A shaded band around each line, from columns an aggregation adds next
+    /// to the line's mean: `_std`, `_se`, or `_ci95_low` and `_ci95_high`.
+    ErrorBand {
+        None => "None",
+        Sd => "± standard deviation",
+        Se => "± standard error",
+        Ci => "Confidence interval",
+    }
+}
+
+/// Settings for the marks of each plot type.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlotComponents {
@@ -146,6 +157,10 @@ pub struct PlotComponents {
     /// interquartile range past the box.
     pub outliers: bool,
     pub means: bool,
+    /// Shaded band around each line.
+    pub band: ErrorBand,
+    /// Band opacity, in percent.
+    pub band_opacity: u32,
 }
 
 impl Default for PlotComponents {
@@ -162,6 +177,8 @@ impl Default for PlotComponents {
             stacked_bars: false,
             outliers: true,
             means: false,
+            band: ErrorBand::default(),
+            band_opacity: 20,
         }
     }
 }
@@ -183,6 +200,10 @@ impl PlotComponents {
         anyhow::ensure!(
             Self::BINS.contains(&self.bins),
             "Histograms take between 1 and 500 bins"
+        );
+        anyhow::ensure!(
+            Self::OPACITY.contains(&self.band_opacity),
+            "Band opacity must be between 5 and 100 percent"
         );
         Ok(())
     }

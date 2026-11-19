@@ -36,6 +36,7 @@ fn main() -> Result<()> {
         })?,
         "aggregate" => history.push(TableEdit::Aggregate {
             specification: Aggregation {
+                confidence: 95,
                 time_basis: Default::default(),
                 group_by: Vec::new(),
                 values: vec![field],

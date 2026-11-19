@@ -1814,6 +1814,7 @@ mod tests {
 
         let field = "particle-monitor_PM2.5";
         let spec = Aggregation {
+            confidence: 95,
             time_basis: TimeBasis::SourceLocal,
             group_by: vec!["site".into(), "room".into()],
             values: vec![field.into()],

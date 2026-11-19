@@ -447,6 +447,7 @@ fn calculations_on_measurements_give_a_value_per_reading() -> anyhow::Result<()>
     let mut aggregated = TableHistory::new(TableLayout::Full);
     aggregated.push(TableEdit::Aggregate {
         specification: Aggregation {
+            confidence: 95,
             time_basis: Default::default(),
             group_by: vec!["site".into()],
             values: vec!["upas_corrected".into()],
