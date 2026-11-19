@@ -97,7 +97,10 @@ cargo run --locked
    15th and 22nd of each month), choosing the finest step whose labels fit.
    Labels show only what changes, naming the next larger unit where it rolls
    over (`Mar-02` at midnight, `Apr` on the 1st), and the date the whole axis
-   shares appears under its right end. Minor gridlines divide each step.
+   shares appears under its right end. Clear **Concise date labels** under
+   **Visual** to label each tick with the full date and time instead, with no
+   shared date; longer labels mean fewer ticks fit. Minor gridlines divide
+   each step.
    Before drawing, each series keeps only the first, lowest, highest and last
    reading in every pixel column, so long logs draw quickly with the same
    result. Filters and aggregation recalculate

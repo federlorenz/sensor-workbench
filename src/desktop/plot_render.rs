@@ -634,7 +634,12 @@ fn draw_figure<DB: DrawingBackend>(
                     .box_size(label)
                     .map_or(i32::MAX / 64, |(width, _)| width as i32)
             };
-            let time_axis = TimeAxis::new(first, last, |labels| {
+            let choose = if visual.concise_dates {
+                TimeAxis::new
+            } else {
+                TimeAxis::full
+            };
+            let time_axis = choose(first, last, |labels: &[String]| {
                 let widest = labels.iter().map(label_width).max().unwrap_or(0);
                 labels.len() as i32 * (widest + px(16)) <= axis_width
             });
@@ -1111,6 +1116,7 @@ mod tests {
             height: 400,
             dpi: 144,
             resize_preview: true,
+            concise_dates: false,
             font: PlotFont::Hack,
             axis_label_size: 30,
             tick_label_size: 24,

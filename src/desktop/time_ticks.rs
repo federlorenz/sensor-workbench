@@ -197,6 +197,20 @@ fn naive(time: i64) -> NaiveDateTime {
         .naive_utc()
 }
 
+/// A complete label that names the date and time down to the step's unit,
+/// for axes drawn without the shared context.
+fn full_label(time: i64, level: Level) -> String {
+    let format = match level {
+        Level::Year => "%Y",
+        Level::Month => "%Y-%m",
+        Level::Day => "%Y-%m-%d",
+        Level::Minute => "%Y-%m-%d %H:%M",
+        Level::Second => "%Y-%m-%d %H:%M:%S",
+        Level::Millisecond => "%Y-%m-%d %H:%M:%S%.3f",
+    };
+    naive(time).format(format).to_string()
+}
+
 /// A short label in the style of Matplotlib's concise date formatter: the
 /// smallest unit that changes, with the next unit up where it rolls over.
 fn label(time: i64, level: Level) -> String {
@@ -257,8 +271,20 @@ pub(super) struct TimeAxis {
 }
 
 impl TimeAxis {
-    /// Choose the finest calendar step whose labels `fit` along the axis.
+    /// Choose the finest calendar step whose labels `fit` along the axis, with
+    /// concise labels and the shared context as a separate offset.
     pub fn new(first: i64, last: i64, fits: impl Fn(&[String]) -> bool) -> Self {
+        Self::build(first, last, true, fits)
+    }
+
+    /// The same choice of ticks with complete labels and no offset. Longer
+    /// labels can mean fewer ticks fit.
+    pub fn full(first: i64, last: i64, fits: impl Fn(&[String]) -> bool) -> Self {
+        Self::build(first, last, false, fits)
+    }
+
+    fn build(first: i64, last: i64, concise: bool, fits: impl Fn(&[String]) -> bool) -> Self {
+        let format = if concise { label } else { full_label };
         let mut fallback = None;
         for &step in STEPS {
             let Some(ticks) = step.ticks(first, last) else {
@@ -269,7 +295,7 @@ impl TimeAxis {
                 break;
             }
             let level = step.level();
-            let labels: Vec<_> = ticks.iter().map(|time| label(*time, level)).collect();
+            let labels: Vec<_> = ticks.iter().map(|time| format(*time, level)).collect();
             let fitted = fits(&labels);
             fallback = Some((step, ticks, labels));
             if fitted {
@@ -284,7 +310,7 @@ impl TimeAxis {
             .and_then(|minor| minor.ticks(first, last))
             .unwrap_or_default();
         Self {
-            offset: offset(first, last, step.level()),
+            offset: concise.then(|| offset(first, last, step.level())).flatten(),
             ticks,
             minor,
             labels,
@@ -375,6 +401,44 @@ mod tests {
             ["10:00:15", "10:00:30", "10:00:45", "10:01", "10:01:15"]
         );
         assert_eq!(seconds.offset.as_deref(), Some("2026-Mar-01"));
+    }
+
+    #[test]
+    fn full_labels_name_the_whole_date_without_an_offset() {
+        let axis = TimeAxis::full(
+            at("2026-03-01 00:00:00.000"),
+            at("2026-03-02 23:50:00.000"),
+            at_most(6),
+        );
+        assert_eq!(
+            axis.labels,
+            [
+                "2026-03-01 00:00",
+                "2026-03-01 12:00",
+                "2026-03-02 00:00",
+                "2026-03-02 12:00"
+            ]
+        );
+        assert_eq!(axis.offset, None);
+        let months = TimeAxis::full(
+            at("2024-05-01 00:00:00.000"),
+            at("2026-02-01 00:00:00.000"),
+            at_most(6),
+        );
+        assert_eq!(months.labels, ["2024-07", "2025-01", "2025-07", "2026-01"]);
+        // Wider labels fit fewer ticks along the same axis.
+        let width = |labels: &[String]| labels.iter().map(String::len).sum::<usize>() <= 60;
+        let concise = TimeAxis::new(
+            at("2026-03-01 06:00:00.000"),
+            at("2026-03-01 18:30:00.000"),
+            width,
+        );
+        let complete = TimeAxis::full(
+            at("2026-03-01 06:00:00.000"),
+            at("2026-03-01 18:30:00.000"),
+            width,
+        );
+        assert!(complete.ticks.len() < concise.ticks.len());
     }
 
     #[test]
