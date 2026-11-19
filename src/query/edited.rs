@@ -2,7 +2,7 @@
 use super::*;
 use crate::table_view::{ColumnCast, ColumnEdit, ColumnKind, OwnedFilter};
 use expression::{Expression, Summary};
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 pub(super) fn column_kind(kind: ColumnKind) -> FieldKind {
     match kind {
@@ -397,7 +397,10 @@ impl AggregateEdits {
         })
     }
 
-    pub fn apply(self, rows: Rows) -> Result<Rows> {
+    /// Apply the edits after an aggregation. Rows are shared with the
+    /// aggregation cache, so they pass through unchanged when there is
+    /// nothing to do, and otherwise only the needed values are copied.
+    pub fn apply(self, rows: Arc<Rows>) -> Result<Arc<Rows>> {
         if self.passthrough {
             return Ok(rows);
         }
@@ -409,14 +412,13 @@ impl AggregateEdits {
             ..
         } = self.plan;
         let mut output = Vec::with_capacity(rows.len());
-        for (index, row) in rows.into_iter().enumerate() {
+        for (index, row) in rows.iter().enumerate() {
             if index % 1024 == 0 {
                 check_cancelled()?;
             }
             let mut slots = vec![Value::Missing; width];
-            let mut row = row;
             for (target, &source) in self.slots.iter().enumerate() {
-                slots[target] = std::mem::replace(&mut row[source], Value::Missing);
+                slots[target] = row[source].clone();
             }
             output.push(slots);
         }
@@ -520,7 +522,7 @@ impl AggregateEdits {
             }
             projected.push(fields.iter().map(|&slot| row[slot].clone()).collect());
         }
-        Ok(projected)
+        Ok(Arc::new(projected))
     }
 }
 

@@ -1508,6 +1508,52 @@ mod tests {
     }
 
     #[test]
+    fn switching_between_table_and_plot_keeps_the_prepared_table() -> Result<()> {
+        use sensor_workbench::{ingest, model::Config, query::ViewIndex};
+        use std::path::Path;
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(Path::new("demo/logs"), &workspace, &config)?;
+        let mut doc = Document::new(workspace.clone(), revision.id.clone());
+        let view = doc.add_table(TableLayout::Full)?;
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision);
+        desktop.cycle_view_display(view);
+        assert_eq!(desktop.table_display(), ViewDisplay::Table);
+        let version = desktop.table_version().unwrap();
+        let state = desktop.active_table_state().unwrap();
+        let index = ViewIndex::new(
+            &workspace,
+            desktop.revision.as_ref().unwrap(),
+            &state.settings,
+        )?;
+        desktop.finish_table(version, Ok(index));
+        assert!(desktop.prepared_for_current_view().is_some());
+
+        // Table, Plot, Nothing and back to Table: the table is not prepared again.
+        for _ in 0..3 {
+            desktop.cycle_view_display(view);
+            assert!(desktop.prepared_for_current_view().is_some());
+        }
+        assert_eq!(desktop.table_display(), ViewDisplay::Table);
+
+        // An edit makes it out of date.
+        desktop.apply_table_action(
+            view,
+            Action::Edit(TableEdit::Sort {
+                by: Some(Sort {
+                    field: "timestamp".into(),
+                    descending: true,
+                }),
+            }),
+        )?;
+        assert!(desktop.prepared_for_current_view().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn aggregation_apply_undo_and_redo_restore_table_and_exact_sidebar_inputs() -> Result<()> {
         use sensor_workbench::{
             ingest,
