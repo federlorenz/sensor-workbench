@@ -14,6 +14,7 @@ pub(super) struct LegendLayout {
     padding: i32,
     row: i32,
     key: i32,
+    spacing: i32,
     line_width: i32,
     stroke: u32,
     frame: u32,
@@ -33,23 +34,32 @@ impl LegendLayout {
             return Ok(None);
         }
         let px = |pixels: u32| (f64::from(pixels) * pixel_scale).round() as i32;
-        let padding = px(10);
-        let row = px(text_size + 7);
-        let key = px(32);
-        let max_columns = ((width - 2 * padding) / (key + px(30))).max(1) as usize;
+        // Sizes in ems of the legend text, close to Matplotlib's legend but a
+        // little tighter: 0.4 em inside the frame, 0.4 em between rows, a line
+        // sample of 1.5 em then 0.5 em before the label, and 1.2 em between
+        // columns.
+        let em = |ems: f64| (f64::from(text_size) * ems * pixel_scale).round() as i32;
+        let padding = em(0.4).max(1);
+        let row = em(1.4);
+        let line_width = em(1.5);
+        let key = line_width + em(0.5);
+        let spacing = em(1.2);
+        let max_columns =
+            ((width - 2 * padding + spacing) / (key + px(30) + spacing)).max(1) as usize;
         let row_limit = ((height - 2 * padding) / row).max(1) as usize;
         let mut columns = (settings.columns as usize).min(len).max(1).min(max_columns);
         if all_entries {
             columns = columns.max(len.div_ceil(row_limit));
             anyhow::ensure!(
                 columns <= max_columns && height >= row + 2 * padding
-                    && width >= key + px(6) + 2 * padding,
+                    && width >= key + 2 * padding,
                 "Increase the canvas size or reduce legend text size to fit all panel legend entries"
             );
         }
         let slots = row_limit * columns;
         let omitted = if len > slots { len - slots + 1 } else { 0 };
-        let text_width = (width - 2 * padding) / columns as i32 - key - px(6);
+        let text_width =
+            (width - 2 * padding - spacing * (columns as i32 - 1)) / columns as i32 - key;
         let mut widths = vec![0; columns];
         let mut visible = Vec::new();
         let width_of = |label: &str| {
@@ -74,13 +84,13 @@ impl LegendLayout {
         for (index, label) in labels.take(len - omitted).enumerate() {
             let label = fit_label(label, text_width)?;
             let col = index % columns;
-            widths[col] = widths[col].max(width_of(&label)? + key + px(6));
+            widths[col] = widths[col].max(width_of(&label)? + key);
             visible.push(label);
         }
         let overflow = if omitted > 0 {
             let label = fit_label(format!("+{omitted} more"), text_width + key)?;
             let col = visible.len() % columns;
-            widths[col] = widths[col].max(width_of(&label)? + px(6));
+            widths[col] = widths[col].max(width_of(&label)?);
             Some(label)
         } else {
             None
@@ -93,7 +103,8 @@ impl LegendLayout {
             padding,
             row,
             key,
-            line_width: px(23),
+            spacing,
+            line_width,
             stroke: px(2).max(1) as u32,
             frame: px(1).max(1) as u32,
         }))
@@ -101,7 +112,9 @@ impl LegendLayout {
 
     pub fn size(&self) -> (i32, i32) {
         (
-            self.widths.iter().sum::<i32>() + 2 * self.padding,
+            self.widths.iter().sum::<i32>()
+                + self.spacing * (self.widths.len() as i32 - 1)
+                + 2 * self.padding,
             self.rows * self.row + 2 * self.padding,
         )
     }
@@ -134,7 +147,7 @@ impl LegendLayout {
         let mut left = x + self.padding;
         for width in &self.widths {
             offsets.push(left);
-            left += width;
+            left += width + self.spacing;
         }
         let position = |index: usize| {
             (
