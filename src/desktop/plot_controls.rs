@@ -9,10 +9,10 @@ use super::{
 use eframe::egui;
 use sensor_workbench::{
     dataset::FieldKind,
-    line_plot::validate_line,
+    line_plot::validate_plot,
     plot_view::{
-        numerical, LegendPosition, PlotEdit, PlotFont, PlotLegend, PlotSettings, PlotType,
-        PlotVisual,
+        numerical, BarStatistic, ErrorBars, HistogramLayout, HistogramScale, LegendPosition,
+        PlotComponents, PlotEdit, PlotFont, PlotLegend, PlotSettings, PlotType, PlotVisual,
     },
     table_view::TableEdit,
 };
@@ -160,6 +160,7 @@ impl Controls {
             PlotEdit::Visual { .. } => self.draft.visual.clone_from(&settings.visual),
             PlotEdit::Canvas { .. } => self.draft.canvas.clone_from(&settings.canvas),
             PlotEdit::Panel { .. } => self.draft.panel.clone_from(&settings.panel),
+            PlotEdit::Components { .. } => self.draft.components.clone_from(&settings.components),
         }
         self.applied = settings;
     }
@@ -184,6 +185,7 @@ impl<'a> Columns<'a> {
 
 impl Controls {
     fn general(&mut self, ui: &mut egui::Ui, columns: &Columns<'_>) {
+        let before = self.draft.general.plot_type;
         egui::ComboBox::from_id_salt("plot_type")
             .selected_text(self.draft.general.plot_type.label())
             .show_ui(ui, |ui| {
@@ -192,13 +194,30 @@ impl Controls {
                 }
             });
         let plot_type = self.draft.general.plot_type;
-        if plot_type != PlotType::Histogram {
-            multi_picker(
+        if plot_type != before {
+            // Keep only the X columns the new plot type accepts.
+            let allowed: Vec<_> = columns
+                .matching(move |kind| plot_type.allows_x(kind))
+                .cloned()
+                .collect();
+            let x = &mut self.draft.general.x;
+            x.retain(|field| allowed.contains(field));
+            x.truncate(*plot_type.x_columns().end());
+        }
+        match plot_type {
+            PlotType::Histogram => {}
+            PlotType::Box | PlotType::Bar => single_picker(
+                ui,
+                "Categories (X axis)",
+                columns.matching(move |kind| plot_type.allows_x(kind)),
+                &mut self.draft.general.x,
+            ),
+            PlotType::Line | PlotType::Scatter => multi_picker(
                 ui,
                 "X axis",
                 columns.matching(move |kind| plot_type.allows_x(kind)),
                 &mut self.draft.general.x,
-            );
+            ),
         }
         multi_picker(
             ui,
@@ -215,6 +234,127 @@ impl Controls {
             columns.fields.iter(),
             &mut self.draft.groups,
         );
+    }
+}
+
+/// One optional column: box and bar plots without one draw a box or bar for
+/// each Y column.
+fn single_picker<'a>(
+    ui: &mut egui::Ui,
+    label: &str,
+    choices: impl Iterator<Item = &'a String>,
+    selected: &mut Vec<String>,
+) {
+    ui.label(label);
+    let caption = selected
+        .first()
+        .map_or("None: one per Y column", |field| heading(field));
+    egui::ComboBox::from_id_salt(label)
+        .selected_text(caption)
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(selected.is_empty(), "None").clicked() {
+                selected.clear();
+            }
+            for field in choices {
+                let chosen = selected.first() == Some(field);
+                if ui.selectable_label(chosen, heading(field)).clicked() {
+                    *selected = vec![field.clone()];
+                }
+            }
+        });
+}
+
+fn choose<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut T,
+    choices: &[T],
+    name: fn(T) -> &'static str,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        egui::ComboBox::from_id_salt(label)
+            .selected_text(name(*value))
+            .show_ui(ui, |ui| {
+                for &choice in choices {
+                    ui.selectable_value(value, choice, name(choice));
+                }
+            });
+    });
+}
+
+/// Settings for the marks of the plot type that is drawn.
+fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut PlotComponents) {
+    let number = |ui: &mut egui::Ui, label: &str, value: &mut u32, range, suffix: &str| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(label);
+            ui.add(egui::DragValue::new(value).range(range).suffix(suffix));
+        });
+    };
+    match plot_type {
+        PlotType::Line => {
+            ui.weak("Line plots have no component settings.");
+        }
+        PlotType::Scatter => {
+            number(
+                ui,
+                "Marker size",
+                &mut components.marker_size,
+                PlotComponents::MARKER_SIZE,
+                " px",
+            );
+            number(
+                ui,
+                "Marker opacity",
+                &mut components.marker_opacity,
+                PlotComponents::OPACITY,
+                "%",
+            );
+        }
+        PlotType::Box => {
+            ui.checkbox(&mut components.outliers, "Show outliers")
+                .on_hover_text("Readings beyond the whiskers, which reach 1.5 times the interquartile range past the box.");
+            ui.checkbox(&mut components.means, "Show means");
+        }
+        PlotType::Histogram => {
+            number(ui, "Bins", &mut components.bins, PlotComponents::BINS, "");
+            choose(
+                ui,
+                "Layout",
+                &mut components.histogram,
+                HistogramLayout::ALL,
+                HistogramLayout::label,
+            );
+            choose(
+                ui,
+                "Bar height",
+                &mut components.scale,
+                HistogramScale::ALL,
+                HistogramScale::label,
+            );
+        }
+        PlotType::Bar => {
+            choose(
+                ui,
+                "Statistic",
+                &mut components.statistic,
+                BarStatistic::ALL,
+                BarStatistic::label,
+            );
+            ui.checkbox(&mut components.stacked_bars, "Stack groups");
+            let means = components.statistic == BarStatistic::Mean && !components.stacked_bars;
+            ui.add_enabled_ui(means, |ui| {
+                choose(
+                    ui,
+                    "Error bars",
+                    &mut components.error_bars,
+                    ErrorBars::ALL,
+                    ErrorBars::label,
+                );
+            })
+            .response
+            .on_disabled_hover_text("Error bars show on unstacked bars of means.");
+        }
     }
 }
 
@@ -369,7 +509,7 @@ impl Desktop {
         let plot_issues = state
             .selected_columns(revision)
             .ok()
-            .map(|(fields, kinds)| validate_line(fields, kinds, &controls.applied))
+            .map(|(fields, kinds)| validate_plot(fields, kinds, &controls.applied))
             .unwrap_or_default();
         sidebar_sections(
             ui,
@@ -474,6 +614,23 @@ impl Desktop {
                         .clicked()
                         .then(|| PlotEdit::Canvas {
                             settings: canvas.clone(),
+                        })
+                    } else if section == Components {
+                        let plot_type = controls.applied.general.plot_type;
+                        ui.label(format!("{} plot", plot_type.label()));
+                        let components = &mut controls.draft.components;
+                        components_controls(ui, plot_type, components);
+                        let valid = components.validate();
+                        if let Err(error) = &valid {
+                            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                        }
+                        ui.add_enabled(
+                            valid.is_ok() && *components != controls.applied.components,
+                            egui::Button::new("Apply components"),
+                        )
+                        .clicked()
+                        .then(|| PlotEdit::Components {
+                            settings: components.clone(),
                         })
                     } else if section == Visual {
                         visual_controls(ui, &mut controls.draft.visual);

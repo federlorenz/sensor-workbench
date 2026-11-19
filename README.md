@@ -88,8 +88,8 @@ cargo run --locked
    Choose **Line**, select one or more datetime X columns and numeric Y columns,
    and apply the settings to draw the plot. Each grouping combination and
    axis pairing uses one colour and legend entry. A group keeps its colour
-   within the view when filters remove other groups, and each set of grouping
-   columns starts from the first palette colour. The Y-axis title includes
+   within the view when filters remove other groups, and each plot type and
+   set of grouping columns starts from the first palette colour. The Y-axis title includes
    the column's unit from the schema; aggregated statistics keep their value
    column's unit, except counts. Each source has its own
    path, and missing readings break paths. Datetime axes place ticks as
@@ -111,7 +111,24 @@ cargo run --locked
    result. Filters and aggregation recalculate
    the plot using the applied settings. Sections with unavailable columns
    highlight the affected settings.
-   To split a line plot into panels, apply grouping, open **Panel**, enable
+   The other plot types follow Matplotlib's defaults, with settings under
+   **Components**, which redraw without reading the table again:
+   - **Scatter** pairs numeric X and Y columns, one marker per reading.
+     Components set the marker size and opacity.
+   - **Box** draws a box for each category of an optional text X column (or
+     one per Y column without it): the quartiles, the median, and whiskers to
+     the furthest reading within 1.5 times the interquartile range.
+     Components show or hide the readings beyond the whiskers, and the means.
+   - **Bar** shows a statistic for each category: mean (the default), median,
+     sum, count, minimum or maximum. Groups sit side by side, or stacked.
+     Bars of means can show error bars: standard deviation, standard error,
+     or a 95% confidence interval (1.96 standard errors).
+   - **Histogram** counts each Y column's readings in equal bins (20 by
+     default) shared by every group and panel, overlaid, stacked or as steps,
+     as counts, percentages or densities.
+   Groups sit side by side within each category of box and bar plots, and
+   categories get no vertical gridlines.
+   To split a plot into panels, apply grouping, open **Panel**, enable
    **Panel mode**, and select one or more applied grouping variables. Each
    observed combination gets a titled panel, with the remaining groups drawn as separate
    series. Colours and legend entries follow only the remaining groups, so a
