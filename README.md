@@ -114,7 +114,10 @@ cargo run --locked
    The other plot types follow Matplotlib's defaults, with settings under
    **Components**, which redraw without reading the table again:
    - **Scatter** pairs numeric X and Y columns, one marker per reading.
-     Components set the marker size and opacity.
+     Components set the marker size and opacity. Translucent markers darken
+     where readings coincide, as overlapping Matplotlib markers do: readings
+     that land on one screen position are drawn as one marker as opaque as
+     all of them together, so 100 coincident readings look darker than one.
    - **Box** draws a box for each category of an optional text X column (or
      one per Y column without it): the quartiles, the median, and whiskers to
      the furthest reading within 1.5 times the interquartile range.
@@ -125,15 +128,30 @@ cargo run --locked
      or a 95% confidence interval (1.96 standard errors).
    - **Histogram** counts each Y column's readings in equal bins (20 by
      default) shared by every group and panel, overlaid, stacked or as steps,
-     as counts, percentages or densities.
+     as counts, percentages or densities. **Share of** sets what percentages
+     and densities divide by: all readings in the panel, or each group's own
+     readings. The default follows Matplotlib: stacked bars divide by the
+     panel, so the stack reaches 100% (or a density of unit area), and
+     overlaid and step histograms divide by each group, to compare their
+     shapes.
    Groups sit side by side within each category of box and bar plots, and
-   categories get no vertical gridlines.
+   categories get no vertical gridlines. Statistics such as box quartiles
+   and histogram counts are kept with the plot, so a legend, axes or other
+   appearance change redraws without recomputing them.
+   Use **Axes** to replace the automatic axis titles, and to set axis limits.
+   Leave a field empty to keep it automatic. Y limits are numbers; X limits
+   are numbers for scatter plots and histograms, and dates such as
+   `2026-03-01` or `2026-03-01 06:30` for line plots. Box and bar plots
+   always show every category. Marks beyond the limits are clipped to the
+   plotting box.
    To split a plot into panels, apply grouping, open **Panel**, enable
    **Panel mode**, and select one or more applied grouping variables. Each
    observed combination gets a titled panel, with the remaining groups drawn as separate
    series. Colours and legend entries follow only the remaining groups, so a
    group has the same colour in every panel and appears once in the legend.
-   Panels share axis scales. An outside legend lists every remaining group,
+   Panels share axis ranges by default. Clear **Share X range** or **Share Y
+   range** under **Axes** to fit each panel to its own readings; typed limits
+   apply to every panel. An outside legend lists every remaining group,
    while an inside legend lists those in its own panel. Use **Apply panel
    settings** to redraw the plot.
    Plotters draws the legend as part of the figure. The **Legend** section

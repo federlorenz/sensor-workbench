@@ -129,8 +129,8 @@ pub(super) fn bin_edges(low: f64, high: f64, bins: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Bar heights for one histogram. The last bin includes its right edge.
-pub(super) fn histogram(values: &[f64], edges: &[f64], scale: HistogramScale) -> Vec<f64> {
+/// Counts of readings in each bin. The last bin includes its right edge.
+pub(super) fn histogram(values: &[f64], edges: &[f64]) -> Vec<f64> {
     let bins = edges.len() - 1;
     let (low, high) = (edges[0], edges[bins]);
     let mut counts = vec![0.0; bins];
@@ -140,9 +140,22 @@ pub(super) fn histogram(values: &[f64], edges: &[f64], scale: HistogramScale) ->
             counts[index.min(bins - 1)] += 1.0;
         }
     }
-    let total = values.len() as f64;
+    counts
+}
+
+/// Bar heights from counts: as they are, as percentages of `total`, or as
+/// densities whose area over `total` readings is one.
+pub(super) fn normalise(
+    counts: &[f64],
+    total: f64,
+    edges: &[f64],
+    scale: HistogramScale,
+) -> Vec<f64> {
+    if total == 0.0 {
+        return vec![0.0; counts.len()];
+    }
     match scale {
-        HistogramScale::Count => counts,
+        HistogramScale::Count => counts.to_vec(),
         HistogramScale::Percent => counts.iter().map(|count| count / total * 100.0).collect(),
         HistogramScale::Density => counts
             .iter()
@@ -285,14 +298,18 @@ mod tests {
         let values = [1.0, 2.0, 2.0, 3.0, 3.0, 3.0, 4.0];
         let edges = bin_edges(1.0, 4.0, 3);
         assert_eq!(edges, [1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(
-            histogram(&values, &edges, HistogramScale::Count),
-            [1.0, 2.0, 4.0]
-        );
-        let percent = histogram(&values, &edges, HistogramScale::Percent);
+        let counts = histogram(&values, &edges);
+        assert_eq!(counts, [1.0, 2.0, 4.0]);
+        let scaled = |total, scale| normalise(&counts, total, &edges, scale);
+        assert_eq!(scaled(7.0, HistogramScale::Count), counts);
+        let percent = scaled(7.0, HistogramScale::Percent);
         assert!((percent.iter().sum::<f64>() - 100.0).abs() < 1e-9);
-        let density = histogram(&values, &edges, HistogramScale::Density);
+        let density = scaled(7.0, HistogramScale::Density);
         assert!((density.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        // Out of 14 readings in the panel, these seven are half.
+        let share = scaled(14.0, HistogramScale::Percent);
+        assert!((share.iter().sum::<f64>() - 50.0).abs() < 1e-9);
+        assert_eq!(scaled(0.0, HistogramScale::Percent), [0.0; 3]);
         assert_eq!(bin_edges(5.0, 5.0, 2), [4.5, 5.0, 5.5]);
     }
 

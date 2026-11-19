@@ -85,6 +85,27 @@ choice! {
 }
 
 choice! {
+    /// What percentages and densities in a histogram are of.
+    HistogramBasis {
+        Automatic => "Panel when stacked, else each group",
+        Panel => "All readings in the panel",
+        Group => "Each group's readings",
+    }
+}
+
+impl HistogramBasis {
+    /// Whether to divide by the panel's readings: Matplotlib normalises
+    /// stacked histograms together, and others one by one.
+    pub fn whole_panel(self, layout: HistogramLayout) -> bool {
+        match self {
+            Self::Automatic => layout == HistogramLayout::Stacked,
+            Self::Panel => true,
+            Self::Group => false,
+        }
+    }
+}
+
+choice! {
     /// The statistic a bar shows for its category.
     BarStatistic {
         Mean => "Mean",
@@ -117,6 +138,7 @@ pub struct PlotComponents {
     pub bins: u32,
     pub histogram: HistogramLayout,
     pub scale: HistogramScale,
+    pub basis: HistogramBasis,
     pub statistic: BarStatistic,
     pub error_bars: ErrorBars,
     pub stacked_bars: bool,
@@ -134,6 +156,7 @@ impl Default for PlotComponents {
             bins: 20,
             histogram: HistogramLayout::default(),
             scale: HistogramScale::default(),
+            basis: HistogramBasis::default(),
             statistic: BarStatistic::default(),
             error_bars: ErrorBars::default(),
             stacked_bars: false,
@@ -387,6 +410,102 @@ impl Default for PlotCanvas {
     }
 }
 
+/// Axis titles and limits. Empty text keeps the automatic title or limit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlotAxes {
+    pub x_title: String,
+    pub y_title: String,
+    pub x_min: String,
+    pub x_max: String,
+    pub y_min: String,
+    pub y_max: String,
+    /// Panels share the X (or Y) range of all their data, or each fits its own.
+    pub share_x: bool,
+    pub share_y: bool,
+}
+
+impl Default for PlotAxes {
+    fn default() -> Self {
+        Self {
+            x_title: String::new(),
+            y_title: String::new(),
+            x_min: String::new(),
+            x_max: String::new(),
+            y_min: String::new(),
+            y_max: String::new(),
+            share_x: true,
+            share_y: true,
+        }
+    }
+}
+
+/// Parse a typed axis limit: a number, or for time axes a date and time on
+/// the table's clock, such as `2026-03-01 06:30`. Times become milliseconds.
+fn parse_limit(text: &str, time: bool) -> anyhow::Result<Option<f64>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !time {
+        return text
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("'{text}' is not a number"));
+    }
+    for format in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(time) = chrono::NaiveDateTime::parse_from_str(text, format) {
+            return Ok(Some(time.and_utc().timestamp_millis() as f64));
+        }
+    }
+    chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .map(|date| {
+            Some(
+                date.and_time(chrono::NaiveTime::MIN)
+                    .and_utc()
+                    .timestamp_millis() as f64,
+            )
+        })
+        .map_err(|_| anyhow::anyhow!("'{text}' is not a date and time such as 2026-03-01 06:30"))
+}
+
+/// Typed limits for one axis, each None where it is automatic.
+pub type Limits = (Option<f64>, Option<f64>);
+
+impl PlotAxes {
+    /// The X limits for a plot type: times for line plots, numbers for
+    /// scatter plots and histograms, and none for categories.
+    pub fn x_limits(&self, plot_type: PlotType) -> anyhow::Result<Limits> {
+        let time = match plot_type {
+            PlotType::Line => true,
+            PlotType::Scatter | PlotType::Histogram => false,
+            PlotType::Box | PlotType::Bar => return Ok((None, None)),
+        };
+        Self::limits("X", &self.x_min, &self.x_max, time)
+    }
+
+    pub fn y_limits(&self) -> anyhow::Result<Limits> {
+        Self::limits("Y", &self.y_min, &self.y_max, false)
+    }
+
+    fn limits(axis: &str, min: &str, max: &str, time: bool) -> anyhow::Result<Limits> {
+        let parse = |text, bound| {
+            parse_limit(text, time).map_err(|error| anyhow::anyhow!("{axis} {bound}: {error}"))
+        };
+        let limits = (parse(min, "minimum")?, parse(max, "maximum")?);
+        if let (Some(low), Some(high)) = limits {
+            anyhow::ensure!(low < high, "The {axis} minimum must be below the maximum");
+        }
+        Ok(limits)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlotPanel {
@@ -404,6 +523,7 @@ pub struct PlotSettings {
     pub canvas: PlotCanvas,
     pub panel: PlotPanel,
     pub components: PlotComponents,
+    pub axes: PlotAxes,
 }
 
 impl PlotSettings {
@@ -425,6 +545,7 @@ pub enum PlotEdit {
     Canvas { settings: PlotCanvas },
     Panel { settings: PlotPanel },
     Components { settings: PlotComponents },
+    Axes { settings: PlotAxes },
 }
 
 impl PlotEdit {
@@ -437,6 +558,7 @@ impl PlotEdit {
             Self::Canvas { .. } => "Set plot canvas",
             Self::Panel { .. } => "Set plot panels",
             Self::Components { .. } => "Set plot components",
+            Self::Axes { .. } => "Set plot axes",
         }
     }
 
@@ -449,6 +571,10 @@ impl PlotEdit {
         }
         if let Self::Components { settings } = self {
             settings.validate()?;
+        }
+        if let Self::Axes { settings } = self {
+            // X limits depend on the plot type and are checked when drawn.
+            settings.y_limits()?;
         }
         if let Self::Panel { settings } = self {
             anyhow::ensure!(
@@ -468,6 +594,7 @@ impl PlotEdit {
             Self::Canvas { settings } => plot.canvas.clone_from(settings),
             Self::Panel { settings } => plot.panel.clone_from(settings),
             Self::Components { settings } => plot.components.clone_from(settings),
+            Self::Axes { settings } => plot.axes.clone_from(settings),
         }
     }
 }

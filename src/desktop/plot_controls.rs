@@ -11,8 +11,9 @@ use sensor_workbench::{
     dataset::FieldKind,
     line_plot::validate_plot,
     plot_view::{
-        numerical, BarStatistic, ErrorBars, HistogramLayout, HistogramScale, LegendPosition,
-        PlotComponents, PlotEdit, PlotFont, PlotLegend, PlotSettings, PlotType, PlotVisual,
+        numerical, BarStatistic, ErrorBars, HistogramBasis, HistogramLayout, HistogramScale,
+        LegendPosition, PlotAxes, PlotComponents, PlotEdit, PlotFont, PlotLegend, PlotSettings,
+        PlotType, PlotVisual,
     },
     table_view::TableEdit,
 };
@@ -161,6 +162,7 @@ impl Controls {
             PlotEdit::Canvas { .. } => self.draft.canvas.clone_from(&settings.canvas),
             PlotEdit::Panel { .. } => self.draft.panel.clone_from(&settings.panel),
             PlotEdit::Components { .. } => self.draft.components.clone_from(&settings.components),
+            PlotEdit::Axes { .. } => self.draft.axes.clone_from(&settings.axes),
         }
         self.applied = settings;
     }
@@ -283,6 +285,56 @@ fn choose<T: Copy + PartialEq>(
     });
 }
 
+/// Axis titles, limits and whether panels share their ranges.
+fn axes_controls(ui: &mut egui::Ui, plot_type: PlotType, axes: &mut PlotAxes) {
+    let numeric_x = !matches!(plot_type, PlotType::Box | PlotType::Bar);
+    let x_hint = match plot_type {
+        PlotType::Line => "2026-03-01 06:30",
+        _ => "automatic",
+    };
+    let width = (ui.available_width() - 70.0).max(80.0);
+    let field = |ui: &mut egui::Ui, enabled: bool, label: &str, value: &mut String, hint: &str| {
+        ui.add_enabled(enabled, egui::Label::new(label));
+        ui.add_enabled(
+            enabled,
+            egui::TextEdit::singleline(value)
+                .hint_text(hint)
+                .desired_width(width),
+        )
+        .on_disabled_hover_text("Categories always show in full.");
+        ui.end_row();
+    };
+    ui.label("Titles");
+    egui::Grid::new("axis_titles")
+        .num_columns(2)
+        .show(ui, |ui| {
+            field(ui, true, "X", &mut axes.x_title, "automatic");
+            field(ui, true, "Y", &mut axes.y_title, "automatic");
+        });
+    ui.separator();
+    ui.label("Limits");
+    egui::Grid::new("axis_limits")
+        .num_columns(2)
+        .show(ui, |ui| {
+            field(ui, numeric_x, "X from", &mut axes.x_min, x_hint);
+            field(ui, numeric_x, "X to", &mut axes.x_max, x_hint);
+            field(ui, true, "Y from", &mut axes.y_min, "automatic");
+            field(ui, true, "Y to", &mut axes.y_max, "automatic");
+        });
+    if plot_type == PlotType::Line {
+        ui.weak("Times are dates such as 2026-03-01, optionally with a time.");
+    }
+    ui.separator();
+    ui.label("Panels");
+    ui.add_enabled(
+        numeric_x,
+        egui::Checkbox::new(&mut axes.share_x, "Share X range"),
+    )
+    .on_disabled_hover_text("Categories always show in full.");
+    ui.checkbox(&mut axes.share_y, "Share Y range")
+        .on_hover_text("Off, each panel fits its own readings. Typed limits apply to every panel.");
+}
+
 /// Settings for the marks of the plot type that is drawn.
 fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut PlotComponents) {
     let number = |ui: &mut egui::Ui, label: &str, value: &mut u32, range, suffix: &str| {
@@ -332,6 +384,21 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                 HistogramScale::ALL,
                 HistogramScale::label,
             );
+            ui.add_enabled_ui(components.scale != HistogramScale::Count, |ui| {
+                choose(
+                    ui,
+                    "Share of",
+                    &mut components.basis,
+                    HistogramBasis::ALL,
+                    HistogramBasis::label,
+                );
+            })
+            .response
+            .on_hover_text(
+                "What percentages and densities divide by. Stacked bars of the whole \
+                 panel add up to 100%; bars of each group compare their shapes.",
+            )
+            .on_disabled_hover_text("Counts are not divided.");
         }
         PlotType::Bar => {
             choose(
@@ -615,6 +682,22 @@ impl Desktop {
                         .then(|| PlotEdit::Canvas {
                             settings: canvas.clone(),
                         })
+                    } else if section == Axes {
+                        let plot_type = controls.applied.general.plot_type;
+                        let axes = &mut controls.draft.axes;
+                        axes_controls(ui, plot_type, axes);
+                        let valid = axes.x_limits(plot_type).and(axes.y_limits());
+                        if let Err(error) = &valid {
+                            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                        }
+                        ui.add_enabled(
+                            valid.is_ok() && *axes != controls.applied.axes,
+                            egui::Button::new("Apply axes"),
+                        )
+                        .clicked()
+                        .then(|| PlotEdit::Axes {
+                            settings: axes.clone(),
+                        })
                     } else if section == Components {
                         let plot_type = controls.applied.general.plot_type;
                         ui.label(format!("{} plot", plot_type.label()));
@@ -872,6 +955,45 @@ mod tests {
             PlotVisual::default()
         );
         desktop.apply_table_action(loaded, Action::Redo)?;
+
+        // Axes redraw without reading the table again, and undo restores them.
+        let axes = PlotAxes {
+            y_title: "PM2.5".into(),
+            y_min: "0".into(),
+            share_y: false,
+            ..PlotAxes::default()
+        };
+        desktop.apply_table_action(
+            loaded,
+            Action::Edit(TableEdit::Plot {
+                edit: PlotEdit::Axes {
+                    settings: axes.clone(),
+                },
+            }),
+        )?;
+        assert_eq!(desktop.plot_generation, plot_generation);
+        assert_eq!(desktop.plot_controls[&loaded].draft.axes, axes);
+        desktop.apply_table_action(loaded, Action::Undo)?;
+        assert_eq!(
+            desktop.plot_controls[&loaded].draft.axes,
+            PlotAxes::default()
+        );
+        // Limits that are not numbers are refused.
+        assert!(desktop
+            .apply_table_action(
+                loaded,
+                Action::Edit(TableEdit::Plot {
+                    edit: PlotEdit::Axes {
+                        settings: PlotAxes {
+                            y_max: "high".into(),
+                            ..PlotAxes::default()
+                        },
+                    },
+                }),
+            )
+            .is_err());
+        desktop.apply_table_action(loaded, Action::Redo)?;
+        assert_eq!(desktop.plot_controls[&loaded].draft.axes, axes);
 
         let canvas = sensor_workbench::plot_view::PlotCanvas {
             background: [230, 240, 250],
