@@ -24,11 +24,13 @@ use sensor_workbench::{
     dataset::Value,
     line_plot::{LineIdentity, PlotSeries as PreparedSeries, SeriesData},
     plot_view::{
-        BarStatistic, HistogramLayout, LegendPosition, PlotAxes, PlotCanvas, PlotComponents,
-        PlotGeneral, PlotLegend, PlotType, PlotVisual,
+        BarStatistic, HistogramLayout, LegendPosition, LineStyle, PlotAxes, PlotCanvas,
+        PlotComponents, PlotGeneral, PlotLegend, PlotReferences, PlotType, PlotVisual, Reference,
+        ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
     },
     query::display_view_cell,
     records,
+    scatter_fit::{agreement_point, Agreement, LinearFit},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -121,17 +123,33 @@ impl PreparedPlot {
     /// The Y axis title: the column and its unit, or "Value" with the unit
     /// that several columns share.
     fn y_label(&self) -> String {
-        let shared = match self.y_units.as_slice() {
-            [first, rest @ ..] if rest.iter().all(|unit| unit == first) => first.as_deref(),
-            _ => None,
-        };
         let name = match self.general.y.as_slice() {
             [field] => heading(field),
             _ => "Value",
         };
+        self.with_unit(name)
+    }
+
+    /// A title followed by the unit the Y columns share, if they do.
+    fn with_unit(&self, name: &str) -> String {
+        let shared = match self.y_units.as_slice() {
+            [first, rest @ ..] if rest.iter().all(|unit| unit == first) => first.as_deref(),
+            _ => None,
+        };
         match shared {
             Some(unit) => format!("{name} ({unit})"),
             None => name.to_owned(),
+        }
+    }
+
+    /// Bland–Altman axis titles: the mean of the pair, and their difference.
+    fn agreement_labels(&self) -> (String, String) {
+        match (self.general.x.as_slice(), self.general.y.as_slice()) {
+            ([x], [y]) => (
+                self.with_unit(&format!("Mean of {} and {}", heading(y), heading(x))),
+                self.with_unit(&format!("{} − {}", heading(y), heading(x))),
+            ),
+            _ => (self.with_unit("Mean of Y and X"), self.with_unit("Y − X")),
         }
     }
 }
@@ -300,6 +318,7 @@ pub(super) struct Figure<'a> {
     pub colors: &'a [RGBColor],
     pub components: &'a PlotComponents,
     pub axes: &'a PlotAxes,
+    pub references: &'a PlotReferences,
 }
 
 /// Render at the visual settings' DPI, as a PNG export does.
@@ -322,6 +341,7 @@ pub(super) fn render_line(
         colors: &colors,
         components: &PlotComponents::default(),
         axes: &PlotAxes::default(),
+        references: &PlotReferences::default(),
     };
     render_bitmap(&figure, f64::from(visual.dpi))
 }
@@ -454,7 +474,7 @@ pub(super) fn export(
 /// What a series draws beyond its readings, in data units.
 enum Marks {
     Lines,
-    Points,
+    Points(Scatter),
     /// A box for each category that has readings.
     Boxes(Vec<(usize, BoxStats)>),
     Bars(Vec<Bar>),
@@ -464,6 +484,16 @@ enum Marks {
         bottoms: Vec<f64>,
         tops: Vec<f64>,
     },
+}
+
+/// A scatter series' points as drawn, and the lines fitted to them.
+struct Scatter {
+    /// Bland–Altman coordinates, when shown; else the series' own points.
+    moved: Option<Vec<(f64, f64)>>,
+    fit: Option<LinearFit>,
+    agreement: Option<Agreement>,
+    /// The X range of the points, which a fitted line spans.
+    x_span: (f64, f64),
 }
 
 struct Bar {
@@ -533,6 +563,7 @@ fn panel_ranges(
     geometry: &Geometry,
     panels: &[Panel],
     axes: &PlotAxes,
+    references: &[(&ReferenceLine, Reference)],
 ) -> Result<Vec<Extent>> {
     // Limits typed for another plot type, such as times kept after a
     // switch from a line plot, are reported where they can be changed.
@@ -564,6 +595,17 @@ fn panel_ranges(
             let x = extent(members(axes.share_x), |extent| extent.0);
             let y = extent(members(axes.share_y), |extent| extent.1);
             anyhow::ensure!(x.0.is_finite() && y.0.is_finite(), "No data to plot");
+            // Reference lines and ranges stay in view, as Matplotlib's
+            // axhline and axvspan keep them.
+            let (mut x, mut y) = (x, y);
+            for (line, reference) in references {
+                let (low, high) = reference.span();
+                let range = match line.axis {
+                    ReferenceAxis::X => &mut x,
+                    ReferenceAxis::Y => &mut y,
+                };
+                *range = (range.0.min(low), range.1.max(high));
+            }
             let x = match plot_type {
                 // Lines span their readings; a single time gets two seconds.
                 PlotType::Line if x.0 == x.1 && time_x => (x.0 - 1000.0, x.1 + 1000.0),
@@ -719,16 +761,36 @@ fn geometry(
             (axis, false)
         }
         PlotType::Scatter => {
+            let agreement_view = components.scatter_view == ScatterView::Agreement;
             for line in series {
-                let points = match &line.data {
+                records::check_cancelled()?;
+                let raw = match &line.data {
                     SeriesData::Points(points) => points.as_slice(),
                     _ => &[],
                 };
-                extents.push((
-                    union(points.iter().map(|(x, _)| (*x, *x))),
-                    union(points.iter().map(|(_, y)| (*y, *y))),
-                ));
-                marks.push(Marks::Points);
+                let moved: Option<Vec<_>> =
+                    agreement_view.then(|| raw.iter().copied().map(agreement_point).collect());
+                let points = moved.as_deref().unwrap_or(raw);
+                let fit = match components.fit {
+                    ScatterFit::None => None,
+                    ScatterFit::Linear => LinearFit::new(points, false),
+                    ScatterFit::Origin => LinearFit::new(points, true),
+                };
+                let agreement = agreement_view.then(|| Agreement::new(raw)).flatten();
+                let x = union(points.iter().map(|(x, _)| (*x, *x)));
+                let mut y = union(points.iter().map(|(_, y)| (*y, *y)));
+                // The limits of agreement stay in view, as the points do.
+                if let Some(agreement) = agreement {
+                    let (low, high) = agreement.limits();
+                    y = (y.0.min(low), y.1.max(high));
+                }
+                extents.push((x, y));
+                marks.push(Marks::Points(Scatter {
+                    moved,
+                    fit,
+                    agreement,
+                    x_span: x,
+                }));
             }
             (XAxis::Numeric, false)
         }
@@ -1074,6 +1136,90 @@ fn draw_error_bar<DB: DrawingBackend>(
     Ok(())
 }
 
+/// A straight line in a line style. Dashes follow Matplotlib's pattern for
+/// the line's width: 3.7 widths on and 1.6 off, or for dots 1 on and 1.65 off.
+fn draw_styled_segment<DB: DrawingBackend>(
+    area: &DrawingArea<DB, Shift>,
+    [from, to]: [(i32, i32); 2],
+    style: ShapeStyle,
+    line: LineStyle,
+) -> Result<()> {
+    let draw_error = |error| anyhow!("{error}");
+    let width = f64::from(style.stroke_width.max(1));
+    let (on, off) = match line {
+        LineStyle::Solid => {
+            return area
+                .draw(&PathElement::new([from, to], style))
+                .map_err(draw_error);
+        }
+        LineStyle::Dashed => (3.7 * width, 1.6 * width),
+        LineStyle::Dotted => (width, 1.65 * width),
+    };
+    let (dx, dy) = (f64::from(to.0 - from.0), f64::from(to.1 - from.1));
+    let length = dx.hypot(dy);
+    if length == 0.0 {
+        return Ok(());
+    }
+    let at = |distance: f64| {
+        let t = distance / length;
+        (
+            from.0 + (dx * t).round() as i32,
+            from.1 + (dy * t).round() as i32,
+        )
+    };
+    let mut start = 0.0;
+    while start < length {
+        let (a, b) = (at(start), at((start + on).min(length)));
+        if a != b {
+            area.draw(&PathElement::new([a, b], style))
+                .map_err(draw_error)?;
+        }
+        start += on + off;
+    }
+    Ok(())
+}
+
+/// A label with its top-left corner at `top_left`, on a backing of the
+/// background `padding` wide. Rotated labels read upwards.
+fn draw_label<DB: DrawingBackend>(
+    area: &DrawingArea<DB, Shift>,
+    text: &str,
+    font: &FontDesc,
+    (color, background): (RGBColor, RGBColor),
+    top_left: (i32, i32),
+    rotated: bool,
+    padding: i32,
+) -> Result<()> {
+    let draw_error = |error| anyhow!("{error}");
+    let (width, height) = font
+        .box_size(text)
+        .map_err(|error| anyhow!("Could not measure a label. {error:?}"))?;
+    let (width, height) = if rotated {
+        (height as i32, width as i32)
+    } else {
+        (width as i32, height as i32)
+    };
+    let (x, y) = top_left;
+    area.draw(&Rectangle::new(
+        [
+            (x - padding, y - padding),
+            (x + width + padding, y + height + padding),
+        ],
+        background.mix(0.75).filled(),
+    ))
+    .map_err(draw_error)?;
+    let font = if rotated {
+        font.clone().transform(FontTransform::Rotate270)
+    } else {
+        font.clone()
+    };
+    let style = TextStyle::from(font)
+        .color(&color)
+        .pos(Pos::new(HPos::Center, VPos::Center));
+    area.draw_text(text, &style, (x + width / 2, y + height / 2))
+        .map_err(draw_error)
+}
+
 /// Draw the figure on any Plotters backend, with `pixel_scale` backend pixels
 /// per reference pixel of the canvas.
 fn draw_figure<DB: DrawingBackend>(
@@ -1090,6 +1236,7 @@ fn draw_figure<DB: DrawingBackend>(
         colors,
         components,
         axes,
+        references,
     } = *figure;
     let [r, g, b] = canvas.background;
     let background = RGBColor(r, g, b);
@@ -1106,7 +1253,10 @@ fn draw_figure<DB: DrawingBackend>(
     let hairline = px(1).max(1) as u32;
     let geometry = plot.geometry(components, &panels, panel_variables)?;
     let plot_type = plot.general.plot_type;
-    let ranges = panel_ranges(plot_type, &geometry, &panels, axes)?;
+    let references = references
+        .resolve(plot_type, matches!(geometry.x_axis, XAxis::Time))
+        .map_err(|error| anyhow!("{error}. Change it under Reference lines."))?;
+    let ranges = panel_ranges(plot_type, &geometry, &panels, axes, &references)?;
     let magnitude = ranges
         .iter()
         .map(|(_, y)| y.0.abs().max(y.1.abs()))
@@ -1131,6 +1281,9 @@ fn draw_figure<DB: DrawingBackend>(
             let time = plot.series.iter().all(|line| line.time_x);
             single(&plot.general.x, if time { "Datetime" } else { "Value" })
         }),
+        PlotType::Scatter if components.scatter_view == ScatterView::Agreement => {
+            plot.agreement_labels().0
+        }
         PlotType::Scatter => {
             calendar(&plot.general.x).unwrap_or_else(|| single(&plot.general.x, "Value"))
         }
@@ -1142,6 +1295,9 @@ fn draw_figure<DB: DrawingBackend>(
         PlotType::Histogram => components.scale.label().to_owned(),
         PlotType::Bar if components.statistic == BarStatistic::Count => "Count".to_owned(),
         PlotType::Bar => format!("{} {}", components.statistic.label(), plot.y_label()),
+        PlotType::Scatter if components.scatter_view == ScatterView::Agreement => {
+            plot.agreement_labels().1
+        }
         _ => plot.y_label(),
     };
     let titled = |typed: &str, automatic: String| {
@@ -1448,6 +1604,29 @@ fn draw_figure<DB: DrawingBackend>(
                     MeshLine::YMesh(start, end, _) => ((false, start.1), start, end),
                 }
             }
+            // Reference ranges lie beneath the gridlines, as Matplotlib's
+            // spans lie beneath its grid.
+            {
+                let plotting = chart.plotting_area();
+                let map = |x: f64, y: f64| plotting.map_coordinate(&(x, y / scale));
+                for (line, reference) in &references {
+                    let Reference::Range(low, high) = *reference else {
+                        continue;
+                    };
+                    let corners = match line.axis {
+                        ReferenceAxis::Y => window.rectangle((window.x.0, high), (window.x.1, low)),
+                        ReferenceAxis::X => window.rectangle((low, window.y.1), (high, window.y.0)),
+                    };
+                    if let Some([a, b]) = corners {
+                        let [r, g, b_] = line.color;
+                        area.draw(&Rectangle::new(
+                            [map(a.0, a.1), map(b.0, b.1)],
+                            RGBColor(r, g, b_).mix(0.2).filled(),
+                        ))
+                        .map_err(draw_error)?;
+                    }
+                }
+            }
             let mut major_positions = BTreeSet::new();
             if canvas.major_grid || canvas.minor_grid {
                 coords.draw_mesh(BoldPoints(y_ticks), BoldPoints(x_ticks), |line| {
@@ -1626,7 +1805,7 @@ fn draw_figure<DB: DrawingBackend>(
                             }
                         }
                     }
-                    Marks::Points => {
+                    Marks::Points(scatter) => {
                         // One marker per screen position. Opaque markers at
                         // one position look the same however many there are,
                         // but translucent ones darken as they pile up: the
@@ -1637,7 +1816,12 @@ fn draw_figure<DB: DrawingBackend>(
                         let clip = !window.covers(geometry.extents[index]);
                         let mut order = Vec::new();
                         let mut counts = std::collections::HashMap::new();
-                        if let SeriesData::Points(points) = &line.data {
+                        let points = match (&scatter.moved, &line.data) {
+                            (Some(moved), _) => Some(moved.as_slice()),
+                            (None, SeriesData::Points(points)) => Some(points.as_slice()),
+                            _ => None,
+                        };
+                        if let Some(points) = points {
                             for (count, &(x, y)) in points.iter().enumerate() {
                                 if count % 8192 == 0 {
                                     records::check_cancelled()?;
@@ -1806,6 +1990,215 @@ fn draw_figure<DB: DrawingBackend>(
                                     .map_err(draw_error)?;
                             }
                         }
+                    }
+                }
+            }
+            if plot_type == PlotType::Scatter {
+                let agreement_view = components.scatter_view == ScatterView::Agreement;
+                if components.identity_line {
+                    // Y = X, or no difference in a Bland–Altman plot.
+                    let ends = if agreement_view {
+                        ((window.x.0, 0.0), (window.x.1, 0.0))
+                    } else {
+                        let low = window.x.0.min(window.y.0);
+                        let high = window.x.1.max(window.y.1);
+                        ((low, low), (high, high))
+                    };
+                    if let Some((a, b)) = window.segment(ends.0, ends.1) {
+                        draw_styled_segment(
+                            area,
+                            [to_pixel(a.0, a.1), to_pixel(b.0, b.1)],
+                            foreground.mix(0.7).stroke_width(stroke),
+                            LineStyle::Dashed,
+                        )?;
+                    }
+                }
+                for &index in &panel.series {
+                    let Marks::Points(scatter) = &geometry.marks[index] else {
+                        continue;
+                    };
+                    let color = colors[index];
+                    if let Some(agreement) = scatter.agreement {
+                        let (low, high) = agreement.limits();
+                        for (value, style) in [
+                            (agreement.bias, LineStyle::Solid),
+                            (low, LineStyle::Dashed),
+                            (high, LineStyle::Dashed),
+                        ] {
+                            if let Some((a, b)) =
+                                window.segment((window.x.0, value), (window.x.1, value))
+                            {
+                                draw_styled_segment(
+                                    area,
+                                    [to_pixel(a.0, a.1), to_pixel(b.0, b.1)],
+                                    color.stroke_width(stroke),
+                                    style,
+                                )?;
+                            }
+                        }
+                    }
+                    if let Some(fit) = scatter.fit {
+                        let (x0, x1) = scatter.x_span;
+                        if let Some((a, b)) = window.segment((x0, fit.at(x0)), (x1, fit.at(x1))) {
+                            let ends = [to_pixel(a.0, a.1), to_pixel(b.0, b.1)];
+                            // A halo keeps the line clear of the points beneath.
+                            area.draw(&PathElement::new(
+                                ends,
+                                background.stroke_width(stroke + 2 * hairline),
+                            ))
+                            .map_err(draw_error)?;
+                            area.draw(&PathElement::new(ends, color.stroke_width(stroke)))
+                                .map_err(draw_error)?;
+                        }
+                    }
+                }
+            }
+            // Lines first, then every label above them, each on a backing of
+            // the background so that lines and points do not run through it.
+            // Labels of vertical lines and ranges run up beside them, which
+            // keeps neighbours from overlapping.
+            let mut labels: Vec<(&str, RGBColor, (i32, i32), bool)> = Vec::new();
+            let nudge = px(4);
+            for (line, reference) in &references {
+                let [r, g, b] = line.color;
+                let color = RGBColor(r, g, b);
+                let label = line.label.trim();
+                let (low, high) = reference.span();
+                let size = if label.is_empty() {
+                    (0, 0)
+                } else {
+                    text_size(&tick_font, label)?
+                };
+                let upright = (size.1, size.0);
+                match (line.axis, *reference) {
+                    (ReferenceAxis::Y, Reference::Line(value)) => {
+                        let Some((a, b)) = window.segment((window.x.0, value), (window.x.1, value))
+                        else {
+                            continue;
+                        };
+                        let (a, b) = (to_pixel(a.0, a.1), to_pixel(b.0, b.1));
+                        draw_styled_segment(area, [a, b], color.stroke_width(stroke), line.style)?;
+                        // Above the line at its right end, or below it near
+                        // the top of the box.
+                        let top = if a.1 - nudge - size.1 >= y_pixels.start {
+                            a.1 - nudge - size.1
+                        } else {
+                            a.1 + nudge
+                        };
+                        labels.push((label, color, (b.0 - nudge - size.0, top), false));
+                    }
+                    (ReferenceAxis::X, Reference::Line(value)) => {
+                        let Some((a, b)) = window.segment((value, window.y.0), (value, window.y.1))
+                        else {
+                            continue;
+                        };
+                        let (a, b) = (to_pixel(a.0, a.1), to_pixel(b.0, b.1));
+                        draw_styled_segment(area, [a, b], color.stroke_width(stroke), line.style)?;
+                        // Right of the line at the top, or left of it near
+                        // the right of the box.
+                        let clear = nudge + stroke as i32 / 2;
+                        let left = if a.0 + clear + upright.0 <= x_pixels.end {
+                            a.0 + clear
+                        } else {
+                            a.0 - clear - upright.0
+                        };
+                        labels.push((label, color, (left, y_pixels.start + nudge), true));
+                    }
+                    // A range's label sits inside it, at its top right (Y)
+                    // or along its left edge (X).
+                    (ReferenceAxis::Y, Reference::Range(..)) => {
+                        if high >= window.y.0 && low <= window.y.1 {
+                            let corner = to_pixel(window.x.1, high.min(window.y.1));
+                            labels.push((
+                                label,
+                                color,
+                                (corner.0 - nudge - size.0, corner.1 + nudge),
+                                false,
+                            ));
+                        }
+                    }
+                    (ReferenceAxis::X, Reference::Range(..)) => {
+                        if high >= window.x.0 && low <= window.x.1 {
+                            let corner = to_pixel(low.max(window.x.0), window.y.1);
+                            labels.push((label, color, (corner.0 + nudge, corner.1 + nudge), true));
+                        }
+                    }
+                }
+            }
+            for (label, color, top_left, rotated) in labels {
+                if !label.is_empty() {
+                    draw_label(
+                        area,
+                        label,
+                        &tick_font,
+                        (color, background),
+                        top_left,
+                        rotated,
+                        px(2),
+                    )?;
+                }
+            }
+            if plot_type == PlotType::Scatter && components.fit_summary {
+                // Each group's fit and agreement, in its colour, in a corner
+                // the legend does not take.
+                let rows: Vec<(String, RGBColor)> = panel
+                    .series
+                    .iter()
+                    .filter_map(|&index| match &geometry.marks[index] {
+                        Marks::Points(scatter) => Some((index, scatter)),
+                        _ => None,
+                    })
+                    .flat_map(|(index, scatter)| {
+                        [
+                            scatter.agreement.map(|agreement| agreement.summary()),
+                            scatter.fit.map(|fit| fit.summary()),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .map(move |text| (text, colors[index]))
+                    })
+                    .collect();
+                if !rows.is_empty() {
+                    let sizes = rows
+                        .iter()
+                        .map(|(text, _)| text_size(&font, text))
+                        .collect::<Result<Vec<_>>>()?;
+                    let row_height = sizes.iter().map(|size| size.1).max().unwrap_or(0) + row_gap;
+                    let padding = px(4);
+                    let box_size = (
+                        sizes.iter().map(|size| size.0).max().unwrap_or(0) + 2 * padding,
+                        row_height * rows.len() as i32 - row_gap + 2 * padding,
+                    );
+                    let inset = px(visual.legend_size / 2);
+                    let legend_top_left = settings.show
+                        && settings.inside
+                        && matches!(settings.position, TopLeft | Top | Left);
+                    let corner = if legend_top_left {
+                        (
+                            x_pixels.end - inset - box_size.0,
+                            y_pixels.end - inset - box_size.1,
+                        )
+                    } else {
+                        (x_pixels.start + inset, y_pixels.start + inset)
+                    };
+                    area.draw(&Rectangle::new(
+                        [corner, (corner.0 + box_size.0, corner.1 + box_size.1)],
+                        background.mix(0.8).filled(),
+                    ))
+                    .map_err(draw_error)?;
+                    for (row, (text, color)) in rows.iter().enumerate() {
+                        let style = TextStyle::from(font.clone())
+                            .color(color)
+                            .pos(Pos::new(HPos::Left, VPos::Top));
+                        area.draw_text(
+                            text,
+                            &style,
+                            (
+                                corner.0 + padding,
+                                corner.1 + padding + row as i32 * row_height,
+                            ),
+                        )
+                        .map_err(draw_error)?;
                     }
                 }
             }
@@ -2329,6 +2722,7 @@ mod tests {
             colors: &colors,
             components: &PlotComponents::default(),
             axes: &PlotAxes::default(),
+            references: &PlotReferences::default(),
         };
         // The canvas is 614 × 461 reference pixels: a screen with two pixels per
         // point needs twice that, and a half-size preview half of it.
@@ -2554,6 +2948,7 @@ mod tests {
                 colors: &colors,
                 components: &components,
                 axes: &PlotAxes::default(),
+                references: &PlotReferences::default(),
             };
             let image = render_bitmap(&figure, 96.0)?;
             // Every series shows in its colour, in the plot and the legend.
@@ -2757,7 +3152,7 @@ mod tests {
         let rooms = panels(&plot.series, &by_room);
         assert_eq!(rooms.len(), 2);
         let shape = plot.geometry(&PlotComponents::default(), &rooms, &by_room)?;
-        let ranges = |axes: &PlotAxes| panel_ranges(PlotType::Scatter, &shape, &rooms, axes);
+        let ranges = |axes: &PlotAxes| panel_ranges(PlotType::Scatter, &shape, &rooms, axes, &[]);
         let shared = ranges(&PlotAxes::default())?;
         assert_eq!(shared[0], shared[1]);
         let own = ranges(&PlotAxes {
@@ -2804,6 +3199,7 @@ mod tests {
                     colors: &colors,
                     components,
                     axes,
+                    references: &PlotReferences::default(),
                 },
                 96.0,
             )
@@ -2925,6 +3321,7 @@ mod tests {
                     colors: &colors,
                     components: &components,
                     axes: &PlotAxes::default(),
+                    references: &PlotReferences::default(),
                 },
                 96.0,
             )?;
@@ -3025,10 +3422,217 @@ mod tests {
                         x_max: "5".into(),
                         ..PlotAxes::default()
                     },
+                    references: &PlotReferences::default(),
                 },
                 96.0,
             )?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn scatter_fits_agreement_and_reference_lines() -> Result<()> {
+        use sensor_workbench::plot_view::{PlotType, ReferenceLine};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        // PM is a straight function of temperature in each room.
+        for (room, slope, intercept) in [("Kitchen", 2.0, 1.0), ("Bedroom", 1.0, 5.0)] {
+            let folder = root.join("House").join(room);
+            std::fs::create_dir_all(&folder)?;
+            let mut body = String::from("timestamp,pm25,temperature_c\n");
+            for minute in 0..120 {
+                let temperature = 18.0 + f64::from(minute % 12) / 2.0;
+                body.push_str(&format!(
+                    "2026-10-01T{:02}:{:02}:00Z,{:.2},{temperature:.1}\n",
+                    minute / 60,
+                    minute % 60,
+                    slope * temperature + intercept
+                ));
+            }
+            std::fs::write(folder.join("measure.csv"), body)?;
+        }
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            &root,
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let pm = "particle-monitor_PM2.5".to_owned();
+        let temperature = "particle-monitor_Temperature".to_owned();
+        let settings = |plot_type, x: &str| PlotSettings {
+            general: PlotGeneral {
+                plot_type,
+                x: vec![x.to_owned()],
+                y: vec![pm.clone()],
+            },
+            groups: ["room".to_owned()].into(),
+            ..PlotSettings::default()
+        };
+        let scatter = settings(PlotType::Scatter, &temperature);
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &scatter)?,
+            scatter.general.clone(),
+            vec![None],
+        );
+        let rooms = panels(&plot.series, &[]);
+        let fitted = PlotComponents {
+            fit: ScatterFit::Linear,
+            identity_line: true,
+            ..PlotComponents::default()
+        };
+        let shape = geometry(&plot, &fitted, &rooms)?;
+        let mut fits: Vec<_> = shape
+            .marks
+            .iter()
+            .map(|marks| match marks {
+                Marks::Points(scatter) => scatter.fit.expect("a fit for each room"),
+                _ => panic!("scatter marks"),
+            })
+            .map(|fit| {
+                (
+                    (fit.slope * 1e6).round() / 1e6,
+                    (fit.intercept * 1e6).round() / 1e6,
+                )
+            })
+            .collect();
+        fits.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(fits, [(1.0, 5.0), (2.0, 1.0)]);
+
+        // Bland–Altman moves the points to (mean, difference) and keeps the
+        // limits of agreement in view.
+        let agreement = PlotComponents {
+            scatter_view: ScatterView::Agreement,
+            ..fitted.clone()
+        };
+        let shape = geometry(&plot, &agreement, &rooms)?;
+        for (line, marks) in plot.series.iter().zip(&shape.marks) {
+            let (Marks::Points(scatter), SeriesData::Points(raw)) = (marks, &line.data) else {
+                panic!("scatter marks");
+            };
+            let moved = scatter.moved.as_ref().unwrap();
+            assert_eq!(moved[0], agreement_point(raw[0]));
+            let limits = scatter.agreement.unwrap().limits();
+            let extent = shape.extents[plot
+                .series
+                .iter()
+                .position(|l| std::ptr::eq(l, line))
+                .unwrap()];
+            assert!(extent.1 .0 <= limits.0 && extent.1 .1 >= limits.1);
+        }
+
+        // Reference lines widen the range they sit on and are drawn in
+        // their colour; a range is shaded.
+        let blue = [0, 0, 255];
+        let references = PlotReferences {
+            lines: vec![
+                ReferenceLine {
+                    value: "100".into(),
+                    label: "Guideline".into(),
+                    color: blue,
+                    style: LineStyle::Solid,
+                    ..ReferenceLine::default()
+                },
+                ReferenceLine {
+                    axis: ReferenceAxis::X,
+                    value: "20".into(),
+                    to: "22".into(),
+                    color: [0, 160, 0],
+                    ..ReferenceLine::default()
+                },
+            ],
+        };
+        let resolved = references.resolve(PlotType::Scatter, false)?;
+        let shape = geometry(&plot, &fitted, &rooms)?;
+        let ranges = panel_ranges(
+            PlotType::Scatter,
+            &shape,
+            &rooms,
+            &PlotAxes::default(),
+            &resolved,
+        )?;
+        assert!(ranges[0].1 .1 > 100.0, "{ranges:?}");
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+        let draw = |components: &PlotComponents, references: &PlotReferences| {
+            render_bitmap(
+                &Figure {
+                    plot: &plot,
+                    legend: &scatter.legend,
+                    visual: &scatter.visual,
+                    canvas: &scatter.canvas,
+                    panel_variables: &[],
+                    colors: &colors,
+                    components,
+                    axes: &PlotAxes::default(),
+                    references,
+                },
+                96.0,
+            )
+        };
+        let count = |image: &egui::ColorImage, [r, g, b]: [u8; 3]| {
+            image
+                .pixels
+                .iter()
+                .filter(|pixel| **pixel == egui::Color32::from_rgb(r, g, b))
+                .count()
+        };
+        let plain = draw(&PlotComponents::default(), &PlotReferences::default())?;
+        let image = draw(&fitted, &references)?;
+        assert_eq!(count(&plain, blue), 0);
+        assert!(count(&image, blue) > 200, "{}", count(&image, blue));
+        // The shaded range: a fifth of green over white.
+        assert!(count(&image, [204, 236, 204]) > 1000);
+        // The 1:1 line and the fits change the plot; so does Bland–Altman.
+        let differing = |a: &egui::ColorImage, b: &egui::ColorImage| {
+            a.pixels
+                .iter()
+                .zip(&b.pixels)
+                .filter(|(a, b)| a != b)
+                .count()
+        };
+        let fitted_only = draw(&fitted, &PlotReferences::default())?;
+        assert!(differing(&plain, &fitted_only) > 500);
+        let agreement_image = draw(&agreement, &PlotReferences::default())?;
+        assert!(differing(&fitted_only, &agreement_image) > 500);
+
+        // Vertical lines on a time axis take dates; a bad value says where
+        // to change it, and box plots leave vertical lines out.
+        let line = settings(PlotType::Line, "timestamp");
+        let line_plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &line)?,
+            line.general.clone(),
+            vec![None],
+        );
+        let line_colors = series_colors(&line_plot, &[], &mut SeriesColors::default())?;
+        let at = |value: &str| PlotReferences {
+            lines: vec![ReferenceLine {
+                axis: ReferenceAxis::X,
+                value: value.into(),
+                color: blue,
+                ..ReferenceLine::default()
+            }],
+        };
+        let draw_line = |references: &PlotReferences| {
+            render_bitmap(
+                &Figure {
+                    plot: &line_plot,
+                    legend: &line.legend,
+                    visual: &line.visual,
+                    canvas: &line.canvas,
+                    panel_variables: &[],
+                    colors: &line_colors,
+                    components: &PlotComponents::default(),
+                    axes: &PlotAxes::default(),
+                    references,
+                },
+                96.0,
+            )
+        };
+        let image = draw_line(&at("2026-10-01 01:00"))?;
+        assert!(count(&image, blue) > 100);
+        let error = draw_line(&at("noon")).unwrap_err().to_string();
+        assert!(error.contains("Change it under Reference lines"), "{error}");
+        assert!(at("2").resolve(PlotType::Box, false)?.is_empty());
         Ok(())
     }
 }

@@ -12,8 +12,9 @@ use sensor_workbench::{
     line_plot::{band_issue, validate_plot},
     plot_view::{
         numerical, BarStatistic, ErrorBand, ErrorBars, HistogramBasis, HistogramLayout,
-        HistogramScale, LegendPosition, PlotAxes, PlotComponents, PlotEdit, PlotFont, PlotLegend,
-        PlotSettings, PlotType, PlotVisual,
+        HistogramScale, LegendPosition, LineStyle, PlotAxes, PlotComponents, PlotEdit, PlotFont,
+        PlotLegend, PlotReferences, PlotSettings, PlotType, PlotVisual, ReferenceAxis,
+        ReferenceLine, ScatterFit, ScatterView,
     },
     table_view::TableEdit,
 };
@@ -23,6 +24,7 @@ pub(super) enum Section {
     General,
     Grouping,
     Axes,
+    References,
     Legend,
     Visual,
     Canvas,
@@ -163,6 +165,9 @@ impl Controls {
             PlotEdit::Panel { .. } => self.draft.panel.clone_from(&settings.panel),
             PlotEdit::Components { .. } => self.draft.components.clone_from(&settings.components),
             PlotEdit::Axes { .. } => self.draft.axes.clone_from(&settings.axes),
+            PlotEdit::References { .. } => {
+                self.draft.references.clone_from(&settings.references);
+            }
         }
         self.applied = settings;
     }
@@ -335,6 +340,81 @@ fn axes_controls(ui: &mut egui::Ui, plot_type: PlotType, time_x: bool, axes: &mu
         .on_hover_text("Off, each panel fits its own readings. Typed limits apply to every panel.");
 }
 
+/// Lines and shaded ranges at fixed values, such as guideline levels.
+fn references_controls(
+    ui: &mut egui::Ui,
+    plot_type: PlotType,
+    time_x: bool,
+    references: &mut PlotReferences,
+) {
+    let categorical = matches!(plot_type, PlotType::Box | PlotType::Bar);
+    let width = (ui.available_width() - 70.0).max(80.0);
+    let mut remove = None;
+    for (index, line) in references.lines.iter_mut().enumerate() {
+        ui.push_id(index, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(format!("Line {}", index + 1));
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(index);
+                }
+            });
+            egui::ComboBox::from_id_salt("reference_axis")
+                .selected_text(line.axis.label())
+                .show_ui(ui, |ui| {
+                    for &axis in ReferenceAxis::ALL {
+                        ui.selectable_value(&mut line.axis, axis, axis.label());
+                    }
+                });
+            let hint = match (line.axis, plot_type) {
+                (ReferenceAxis::X, PlotType::Line) if time_x => "2026-03-01 06:30",
+                _ => "15",
+            };
+            egui::Grid::new("reference_values")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (label, value, hint) in [
+                        ("At", &mut line.value, hint),
+                        ("To", &mut line.to, "empty for a line"),
+                        ("Label", &mut line.label, "none"),
+                    ] {
+                        ui.label(label);
+                        ui.add(
+                            egui::TextEdit::singleline(value)
+                                .hint_text(hint)
+                                .desired_width(width),
+                        );
+                        ui.end_row();
+                    }
+                });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Colour");
+                ui.color_edit_button_srgb(&mut line.color);
+                egui::ComboBox::from_id_salt("reference_style")
+                    .selected_text(line.style.label())
+                    .show_ui(ui, |ui| {
+                        for &style in LineStyle::ALL {
+                            ui.selectable_value(&mut line.style, style, style.label());
+                        }
+                    });
+            });
+            if categorical && line.axis == ReferenceAxis::X {
+                ui.weak("Vertical lines are not drawn over categories.");
+            }
+            ui.separator();
+        });
+    }
+    if let Some(index) = remove {
+        references.lines.remove(index);
+    }
+    if ui.button("Add reference line").clicked() {
+        references.lines.push(ReferenceLine::default());
+    }
+    ui.weak(
+        "A value in To shades the range between the two. On a time axis, values are dates \
+         such as 2026-03-01, optionally with a time.",
+    );
+}
+
 /// Settings for the marks of the plot type that is drawn.
 fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut PlotComponents) {
     let number = |ui: &mut egui::Ui, label: &str, value: &mut u32, range, suffix: &str| {
@@ -380,6 +460,49 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                 &mut components.marker_opacity,
                 PlotComponents::OPACITY,
                 "%",
+            );
+            ui.separator();
+            choose(
+                ui,
+                "Show",
+                &mut components.scatter_view,
+                ScatterView::ALL,
+                ScatterView::label,
+            );
+            let agreement = components.scatter_view == ScatterView::Agreement;
+            if agreement {
+                ui.weak(
+                    "Each point shows the mean of its X and Y against Y − X, with each \
+                     group's mean difference (bias) and its limits of agreement, \
+                     bias ± 1.96 standard deviations.",
+                );
+            }
+            ui.checkbox(
+                &mut components.identity_line,
+                if agreement {
+                    "Zero-difference line"
+                } else {
+                    "1:1 line (Y = X)"
+                },
+            );
+            choose(
+                ui,
+                "Fitted line",
+                &mut components.fit,
+                ScatterFit::ALL,
+                ScatterFit::label,
+            );
+            ui.checkbox(
+                &mut components.fit_summary,
+                if agreement {
+                    "Write bias, limits and fit in the plot"
+                } else {
+                    "Write equation and R² in the plot"
+                },
+            )
+            .on_hover_text(
+                "One line for each group, in its colour. A fit through zero reports R² \
+                 against zero, as Excel does.",
             );
         }
         PlotType::Box => {
@@ -649,6 +772,7 @@ impl Desktop {
                     },
                 ),
                 (Axes, "Axes", Green),
+                (References, "Reference lines", Amber),
                 (Legend, "Legend", Amber),
                 (Visual, "Visual", Teal),
                 (Canvas, "Canvas", Blue),
@@ -745,6 +869,22 @@ impl Desktop {
                         .clicked()
                         .then(|| PlotEdit::Axes {
                             settings: axes.clone(),
+                        })
+                    } else if section == References {
+                        let plot_type = controls.applied.general.plot_type;
+                        let references = &mut controls.draft.references;
+                        references_controls(ui, plot_type, time_x, references);
+                        let valid = references.resolve(plot_type, time_x);
+                        if let Err(error) = &valid {
+                            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                        }
+                        ui.add_enabled(
+                            valid.is_ok() && *references != controls.applied.references,
+                            egui::Button::new("Apply reference lines"),
+                        )
+                        .clicked()
+                        .then(|| PlotEdit::References {
+                            settings: references.clone(),
                         })
                     } else if section == Components {
                         let plot_type = controls.applied.general.plot_type;

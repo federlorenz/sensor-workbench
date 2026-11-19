@@ -139,6 +139,23 @@ choice! {
     }
 }
 
+choice! {
+    /// A straight line fitted to each group's scatter points.
+    ScatterFit {
+        None => "None",
+        Linear => "Least squares",
+        Origin => "Least squares through zero",
+    }
+}
+
+choice! {
+    /// What a scatter plot's axes show.
+    ScatterView {
+        Values => "Y against X",
+        Agreement => "Bland–Altman: Y − X against their mean",
+    }
+}
+
 /// Settings for the marks of each plot type.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -162,6 +179,14 @@ pub struct PlotComponents {
     pub band: ErrorBand,
     /// Band opacity, in percent.
     pub band_opacity: u32,
+    /// Scatter points as they are, or as a Bland–Altman plot of agreement.
+    pub scatter_view: ScatterView,
+    /// The line where Y equals X, or where the difference is zero in a
+    /// Bland–Altman plot.
+    pub identity_line: bool,
+    pub fit: ScatterFit,
+    /// Write each fit's equation, R² and count in the plot.
+    pub fit_summary: bool,
 }
 
 impl Default for PlotComponents {
@@ -180,6 +205,10 @@ impl Default for PlotComponents {
             means: false,
             band: ErrorBand::default(),
             band_opacity: 20,
+            scatter_view: ScatterView::default(),
+            identity_line: false,
+            fit: ScatterFit::default(),
+            fit_summary: true,
         }
     }
 }
@@ -529,6 +558,135 @@ impl PlotAxes {
     }
 }
 
+choice! {
+    /// Which way a reference line runs.
+    ReferenceAxis {
+        Y => "Horizontal, at a Y value",
+        X => "Vertical, at an X value",
+    }
+}
+
+choice! {
+    LineStyle { Dashed => "Dashed", Solid => "Solid", Dotted => "Dotted" }
+}
+
+/// A line at a fixed value, such as a guideline level, or with a second
+/// value a shaded range between the two. Values are typed as axis limits are:
+/// numbers, or dates and times on a time X axis.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReferenceLine {
+    pub axis: ReferenceAxis,
+    pub value: String,
+    /// Empty for a line; a second value for a shaded range.
+    pub to: String,
+    /// Written beside the line or range in the plot.
+    pub label: String,
+    pub color: [u8; 3],
+    pub style: LineStyle,
+}
+
+impl Default for ReferenceLine {
+    fn default() -> Self {
+        Self {
+            axis: ReferenceAxis::default(),
+            value: String::new(),
+            to: String::new(),
+            label: String::new(),
+            color: [214, 39, 40],
+            style: LineStyle::default(),
+        }
+    }
+}
+
+/// Where a reference line or range sits, in plot units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reference {
+    Line(f64),
+    Range(f64, f64),
+}
+
+impl Reference {
+    /// The values it covers, low then high.
+    pub fn span(self) -> (f64, f64) {
+        match self {
+            Self::Line(value) => (value, value),
+            Self::Range(low, high) => (low, high),
+        }
+    }
+}
+
+impl ReferenceLine {
+    /// Where the line sits for a plot type, or None where it does not apply:
+    /// vertical lines need a numeric or time X axis, which box and bar plots
+    /// lack.
+    pub fn resolve(&self, plot_type: PlotType, time_x: bool) -> anyhow::Result<Option<Reference>> {
+        let (axis, time) = match self.axis {
+            ReferenceAxis::Y => ("Y", false),
+            ReferenceAxis::X => match plot_type {
+                PlotType::Box | PlotType::Bar => return Ok(None),
+                PlotType::Line => ("X", time_x),
+                PlotType::Scatter | PlotType::Histogram => ("X", false),
+            },
+        };
+        let parse = |text: &str| {
+            parse_limit(text, time).map_err(|error| anyhow::anyhow!("{axis} reference: {error}"))
+        };
+        let value = parse(&self.value)?
+            .ok_or_else(|| anyhow::anyhow!("Enter a value for each reference line"))?;
+        Ok(Some(match parse(&self.to)? {
+            None => Reference::Line(value),
+            Some(to) => {
+                anyhow::ensure!(to != value, "A reference range needs two different values");
+                Reference::Range(value.min(to), value.max(to))
+            }
+        }))
+    }
+}
+
+/// Lines and ranges drawn at fixed values on every panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlotReferences {
+    pub lines: Vec<ReferenceLine>,
+}
+
+impl PlotReferences {
+    /// Each line's position, for a plot type. Vertical lines are checked
+    /// when drawn, as X limits are, because their values depend on the X
+    /// axis.
+    pub fn resolve(
+        &self,
+        plot_type: PlotType,
+        time_x: bool,
+    ) -> anyhow::Result<Vec<(&ReferenceLine, Reference)>> {
+        let mut resolved = Vec::new();
+        for line in &self.lines {
+            if let Some(reference) = line.resolve(plot_type, time_x)? {
+                resolved.push((line, reference));
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        for line in &self.lines {
+            match line.axis {
+                // Scatter X values are numbers too, but a time X axis would
+                // read dates, so only Y values are checked here.
+                ReferenceAxis::Y => {
+                    line.resolve(PlotType::Scatter, false)?;
+                }
+                ReferenceAxis::X => anyhow::ensure!(
+                    !line.value.trim().is_empty(),
+                    "Enter a value for each reference line"
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlotPanel {
@@ -547,6 +705,7 @@ pub struct PlotSettings {
     pub panel: PlotPanel,
     pub components: PlotComponents,
     pub axes: PlotAxes,
+    pub references: PlotReferences,
 }
 
 impl PlotSettings {
@@ -569,6 +728,7 @@ pub enum PlotEdit {
     Panel { settings: PlotPanel },
     Components { settings: PlotComponents },
     Axes { settings: PlotAxes },
+    References { settings: PlotReferences },
 }
 
 impl PlotEdit {
@@ -582,6 +742,7 @@ impl PlotEdit {
             Self::Panel { .. } => "Set plot panels",
             Self::Components { .. } => "Set plot components",
             Self::Axes { .. } => "Set plot axes",
+            Self::References { .. } => "Set reference lines",
         }
     }
 
@@ -598,6 +759,9 @@ impl PlotEdit {
         if let Self::Axes { settings } = self {
             // X limits depend on the plot type and are checked when drawn.
             settings.y_limits()?;
+        }
+        if let Self::References { settings } = self {
+            settings.validate()?;
         }
         if let Self::Panel { settings } = self {
             anyhow::ensure!(
@@ -618,6 +782,75 @@ impl PlotEdit {
             Self::Panel { settings } => plot.panel.clone_from(settings),
             Self::Components { settings } => plot.components.clone_from(settings),
             Self::Axes { settings } => plot.axes.clone_from(settings),
+            Self::References { settings } => plot.references.clone_from(settings),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_lines_check_their_values() -> anyhow::Result<()> {
+        let line = |axis, value: &str, to: &str| ReferenceLine {
+            axis,
+            value: value.into(),
+            to: to.into(),
+            ..ReferenceLine::default()
+        };
+        let references = PlotReferences {
+            lines: vec![
+                line(ReferenceAxis::Y, "15", ""),
+                line(ReferenceAxis::Y, "35", "25"),
+                line(ReferenceAxis::X, "2026-03-01 06:30", ""),
+            ],
+        };
+        let edit = PlotEdit::References {
+            settings: references.clone(),
+        };
+        edit.validate()?;
+        // Times are milliseconds on a time axis; ranges run low to high.
+        let resolved = references.resolve(PlotType::Line, true)?;
+        assert_eq!(resolved[0].1, Reference::Line(15.0));
+        assert_eq!(resolved[1].1, Reference::Range(25.0, 35.0));
+        assert_eq!(resolved[2].1, Reference::Line(1_772_346_600_000.0));
+        // A date is not a number on a numeric axis, and categories take no
+        // vertical lines.
+        assert!(references.resolve(PlotType::Scatter, false).is_err());
+        assert_eq!(references.resolve(PlotType::Bar, false)?.len(), 2);
+
+        let invalid = |line| {
+            PlotEdit::References {
+                settings: PlotReferences { lines: vec![line] },
+            }
+            .validate()
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(invalid(line(ReferenceAxis::Y, "", "")).contains("Enter a value"));
+        assert!(invalid(line(ReferenceAxis::Y, "ten", "")).contains("not a number"));
+        assert!(invalid(line(ReferenceAxis::Y, "5", "5")).contains("two different values"));
+        assert!(invalid(line(ReferenceAxis::X, " ", "")).contains("Enter a value"));
+
+        // Saved steps from before these settings read with the defaults.
+        let edit: PlotEdit =
+            serde_json::from_str(r#"{"section": "components", "settings": {"bins": 30}}"#)?;
+        let PlotEdit::Components { settings } = edit else {
+            panic!("components")
+        };
+        assert_eq!(settings.fit, ScatterFit::None);
+        assert!(settings.fit_summary && !settings.identity_line);
+        let round_trip: PlotEdit =
+            serde_json::from_str(&serde_json::to_string(&PlotEdit::References {
+                settings: references.clone(),
+            })?)?;
+        assert_eq!(
+            round_trip,
+            PlotEdit::References {
+                settings: references
+            }
+        );
+        Ok(())
     }
 }
