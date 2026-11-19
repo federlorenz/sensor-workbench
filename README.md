@@ -358,9 +358,12 @@ backend that supports file selection, with Zenity available as a fallback.
   blank or missing input, or a result that is not a finite number (such as a
   division by a zero volume), leaves the value empty. Numbers declared in the
   schema, and columns whose filled-in values are all numbers, read as
-  numbers; other columns read as text. A calculation that refers to a
-  measurement, to itself or a later calculated column, or that does not give
-  numbers, is reported when the schema loads. Evaluation never overwrites
+  numbers; other columns read as text. Calculations always read metadata: a
+  header row or metadata column that shares its name with a measurement (UPAS
+  logs have `SampledVolumeOffset` in both) gives its metadata value. A
+  calculation that refers only to a measurement's name, to itself or a later
+  calculated column, or that does not give numbers, is reported when the
+  schema loads. Calculated numbers are kept to 15 significant digits. Evaluation never overwrites
   values entered in an existing column of the same name. Removing or renaming
   a calculated column in **Sources** removes or renames its calculation.
 - A CSV schema can capture file header rows as metadata. Add a

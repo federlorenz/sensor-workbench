@@ -27,8 +27,9 @@ fn schema(calculated: &str) -> String {
          [\"post_weight [mg]\", \"number\", \"mg\"], [\"sampled volume [m3]\", \"number\", \"m3\"]]\n\
          {calculated}\n\
          [csv]\nheader_row = 3\ndata_row = 4\n\
-         [csv.header_metadata]\nfirst_row = 2\ncolumns = [[\"Runtime\", \"number\", \"h\"]]\n\
-         [[fields]]\nname = \"PM2.5\"\nsource = \"pm25\"\nkind = \"number\"\n"
+         [csv.header_metadata]\nfirst_row = 2\ninclude = [\"Runtime\"]\ncolumns = [[\"Runtime\", \"number\", \"h\"]]\n\
+         [[fields]]\nname = \"PM2.5\"\nsource = \"pm25\"\nkind = \"number\"\n\
+         [[fields]]\nname = \"Runtime\"\nsource = \"Runtime\"\nkind = \"number\"\noptional = true\n"
     )
 }
 
@@ -94,6 +95,7 @@ fn calculated_columns_fill_in_at_scan_and_on_evaluation() -> anyhow::Result<()> 
     let (cache, revision) = scan(temp.path(), &config)?;
 
     // At scan, header metadata is known but the weights are not entered yet.
+    // Runtime is also a measurement name; the header row's value is used.
     assert_eq!(value(&revision, "site-a", "runtime_minutes"), "1440");
     assert_eq!(value(&revision, "site-a", "gravimetric"), "");
     let source = &revision.sources[0];
