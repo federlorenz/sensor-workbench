@@ -175,6 +175,10 @@ pub struct PlotVisual {
     pub height: u32,
     pub dpi: u32,
     pub resize_preview: bool,
+    /// Short date labels with the shared date under the end of the axis, as
+    /// Matplotlib's concise date formatter draws them. Off, each label names
+    /// the whole date and time.
+    pub concise_dates: bool,
     pub font: PlotFont,
     pub axis_label_size: u32,
     pub tick_label_size: u32,
@@ -188,6 +192,7 @@ impl Default for PlotVisual {
             height: 461,
             dpi: 100,
             resize_preview: true,
+            concise_dates: true,
             font: PlotFont::default(),
             axis_label_size: 13,
             tick_label_size: 13,
