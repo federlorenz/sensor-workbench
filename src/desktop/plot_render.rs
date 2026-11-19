@@ -623,8 +623,7 @@ fn draw_figure<DB: DrawingBackend>(
                     .map_err(draw_error)
             };
             let tick_font = (family, px(visual.tick_label_size)).into_font();
-            // Measure the plotting width first, then choose calendar ticks whose
-            // labels fit along it with a gap between neighbours.
+            // Measure the plotting width first, then choose the ticks.
             let (x_pixels, _) = chart_builder((x_min..x_max).with_key_points(Vec::new()))?
                 .plotting_area()
                 .get_pixel_range();
@@ -639,9 +638,18 @@ fn draw_figure<DB: DrawingBackend>(
             } else {
                 TimeAxis::full
             };
-            let time_axis = choose(first, last, |labels: &[String]| {
-                let widest = labels.iter().map(label_width).max().unwrap_or(0);
-                labels.len() as i32 * (widest + px(16)) <= axis_width
+            // Neighbouring labels, centred on their ticks, must not overlap,
+            // with a small gap between them.
+            let per_millisecond = f64::from(axis_width) / (x_max - x_min).max(1) as f64;
+            let time_axis = choose(first, last, |ticks: &[i64], labels: &[String]| {
+                let widths: Vec<_> = labels.iter().map(label_width).collect();
+                ticks
+                    .windows(2)
+                    .zip(widths.windows(2))
+                    .all(|(time, width)| {
+                        let distance = (time[1] - time[0]) as f64 * per_millisecond;
+                        distance >= f64::from((width[0] + width[1]) / 2 + px(4))
+                    })
             });
             let x_ticks = time_axis.ticks.len().max(1);
             let mut chart = chart_builder(
