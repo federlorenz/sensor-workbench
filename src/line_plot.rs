@@ -1,4 +1,6 @@
-//! Prepare grouped line series from the same view used by the table.
+//! Prepare grouped plot series from the same view used by the table: line
+//! paths, scatter points, or the values in each category for box, bar and
+//! histogram plots.
 use crate::{
     dataset::{FieldKind, Value},
     model::{catalog, DatasetColumns, Kind, Revision, Source, IDENTIFIER},
@@ -22,7 +24,7 @@ impl PlotIssues {
     }
 }
 
-pub fn validate_line(names: &[String], kinds: &[FieldKind], plot: &PlotSettings) -> PlotIssues {
+pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings) -> PlotIssues {
     let kind = |column: &str| {
         names
             .iter()
@@ -30,37 +32,56 @@ pub fn validate_line(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
             .map(|index| kinds[index])
     };
     let mut issues = PlotIssues::default();
-    if plot.general.plot_type != PlotType::Line {
-        issues.general.push(format!(
-            "{} rendering is not available yet.",
-            plot.general.plot_type.label()
-        ));
-        return issues;
+    let plot_type = plot.general.plot_type;
+    let x_expected = match plot_type {
+        PlotType::Line => "datetime",
+        PlotType::Scatter => "numeric",
+        PlotType::Box | PlotType::Bar => "text",
+        PlotType::Histogram => "",
+    };
+    let x_count = plot_type.x_columns();
+    // Histograms ignore any X columns kept from another plot type.
+    let x_columns: &[String] = if plot_type == PlotType::Histogram {
+        &[]
+    } else {
+        &plot.general.x
+    };
+    if x_columns.len() < *x_count.start() {
+        issues
+            .general
+            .push(format!("Select a {x_expected} X-axis column."));
     }
-    for (axis, columns, accepts, expected) in [
-        (
-            "X",
-            &plot.general.x,
-            (|kind| kind == FieldKind::Timestamp) as fn(FieldKind) -> bool,
-            "datetime",
-        ),
-        ("Y", &plot.general.y, numerical, "numeric"),
-    ] {
-        if columns.is_empty() {
-            issues
+    if x_columns.len() > *x_count.end() {
+        issues.general.push(format!(
+            "{} plots take at most one X-axis column.",
+            plot_type.label()
+        ));
+    }
+    for column in x_columns {
+        match kind(column) {
+            None => issues.general.push(format!(
+                "X axis: {column} is unavailable in the current view."
+            )),
+            Some(kind) if !plot_type.allows_x(kind) => issues
                 .general
-                .push(format!("Select a {expected} {axis}-axis column."));
+                .push(format!("X axis: {column} must be {x_expected}.")),
+            _ => {}
         }
-        for column in columns {
-            match kind(column) {
-                None => issues.general.push(format!(
-                    "{axis} axis: {column} is unavailable in the current view."
-                )),
-                Some(kind) if !accepts(kind) => issues
-                    .general
-                    .push(format!("{axis} axis: {column} must be {expected}.")),
-                _ => {}
-            }
+    }
+    if plot.general.y.is_empty() {
+        issues
+            .general
+            .push("Select a numeric Y-axis column.".to_owned());
+    }
+    for column in &plot.general.y {
+        match kind(column) {
+            None => issues.general.push(format!(
+                "Y axis: {column} is unavailable in the current view."
+            )),
+            Some(kind) if !numerical(kind) => issues
+                .general
+                .push(format!("Y axis: {column} must be numeric.")),
+            _ => {}
         }
     }
     for column in &plot.groups {
@@ -82,11 +103,32 @@ pub struct LineIdentity {
 }
 
 #[derive(Debug)]
-pub struct LineSeries {
+pub enum SeriesData {
+    /// Line paths, each using None entries to mark breaks between segments.
+    Paths(Vec<Vec<(i64, Option<f64>)>>),
+    /// Scatter points.
+    Points(Vec<(f64, f64)>),
+    /// The readings in each category, in category order, for box, bar and
+    /// histogram plots. Histograms, and plots without a category column, have
+    /// one category: `Value::Missing`.
+    Values(Vec<(Value, Vec<f64>)>),
+}
+
+#[derive(Debug)]
+pub struct PlotSeries {
     pub identity: LineIdentity,
     pub label: String,
-    /// Each path uses None entries to mark breaks between line segments.
-    pub paths: Vec<Vec<(i64, Option<f64>)>>,
+    pub data: SeriesData,
+}
+
+impl PlotSeries {
+    /// Line paths, or none for other plot types.
+    pub fn paths(&self) -> &[Vec<(i64, Option<f64>)>] {
+        match &self.data {
+            SeriesData::Paths(paths) => paths,
+            _ => &[],
+        }
+    }
 }
 
 fn axis_label(field: &str) -> &str {
@@ -152,15 +194,16 @@ impl LineIdentity {
     }
 }
 
-pub fn prepare_lines(
+/// Read the series a plot draws from the table view.
+pub fn prepare_plot(
     workspace: &Path,
     revision: &Revision,
     table: &TableSettings,
     plot: &PlotSettings,
-) -> Result<Vec<LineSeries>> {
+) -> Result<Vec<PlotSeries>> {
     let view = view_columns(revision, table);
     let kinds = table_field_kinds(revision, table, &view.selected)?;
-    let issues = validate_line(&view.selected, &kinds, plot);
+    let issues = validate_plot(&view.selected, &kinds, plot);
     ensure!(
         issues.is_empty(),
         "{}",
@@ -171,6 +214,9 @@ pub fn prepare_lines(
             .collect::<Vec<_>>()
             .join("\n"),
     );
+    if plot.general.plot_type != PlotType::Line {
+        return prepare_values(workspace, revision, table, plot);
+    }
 
     let mut fields = Vec::new();
     let mut include = |name: &str| {
@@ -321,10 +367,138 @@ pub fn prepare_lines(
                 })
                 .collect();
             if !paths.is_empty() {
-                series.push(LineSeries {
+                series.push(PlotSeries {
                     label: identity.label(&plot.general),
                     identity,
-                    paths,
+                    data: SeriesData::Paths(paths),
+                });
+            }
+        }
+    }
+    Ok(series)
+}
+
+fn number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) if number.is_finite() => Some(*number),
+        Value::Record(number) => Some(*number as f64),
+        _ => None,
+    }
+}
+
+/// Scatter points, or the readings in each category, for each group and pair
+/// of columns. Rows without a category are left out, as without a reading.
+fn prepare_values(
+    workspace: &Path,
+    revision: &Revision,
+    table: &TableSettings,
+    plot: &PlotSettings,
+) -> Result<Vec<PlotSeries>> {
+    let scatter = plot.general.plot_type == PlotType::Scatter;
+    // Histograms ignore any X columns kept from another plot type.
+    let x_fields: &[String] = if plot.general.plot_type == PlotType::Histogram {
+        &[]
+    } else {
+        &plot.general.x
+    };
+    let mut fields = Vec::new();
+    let mut include = |name: &str| {
+        if let Some(position) = fields.iter().position(|column| column == name) {
+            return position;
+        }
+        fields.push(name.to_owned());
+        fields.len() - 1
+    };
+    let group_slots: Vec<_> = plot.groups.iter().map(|name| include(name)).collect();
+    let x_slots: Vec<_> = x_fields.iter().map(|name| include(name)).collect();
+    let y_slots: Vec<_> = plot.general.y.iter().map(|name| include(name)).collect();
+    let mut projection = table.clone();
+    projection.sort = None;
+    projection.fields = Some(fields);
+    let index = ViewIndex::new(workspace, revision, &projection)?;
+
+    // Scatter plots pair every X column with every Y column; the others pair
+    // their one category column, or none, with each Y column.
+    let x_count = if scatter { x_slots.len() } else { 1 };
+    let pairs = x_count * y_slots.len();
+    type Points = Vec<(f64, f64)>;
+    type Categories = BTreeMap<Value, Vec<f64>>;
+    let mut points: BTreeMap<Vec<Value>, Vec<Points>> = BTreeMap::new();
+    let mut values: BTreeMap<Vec<Value>, Vec<Categories>> = BTreeMap::new();
+    index.for_each_batch(workspace, revision, |_, batch| {
+        for (offset, row) in batch.into_iter().enumerate() {
+            if offset % 1024 == 0 {
+                check_cancelled()?;
+            }
+            let key: Vec<_> = group_slots.iter().map(|&slot| row[slot].clone()).collect();
+            if scatter {
+                let series = points
+                    .entry(key)
+                    .or_insert_with(|| vec![Points::new(); pairs]);
+                for (x_index, &x_slot) in x_slots.iter().enumerate() {
+                    let Some(x) = number(&row[x_slot]) else {
+                        continue;
+                    };
+                    for (y_index, &y_slot) in y_slots.iter().enumerate() {
+                        if let Some(y) = number(&row[y_slot]) {
+                            series[x_index * y_slots.len() + y_index].push((x, y));
+                        }
+                    }
+                }
+            } else {
+                let category = match x_slots.first() {
+                    Some(&slot) if row[slot] == Value::Missing => continue,
+                    Some(&slot) => row[slot].clone(),
+                    None => Value::Missing,
+                };
+                let series = values
+                    .entry(key)
+                    .or_insert_with(|| vec![Categories::new(); pairs]);
+                for (y_index, &y_slot) in y_slots.iter().enumerate() {
+                    if let Some(y) = number(&row[y_slot]) {
+                        series[y_index].entry(category.clone()).or_default().push(y);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    let category_field = if scatter { None } else { x_fields.first() };
+    let identity = |values: &[Value], x: Option<&String>, y: &String| LineIdentity {
+        x: x.cloned().unwrap_or_default(),
+        y: y.clone(),
+        groups: plot
+            .groups
+            .iter()
+            .cloned()
+            .zip(values.iter().cloned())
+            .collect(),
+    };
+    let mut series = Vec::new();
+    for (key, pairs) in points {
+        let columns = x_fields
+            .iter()
+            .flat_map(|x| plot.general.y.iter().map(move |y| (x, y)));
+        for ((x, y), points) in columns.zip(pairs) {
+            if !points.is_empty() {
+                let identity = identity(&key, Some(x), y);
+                series.push(PlotSeries {
+                    label: identity.label(&plot.general),
+                    identity,
+                    data: SeriesData::Points(points),
+                });
+            }
+        }
+    }
+    for (key, pairs) in values {
+        for (y, categories) in plot.general.y.iter().zip(pairs) {
+            if !categories.is_empty() {
+                let identity = identity(&key, category_field, y);
+                series.push(PlotSeries {
+                    label: identity.label(&plot.general),
+                    identity,
+                    data: SeriesData::Values(categories.into_iter().collect()),
                 });
             }
         }
@@ -482,21 +656,24 @@ mod tests {
             ..PlotSettings::default()
         };
         let mut history = TableHistory::new(TableLayout::Full);
-        let lines = prepare_lines(&workspace, &revision, &history.settings()?, &plot)?;
+        let lines = prepare_plot(&workspace, &revision, &history.settings()?, &plot)?;
         assert_eq!(lines.len(), 2);
         let kitchen_line = lines
             .iter()
             .find(|line| line.label == "Near - Kitchen")
             .unwrap();
-        assert_eq!(kitchen_line.paths.len(), 2);
-        assert!(kitchen_line.paths.iter().any(|path| path
+        assert_eq!(kitchen_line.paths().len(), 2);
+        assert!(kitchen_line.paths().iter().any(|path| path
             .iter()
             .map(|point| point.1)
             .collect::<Vec<_>>()
             == [Some(1.0), None, Some(2.0)]));
-        assert!(kitchen_line.paths.iter().any(|path| path[0].1 == Some(4.0)));
+        assert!(kitchen_line
+            .paths()
+            .iter()
+            .any(|path| path[0].1 == Some(4.0)));
         plot.general.y.push(temperature.into());
-        let lines = prepare_lines(&workspace, &revision, &history.settings()?, &plot)?;
+        let lines = prepare_plot(&workspace, &revision, &history.settings()?, &plot)?;
         assert_eq!(lines.len(), 3);
         assert!(lines
             .iter()
@@ -511,7 +688,7 @@ mod tests {
                 condition: crate::dataset::Condition::Eq(Value::Text("Outside".into())),
             },
         })?;
-        assert!(prepare_lines(&workspace, &revision, &history.settings()?, &plot)?.is_empty());
+        assert!(prepare_plot(&workspace, &revision, &history.settings()?, &plot)?.is_empty());
         history.undo();
         history.push(TableEdit::Aggregate {
             specification: Aggregation {
@@ -538,10 +715,48 @@ mod tests {
         assert_eq!(column_unit(&revision, &raw, "room"), None);
         let fields = view_columns(&revision, &table).selected;
         let kinds = table_field_kinds(&revision, &table, &fields)?;
-        let problems = validate_line(&fields, &kinds, &plot);
+        let problems = validate_plot(&fields, &kinds, &plot);
         assert!(problems.general.iter().any(|issue| issue.contains(pm)));
         assert!(problems.grouping.iter().any(|issue| issue.contains(status)));
         Ok(())
+    }
+
+    #[test]
+    fn each_plot_type_takes_its_own_x_columns() {
+        use crate::plot_view::PlotType;
+        use FieldKind::*;
+        let names = ["timestamp", "room", "site", "pm"].map(str::to_owned);
+        let kinds = [Timestamp, Text, Text, Number];
+        let issues = |plot_type, x: &[&str]| {
+            let plot = PlotSettings {
+                general: PlotGeneral {
+                    plot_type,
+                    x: x.iter().map(|field| field.to_string()).collect(),
+                    y: vec!["pm".into()],
+                },
+                ..PlotSettings::default()
+            };
+            validate_plot(&names, &kinds, &plot).general
+        };
+        assert!(issues(PlotType::Line, &["timestamp"]).is_empty());
+        assert!(issues(PlotType::Scatter, &["pm"]).is_empty());
+        assert!(issues(PlotType::Box, &["room"]).is_empty());
+        // Box and bar plots may leave out the category column, but take one at most.
+        assert!(issues(PlotType::Bar, &[]).is_empty());
+        assert_eq!(
+            issues(PlotType::Bar, &["room", "site"]),
+            ["Bar plots take at most one X-axis column."]
+        );
+        assert_eq!(
+            issues(PlotType::Box, &["timestamp"]),
+            ["X axis: timestamp must be text."]
+        );
+        assert_eq!(
+            issues(PlotType::Scatter, &[]),
+            ["Select a numeric X-axis column."]
+        );
+        // Histograms ignore X columns kept from another plot type.
+        assert!(issues(PlotType::Histogram, &["timestamp"]).is_empty());
     }
 
     #[test]
@@ -598,9 +813,9 @@ sampling_seconds = 120
         };
         let table = TableHistory::new(TableLayout::Full).settings()?;
         let path_values = |revision: &Revision| -> Result<Vec<Vec<Option<f64>>>> {
-            Ok(prepare_lines(&workspace, revision, &table, &plot)?
+            Ok(prepare_plot(&workspace, revision, &table, &plot)?
                 .iter()
-                .map(|series| series.paths[0].iter().map(|point| point.1).collect())
+                .map(|series| series.paths()[0].iter().map(|point| point.1).collect())
                 .collect())
         };
         let values = path_values(&revision)?;

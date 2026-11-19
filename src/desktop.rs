@@ -345,6 +345,7 @@ mod plot_controls;
 mod plot_display;
 mod plot_fonts;
 mod plot_legend;
+mod plot_marks;
 mod plot_render;
 mod source_table;
 mod table_controls;

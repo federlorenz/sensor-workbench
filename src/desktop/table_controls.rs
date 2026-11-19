@@ -1216,6 +1216,7 @@ impl Desktop {
                     | sensor_workbench::plot_view::PlotEdit::Visual { .. }
                     | sensor_workbench::plot_view::PlotEdit::Canvas { .. }
                     | sensor_workbench::plot_view::PlotEdit::Panel { .. }
+                    | sensor_workbench::plot_view::PlotEdit::Components { .. }
             ) {
                 self.plot_display.update_appearance(view, &settings);
             } else {

@@ -7,8 +7,8 @@ use super::{
 use anyhow::Result;
 use eframe::egui;
 use sensor_workbench::{
-    line_plot::{column_unit, prepare_lines, validate_line},
-    plot_view::{PlotCanvas, PlotLegend, PlotSettings, PlotVisual},
+    line_plot::{column_unit, prepare_plot, validate_plot},
+    plot_view::{PlotCanvas, PlotComponents, PlotLegend, PlotSettings, PlotVisual},
     records::ReadCancellation,
 };
 use std::{
@@ -37,6 +37,7 @@ struct Appearance {
     visual: PlotVisual,
     canvas: PlotCanvas,
     panel_variables: Vec<String>,
+    components: PlotComponents,
 }
 
 impl Appearance {
@@ -52,6 +53,7 @@ impl Appearance {
             canvas: &self.canvas,
             panel_variables: &self.panel_variables,
             colors,
+            components: &self.components,
         }
     }
 
@@ -232,6 +234,7 @@ impl PlotDisplay {
             legend: settings.legend.clone(),
             canvas: settings.canvas.clone(),
             panel_variables: settings.panel_variables().cloned().collect(),
+            components: settings.components.clone(),
             visual: PlotVisual {
                 resize_preview: true,
                 ..settings.visual.clone()
@@ -384,7 +387,7 @@ impl Desktop {
         let (fields, kinds) = table
             .selected_columns(revision)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let problems = validate_line(fields, kinds, &settings);
+        let problems = validate_plot(fields, kinds, &settings);
         if !problems.is_empty() {
             self.plot_display.message = problems
                 .general
@@ -413,7 +416,7 @@ impl Desktop {
             dpi,
             move |style| {
                 let _keep_alive = keep_alive;
-                let series = prepare_lines(&workspace, &revision, &table.settings, &settings)?;
+                let series = prepare_plot(&workspace, &revision, &table.settings, &settings)?;
                 if series.is_empty() {
                     return Ok(None);
                 }

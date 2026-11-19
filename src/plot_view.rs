@@ -40,6 +40,136 @@ impl PlotType {
             Self::Histogram => false,
         }
     }
+
+    /// Box and bar plots take at most one category column, which may be left
+    /// out to draw one box or bar per Y column; histograms take none.
+    pub fn x_columns(self) -> std::ops::RangeInclusive<usize> {
+        match self {
+            Self::Line | Self::Scatter => 1..=usize::MAX,
+            Self::Box | Self::Bar => 0..=1,
+            Self::Histogram => 0..=0,
+        }
+    }
+}
+
+macro_rules! choice {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            #[default]
+            $($variant),+
+        }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label),+
+                }
+            }
+        }
+    };
+}
+
+choice! {
+    /// How several histograms share an axis.
+    HistogramLayout { Overlay => "Overlay", Stacked => "Stacked", Step => "Step" }
+}
+
+choice! {
+    /// What histogram bar heights measure.
+    HistogramScale { Count => "Count", Percent => "Percent", Density => "Density" }
+}
+
+choice! {
+    /// The statistic a bar shows for its category.
+    BarStatistic {
+        Mean => "Mean",
+        Median => "Median",
+        Sum => "Sum",
+        Count => "Count",
+        Min => "Minimum",
+        Max => "Maximum",
+    }
+}
+
+choice! {
+    /// Error bars on bars that show means.
+    ErrorBars {
+        None => "None",
+        Sd => "Standard deviation",
+        Se => "Standard error",
+        Ci95 => "95% confidence interval",
+    }
+}
+
+/// Settings for the marks of each plot type. Line plots have none yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlotComponents {
+    /// Scatter marker radius in reference pixels.
+    pub marker_size: u32,
+    /// Scatter marker opacity, in percent.
+    pub marker_opacity: u32,
+    pub bins: u32,
+    pub histogram: HistogramLayout,
+    pub scale: HistogramScale,
+    pub statistic: BarStatistic,
+    pub error_bars: ErrorBars,
+    pub stacked_bars: bool,
+    /// Draw readings beyond the whiskers, which reach 1.5 times the
+    /// interquartile range past the box.
+    pub outliers: bool,
+    pub means: bool,
+}
+
+impl Default for PlotComponents {
+    fn default() -> Self {
+        Self {
+            marker_size: 3,
+            marker_opacity: 80,
+            bins: 20,
+            histogram: HistogramLayout::default(),
+            scale: HistogramScale::default(),
+            statistic: BarStatistic::default(),
+            error_bars: ErrorBars::default(),
+            stacked_bars: false,
+            outliers: true,
+            means: false,
+        }
+    }
+}
+
+impl PlotComponents {
+    pub const MARKER_SIZE: std::ops::RangeInclusive<u32> = 1..=20;
+    pub const OPACITY: std::ops::RangeInclusive<u32> = 5..=100;
+    pub const BINS: std::ops::RangeInclusive<u32> = 1..=500;
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Self::MARKER_SIZE.contains(&self.marker_size),
+            "Marker size must be between 1 and 20"
+        );
+        anyhow::ensure!(
+            Self::OPACITY.contains(&self.marker_opacity),
+            "Marker opacity must be between 5 and 100 percent"
+        );
+        anyhow::ensure!(
+            Self::BINS.contains(&self.bins),
+            "Histograms take between 1 and 500 bins"
+        );
+        Ok(())
+    }
+
+    /// Error bars apply to unstacked bars of means.
+    pub fn shows_error_bars(&self) -> bool {
+        self.error_bars != ErrorBars::None
+            && self.statistic == BarStatistic::Mean
+            && !self.stacked_bars
+    }
 }
 
 pub fn numerical(kind: FieldKind) -> bool {
@@ -273,6 +403,7 @@ pub struct PlotSettings {
     pub visual: PlotVisual,
     pub canvas: PlotCanvas,
     pub panel: PlotPanel,
+    pub components: PlotComponents,
 }
 
 impl PlotSettings {
@@ -293,6 +424,7 @@ pub enum PlotEdit {
     Visual { settings: PlotVisual },
     Canvas { settings: PlotCanvas },
     Panel { settings: PlotPanel },
+    Components { settings: PlotComponents },
 }
 
 impl PlotEdit {
@@ -304,6 +436,7 @@ impl PlotEdit {
             Self::Visual { .. } => "Set plot appearance",
             Self::Canvas { .. } => "Set plot canvas",
             Self::Panel { .. } => "Set plot panels",
+            Self::Components { .. } => "Set plot components",
         }
     }
 
@@ -312,6 +445,9 @@ impl PlotEdit {
             anyhow::ensure!(settings.columns > 0, "Enter at least one legend column");
         }
         if let Self::Visual { settings } = self {
+            settings.validate()?;
+        }
+        if let Self::Components { settings } = self {
             settings.validate()?;
         }
         if let Self::Panel { settings } = self {
@@ -331,6 +467,7 @@ impl PlotEdit {
             Self::Visual { settings } => plot.visual.clone_from(settings),
             Self::Canvas { settings } => plot.canvas.clone_from(settings),
             Self::Panel { settings } => plot.panel.clone_from(settings),
+            Self::Components { settings } => plot.components.clone_from(settings),
         }
     }
 }

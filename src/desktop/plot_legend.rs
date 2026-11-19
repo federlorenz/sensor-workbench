@@ -6,6 +6,17 @@ use plotters::{
 };
 use sensor_workbench::plot_view::{LegendPosition, PlotLegend};
 
+/// How a legend entry shows its series.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LegendKey {
+    /// A short line, for line plots.
+    Line,
+    /// A marker, for scatter plots.
+    Marker,
+    /// A filled patch, for boxes, bars and histograms.
+    Patch,
+}
+
 pub(super) struct LegendLayout {
     widths: Vec<i32>,
     rows: i32,
@@ -126,6 +137,7 @@ impl LegendLayout {
         font: &FontDesc<'_>,
         (background, foreground): (RGBColor, RGBColor),
         colors: impl Iterator<Item = RGBColor>,
+        key: LegendKey,
     ) -> Result<()> {
         let (w, h) = self.size();
         let error = |error| anyhow!("{error}");
@@ -157,10 +169,22 @@ impl LegendLayout {
         };
         for (index, (label, color)) in self.labels.iter().zip(colors).enumerate() {
             let (x, y) = position(index);
-            area.draw(&PathElement::new(
-                vec![(x, y), (x + self.line_width, y)],
-                color.stroke_width(self.stroke),
-            ))
+            let half_height = (self.row / 3).max(1);
+            match key {
+                LegendKey::Line => area.draw(&PathElement::new(
+                    vec![(x, y), (x + self.line_width, y)],
+                    color.stroke_width(self.stroke),
+                )),
+                LegendKey::Marker => area.draw(&Circle::new(
+                    (x + self.line_width / 2, y),
+                    half_height.min(self.line_width / 2),
+                    color.filled(),
+                )),
+                LegendKey::Patch => area.draw(&Rectangle::new(
+                    [(x, y - half_height), (x + self.line_width, y + half_height)],
+                    color.filled(),
+                )),
+            }
             .map_err(error)?;
             area.draw_text(label, &text, (x + self.key, y))
                 .map_err(error)?;
