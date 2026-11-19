@@ -1,3 +1,4 @@
+pub mod calculated;
 mod cadence;
 pub mod dataset;
 pub use dataset::Dataset;

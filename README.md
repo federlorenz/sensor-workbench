@@ -249,6 +249,16 @@ applied. `start` and `end` are read-only and skipped, columns with blank or
 reserved names are ignored, and the status line reports added columns and rows
 with unknown identifiers.
 
+Calculated metadata columns (see `calculated_columns` under Import options)
+are filled in when sources are scanned, from the metadata known then. After
+entering or importing the metadata they use, choose **Dataset → Evaluate
+columns** to recompute them for every source, as one change that **Save
+dataset** keeps. It also uses the calculations in the schemas chosen in the
+scan dialog, matched by schema ID and version, so a calculation added to or
+changed in a schema file after scanning applies without a rescan. The status
+line reports how many values were calculated, how many were left blank, and
+which inputs were missing.
+
 Use **Dataset → Merge datasets…** to append two or more saved `.swb`
 datasets. Add files with the system chooser, reorder them if needed, and
 click **Merge datasets**. The result opens on **Sources**. Use **Save
@@ -329,6 +339,30 @@ backend that supports file selection, with Zenity available as a fallback.
   for measurement fields. Names must be unique, must
   not repeat a folder tag level or scan tag, and cannot use reserved names such
   as `identifier`, `start` or `end`.
+- Set `[[calculated_columns]]` (`[[schemas.calculated_columns]]` in a
+  combined file) to add number metadata columns computed from a source's
+  other metadata: schema `metadata_columns`, header metadata, folder and scan
+  tags, or columns added later. Expressions use the same syntax as
+  **Calculate column values**, without whole-column statistics. For example,
+  a UPAS gravimetric concentration in µg/m³ from filter weights in mg and
+  sampled volume in m³:
+
+  ```toml
+  [[calculated_columns]]
+  name = "gravimetric"
+  expression = "((col('post_weight [mg]') - col('pre_weight [mg]')) / col('sampled volume [m3]')) * 1000"
+  unit = "ug*m^-3"
+  ```
+
+  Columns are calculated in order, and each can use the ones before it. A
+  blank or missing input, or a result that is not a finite number (such as a
+  division by a zero volume), leaves the value empty. Numbers declared in the
+  schema, and columns whose filled-in values are all numbers, read as
+  numbers; other columns read as text. A calculation that refers to a
+  measurement, to itself or a later calculated column, or that does not give
+  numbers, is reported when the schema loads. Evaluation never overwrites
+  values entered in an existing column of the same name. Removing or renaming
+  a calculated column in **Sources** removes or renames its calculation.
 - A CSV schema can capture file header rows as metadata. Add a
   `[csv.header_metadata]` table (`[schemas.csv.header_metadata]` in a combined
   file) for logs whose rows above the header row look like

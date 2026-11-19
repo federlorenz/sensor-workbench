@@ -1629,6 +1629,66 @@ mod tests {
     }
 
     #[test]
+    fn evaluate_columns_uses_the_scan_dialog_schemas() -> Result<()> {
+        use sensor_workbench::{ingest, model::Config};
+        use std::path::Path;
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(Path::new("demo/logs"), &workspace, &config)?;
+        let doc = Document::new(workspace, revision.id.clone());
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision);
+
+        // The demo schemas have no calculations yet.
+        desktop.use_custom_schemas = false;
+        desktop.evaluate_columns();
+        assert!(desktop.error);
+        assert!(
+            desktop.status.contains("No calculated columns"),
+            "{}",
+            desktop.status
+        );
+
+        // Add one to a copy of the schemas, as the scan dialog points to.
+        let text = std::fs::read_to_string("demo/schemas.toml")?;
+        let marker = "[[schemas.fields]]";
+        let position = text.find(marker).context("demo schema fields")?;
+        let calculated = "[[schemas.calculated_columns]]\nname = \"doubled_id_length\"\n\
+                          expression = \"2 * 21\"\n\n";
+        let edited = format!("{}{calculated}{}", &text[..position], &text[position..]);
+        let schemas = temp.path().join("schemas.toml");
+        std::fs::write(&schemas, edited)?;
+        desktop.use_custom_schemas = true;
+        desktop.schemas = schemas.to_string_lossy().into_owned();
+        desktop.evaluate_columns();
+        assert!(!desktop.error, "{}", desktop.status);
+        assert!(
+            desktop.status.contains("Evaluated doubled_id_length"),
+            "{}",
+            desktop.status
+        );
+        let revision = desktop.revision.as_ref().unwrap();
+        let calculated_sources = revision
+            .sources
+            .iter()
+            .filter(|source| source.tags.get("doubled_id_length").map(String::as_str) == Some("42"))
+            .count();
+        assert!(calculated_sources > 0);
+
+        // A missing schema folder falls back to the saved calculations.
+        desktop.schemas = temp.path().join("missing").to_string_lossy().into_owned();
+        desktop.evaluate_columns();
+        assert!(
+            desktop.status.contains("No values changed"),
+            "{}",
+            desktop.status
+        );
+        Ok(())
+    }
+
+    #[test]
     fn exported_steps_import_as_a_new_view() -> Result<()> {
         use sensor_workbench::{ingest, model::Config};
         use std::path::Path;

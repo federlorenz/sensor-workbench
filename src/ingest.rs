@@ -1620,6 +1620,9 @@ pub fn scan_with_options(
                 source.tag_info.insert(name.to_owned(), unit.to_owned());
             }
         }
+        // Calculated columns use the metadata known at scan time, such as
+        // header rows; Dataset → Evaluate columns updates them later.
+        crate::calculated::add_to_source(source)?;
         // Compute timing after any folder concatenation, including for cached imports.
         let timing = cache::source_timing(
             &db,
@@ -1915,6 +1918,7 @@ fn propose_with_layout(
         timestamp_format: None,
         sampling_seconds: None,
         metadata_columns: Vec::new(),
+        calculated_columns: Vec::new(),
         utc_offset_minutes: 0,
         time_zone: None,
         delimiter,

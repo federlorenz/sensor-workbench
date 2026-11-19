@@ -821,6 +821,56 @@ pub fn table_filter_kind(
     table_field_kind(revision, settings, field)
 }
 
+/// A restricted column expression over named inputs, evaluated one row at a
+/// time, such as one source's metadata. It uses the same syntax and rules as
+/// table calculations, without whole-column statistics.
+pub struct RowCalculation {
+    expression: expression::Expression,
+    inputs: Vec<String>,
+}
+
+impl RowCalculation {
+    /// Parse `text`, asking `kind_of` for the kind of each column it names.
+    pub fn parse(text: &str, kind_of: impl Fn(&str) -> Result<FieldKind>) -> Result<Self> {
+        let inputs = std::cell::RefCell::new(Vec::<String>::new());
+        let expression = expression::Expression::parse(text, |name| {
+            let kind = kind_of(name)?;
+            let mut inputs = inputs.borrow_mut();
+            let slot = match inputs.iter().position(|input| input == name) {
+                Some(slot) => slot,
+                None => {
+                    inputs.push(name.to_owned());
+                    inputs.len() - 1
+                }
+            };
+            Ok((slot, kind))
+        })?;
+        anyhow::ensure!(
+            expression.reductions.is_empty(),
+            "Whole-column statistics such as mean() cannot be used here"
+        );
+        Ok(Self {
+            expression,
+            inputs: inputs.into_inner(),
+        })
+    }
+
+    pub fn kind(&self) -> Result<FieldKind> {
+        self.expression.expr.kind()
+    }
+
+    /// The columns the expression reads, in the order `eval` takes them.
+    pub fn inputs(&self) -> &[String] {
+        &self.inputs
+    }
+
+    /// Evaluate with one value per input. Missing inputs, and results that
+    /// are not finite (such as a division by zero), give a missing value.
+    pub fn eval(&self, values: &[Value]) -> Value {
+        self.expression.expr.eval(values, &[])
+    }
+}
+
 pub fn table_calculation_kind(
     revision: &Revision,
     settings: &TableSettings,

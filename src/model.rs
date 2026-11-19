@@ -84,6 +84,19 @@ impl MetadataColumn {
     }
 }
 
+/// A metadata column computed from a source's other metadata, such as a
+/// concentration from filter weights and sampled volume.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalculatedColumn {
+    pub name: String,
+    /// A column expression, as in **Calculate column values**, over the
+    /// source's metadata columns, such as `col('a') / col('b') * 1000`.
+    pub expression: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unit: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetadataType {
     pub kind: Kind,
@@ -104,6 +117,10 @@ pub struct Schema {
     /// Metadata columns that every scanned source of this monitor has, empty until filled in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metadata_columns: Vec<MetadataColumn>,
+    /// Number metadata columns computed from other metadata when a source is
+    /// scanned, and again on **Dataset → Evaluate columns**.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calculated_columns: Vec<CalculatedColumn>,
     #[serde(default)]
     pub utc_offset_minutes: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,6 +421,30 @@ impl Config {
                     "Metadata column {name:?} duplicates a folder tag"
                 );
             }
+            for column in &schema.calculated_columns {
+                let name = column.name.as_str();
+                ensure!(
+                    !name.is_empty() && name.trim() == name,
+                    "Calculated column names must be non-empty, without leading or trailing spaces"
+                );
+                ensure!(
+                    !is_reserved_metadata_name(name),
+                    "Calculated column {name:?} uses a reserved name"
+                );
+                ensure!(
+                    metadata.insert(name.to_lowercase()),
+                    "Calculated column {name:?} in schema {} repeats a metadata column name",
+                    schema.id
+                );
+                ensure!(
+                    !self
+                        .tag_levels
+                        .iter()
+                        .any(|tag| tag.eq_ignore_ascii_case(name)),
+                    "Calculated column {name:?} duplicates a folder tag"
+                );
+            }
+            crate::calculated::check_schema(schema)?;
             ensure!(
                 schema.delimiter.is_ascii()
                     && !matches!(schema.delimiter, '\r' | '\n' | '\0' | '"'),
@@ -856,13 +897,24 @@ impl Revision {
         self.sources
             .iter()
             .flat_map(|source| {
-                source.header_tags.iter().map(String::as_str).chain(
-                    source
-                        .schema
-                        .metadata_columns
-                        .iter()
-                        .map(MetadataColumn::name),
-                )
+                source
+                    .header_tags
+                    .iter()
+                    .map(String::as_str)
+                    .chain(
+                        source
+                            .schema
+                            .metadata_columns
+                            .iter()
+                            .map(MetadataColumn::name),
+                    )
+                    .chain(
+                        source
+                            .schema
+                            .calculated_columns
+                            .iter()
+                            .map(|column| column.name.as_str()),
+                    )
             })
             .collect()
     }
@@ -897,6 +949,13 @@ impl Revision {
                 .metadata_columns
                 .iter()
                 .for_each(|column| push(column.name()));
+        }
+        for source in &self.sources {
+            source
+                .schema
+                .calculated_columns
+                .iter()
+                .for_each(|column| push(&column.name));
         }
         present.iter().for_each(|name| push(name));
         ordered

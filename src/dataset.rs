@@ -54,6 +54,12 @@ pub enum SourceEdit<'a> {
         new_columns: &'a [&'a str],
         assignments: &'a [(&'a str, &'a str, &'a str)],
     },
+    /// Store each schema's calculated columns with its sources, add any new
+    /// ones as number columns, then set values as (source key, column, value).
+    Calculate {
+        definitions: &'a [crate::calculated::Definitions],
+        assignments: &'a [(&'a str, &'a str, &'a str)],
+    },
     DeleteSource {
         source: &'a str,
     },
@@ -78,6 +84,7 @@ pub fn edit_sources(
         | SourceEdit::RemoveTag { name } => Some(*name),
         SourceEdit::AddTag { .. }
         | SourceEdit::SetMetadata { .. }
+        | SourceEdit::Calculate { .. }
         | SourceEdit::DeleteSource { .. }
         | SourceEdit::DeleteSources { .. } => None,
     };
@@ -165,6 +172,87 @@ pub fn edit_sources(
                     .insert((*name).into(), (*value).into());
             }
         }
+        SourceEdit::Calculate {
+            definitions,
+            assignments,
+        } => {
+            for definition in *definitions {
+                for column in &definition.columns {
+                    let unit = column.unit.clone();
+                    match columns
+                        .schema
+                        .fields
+                        .iter_mut()
+                        .find(|field| field.name == column.name)
+                    {
+                        Some(field) => {
+                            field.kind = Kind::Number;
+                            field.unit = unit;
+                        }
+                        None => {
+                            validate_tag_name(&columns, &column.name, None)?;
+                            columns.schema.fields.push(Field {
+                                name: column.name.clone(),
+                                source: column.name.clone(),
+                                kind: Kind::Number,
+                                optional: true,
+                                simplified_view: false,
+                                unit,
+                                sampling_seconds: None,
+                            });
+                        }
+                    }
+                }
+            }
+            for source in &mut revision.sources {
+                let Some(definition) = definitions.iter().find(|definition| {
+                    definition.schema == source.schema.id
+                        && definition.version == source.schema.version
+                }) else {
+                    continue;
+                };
+                source.schema.calculated_columns = definition.columns.clone();
+                for column in &definition.columns {
+                    source.tags.entry(column.name.clone()).or_default();
+                    source.tag_types.insert(
+                        column.name.clone(),
+                        MetadataType {
+                            kind: Kind::Number,
+                            unit: (!column.unit.is_empty()).then(|| column.unit.clone()),
+                        },
+                    );
+                    if column.unit.is_empty() {
+                        source.tag_info.remove(&column.name);
+                    } else {
+                        source
+                            .tag_info
+                            .insert(column.name.clone(), column.unit.clone());
+                    }
+                }
+            }
+            let positions: std::collections::BTreeMap<_, _> = revision
+                .sources
+                .iter()
+                .enumerate()
+                .map(|(index, source)| (source.key.clone(), index))
+                .collect();
+            for (key, name, value) in *assignments {
+                let index = positions
+                    .get(*key)
+                    .context("A selected source is no longer present")?;
+                let source = &mut revision.sources[*index];
+                ensure!(
+                    source
+                        .schema
+                        .calculated_columns
+                        .iter()
+                        .any(|column| column.name == *name),
+                    "Column {name:?} is not calculated for this source"
+                );
+                source.tags.insert((*name).into(), (*value).into());
+            }
+            validate_tag_types(&revision.sources)?;
+        }
         SourceEdit::MapTag { name, assignments } => {
             let mut values: std::collections::BTreeMap<_, _> =
                 assignments.iter().copied().collect();
@@ -204,6 +292,11 @@ pub fn edit_sources(
                         column.rename(replacement);
                     }
                 }
+                for column in &mut source.schema.calculated_columns {
+                    if column.name == *name {
+                        column.name = (*replacement).into();
+                    }
+                }
             }
             if let Some(field) = columns
                 .schema
@@ -226,6 +319,10 @@ pub fn edit_sources(
                     .schema
                     .metadata_columns
                     .retain(|column| column.name() != *name);
+                source
+                    .schema
+                    .calculated_columns
+                    .retain(|column| column.name != *name);
             }
             columns.schema.fields.retain(|field| field.name != *name);
         }
