@@ -340,6 +340,11 @@ enum Finished {
     ),
     UpasLoaded(BTreeMap<String, upas::FilterSummary>),
     UpasSaved(usize),
+    ColumnsEvaluated {
+        revision: String,
+        evaluation: sensor_workbench::calculated::Evaluation,
+        unread: Option<String>,
+    },
 }
 
 mod plot_controls;
@@ -1185,6 +1190,11 @@ impl Desktop {
             Ok(Finished::UpasSaved(count)) => {
                 self.status = format!("Saved {count} UPAS filter rows.")
             }
+            Ok(Finished::ColumnsEvaluated {
+                revision,
+                evaluation,
+                unread,
+            }) => self.finish_evaluation(&revision, evaluation, unread),
             Err(error) if error.is::<records::ReadCancelled>() => {
                 self.status = "Operation cancelled.".into();
             }
@@ -1676,13 +1686,14 @@ impl Desktop {
         }
     }
 
-    /// Recompute calculated metadata columns from each source's current
-    /// metadata. Calculations in the scan dialog's schemas are used too, so
-    /// one added or changed after scanning applies without a rescan.
-    fn evaluate_columns(&mut self) {
-        let Some(revision) = self.revision.clone() else {
-            return;
-        };
+    /// What evaluating calculated columns reads: the dataset, and the scan
+    /// dialog's schemas if they can be read (or why not).
+    #[allow(clippy::type_complexity)]
+    fn evaluation_inputs(
+        &self,
+    ) -> Option<(PathBuf, Arc<Revision>, Option<Config>, Option<String>)> {
+        let revision = self.revision.clone()?;
+        let workspace = self.document.as_ref()?.workspace.clone();
         let custom = self.use_custom_schemas && !self.schemas.trim().is_empty();
         let schemas = (custom || self.include_bundled_schemas)
             .then(|| {
@@ -1698,53 +1709,94 @@ impl Desktop {
             .flatten();
         let (schemas, unread) = match schemas {
             Some(Ok(config)) => (Some(config), None),
-            Some(Err(error)) => (None, Some(error)),
+            Some(Err(error)) => (None, Some(format!("{error:#}"))),
             None => (None, None),
         };
-        let mut definitions_changed = false;
-        let result = (|| {
-            let evaluation = sensor_workbench::calculated::plan(&revision, schemas.as_ref())?;
-            if evaluation.changes() || evaluation.from_schemas {
-                let assignments: Vec<_> = evaluation
-                    .assignments
-                    .iter()
-                    .map(|(key, name, value)| (key.as_str(), name.as_str(), value.as_str()))
-                    .collect();
-                let stored = revision.sources.iter().all(|source| {
-                    evaluation.definitions.iter().all(|definition| {
-                        definition.schema != source.schema.id
-                            || definition.version != source.schema.version
-                            || definition.columns == source.schema.calculated_columns
-                    })
-                });
-                definitions_changed = !stored;
-                if evaluation.changes() || !stored {
-                    self.apply_source_edit(SourceEdit::Calculate {
-                        definitions: &evaluation.definitions,
-                        assignments: &assignments,
-                    })?;
-                }
-            }
-            Ok::<_, anyhow::Error>(evaluation)
-        })();
-        match result {
-            Ok(evaluation) => {
-                let mut status = evaluation.summary();
-                if definitions_changed && !evaluation.changes() {
-                    status += " The schema files' calculations are now saved with the \
-                               sources; save dataset to keep them.";
-                }
-                if let Some(error) = unread {
-                    status += &format!(
-                        " The scan dialog's schemas could not be read, so the calculations \
-                         saved with the dataset were used: {error:#}"
-                    );
-                }
-                self.error = evaluation.columns.is_empty() && evaluation.reading_columns.is_empty();
-                self.status = status;
-            }
+        Some((workspace, revision, schemas, unread))
+    }
+
+    /// Recompute per-source calculated columns from each source's current
+    /// metadata and, for statistics such as mean(), its readings. This reads
+    /// data, so it runs in the background. Calculations in the scan dialog's
+    /// schemas are used too, so one added or changed after scanning applies
+    /// without a rescan.
+    fn evaluate_columns(&mut self, ctx: &egui::Context) {
+        let Some((workspace, revision, schemas, unread)) = self.evaluation_inputs() else {
+            return;
+        };
+        self.run_query(ctx, "Evaluating calculated columns…", move || {
+            let evaluation =
+                sensor_workbench::calculated::plan(&workspace, &revision, schemas.as_ref())?;
+            Ok(Finished::ColumnsEvaluated {
+                revision: revision.id.clone(),
+                evaluation,
+                unread,
+            })
+        });
+    }
+
+    #[cfg(test)]
+    fn evaluate_columns_now(&mut self) {
+        let Some((workspace, revision, schemas, unread)) = self.evaluation_inputs() else {
+            return;
+        };
+        match sensor_workbench::calculated::plan(&workspace, &revision, schemas.as_ref()) {
+            Ok(evaluation) => self.finish_evaluation(&revision.id, evaluation, unread),
             Err(error) => self.show_error(error),
         }
+    }
+
+    /// Store an evaluation's calculations and values, unless the dataset
+    /// changed while it ran.
+    fn finish_evaluation(
+        &mut self,
+        revision_id: &str,
+        evaluation: sensor_workbench::calculated::Evaluation,
+        unread: Option<String>,
+    ) {
+        let Some(revision) = self.revision.clone() else {
+            return;
+        };
+        if revision.id != revision_id {
+            self.show_error(anyhow::anyhow!(
+                "The dataset changed while columns were evaluated. Evaluate columns again."
+            ));
+            return;
+        }
+        let stored = revision.sources.iter().all(|source| {
+            evaluation.definitions.iter().all(|definition| {
+                definition.schema != source.schema.id
+                    || definition.version != source.schema.version
+                    || definition.columns == source.schema.calculated_columns
+            })
+        });
+        if evaluation.changes() || !stored {
+            let assignments: Vec<_> = evaluation
+                .assignments
+                .iter()
+                .map(|(key, name, value)| (key.as_str(), name.as_str(), value.as_str()))
+                .collect();
+            if let Err(error) = self.apply_source_edit(SourceEdit::Calculate {
+                definitions: &evaluation.definitions,
+                assignments: &assignments,
+            }) {
+                self.show_error(error);
+                return;
+            }
+        }
+        let mut status = evaluation.summary();
+        if !stored && !evaluation.changes() {
+            status += " The schema files' calculations are now saved with the sources; \
+                       save dataset to keep them.";
+        }
+        if let Some(error) = unread {
+            status += &format!(
+                " The scan dialog's schemas could not be read, so the calculations saved \
+                 with the dataset were used: {error}"
+            );
+        }
+        self.error = evaluation.columns.is_empty() && evaluation.reading_columns.is_empty();
+        self.status = status;
     }
 
     fn import_metadata(&mut self, parent: &eframe::Frame) {
@@ -3031,7 +3083,7 @@ impl eframe::App for Desktop {
         match self.metadata_request.take() {
             Some(MetadataRequest::Export) => self.export_metadata(parent),
             Some(MetadataRequest::Import) => self.import_metadata(parent),
-            Some(MetadataRequest::Evaluate) => self.evaluate_columns(),
+            Some(MetadataRequest::Evaluate) => self.evaluate_columns(ctx),
             None => {}
         }
         egui::TopBottomPanel::top("top_sidebar").show(ctx, |ui| {

@@ -253,8 +253,10 @@ Per-source calculated columns (see `calculated_columns` under Import
 options) are filled in when sources are scanned, from the metadata known
 then. After entering or importing the metadata they use, choose **Dataset →
 Evaluate columns** to recompute them for every source, as one change that
-**Save dataset** keeps. Per-reading calculated columns need no evaluation:
-they are computed as the data is read. It also uses the calculations in the schemas chosen in the
+**Save dataset** keeps. Statistics of readings, such as `mean()`, read each
+source's data, so evaluation runs in the background and can be cancelled.
+Per-reading calculated columns need no evaluation: they are computed as the
+data is read. It also uses the calculations in the schemas chosen in the
 scan dialog, matched by schema ID and version, so a calculation added to or
 changed in a schema file after scanning applies without a rescan. The status
 line reports how many values were calculated, how many were left blank, and
@@ -359,7 +361,27 @@ backend that supports file selection, with Zenity available as a fallback.
     unit = "ug*m^-3"
     ```
 
-  - **One value per reading** when it uses a measurement. The result is a
+  - **One value per source** also when it uses measurements only inside
+    statistics of the source's readings: `mean()`, `sum()`, `min()`, `max()`
+    and `count()`, each over all of the source's readings, leaving blank
+    readings out. Statistics can use measurements, per-reading calculated
+    columns and metadata, and are calculated at scan and on **Evaluate
+    columns**, which then reads the data in the background. For example, a
+    UPAS gravimetric correction factor, then the corrected readings:
+
+    ```toml
+    [[calculated_columns]]
+    name = "correction_factor"
+    expression = "col('gravimetric') / mean(col('PM2_5MC'))"
+
+    [[calculated_columns]]
+    name = "PM2_5_corrected"
+    expression = "col('PM2_5MC') * col('correction_factor')"
+    unit = "ug*m^-3"
+    ```
+
+  - **One value per reading** when it uses a measurement outside
+    statistics. The result is a
     measurement column named like the schema's others (`upas_PM2_5_corrected`),
     computed whenever the data is read, so it follows metadata edits without
     re-evaluating or rescanning. It can mix measurements with the source's
@@ -376,7 +398,9 @@ backend that supports file selection, with Zenity available as a fallback.
     ```
 
   Columns are calculated in order, and each can use the ones before it; one
-  that uses a per-reading column gives a value per reading too. A blank or
+  that uses a per-reading column outside statistics gives a value per reading
+  too. A per-reading column cannot use statistics itself: calculate the
+  statistic in a column of its own and use that column, as above. A blank or
   missing input, or a result that is not a finite number (such as a division
   by a zero volume), leaves the value empty. Numbers declared in the schema,
   and metadata columns whose filled-in values are all numbers, read as
@@ -386,7 +410,7 @@ backend that supports file selection, with Zenity available as a fallback.
   metadata value. A calculation that refers to itself or a later calculated
   column, or does not give numbers, and a per-reading column named like a
   measurement, are reported when the schema loads. Per-source values are kept
-  to 15 significant digits. Evaluation never overwrites values entered in an
+  to 12 significant digits, so floating-point noise does not show. Evaluation never overwrites values entered in an
   existing column of the same name. Removing or renaming a per-source
   calculated column in **Sources** removes or renames its calculation.
 - A CSV schema can capture file header rows as metadata. Add a

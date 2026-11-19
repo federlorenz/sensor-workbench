@@ -1622,7 +1622,7 @@ pub fn scan_with_options(
         }
         // Calculated columns use the metadata known at scan time, such as
         // header rows; Dataset → Evaluate columns updates them later.
-        crate::calculated::add_to_source(source)?;
+        crate::calculated::add_to_source(&workspace, source)?;
         // Compute timing after any folder concatenation, including for cached imports.
         let timing = cache::source_timing(
             &db,

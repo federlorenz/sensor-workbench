@@ -71,7 +71,7 @@ fn evaluate(
     revision: &Revision,
     schemas: Option<&Config>,
 ) -> anyhow::Result<(Revision, calculated::Evaluation)> {
-    let evaluation = calculated::plan(revision, schemas)?;
+    let evaluation = calculated::plan(cache, revision, schemas)?;
     let assignments: Vec<_> = evaluation
         .assignments
         .iter()
@@ -163,7 +163,7 @@ fn calculated_columns_fill_in_at_scan_and_on_evaluation() -> anyhow::Result<()> 
     assert!(evaluation.summary().contains("Save dataset"));
 
     // Evaluating again changes nothing.
-    let again = calculated::plan(&revision, None)?;
+    let again = calculated::plan(&cache, &revision, None)?;
     assert!(!again.changes(), "{:?}", again.assignments);
     assert!(again.summary().contains("No values changed"));
 
@@ -204,7 +204,7 @@ fn calculated_columns_fill_in_at_scan_and_on_evaluation() -> anyhow::Result<()> 
         .fields
         .iter()
         .any(|field| field.name == "runtime_days" && field.kind == Kind::Number));
-    let stored = calculated::plan(&revision, None)?;
+    let stored = calculated::plan(&cache, &revision, None)?;
     assert!(!stored.changes());
 
     // Removing a calculated column removes its calculation.
@@ -234,13 +234,13 @@ fn calculations_do_not_overwrite_entered_values() -> anyhow::Result<()> {
         },
     )?;
     let calculating = self::config(temp.path(), "calculating", GRAVIMETRIC)?;
-    let error = calculated::plan(&revision, Some(&calculating)).unwrap_err();
+    let error = calculated::plan(&cache, &revision, Some(&calculating)).unwrap_err();
     assert!(
         error.to_string().contains("already holds entered values"),
         "{error:#}"
     );
     // Without calculations there is nothing to evaluate.
-    let evaluation = calculated::plan(&revision, None)?;
+    let evaluation = calculated::plan(&cache, &revision, None)?;
     assert!(evaluation.columns.is_empty() && !evaluation.changes());
     assert!(evaluation
         .summary()
@@ -261,9 +261,10 @@ fn schemas_with_unusable_calculations_are_refused() -> anyhow::Result<()> {
         ),
         ("col('pre_weight [mg]') > 1", "must give numbers"),
         (
-            "col('pre_weight [mg]') - mean(col('pre_weight [mg]'))",
-            "Whole-column statistics",
+            "col('PM2.5') - mean(col('PM2.5'))",
+            "cannot use statistics such as mean()",
         ),
+        ("mean(mean(col('PM2.5')))", "cannot be nested"),
         ("(col('pre_weight [mg]') * 2", "Expected \")\""),
     ]
     .into_iter()
@@ -479,7 +480,7 @@ fn calculations_on_measurements_give_a_value_per_reading() -> anyhow::Result<()>
 
     // Evaluate columns stores only the per-source values, and says which
     // columns are computed per reading.
-    let evaluation = calculated::plan(&revision, None)?;
+    let evaluation = calculated::plan(&cache, &revision, None)?;
     assert_eq!(evaluation.columns, ["runtime_minutes"]);
     assert_eq!(evaluation.reading_columns, ["corrected", "doubled"]);
     assert!(evaluation.summary().contains("computed per reading"));
@@ -537,5 +538,88 @@ fn per_reading_calculations_added_after_scanning_need_no_rescan() -> anyhow::Res
     let clash = "[[calculated_columns]]\nname = \"PM2.5\"\nexpression = \"col('PM2.5') * 10\"\n";
     let error = self::config(temp.path(), "clash", clash).unwrap_err();
     assert!(format!("{error:#}").contains("share its name with a measurement"));
+    Ok(())
+}
+
+#[test]
+fn statistics_of_readings_give_a_value_per_source() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        dataset::Value,
+        query::ViewIndex,
+        table_view::{TableHistory, TableLayout},
+    };
+    let temp = tempfile::tempdir()?;
+    // A gravimetric correction: the filter's concentration over the
+    // monitor's mean reading, applied to every reading.
+    let calculations = "[[calculated_columns]]\nname = \"factor\"\n\
+        expression = \"col('sampled volume [m3]') / mean(col('PM2.5'))\"\n\
+        [[calculated_columns]]\nname = \"corrected\"\n\
+        expression = \"col('PM2.5') * col('factor')\"\n\
+        [[calculated_columns]]\nname = \"readings\"\nexpression = \"count(col('PM2.5'))\"\n\
+        [[calculated_columns]]\nname = \"range\"\n\
+        expression = \"max(col('PM2.5')) - min(col('PM2.5'))\"\n\
+        [[calculated_columns]]\nname = \"total_corrected\"\n\
+        expression = \"sum(col('corrected'))\"\n";
+    let config = self::config(temp.path(), "schemas", calculations)?;
+    assert_eq!(
+        calculated::per_reading(&config.schemas[0]),
+        [false, true, false, false, false]
+    );
+    let (cache, revision) = scan(temp.path(), &config)?;
+    // At scan the readings are known, but not the volume.
+    assert_eq!(value(&revision, "site-a", "readings"), "2");
+    assert_eq!(value(&revision, "site-a", "range"), "1");
+    assert_eq!(value(&revision, "site-a", "factor"), "");
+    assert_eq!(value(&revision, "site-a", "total_corrected"), "");
+
+    let keys: Vec<_> = revision
+        .sources
+        .iter()
+        .map(|source| source.key.clone())
+        .collect();
+    let volumes: Vec<_> = keys
+        .iter()
+        .map(|key| (key.as_str(), "sampled volume [m3]", "3"))
+        .collect();
+    let revision = edit_sources(
+        &cache,
+        &revision,
+        SourceEdit::SetMetadata {
+            new_columns: &[],
+            assignments: &volumes,
+        },
+    )?;
+    let (revision, evaluation) = evaluate(&cache, &revision, None)?;
+    assert_eq!(
+        evaluation.columns,
+        ["factor", "readings", "range", "total_corrected"]
+    );
+    assert_eq!(evaluation.reading_columns, ["corrected"]);
+    // The mean reading is 1.5, so the factor is 3 / 1.5.
+    assert_eq!(value(&revision, "site-a", "factor"), "2");
+    // A statistic of a per-reading column uses the factor just calculated:
+    // (1 + 2) * 2.
+    assert_eq!(value(&revision, "site-b", "total_corrected"), "6");
+
+    // The per-reading column uses the stored factor.
+    let index = ViewIndex::new(
+        &cache,
+        &revision,
+        &TableHistory::new(TableLayout::Full).settings()?,
+    )?;
+    let column = index
+        .fields()
+        .iter()
+        .position(|field| field == "upas_corrected")
+        .unwrap();
+    let rows = index.read_columns(
+        &cache,
+        &revision,
+        0..index.row_count(),
+        0..index.fields().len(),
+    )?;
+    let mut corrected: Vec<_> = rows.iter().map(|row| row[column].clone()).collect();
+    corrected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(corrected, [2.0, 2.0, 4.0, 4.0].map(Value::Number));
     Ok(())
 }

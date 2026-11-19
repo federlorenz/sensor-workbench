@@ -1043,19 +1043,6 @@ impl DatasetColumns {
             .map(String::as_str)
     }
 
-    /// The dataset column for a schema field or per-reading calculated
-    /// column of `source`.
-    pub(crate) fn dataset_name(&self, source: &Source, name: &str) -> Option<&str> {
-        fn find<'a>(mapping: Option<&'a BTreeMap<String, String>>, name: &str) -> Option<&'a str> {
-            mapping?
-                .iter()
-                .find(|(_, original)| *original == name)
-                .map(|(dataset, _)| dataset.as_str())
-        }
-        find(self.physical_fields.get(&source.key), name)
-            .or_else(|| find(self.calculated.get(&source.key), name))
-    }
-
     /// Add each source's per-reading calculated columns as number columns
     /// named like its measurements (`upas_PM2_5_corrected`), and drop ones
     /// whose calculation was removed. Columns already added keep their names.

@@ -2,16 +2,21 @@
 //! `[[calculated_columns]]`. A calculation that uses only source metadata
 //! gives one value per source: a metadata column, evaluated when a source is
 //! scanned and again on request, after metadata such as filter weights has
-//! been filled in. A calculation that uses a measurement gives one value per
-//! reading: a measurement column computed whenever the data is read, so it
-//! follows metadata edits without rescanning.
+//! been filled in. Statistics such as `mean(col('PM2_5MC'))` summarise the
+//! source's readings and also give one value per source. A calculation that
+//! uses a measurement outside such statistics gives one value per reading: a
+//! measurement column computed whenever the data is read, so it follows
+//! metadata edits without rescanning.
 use crate::{
     dataset::{FieldKind, Value},
     model::{CalculatedColumn, Config, Kind, MetadataType, Revision, Schema, Source},
     query::RowCalculation,
 };
 use anyhow::{bail, ensure, Context, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// The names a schema's calculations can use, with their kinds.
 struct Names {
@@ -74,24 +79,24 @@ impl Names {
 }
 
 /// For each of a schema's calculated columns, whether it gives a value per
-/// reading: it uses a measurement, or a per-reading calculated column.
+/// reading: it uses a measurement, or a per-reading calculated column,
+/// outside statistics such as `mean()`.
 pub fn per_reading(schema: &Schema) -> Vec<bool> {
     let names = Names::new(schema);
     let mut result: Vec<bool> = Vec::with_capacity(schema.calculated_columns.len());
     for column in &schema.calculated_columns {
-        let reading = std::cell::Cell::new(false);
-        let _ = RowCalculation::parse(&column.expression, |name| {
-            let earlier = schema
-                .calculated_columns
-                .iter()
-                .zip(&result)
-                .find(|(other, _)| other.name == name);
-            if names.measurements.contains_key(name) || earlier.is_some_and(|(_, &per)| per) {
-                reading.set(true);
-            }
-            Ok(FieldKind::Number)
-        });
-        result.push(reading.get());
+        let reading = RowCalculation::parse(&column.expression, |_| Ok(FieldKind::Number))
+            .is_ok_and(|calculation| {
+                calculation.outer_inputs().into_iter().any(|name| {
+                    names.measurements.contains_key(name)
+                        || schema
+                            .calculated_columns
+                            .iter()
+                            .zip(&result)
+                            .any(|(other, &per)| per && other.name == name)
+                })
+            });
+        result.push(reading);
     }
     result
 }
@@ -133,6 +138,12 @@ pub fn check_schema(schema: &Schema) -> Result<()> {
             ensure!(
                 matches!(parsed.kind()?, FieldKind::Number | FieldKind::Record),
                 "A calculated column must give numbers"
+            );
+            ensure!(
+                !readings[position] || !parsed.has_summaries(),
+                "It gives a value per reading, so it cannot use statistics such as mean(). \
+                 Calculate the statistic in a column of its own, which gives one value per \
+                 source, and use that column here"
             );
             Ok(parsed)
         })();
@@ -233,20 +244,39 @@ pub struct Calculated {
     pub missing: Vec<String>,
 }
 
-/// Evaluate `columns` in order from the source's metadata. Each column can
-/// use the ones before it. A blank or absent input, or a result that is not
-/// a finite number (such as a division by zero), leaves the value empty.
+/// Evaluate a source's per-source calculated columns, in order, from its
+/// metadata and, for statistics such as `mean()`, its readings in
+/// `workspace`. `schema` holds the calculations: the source's own, or ones
+/// loaded from schema files. Each column can use the ones before it. A blank
+/// or absent input, a statistic with no readings, or a result that is not a
+/// finite number (such as a division by zero), leaves the value empty.
 pub fn evaluate(
+    workspace: &Path,
     source: &Source,
-    columns: &[CalculatedColumn],
+    schema: &Schema,
     kinds: &BTreeMap<String, FieldKind>,
 ) -> Result<Vec<Calculated>> {
-    let mut results: Vec<Calculated> = Vec::with_capacity(columns.len());
-    for column in columns {
+    let readings = per_reading(schema);
+    let mut results: Vec<Calculated> = Vec::new();
+    // Statistics read metadata from the source, including values calculated
+    // earlier in this evaluation.
+    let mut current = source.clone();
+    for (position, column) in schema.calculated_columns.iter().enumerate() {
+        if readings[position] {
+            continue;
+        }
         let earlier = |name: &str| results.iter().find(|result| result.column == name);
         let calculation = RowCalculation::parse(&column.expression, |name| {
             if earlier(name).is_some() {
                 return Ok(FieldKind::Number);
+            }
+            if let Some(field) = schema.fields.iter().find(|field| field.name == name) {
+                if !source.tags.contains_key(name) {
+                    return Ok(match field.kind {
+                        Kind::Number => FieldKind::Number,
+                        Kind::Text => FieldKind::Text,
+                    });
+                }
             }
             // A column not in the dataset (yet) reads as blank, and is
             // reported among the missing inputs.
@@ -260,6 +290,7 @@ pub fn evaluate(
             Ok(calculation)
         })
         .with_context(|| format!("Calculated column {:?}", column.name))?;
+        let outer = calculation.outer_inputs();
         let mut missing = Vec::new();
         let values: Vec<_> = calculation
             .inputs()
@@ -275,17 +306,36 @@ pub fn evaluate(
                     Some(FieldKind::Text) if earlier(name).is_none() => Value::Text(text.into()),
                     _ => text.parse().map_or(Value::Missing, Value::Number),
                 };
-                if value == Value::Missing {
+                if value == Value::Missing && outer.contains(&name.as_str()) {
                     missing.push(name.clone());
                 }
                 value
             })
             .collect();
-        let value = match calculation.eval(&values) {
+        let summaries = if calculation.has_summaries() {
+            let summaries =
+                crate::query::source_summaries(workspace, &current, schema, position, &calculation)
+                    .with_context(|| format!("Calculated column {:?}", column.name))?;
+            if summaries.contains(&Value::Missing) {
+                // A statistic of nothing: report what it reads.
+                missing.extend(
+                    calculation
+                        .inputs()
+                        .iter()
+                        .filter(|name| !outer.contains(&name.as_str()))
+                        .cloned(),
+                );
+            }
+            summaries
+        } else {
+            Vec::new()
+        };
+        let value = match calculation.eval_with(&values, &summaries) {
             Value::Number(number) if number.is_finite() => tidy(number),
             Value::Record(number) => number.to_string(),
             _ => String::new(),
         };
+        current.tags.insert(column.name.clone(), value.clone());
         results.push(Calculated {
             column: column.name.clone(),
             value,
@@ -295,11 +345,12 @@ pub fn evaluate(
     Ok(results)
 }
 
-/// A number as text, rounded to 15 significant digits so floating-point
-/// noise (721.07 / 1000 giving 0.7210700000000001) does not show. Very large
-/// and very small numbers use exponent notation.
+/// A number as text, rounded to 12 significant digits so floating-point
+/// noise does not show: 721.07 / 1000 gives 0.7210700000000001, and
+/// 12.050 - 12.000 gives 0.0500000000000007. Very large and very small
+/// numbers use exponent notation.
 fn tidy(number: f64) -> String {
-    let rounded: f64 = format!("{number:.14e}").parse().unwrap_or(number);
+    let rounded: f64 = format!("{number:.11e}").parse().unwrap_or(number);
     if rounded == 0.0 || (1e-6..1e15).contains(&rounded.abs()) {
         rounded.to_string()
     } else {
@@ -313,7 +364,8 @@ mod tests {
     fn calculated_numbers_drop_floating_point_noise() {
         assert_eq!(super::tidy(721.07 / 1000.0), "0.72107");
         assert_eq!(super::tidy(720.91 / 1000.0), "0.72091");
-        assert_eq!(super::tidy(0.05 / 0.7211 * 1000.0), "69.3385106087921");
+        assert_eq!(super::tidy(0.05 / 0.7211 * 1000.0), "69.3385106088");
+        assert_eq!(super::tidy((12.05 - 12.0) / 0.72 * 1000.0), "69.4444444444");
         assert_eq!(super::tidy(1440.0), "1440");
         assert_eq!(super::tidy(-2.5e-7), "-2.5e-7");
         assert_eq!(super::tidy(0.000123), "0.000123");
@@ -330,8 +382,8 @@ fn declaration(column: &CalculatedColumn) -> MetadataType {
 }
 
 /// Give a newly scanned source its calculated columns, from the metadata it
-/// has so far.
-pub(crate) fn add_to_source(source: &mut Source) -> Result<()> {
+/// has so far and its readings in `workspace`.
+pub(crate) fn add_to_source(workspace: &Path, source: &mut Source) -> Result<()> {
     // Per-reading columns are computed as the data is read.
     let columns = per_source(&source.schema);
     if columns.is_empty() {
@@ -349,7 +401,8 @@ pub(crate) fn add_to_source(source: &mut Source) -> Result<()> {
         }
     }
     let kinds = input_kinds([&*source]);
-    for result in evaluate(source, &columns, &kinds)? {
+    let schema = source.schema.clone();
+    for result in evaluate(workspace, source, &schema, &kinds)? {
         source.tags.insert(result.column, result.value);
     }
     Ok(())
@@ -450,7 +503,7 @@ impl Evaluation {
 /// Calculations in `schemas` replace or add to the ones saved with sources
 /// of the same schema ID and version, so a calculation added to a schema
 /// file after scanning applies without a rescan.
-pub fn plan(revision: &Revision, schemas: Option<&Config>) -> Result<Evaluation> {
+pub fn plan(workspace: &Path, revision: &Revision, schemas: Option<&Config>) -> Result<Evaluation> {
     let mut definitions: BTreeMap<(String, u32), Vec<CalculatedColumn>> = BTreeMap::new();
     let mut evaluation = Evaluation::default();
     for source in &revision.sources {
@@ -476,6 +529,7 @@ pub fn plan(revision: &Revision, schemas: Option<&Config>) -> Result<Evaluation>
     }
     // Only per-source columns are evaluated and stored as metadata.
     let mut evaluated = BTreeMap::new();
+    let mut merged = BTreeMap::new();
     let mut readings = BTreeSet::new();
     for source in &revision.sources {
         let key = (source.schema.id.clone(), source.schema.version);
@@ -492,7 +546,8 @@ pub fn plan(revision: &Revision, schemas: Option<&Config>) -> Result<Evaluation>
                 evaluation.reading_columns.push(column.name);
             }
         }
-        evaluated.insert(key, per_source(&schema));
+        evaluated.insert(key.clone(), per_source(&schema));
+        merged.insert(key, schema);
     }
     let kinds = input_kinds(&revision.sources);
     let existing: BTreeSet<_> = revision
@@ -518,7 +573,30 @@ pub fn plan(revision: &Revision, schemas: Option<&Config>) -> Result<Evaluation>
             columns: columns.clone(),
         });
     }
-    for source in &revision.sources {
+    // Sources are evaluated on all cores: statistics read their readings.
+    let cancellation = crate::records::active_read_cancellation();
+    let mut results: Vec<Result<Vec<Calculated>>> = {
+        use rayon::prelude::*;
+        revision
+            .sources
+            .par_iter()
+            .map(|source| {
+                let key = (source.schema.id.clone(), source.schema.version);
+                if evaluated[&key].is_empty() {
+                    return Ok(Vec::new());
+                }
+                let work = || {
+                    evaluate(workspace, source, &merged[&key], &kinds)
+                        .with_context(|| format!("Schema {}", source.schema.id))
+                };
+                match &cancellation {
+                    Some(token) => token.run(work),
+                    None => work(),
+                }
+            })
+            .collect()
+    };
+    for (index, source) in revision.sources.iter().enumerate() {
         let columns = &evaluated[&(source.schema.id.clone(), source.schema.version)];
         if columns.is_empty() {
             continue;
@@ -540,9 +618,7 @@ pub fn plan(revision: &Revision, schemas: Option<&Config>) -> Result<Evaluation>
             );
         }
         evaluation.sources += 1;
-        for result in evaluate(source, columns, &kinds)
-            .with_context(|| format!("Schema {}", source.schema.id))?
-        {
+        for result in std::mem::replace(&mut results[index], Ok(Vec::new()))? {
             if result.value.is_empty() {
                 evaluation.blank += 1;
             } else {
