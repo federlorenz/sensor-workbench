@@ -4,7 +4,7 @@
 use crate::{
     dataset::{FieldKind, Value},
     model::{catalog, DatasetColumns, Kind, Revision, Source, IDENTIFIER},
-    plot_view::{numerical, PlotGeneral, PlotSettings, PlotType},
+    plot_view::{numerical, ErrorBand, PlotGeneral, PlotSettings, PlotType},
     query::{display_view_cell, table_field_kinds, view_columns, ViewIndex},
     records::check_cancelled,
     table_view::{Statistic, TableSettings, WINDOW_START},
@@ -119,6 +119,108 @@ pub struct PlotSeries {
     pub identity: LineIdentity,
     pub label: String,
     pub data: SeriesData,
+    /// Lower and upper ends of each band around a line, aligned with its
+    /// paths. Empty for other plot types, and for bands the table lacks.
+    pub bands: Bands,
+}
+
+/// A band's (lower, upper) ends for each point of one path of a line.
+pub type BandPath = Vec<Option<(f64, f64)>>;
+
+/// Bands around a line, each with one path per path of the line.
+#[derive(Debug, Default)]
+pub struct Bands {
+    pub sd: Vec<BandPath>,
+    pub se: Vec<BandPath>,
+    pub ci: Vec<BandPath>,
+}
+
+impl Bands {
+    /// The band to draw, if the line has it.
+    pub fn get(&self, band: ErrorBand) -> Option<&[BandPath]> {
+        let paths = match band {
+            ErrorBand::None => return None,
+            ErrorBand::Sd => &self.sd,
+            ErrorBand::Se => &self.se,
+            ErrorBand::Ci => &self.ci,
+        };
+        (!paths.is_empty()).then_some(paths.as_slice())
+    }
+}
+
+/// The columns bands around a line of `y` read: the spread an aggregation
+/// adds next to the mean (or median) the line shows, such as `pm25_std`,
+/// `pm25_se`, and `pm25_ci95_low` with `pm25_ci95_high`.
+#[derive(Debug, Default, PartialEq)]
+pub struct BandColumns {
+    pub sd: Option<String>,
+    pub se: Option<String>,
+    pub ci: Option<(String, String)>,
+}
+
+pub fn band_columns(y: &str, names: &[String]) -> BandColumns {
+    let Some(base) = y
+        .strip_suffix("_mean")
+        .or_else(|| y.strip_suffix("_median"))
+    else {
+        return BandColumns::default();
+    };
+    let present = |name: String| names.contains(&name).then_some(name);
+    // The interval at 95% when there are several levels, else the first.
+    let mut intervals: Vec<_> = names
+        .iter()
+        .filter_map(|name| {
+            let level = name
+                .strip_prefix(&format!("{base}_ci"))?
+                .strip_suffix("_low")?;
+            (!level.is_empty() && level.bytes().all(|byte| byte.is_ascii_digit())).then(|| {
+                (
+                    level != "95",
+                    name.clone(),
+                    format!("{base}_ci{level}_high"),
+                )
+            })
+        })
+        .filter(|(_, _, high)| names.contains(high))
+        .collect();
+    intervals.sort();
+    BandColumns {
+        sd: present(format!("{base}_std")),
+        se: present(format!("{base}_se")),
+        ci: intervals
+            .into_iter()
+            .next()
+            .map(|(_, low, high)| (low, high)),
+    }
+}
+
+/// Why a band cannot be drawn around some lines, if it cannot.
+pub fn band_issue(names: &[String], y: &[String], band: ErrorBand) -> Option<String> {
+    let (statistic, wanted) = match band {
+        ErrorBand::None => return None,
+        ErrorBand::Sd => ("std", "_std"),
+        ErrorBand::Se => ("se", "_se"),
+        ErrorBand::Ci => ("ci", "_ci95_low and _ci95_high"),
+    };
+    let lacking: Vec<_> = y
+        .iter()
+        .filter(|y| {
+            let columns = band_columns(y, names);
+            match band {
+                ErrorBand::Sd => columns.sd.is_none(),
+                ErrorBand::Se => columns.se.is_none(),
+                _ => columns.ci.is_none(),
+            }
+        })
+        .map(String::as_str)
+        .collect();
+    (!lacking.is_empty()).then(|| {
+        format!(
+            "No band for {}. Bands go around a line of an aggregation's _mean column; \
+             add {statistic} to the aggregation for its {wanted} columns.",
+            lacking.join(", ")
+        )
+    })
 }
 
 impl PlotSeries {
@@ -230,6 +332,22 @@ pub fn prepare_plot(
     let group_slots: Vec<_> = plot.groups.iter().map(|name| include(name)).collect();
     let x_slots: Vec<_> = plot.general.x.iter().map(|name| include(name)).collect();
     let y_slots: Vec<_> = plot.general.y.iter().map(|name| include(name)).collect();
+    // Band columns are read whenever the table has them, so choosing a band
+    // only redraws the plot.
+    let band_slots: Vec<[Option<usize>; 4]> = plot
+        .general
+        .y
+        .iter()
+        .map(|y| {
+            let columns = band_columns(y, &view.selected);
+            [
+                columns.sd.as_deref().map(&mut include),
+                columns.se.as_deref().map(&mut include),
+                columns.ci.as_ref().map(|(low, _)| include(low)),
+                columns.ci.as_ref().map(|(_, high)| include(high)),
+            ]
+        })
+        .collect();
     let id_slot = view
         .available
         .iter()
@@ -244,7 +362,9 @@ pub fn prepare_plot(
     let mut legacy_cache = None;
     let mut source_intervals = BTreeMap::<String, (usize, Vec<Option<i64>>)>::new();
     let window_ms = table.aggregation_time_bin().map(|bin| bin.width_ms());
-    type Paths = BTreeMap<(Value, Option<usize>, Option<i64>), Vec<(i64, Option<f64>)>>;
+    type Band = [Option<(f64, f64)>; 3];
+    type Paths =
+        BTreeMap<(Value, Option<usize>, Option<i64>), (Vec<(i64, Option<f64>)>, Vec<Band>)>;
     // Intern grouping values once per row and retain an independent path map
     // for each axis pairing. Rows without valid measurements never form a legend item.
     let mut groups: BTreeMap<Vec<Value>, Vec<Paths>> = BTreeMap::new();
@@ -317,10 +437,18 @@ pub fn prepare_plot(
                     // Known cadences are measured per source. Keep those paths independent
                     // even when a user assigns several sources the same identifier.
                     let source_key = interval.and(intervals).map(|(id, _)| *id);
-                    paths
+                    let [sd, se, low, high] = band_slots[y_index]
+                        .map(|slot| slot.and_then(|slot| self::number(&row[slot])));
+                    let spread = |spread: Option<f64>| {
+                        number
+                            .zip(spread)
+                            .map(|(value, spread)| (value - spread, value + spread))
+                    };
+                    let path = paths
                         .entry((identifier.clone(), source_key, interval))
-                        .or_default()
-                        .push((time, number));
+                        .or_default();
+                    path.0.push((time, number));
+                    path.1.push([spread(sd), spread(se), low.zip(high)]);
                 }
             }
         }
@@ -342,35 +470,61 @@ pub fn prepare_plot(
                 y: y.clone(),
                 groups: groups.clone(),
             };
-            let paths: Vec<_> = paths
+            let (paths, bands): (Vec<_>, Vec<_>) = paths
                 .into_iter()
-                .filter(|(_, path)| path.iter().any(|point| point.1.is_some()))
-                .map(|((_, _, interval), mut path)| {
+                .filter(|(_, (path, _))| path.iter().any(|point| point.1.is_some()))
+                .map(|((_, _, interval), (mut path, mut band))| {
                     if !path.is_sorted_by_key(|point| point.0) {
-                        path.sort_by_key(|point| point.0);
+                        let mut order: Vec<_> = path.into_iter().zip(band).collect();
+                        order.sort_by_key(|(point, _)| point.0);
+                        (path, band) = order.into_iter().unzip();
                     }
                     if let Some(interval) = interval {
                         let max_gap = interval.saturating_add((interval / 4).max(1));
                         let mut previous: Option<i64> = None;
                         let mut with_breaks = Vec::with_capacity(path.len());
-                        for point in path {
+                        let mut band_breaks = Vec::with_capacity(band.len());
+                        for (point, spread) in path.into_iter().zip(band) {
                             if previous.is_some_and(|time| point.0.saturating_sub(time) > max_gap) {
                                 with_breaks.push((point.0, None));
+                                band_breaks.push([None; 3]);
                             }
                             previous = Some(point.0);
                             with_breaks.push(point);
+                            band_breaks.push(spread);
                         }
-                        with_breaks
+                        (with_breaks, band_breaks)
                     } else {
-                        path
+                        (path, band)
                     }
                 })
-                .collect();
+                .unzip();
             if !paths.is_empty() {
+                let y_index = plot
+                    .general
+                    .y
+                    .iter()
+                    .position(|other| other == y)
+                    .unwrap_or(0);
+                let slots = band_slots[y_index];
+                let band = |kind: usize, available: bool| -> Vec<BandPath> {
+                    if !available {
+                        return Vec::new();
+                    }
+                    bands
+                        .iter()
+                        .map(|band: &Vec<Band>| band.iter().map(|spread| spread[kind]).collect())
+                        .collect()
+                };
                 series.push(PlotSeries {
                     label: identity.label(&plot.general),
                     identity,
                     data: SeriesData::Paths(paths),
+                    bands: Bands {
+                        sd: band(0, slots[0].is_some()),
+                        se: band(1, slots[1].is_some()),
+                        ci: band(2, slots[2].is_some()),
+                    },
                 });
             }
         }
@@ -484,6 +638,7 @@ fn prepare_values(
             if !points.is_empty() {
                 let identity = identity(&key, Some(x), y);
                 series.push(PlotSeries {
+                    bands: Bands::default(),
                     label: identity.label(&plot.general),
                     identity,
                     data: SeriesData::Points(points),
@@ -496,6 +651,7 @@ fn prepare_values(
             if !categories.is_empty() {
                 let identity = identity(&key, category_field, y);
                 series.push(PlotSeries {
+                    bands: Bands::default(),
                     label: identity.label(&plot.general),
                     identity,
                     data: SeriesData::Values(categories.into_iter().collect()),
@@ -699,6 +855,7 @@ mod tests {
         history.undo();
         history.push(TableEdit::Aggregate {
             specification: Aggregation {
+                confidence: 95,
                 group_by: vec!["room".into()],
                 values: vec![pm.into()],
                 statistics: vec![Statistic::Mean, Statistic::Count],
@@ -725,6 +882,137 @@ mod tests {
         let problems = validate_plot(&fields, &kinds, &plot);
         assert!(problems.general.iter().any(|issue| issue.contains(pm)));
         assert!(problems.grouping.iter().any(|issue| issue.contains(status)));
+        Ok(())
+    }
+
+    #[test]
+    fn bands_read_the_spread_an_aggregation_adds_next_to_a_mean() -> Result<()> {
+        let names: Vec<String> = [
+            "window_start",
+            "pm_mean",
+            "pm_std",
+            "pm_se",
+            "pm_ci90_low",
+            "pm_ci90_high",
+            "pm_ci95_low",
+            "pm_ci95_high",
+            "t_median",
+            "t_ci80_low",
+        ]
+        .map(str::to_owned)
+        .into();
+        assert_eq!(
+            band_columns("pm_mean", &names),
+            BandColumns {
+                sd: Some("pm_std".into()),
+                se: Some("pm_se".into()),
+                ci: Some(("pm_ci95_low".into(), "pm_ci95_high".into())),
+            }
+        );
+        // An interval needs both ends; a raw column has no band.
+        assert_eq!(band_columns("t_median", &names), BandColumns::default());
+        assert_eq!(band_columns("pm", &names), BandColumns::default());
+        assert!(band_issue(&names, &["pm_mean".into()], ErrorBand::Ci).is_none());
+        let issue = band_issue(
+            &names,
+            &["pm_mean".into(), "t_median".into()],
+            ErrorBand::Se,
+        )
+        .unwrap();
+        assert!(
+            issue.contains("No band for t_median") && issue.contains("add se"),
+            "{issue}"
+        );
+        assert!(band_issue(&names, &["pm".into()], ErrorBand::None).is_none());
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let pm = "particle-monitor_PM2.5";
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(TableEdit::Aggregate {
+            specification: Aggregation {
+                confidence: 95,
+                time_basis: Default::default(),
+                group_by: vec!["room".into()],
+                values: vec![pm.into()],
+                statistics: vec![
+                    Statistic::Mean,
+                    Statistic::Std,
+                    Statistic::CiLow,
+                    Statistic::CiHigh,
+                ],
+                time: Some(crate::table_view::TimeBin {
+                    field: "timestamp".into(),
+                    amount: 1,
+                    unit: crate::table_view::TimeUnit::Hour,
+                }),
+                calendar: None,
+                completeness: None,
+            },
+        })?;
+        let table = history.settings()?;
+        let plot = PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Line,
+                x: vec![WINDOW_START.into()],
+                y: vec![format!("{pm}_mean")],
+            },
+            groups: ["room".to_owned()].into(),
+            ..PlotSettings::default()
+        };
+        let series = prepare_plot(&workspace, &revision, &table, &plot)?;
+        assert!(!series.is_empty());
+        let index = ViewIndex::new(&workspace, &revision, &table)?;
+        let fields = index.fields().to_vec();
+        let column = |name: String| fields.iter().position(|field| *field == name).unwrap();
+        let (mean, std, low, high) = (
+            column(format!("{pm}_mean")),
+            column(format!("{pm}_std")),
+            column(format!("{pm}_ci95_low")),
+            column(format!("{pm}_ci95_high")),
+        );
+        let rows =
+            index.read_columns(&workspace, &revision, 0..index.row_count(), 0..fields.len())?;
+        let mut checked = 0;
+        for line in &series {
+            assert!(line.bands.get(ErrorBand::Se).is_none());
+            let sd = line.bands.get(ErrorBand::Sd).expect("sd band");
+            let ci = line.bands.get(ErrorBand::Ci).expect("ci band");
+            for ((path, sd), ci) in line.paths().iter().zip(sd).zip(ci) {
+                assert_eq!((path.len(), sd.len()), (ci.len(), path.len()));
+                for ((&(time, value), sd), ci) in path.iter().zip(sd).zip(ci) {
+                    let Some(value) = value else {
+                        assert!(sd.is_none() && ci.is_none());
+                        continue;
+                    };
+                    let row = rows
+                        .iter()
+                        .find(|row| {
+                            row[0] == *line.identity.group_value("room").unwrap()
+                                && row[1] == Value::Timestamp(time)
+                        })
+                        .unwrap();
+                    assert_eq!(row[mean], Value::Number(value));
+                    if let (Value::Number(std), Some((below, above))) = (&row[std], sd) {
+                        assert!((below - (value - std)).abs() < 1e-9);
+                        assert!((above - (value + std)).abs() < 1e-9);
+                        checked += 1;
+                    }
+                    if let Some(ci) = ci {
+                        assert_eq!(
+                            (Value::Number(ci.0), Value::Number(ci.1)),
+                            (row[low].clone(), row[high].clone())
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked > 10);
         Ok(())
     }
 

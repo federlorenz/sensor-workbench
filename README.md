@@ -125,6 +125,14 @@ cargo run --locked
    result. Filters and aggregation recalculate
    the plot using the applied settings. Sections with unavailable columns
    highlight the affected settings.
+   **Components → Band** shades ± standard deviation, ± standard error, or the
+   confidence interval around each line of an aggregated `_mean` (or
+   `_median`) column, from the `_std`, `_se`, or `_ci95_low` and `_ci95_high`
+   columns the aggregation adds next to it, at **Band opacity** (20% by
+   default). Bands widen the Y range, stop where the line breaks, and are cut
+   at typed axis limits. A line without the band's columns has none, and
+   **Components** says which statistic to add to the aggregation. Choosing a
+   band redraws without reading the table again.
    The other plot types follow Matplotlib's defaults, with settings under
    **Components**, which redraw without reading the table again:
    - **Scatter** pairs numeric X and Y columns, one marker per reading.
@@ -229,6 +237,13 @@ cargo run --locked
    transformations are evaluated when a page is read. Filtering and sorting
    scan just the columns they need. Whole-table statistics scan their input
    columns once per calculation step.
+   Aggregations offer `mean`, `sum`, `min`, `max`, `count`, `median`, `std`
+   (the sample standard deviation, n − 1), `se` (the standard error of the
+   mean, std / √n) and `ci`: a confidence interval for the mean from Student's
+   t distribution with n − 1 degrees of freedom, as two columns such as
+   `pm25_ci95_low` and `pm25_ci95_high`. **Confidence level** sets its level,
+   from 50% to 99% (95% by default), which the column names show. Groups with
+   a single reading leave `std`, `se` and `ci` empty.
 
 3. Choose **Dataset → Save dataset** and use the system save dialog to
    choose a folder and filename for the portable `.swb` file.

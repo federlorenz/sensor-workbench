@@ -9,11 +9,11 @@ use super::{
 use eframe::egui;
 use sensor_workbench::{
     dataset::FieldKind,
-    line_plot::validate_plot,
+    line_plot::{band_issue, validate_plot},
     plot_view::{
-        numerical, BarStatistic, ErrorBars, HistogramBasis, HistogramLayout, HistogramScale,
-        LegendPosition, PlotAxes, PlotComponents, PlotEdit, PlotFont, PlotLegend, PlotSettings,
-        PlotType, PlotVisual,
+        numerical, BarStatistic, ErrorBand, ErrorBars, HistogramBasis, HistogramLayout,
+        HistogramScale, LegendPosition, PlotAxes, PlotComponents, PlotEdit, PlotFont, PlotLegend,
+        PlotSettings, PlotType, PlotVisual,
     },
     table_view::TableEdit,
 };
@@ -345,7 +345,26 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
     };
     match plot_type {
         PlotType::Line => {
-            ui.weak("Line plots have no component settings.");
+            choose(
+                ui,
+                "Band",
+                &mut components.band,
+                ErrorBand::ALL,
+                ErrorBand::label,
+            );
+            ui.weak(
+                "Bands go around lines of an aggregated mean, from the std, se or ci \
+                 columns the aggregation adds next to it.",
+            );
+            ui.add_enabled_ui(components.band != ErrorBand::None, |ui| {
+                number(
+                    ui,
+                    "Band opacity",
+                    &mut components.band_opacity,
+                    PlotComponents::OPACITY,
+                    " %",
+                );
+            });
         }
         PlotType::Scatter => {
             number(
@@ -579,6 +598,20 @@ impl Desktop {
             .ok()
             .map(|(fields, kinds)| validate_plot(fields, kinds, &controls.applied))
             .unwrap_or_default();
+        let band_problem = state
+            .selected_columns(revision)
+            .ok()
+            .and_then(|(fields, _)| {
+                (controls.applied.general.plot_type == PlotType::Line)
+                    .then(|| {
+                        band_issue(
+                            fields,
+                            &controls.applied.general.y,
+                            controls.draft.components.band,
+                        )
+                    })
+                    .flatten()
+            });
         sidebar_sections(
             ui,
             ("plot_sections", view),
@@ -705,6 +738,9 @@ impl Desktop {
                         ui.label(format!("{} plot", plot_type.label()));
                         let components = &mut controls.draft.components;
                         components_controls(ui, plot_type, components);
+                        if let Some(problem) = &band_problem {
+                            ui.colored_label(ui.visuals().warn_fg_color, problem);
+                        }
                         let valid = components.validate();
                         if let Err(error) = &valid {
                             ui.colored_label(ui.visuals().error_fg_color, error.to_string());

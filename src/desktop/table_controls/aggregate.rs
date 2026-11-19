@@ -25,6 +25,7 @@ pub(super) struct AggregateControls {
     minimum_percent: u8,
     screening_amount: u32,
     screening_unit: TimeUnit,
+    confidence: u8,
 }
 
 impl Default for AggregateControls {
@@ -42,6 +43,7 @@ impl Default for AggregateControls {
             minimum_percent: 100,
             screening_amount: 1,
             screening_unit: TimeUnit::Hour,
+            confidence: Aggregation::DEFAULT_CONFIDENCE,
         }
     }
 }
@@ -52,6 +54,7 @@ impl AggregateControls {
             groups: spec.group_by.iter().cloned().collect(),
             values: spec.values.iter().cloned().collect(),
             statistics: spec.statistics.iter().copied().collect(),
+            confidence: spec.confidence,
             ..Self::default()
         };
         if let Some(time) = &spec.time {
@@ -109,21 +112,54 @@ impl AggregateControls {
         );
         ui.label("Statistics");
         ui.horizontal_wrapped(|ui| {
-            for stat in Statistic::ALL {
+            // The interval's two ends are one choice.
+            for stat in Statistic::ALL
+                .into_iter()
+                .filter(|stat| *stat != Statistic::CiHigh)
+            {
                 let mut selected = self.statistics.contains(&stat);
-                let mut response = ui.checkbox(&mut selected, stat.name());
-                if stat == Statistic::Std {
-                    response = response.on_hover_text("Sample standard deviation (n − 1)");
-                }
+                let label = if stat == Statistic::CiLow {
+                    "ci"
+                } else {
+                    stat.name()
+                };
+                let mut response = ui.checkbox(&mut selected, label);
+                response = match stat {
+                    Statistic::Std => response.on_hover_text("Sample standard deviation (n − 1)"),
+                    Statistic::Se => response.on_hover_text("Standard error of the mean: std / √n"),
+                    Statistic::CiLow => response.on_hover_text(
+                        "Confidence interval for the mean, from Student's t with n − 1 degrees \
+                         of freedom: two columns, such as pm25_ci95_low and pm25_ci95_high",
+                    ),
+                    _ => response,
+                };
                 if response.changed() {
-                    if selected {
-                        self.statistics.insert(stat);
+                    let both = [stat, Statistic::CiHigh];
+                    let stats = if stat == Statistic::CiLow {
+                        &both[..]
                     } else {
-                        self.statistics.remove(&stat);
+                        &both[..1]
+                    };
+                    for stat in stats {
+                        if selected {
+                            self.statistics.insert(*stat);
+                        } else {
+                            self.statistics.remove(stat);
+                        }
                     }
                 }
             }
         });
+        if self.statistics.contains(&Statistic::CiLow) {
+            ui.horizontal(|ui| {
+                ui.label("Confidence level");
+                ui.add(
+                    egui::DragValue::new(&mut self.confidence)
+                        .range(50..=99)
+                        .suffix(" %"),
+                );
+            });
+        }
 
         let has_time = !timestamps.is_empty();
         ui.add_enabled(
@@ -240,6 +276,7 @@ impl AggregateControls {
         )
         .clicked()
         .then(|| Aggregation {
+            confidence: self.confidence,
             time_basis,
             group_by: fields
                 .iter()

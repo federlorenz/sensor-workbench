@@ -977,6 +977,7 @@ fn aggregate_views_chain_casts_time_bins_post_filters_and_portable_history() -> 
     })?;
     history.push(TableEdit::Aggregate {
         specification: Aggregation {
+            confidence: 95,
             time_basis: Default::default(),
             group_by: vec![IDENTIFIER.into()],
             values: vec![pm.into(), status.into()],
@@ -1022,6 +1023,7 @@ fn aggregate_views_chain_casts_time_bins_post_filters_and_portable_history() -> 
     // Deliberately use the previous result's datetime column, with different row weights.
     history.push(TableEdit::Aggregate {
         specification: Aggregation {
+            confidence: 95,
             time_basis: Default::default(),
             group_by: vec![IDENTIFIER.into()],
             values: vec![format!("{pm}_mean"), format!("{pm}_sum")],
@@ -1097,6 +1099,7 @@ fn grouping_keeps_missing_keys_and_supports_summary_value_edits() -> anyhow::Res
     let pm = "particle-monitor_PM2.5";
     history.push(TableEdit::Aggregate {
         specification: Aggregation {
+            confidence: 95,
             time_basis: Default::default(),
             group_by: vec![status.into()],
             values: vec![pm.into()],
@@ -1210,6 +1213,7 @@ fn calendar_groups_screen_each_monitor_window_before_pooling() -> anyhow::Result
         fields: Some(vec!["timestamp".into(), pm.into(), status.into()]),
     })?;
     let spec = |unit, minimum_percent| Aggregation {
+        confidence: 95,
         time_basis: Default::default(),
         group_by: Vec::new(),
         values: vec![pm.into(), status.into()],
@@ -1313,6 +1317,7 @@ fn calendar_hours_sort_numerically_across_groups_and_keep_their_statistics() -> 
         let mut history = TableHistory::new(TableLayout::Full);
         history.push(TableEdit::Aggregate {
             specification: Aggregation {
+                confidence: 95,
                 time_basis: Default::default(),
                 group_by: groups,
                 values: vec![pm.into()],
@@ -1426,6 +1431,7 @@ fn median_and_sample_std_handle_missing_values_and_small_groups() -> anyhow::Res
     let mut history = TableHistory::new(TableLayout::Full);
     history.push(TableEdit::Aggregate {
         specification: Aggregation {
+            confidence: 95,
             time_basis: Default::default(),
             group_by: vec![status.into()],
             values: vec![pm.into()],
@@ -1516,6 +1522,7 @@ fn raw_numeric_summary_matches_edited_fallback_on_filtered_columns() -> anyhow::
     })?;
     let aggregate = TableEdit::Aggregate {
         specification: Aggregation {
+            confidence: 95,
             time_basis: Default::default(),
             group_by: Vec::new(),
             values: vec![pm.into(), "particle-monitor_Temperature".into()],
@@ -1648,6 +1655,7 @@ fn source_local_time_drives_table_plot_and_saved_calendar_aggregation() -> anyho
     );
 
     let spec = Aggregation {
+        confidence: 95,
         time_basis: TimeBasis::default(),
         group_by: vec!["site".into(), "room".into()],
         values: vec!["particle-monitor_PM2.5".into()],
@@ -1786,6 +1794,7 @@ fn local_completeness_counts_both_occurrences_of_a_repeated_hour() -> anyhow::Re
     })?;
     history.push(TableEdit::Aggregate {
         specification: Aggregation {
+            confidence: 95,
             time_basis: Default::default(),
             group_by: Vec::new(),
             values: vec![pm.into()],
@@ -1814,5 +1823,88 @@ fn local_completeness_counts_both_occurrences_of_a_repeated_hour() -> anyhow::Re
             Value::Number(25.0)
         ]],
     );
+    Ok(())
+}
+
+#[test]
+fn aggregations_give_standard_errors_and_confidence_intervals() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        dataset::Value,
+        query::ViewIndex,
+        table_view::{Aggregation, Statistic, TableEdit, TableHistory, TableLayout},
+    };
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("cache");
+    let revision = ingest::scan(
+        Path::new("demo/logs"),
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let pm = "particle-monitor_PM2.5";
+    let aggregate = |confidence| -> anyhow::Result<(Vec<String>, Vec<Vec<Value>>)> {
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(TableEdit::Aggregate {
+            specification: Aggregation {
+                confidence,
+                time_basis: Default::default(),
+                group_by: vec!["room".into()],
+                values: vec![pm.into()],
+                statistics: vec![
+                    Statistic::Mean,
+                    Statistic::Std,
+                    Statistic::Count,
+                    Statistic::Se,
+                    Statistic::CiLow,
+                    Statistic::CiHigh,
+                ],
+                time: None,
+                calendar: None,
+                completeness: None,
+            },
+        })?;
+        let index = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+        let fields = index.fields().to_vec();
+        let rows =
+            index.read_columns(&workspace, &revision, 0..index.row_count(), 0..fields.len())?;
+        Ok((fields, rows))
+    };
+    let (fields, rows) = aggregate(95)?;
+    assert_eq!(
+        fields,
+        [
+            "room".to_owned(),
+            format!("{pm}_mean"),
+            format!("{pm}_std"),
+            format!("{pm}_count"),
+            format!("{pm}_se"),
+            format!("{pm}_ci95_low"),
+            format!("{pm}_ci95_high"),
+        ]
+    );
+    let number = |value: &Value| match value {
+        Value::Number(number) => *number,
+        Value::Record(number) => *number as f64,
+        other => panic!("{other:?}"),
+    };
+    for row in &rows {
+        let (mean, std, count, se, low, high) = (
+            number(&row[1]),
+            number(&row[2]),
+            number(&row[3]),
+            number(&row[4]),
+            number(&row[5]),
+            number(&row[6]),
+        );
+        assert!((se - std / count.sqrt()).abs() < 1e-9);
+        assert!(low < mean && mean < high);
+        assert!(((high - mean) - (mean - low)).abs() < 1e-9);
+        // With many readings, t is close to the normal 1.96.
+        assert!((high - mean) / se > 1.96 && (high - mean) / se < 2.0);
+    }
+    let (fields, narrower) = aggregate(80)?;
+    assert_eq!(fields[5], format!("{pm}_ci80_low"));
+    assert!(number(&narrower[0][6]) < number(&rows[0][6]));
+    // Levels outside 50–99% are refused.
+    assert!(aggregate(100).is_err());
     Ok(())
 }

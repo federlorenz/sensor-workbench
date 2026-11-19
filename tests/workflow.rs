@@ -902,6 +902,7 @@ fn apply_steps_command_writes_the_resulting_table() -> anyhow::Result<()> {
     let mut history = TableHistory::new(TableLayout::Full);
     history.push(TableEdit::Aggregate {
         specification: Aggregation {
+            confidence: 95,
             time_basis: Default::default(),
             group_by: vec!["room".into()],
             values: vec!["particle-monitor_PM2.5".into()],

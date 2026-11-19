@@ -681,6 +681,19 @@ fn geometry(
                         y = (y.0.min(*value), y.1.max(*value));
                     }
                 }
+                // A band shown around the line widens its range.
+                for (low, high) in line
+                    .bands
+                    .get(components.band)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .flatten()
+                {
+                    if low.is_finite() && high.is_finite() {
+                        y = (y.0.min(*low), y.1.max(*high));
+                    }
+                }
                 // A series without readings has an empty extent.
                 let x = if x.0 <= x.1 {
                     (x.0 as f64, x.1 as f64)
@@ -969,6 +982,59 @@ impl Window {
         }
         pieces
     }
+}
+
+/// The runs of a line's band to shade, as (time, lower, upper), split where
+/// the band is missing and kept inside the panel's window. A band crossing
+/// the window's edge is cut at it: clamping both ends keeps exactly the part
+/// of the band inside.
+fn band_polygons(
+    path: &[(i64, Option<f64>)],
+    spreads: &[Option<(f64, f64)>],
+    window: &Window,
+) -> Vec<Vec<(f64, f64, f64)>> {
+    let clamp = |value: f64, (low, high): (f64, f64)| value.clamp(low, high);
+    let mut runs = Vec::new();
+    let mut run = Vec::new();
+    for (&(time, _), spread) in path.iter().zip(spreads) {
+        match spread.filter(|(low, high)| low.is_finite() && high.is_finite()) {
+            Some((low, high)) => run.push((
+                clamp(time as f64, window.x),
+                clamp(low, window.y),
+                clamp(high, window.y),
+            )),
+            None if run.len() >= 2 => runs.push(std::mem::take(&mut run)),
+            None => run.clear(),
+        }
+    }
+    if run.len() >= 2 {
+        runs.push(run);
+    }
+    runs
+}
+
+/// A band's outline in pixels: its upper edge forward, then its lower edge
+/// back. Points in one pixel column merge to the band's full extent there,
+/// so a long band has at most a few vertices per column.
+fn envelope(points: Vec<((i32, i32), (i32, i32))>) -> Vec<(i32, i32)> {
+    let mut upper: Vec<(i32, i32)> = Vec::with_capacity(points.len());
+    let mut lower: Vec<(i32, i32)> = Vec::with_capacity(points.len());
+    for (low, high) in points {
+        // Pixel rows grow downwards: the upper edge has the smaller row.
+        let (top, bottom) = (high.1.min(low.1), high.1.max(low.1));
+        match (upper.last_mut(), lower.last_mut()) {
+            (Some(up), Some(down)) if up.0 == high.0 => {
+                up.1 = up.1.min(top);
+                down.1 = down.1.max(bottom);
+            }
+            _ => {
+                upper.push((high.0, top));
+                lower.push((low.0, bottom));
+            }
+        }
+    }
+    upper.extend(lower.into_iter().rev());
+    upper
 }
 
 /// How opaque `count` coincident markers of `opacity` look together: each
@@ -1467,6 +1533,28 @@ fn draw_figure<DB: DrawingBackend>(
                             }
                             Ok(())
                         };
+                        if let Some(band) = line.bands.get(components.band) {
+                            let fill = color
+                                .mix(f64::from(components.band_opacity) / 100.0)
+                                .filled();
+                            for (path, spreads) in line.paths().iter().zip(band) {
+                                records::check_cancelled()?;
+                                for polygon in band_polygons(path, spreads, &window) {
+                                    let polygon = envelope(
+                                        polygon
+                                            .iter()
+                                            .map(|&(x, low, high)| {
+                                                (to_pixel(x, low), to_pixel(x, high))
+                                            })
+                                            .collect(),
+                                    );
+                                    if polygon.len() >= 3 {
+                                        area.draw(&Polygon::new(polygon, fill))
+                                            .map_err(draw_error)?;
+                                    }
+                                }
+                            }
+                        }
                         for path in line.paths() {
                             // Split at missing readings as well as between source identifiers.
                             for segment in path.split(|point| point.1.is_none()) {
@@ -2701,6 +2789,117 @@ mod tests {
             },
             &components,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn line_plots_shade_bands_from_aggregated_columns() -> Result<()> {
+        use sensor_workbench::{
+            plot_view::{ErrorBand, PlotType},
+            table_view::{
+                Aggregation, Statistic, TableEdit, TableHistory, TableLayout, TimeBin, TimeUnit,
+            },
+        };
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let pm = "particle-monitor_PM2.5";
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(TableEdit::Aggregate {
+            specification: Aggregation {
+                confidence: 95,
+                time_basis: Default::default(),
+                group_by: vec!["room".into()],
+                values: vec![pm.into()],
+                statistics: vec![
+                    Statistic::Mean,
+                    Statistic::Std,
+                    Statistic::CiLow,
+                    Statistic::CiHigh,
+                ],
+                time: Some(TimeBin {
+                    field: "timestamp".into(),
+                    amount: 1,
+                    unit: TimeUnit::Hour,
+                }),
+                calendar: None,
+                completeness: None,
+            },
+        })?;
+        let table = history.settings()?;
+        let settings = PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Line,
+                x: vec!["window_start".into()],
+                y: vec![format!("{pm}_mean")],
+            },
+            groups: ["room".to_owned()].into(),
+            ..PlotSettings::default()
+        };
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &settings)?,
+            settings.general.clone(),
+            vec![None],
+        );
+        let single = panels(&plot.series, &[]);
+        let y_range = |band| -> Result<(f64, f64)> {
+            let components = PlotComponents {
+                band,
+                ..PlotComponents::default()
+            };
+            let shape = plot.geometry(&components, &single, &[])?;
+            Ok(union(shape.extents.iter().map(|extent| extent.1)))
+        };
+        // A band widens the range it is drawn in.
+        let (line, sd) = (y_range(ErrorBand::None)?, y_range(ErrorBand::Sd)?);
+        assert!(sd.0 < line.0 && sd.1 > line.1, "{line:?} {sd:?}");
+        // The table has no standard errors, so that band draws nothing.
+        assert_eq!(y_range(ErrorBand::Se)?, line);
+
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+        let legend = PlotLegend {
+            show: false,
+            ..settings.legend.clone()
+        };
+        let tinted = |band| -> Result<usize> {
+            let components = PlotComponents {
+                band,
+                ..PlotComponents::default()
+            };
+            let image = render_bitmap(
+                &Figure {
+                    plot: &plot,
+                    legend: &legend,
+                    visual: &settings.visual,
+                    canvas: &settings.canvas,
+                    panel_variables: &[],
+                    colors: &colors,
+                    components: &components,
+                    axes: &PlotAxes::default(),
+                },
+                96.0,
+            )?;
+            // Light pixels of a series' hue: a band over white.
+            Ok(image
+                .pixels
+                .iter()
+                .filter(|pixel| {
+                    let (r, g, b) = (pixel.r(), pixel.g(), pixel.b());
+                    r.min(g).min(b) > 150
+                        && r.max(g).max(b) < 250
+                        && r.max(g).max(b) - r.min(g).min(b) > 15
+                })
+                .count())
+        };
+        let (plain, banded) = (tinted(ErrorBand::None)?, tinted(ErrorBand::Ci)?);
+        assert!(
+            banded > plain * 3 + 1000,
+            "{plain} tinted pixels without a band, {banded} with"
+        );
         Ok(())
     }
 }

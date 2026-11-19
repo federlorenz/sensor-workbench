@@ -77,6 +77,153 @@ pub(super) fn schema(
     Ok(fields)
 }
 
+/// Student's t distribution, for confidence intervals of a mean.
+pub(crate) mod student_t {
+    use std::{cell::RefCell, collections::HashMap};
+
+    /// ln Γ(x) for x > 0 (Lanczos, g = 7), accurate to about 1e-15.
+    fn ln_gamma(x: f64) -> f64 {
+        const COEFFICIENTS: [f64; 9] = [
+            0.999_999_999_999_809_9,
+            676.520_368_121_885_1,
+            -1_259.139_216_722_402_8,
+            771.323_428_777_653_1,
+            -176.615_029_162_140_6,
+            12.507_343_278_686_905,
+            -0.138_571_095_265_720_12,
+            9.984_369_578_019_572e-6,
+            1.505_632_735_149_311_6e-7,
+        ];
+        if x < 0.5 {
+            // Reflection.
+            let pi = std::f64::consts::PI;
+            return (pi / (pi * x).sin()).ln() - ln_gamma(1.0 - x);
+        }
+        let x = x - 1.0;
+        let mut sum = COEFFICIENTS[0];
+        for (index, coefficient) in COEFFICIENTS.iter().enumerate().skip(1) {
+            sum += coefficient / (x + index as f64);
+        }
+        let t = x + 7.5;
+        0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + sum.ln()
+    }
+
+    /// The regularised incomplete beta function I_x(a, b), by Lentz's
+    /// continued fraction.
+    fn incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x >= 1.0 {
+            return 1.0;
+        }
+        if x > (a + 1.0) / (a + b + 2.0) {
+            return 1.0 - incomplete_beta(1.0 - x, b, a);
+        }
+        let front = (ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (1.0 - x).ln())
+            .exp()
+            / a;
+        const TINY: f64 = 1e-300;
+        let (mut c, mut d) = (1.0, 1.0 - (a + b) * x / (a + 1.0));
+        d = if d.abs() < TINY { TINY } else { d };
+        d = 1.0 / d;
+        let mut fraction = d;
+        for m in 1..=300 {
+            let m = f64::from(m);
+            for numerator in [
+                m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m)),
+                -(a + m) * (a + b + m) * x / ((a + 2.0 * m) * (a + 2.0 * m + 1.0)),
+            ] {
+                d = 1.0 + numerator * d;
+                d = if d.abs() < TINY { TINY } else { d };
+                c = 1.0 + numerator / c;
+                c = if c.abs() < TINY { TINY } else { c };
+                d = 1.0 / d;
+                fraction *= c * d;
+            }
+            if (c * d - 1.0).abs() < 1e-15 {
+                break;
+            }
+        }
+        front * fraction
+    }
+
+    /// P(T ≤ t) for `df` degrees of freedom.
+    pub fn cdf(t: f64, df: f64) -> f64 {
+        let tail = 0.5 * incomplete_beta(df / (df + t * t), df / 2.0, 0.5);
+        if t >= 0.0 {
+            1.0 - tail
+        } else {
+            tail
+        }
+    }
+
+    /// The t with P(T ≤ t) = p, for 0.5 ≤ p < 1, by bisection on the CDF.
+    /// Results are kept, since groups share their degrees of freedom.
+    pub fn quantile(p: f64, df: f64) -> f64 {
+        thread_local! {
+            static KNOWN: RefCell<HashMap<(u64, u64), f64>> = RefCell::new(HashMap::new());
+        }
+        if !(0.5..1.0).contains(&p) || df.is_nan() || df <= 0.0 {
+            return f64::NAN;
+        }
+        let key = (p.to_bits(), df.to_bits());
+        if let Some(t) = KNOWN.with(|known| known.borrow().get(&key).copied()) {
+            return t;
+        }
+        let mut high = 2.0;
+        while cdf(high, df) < p && high < 1e12 {
+            high *= 2.0;
+        }
+        let mut low = 0.0;
+        for _ in 0..200 {
+            let middle = 0.5 * (low + high);
+            if cdf(middle, df) < p {
+                low = middle;
+            } else {
+                high = middle;
+            }
+            if high - low <= 1e-13 * high.max(1.0) {
+                break;
+            }
+        }
+        let t = 0.5 * (low + high);
+        KNOWN.with(|known| {
+            let mut known = known.borrow_mut();
+            if known.len() > 4096 {
+                known.clear();
+            }
+            known.insert(key, t);
+        });
+        t
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn quantiles_match_published_tables() {
+            for (p, df, expected) in [
+                (0.975, 1.0, 12.706_204_736),
+                (0.975, 2.0, 4.302_652_730),
+                (0.975, 5.0, 2.570_581_836),
+                (0.975, 10.0, 2.228_138_852),
+                (0.975, 30.0, 2.042_272_456),
+                (0.975, 1e7, 1.959_964_222),
+                (0.95, 9.0, 1.833_112_933),
+                (0.995, 4.0, 4.604_094_871),
+                (0.5, 3.0, 0.0),
+            ] {
+                let t = super::quantile(p, df);
+                assert!(
+                    (t - expected).abs() < 1e-8 * expected.max(1.0),
+                    "t({p}, {df}) = {t}, expected {expected}"
+                );
+            }
+            assert!(super::quantile(0.975, 0.0).is_nan());
+        }
+    }
+}
+
 fn numeric(value: &Value) -> Option<f64> {
     match value {
         Value::Number(value) if value.is_finite() => Some(*value),
@@ -159,7 +306,22 @@ impl Measures {
         }
     }
 
+    #[cfg(test)]
     fn result(&mut self, statistic: Statistic) -> Value {
+        self.result_at(
+            statistic,
+            crate::table_view::Aggregation::DEFAULT_CONFIDENCE,
+        )
+    }
+
+    /// The sample standard deviation (n − 1).
+    fn std(&self) -> f64 {
+        let variance = self.extra.as_ref().unwrap().variance.as_ref().unwrap();
+        (variance.squared_deviations / (self.count - 1) as f64).sqrt()
+    }
+
+    /// A statistic, with confidence intervals at `confidence` percent.
+    fn result_at(&mut self, statistic: Statistic, confidence: u8) -> Value {
         let value = match statistic {
             Statistic::Count => return Value::Record(self.count),
             Statistic::Sum => self.sum,
@@ -168,10 +330,23 @@ impl Measures {
             Statistic::Min => self.min,
             Statistic::Max => self.max,
             Statistic::Median => median(self.extra.as_mut().unwrap().samples.as_mut().unwrap()),
-            Statistic::Std if self.count < 2 => return Value::Missing,
-            Statistic::Std => {
-                let variance = self.extra.as_ref().unwrap().variance.as_ref().unwrap();
-                (variance.squared_deviations / (self.count - 1) as f64).sqrt()
+            Statistic::Std | Statistic::Se | Statistic::CiLow | Statistic::CiHigh
+                if self.count < 2 =>
+            {
+                return Value::Missing
+            }
+            Statistic::Std => self.std(),
+            Statistic::Se => self.std() / (self.count as f64).sqrt(),
+            Statistic::CiLow | Statistic::CiHigh => {
+                let mean = self.sum / self.count as f64;
+                let tail = (1.0 - f64::from(confidence) / 100.0) / 2.0;
+                let half = student_t::quantile(1.0 - tail, (self.count - 1) as f64) * self.std()
+                    / (self.count as f64).sqrt();
+                if statistic == Statistic::CiLow {
+                    mean - half
+                } else {
+                    mean + half
+                }
             }
         };
         if value.is_finite() {
@@ -191,6 +366,7 @@ fn raw_numeric_summary(
     fields: &[String],
     mut measures: Vec<Measures>,
     statistics: &[Statistic],
+    confidence: u8,
 ) -> Result<Option<Rows>> {
     for block in &index.blocks {
         check_cancelled()?;
@@ -226,7 +402,7 @@ fn raw_numeric_summary(
         result.extend(
             statistics
                 .iter()
-                .map(|&statistic| measure.result(statistic)),
+                .map(|&statistic| measure.result_at(statistic, confidence)),
         );
     }
     Ok(Some(vec![result]))
@@ -412,7 +588,12 @@ fn compute(
         None
     };
     let track_median = spec.statistics.contains(&Statistic::Median);
-    let track_std = spec.statistics.contains(&Statistic::Std);
+    let track_std = spec.statistics.iter().any(|statistic| {
+        matches!(
+            statistic,
+            Statistic::Std | Statistic::Se | Statistic::CiLow | Statistic::CiHigh
+        )
+    });
     let new_measure = || Measures {
         extra: (track_median || track_std).then(|| {
             Box::new(ExtraMeasures {
@@ -441,6 +622,7 @@ fn compute(
                 &spec.values,
                 fresh(),
                 &spec.statistics,
+                spec.confidence,
             )? {
                 log_timing(started, &index, &rows);
                 return Ok(rows);
@@ -547,7 +729,7 @@ fn compute(
             key.extend(
                 spec.statistics
                     .iter()
-                    .map(|&statistic| measure.result(statistic)),
+                    .map(|&statistic| measure.result_at(statistic, spec.confidence)),
             );
         }
         rows.push(key);
@@ -598,6 +780,7 @@ mod cache_tests {
         let mut history = TableHistory::new(TableLayout::Full);
         history.push(TableEdit::Aggregate {
             specification: Aggregation {
+                confidence: 95,
                 time_basis: Default::default(),
                 group_by: Vec::new(),
                 values: vec![pm.into()],
@@ -648,5 +831,52 @@ mod cache_tests {
         ViewIndex::new(&workspace, &revision, &settings)?;
         assert!(!Arc::ptr_eq(&newest(), &rows));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod interval_tests {
+    use super::*;
+
+    fn measures(values: &[f64]) -> Measures {
+        let mut measures = Measures {
+            extra: Some(Box::new(ExtraMeasures {
+                samples: None,
+                variance: Some(Variance::default()),
+            })),
+            ..Measures::default()
+        };
+        for &value in values {
+            measures.add_number(value);
+        }
+        measures
+    }
+
+    #[test]
+    fn standard_errors_and_confidence_intervals_of_the_mean() {
+        let number = |value: Value| match value {
+            Value::Number(number) => number,
+            other => panic!("{other:?}"),
+        };
+        // Mean 3, sample standard deviation √2.5, t(0.975, 4) = 2.776445.
+        let mut five = measures(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        let se = 2.5_f64.sqrt() / 5_f64.sqrt();
+        assert!((number(five.result_at(Statistic::Se, 95)) - se).abs() < 1e-12);
+        let half = 2.776_445_105 * se;
+        assert!((number(five.result_at(Statistic::CiLow, 95)) - (3.0 - half)).abs() < 1e-8);
+        assert!((number(five.result_at(Statistic::CiHigh, 95)) - (3.0 + half)).abs() < 1e-8);
+        // A lower level gives a narrower interval: t(0.95, 4) = 2.131847.
+        let half = 2.131_846_786 * se;
+        assert!((number(five.result_at(Statistic::CiHigh, 90)) - (3.0 + half)).abs() < 1e-8);
+        // One reading has no spread to measure.
+        let mut one = measures(&[7.0]);
+        for statistic in [
+            Statistic::Std,
+            Statistic::Se,
+            Statistic::CiLow,
+            Statistic::CiHigh,
+        ] {
+            assert_eq!(one.result_at(statistic, 95), Value::Missing);
+        }
     }
 }

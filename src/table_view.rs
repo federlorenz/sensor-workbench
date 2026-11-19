@@ -119,10 +119,16 @@ pub enum Statistic {
     Count,
     Median,
     Std,
+    /// Standard error of the mean: std / √n.
+    Se,
+    /// The lower and upper ends of a confidence interval for the mean, at the
+    /// aggregation's `confidence` level, from Student's t distribution.
+    CiLow,
+    CiHigh,
 }
 
 impl Statistic {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::Mean,
         Self::Sum,
         Self::Min,
@@ -130,6 +136,9 @@ impl Statistic {
         Self::Count,
         Self::Median,
         Self::Std,
+        Self::Se,
+        Self::CiLow,
+        Self::CiHigh,
     ];
 
     pub fn name(self) -> &'static str {
@@ -141,6 +150,9 @@ impl Statistic {
             Self::Count => "count",
             Self::Median => "median",
             Self::Std => "std",
+            Self::Se => "se",
+            Self::CiLow => "ci_low",
+            Self::CiHigh => "ci_high",
         }
     }
 
@@ -330,14 +342,40 @@ pub struct Aggregation {
     /// Saved aggregations written before time bases were introduced use UTC.
     #[serde(default = "TimeBasis::legacy_utc")]
     pub time_basis: TimeBasis,
+    /// The confidence level of `ci_low` and `ci_high`, in percent.
+    #[serde(
+        default = "Aggregation::default_confidence",
+        skip_serializing_if = "Aggregation::is_default_confidence"
+    )]
+    pub confidence: u8,
 }
 
 impl Aggregation {
+    pub const DEFAULT_CONFIDENCE: u8 = 95;
+
+    fn default_confidence() -> u8 {
+        Self::DEFAULT_CONFIDENCE
+    }
+
+    fn is_default_confidence(level: &u8) -> bool {
+        *level == Self::DEFAULT_CONFIDENCE
+    }
+
+    /// The output column of `statistic` for `field`, such as `pm25_mean`,
+    /// or `pm25_ci95_low` at a 95% confidence level.
+    pub fn statistic_name(&self, field: &str, statistic: Statistic) -> String {
+        match statistic {
+            Statistic::CiLow => format!("{field}_ci{}_low", self.confidence),
+            Statistic::CiHigh => format!("{field}_ci{}_high", self.confidence),
+            statistic => format!("{field}_{}", statistic.name()),
+        }
+    }
+
     pub(crate) fn statistic_fields(&self) -> impl Iterator<Item = (String, Statistic)> + '_ {
-        self.values.iter().flat_map(|field| {
+        self.values.iter().flat_map(move |field| {
             self.statistics
                 .iter()
-                .map(move |&statistic| (format!("{field}_{}", statistic.name()), statistic))
+                .map(move |&statistic| (self.statistic_name(field, statistic), statistic))
         })
     }
 
@@ -359,6 +397,16 @@ impl Aggregation {
     fn validate(&self) -> Result<()> {
         ensure!(!self.values.is_empty(), "Select at least one value column");
         ensure!(!self.statistics.is_empty(), "Select at least one statistic");
+        if self
+            .statistics
+            .iter()
+            .any(|statistic| matches!(statistic, Statistic::CiLow | Statistic::CiHigh))
+        {
+            ensure!(
+                (50..=99).contains(&self.confidence),
+                "The confidence level must be between 50 and 99 percent"
+            );
+        }
         if let Some(bin) = &self.time {
             ensure!(bin.amount > 0, "Time bin width must be positive");
         }

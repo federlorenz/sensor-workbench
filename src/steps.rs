@@ -207,6 +207,7 @@ mod tests {
             },
             TableEdit::Aggregate {
                 specification: Aggregation {
+                    confidence: 95,
                     time_basis: Default::default(),
                     group_by: vec!["room".into()],
                     values: vec![PM.into(), "double".into()],
