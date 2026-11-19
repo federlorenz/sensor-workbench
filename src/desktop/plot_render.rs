@@ -591,6 +591,10 @@ fn draw_figure<DB: DrawingBackend>(
                 chart_offset.1 + (index / columns) as i32 * cell_height,
             );
             let mut chart_area = area.clone().shrink(offset, (cell_width, cell_height));
+            // A panel title is drawn once the plotting box is known, so that it
+            // can be centred on the box rather than on the whole cell, which
+            // includes the Y-axis labels. Here its row is reserved.
+            let mut title_row = None;
             if let Some(title) = &panel.title {
                 let size = px(visual.axis_label_size);
                 let title_font = (family, size).into_font();
@@ -600,11 +604,14 @@ fn draw_figure<DB: DrawingBackend>(
                 let available = (cell_width - 2 * gap).max(1);
                 let scale = (f64::from(available) / f64::from(title_width.max(1))).min(1.0);
                 let font = (family, f64::from(size) * scale).into_font();
+                let (width, height) = font
+                    .box_size(title)
+                    .map_err(|error| anyhow!("Could not measure panel title. {error:?}"))?;
+                let padding = (height as i32 / 2).min(px(5));
                 // Leave a gap above the title, as below it.
-                chart_area = chart_area
-                    .margin(px(8), 0, 0, 0)
-                    .titled(title, font.color(&foreground))
-                    .map_err(draw_error)?;
+                let top = px(8) + padding;
+                chart_area = chart_area.margin(top + height as i32 + padding, 0, 0, 0);
+                title_row = Some((title, font, width as i32, offset.1 + top));
             }
             let y_range = (low - padding)..(high + padding);
             let chart_builder = |x_axis| {
@@ -638,6 +645,19 @@ fn draw_figure<DB: DrawingBackend>(
                     .with_light_points(time_axis.minor.clone()),
             )?;
             let (x_pixels, y_pixels) = chart.plotting_area().get_pixel_range();
+            if let Some((title, font, width, top)) = title_row {
+                // Centred on the plotting box, but kept inside the cell when the
+                // title is wider than the box.
+                let half = width / 2;
+                let low = offset.0 + gap + half;
+                let high = (offset.0 + cell_width - gap - half).max(low);
+                let centre = ((x_pixels.start + x_pixels.end) / 2).clamp(low, high);
+                let style = TextStyle::from(font)
+                    .color(&foreground)
+                    .pos(Pos::new(HPos::Center, VPos::Top));
+                area.draw_text(title, &style, (centre, top))
+                    .map_err(draw_error)?;
+            }
             let y_ticks = 6;
             let coords = chart.as_coord_spec();
             fn endpoints<X: Ranged, Y: Ranged>(
@@ -941,6 +961,30 @@ mod tests {
             &settings.canvas,
             &by_room,
         )?;
+        // Each panel title is centred on its plotting box, whose top edge is the
+        // first long dark run in the panel's half of the figure.
+        let [width, height] = outside_image.size;
+        let dark = |x: usize, y: usize| {
+            let pixel = outside_image.pixels[y * width + x];
+            u32::from(pixel.r()) + u32::from(pixel.g()) + u32::from(pixel.b()) < 3 * 128
+        };
+        for half in [0..width / 2, width / 2..width] {
+            let (frame_row, frame) = (0..height)
+                .find_map(|y| {
+                    let run: Vec<_> = half.clone().filter(|&x| dark(x, y)).collect();
+                    (run.len() > 100).then(|| (y, (run[0], run[run.len() - 1])))
+                })
+                .expect("a plotting box");
+            let title: Vec<_> = (0..frame_row)
+                .flat_map(|y| half.clone().filter(move |&x| dark(x, y)))
+                .collect();
+            let (left, right) = (title.iter().min().unwrap(), title.iter().max().unwrap());
+            let (title_centre, box_centre) = ((left + right) / 2, (frame.0 + frame.1) / 2);
+            assert!(
+                title_centre.abs_diff(box_centre) <= 3,
+                "title centred at {title_centre}, box at {box_centre}"
+            );
+        }
         let inside = PlotLegend {
             position: LegendPosition::TopLeft,
             inside: true,
