@@ -1632,6 +1632,52 @@ impl Document {
         Ok(id)
     }
 
+    /// Rename an open view. The name is trimmed, and must not be empty or
+    /// another open view's. The main view keeps its name.
+    pub fn rename_view(&mut self, id: u64, name: &str) -> Result<()> {
+        let name = name.trim();
+        ensure!(id != 0, "The main view cannot be renamed");
+        ensure!(!name.is_empty(), "Enter a view name");
+        let views = self.views();
+        let (_, current, _) = views
+            .iter()
+            .find(|(view, _, _)| *view == id)
+            .context("Unknown view")?;
+        if current == name {
+            return Ok(());
+        }
+        ensure!(
+            !views.iter().any(|(_, open, _)| open == name),
+            "Another open view is called “{name}”"
+        );
+        self.record_view_change("rename_view", serde_json::json!({"id": id, "name": name}))
+    }
+
+    /// Open a copy of a view as a new view, named after it with "(copy)",
+    /// and select it. A table view's copy has the applied steps only, up to
+    /// and including its current one, so that step is the copy's last.
+    pub fn duplicate_view(&mut self, id: u64) -> Result<u64> {
+        let views = self.views();
+        let (_, name, pane) = views
+            .iter()
+            .find(|(view, _, _)| *view == id)
+            .context("Unknown view")?
+            .clone();
+        let copy_name = std::iter::once(format!("{name} (copy)"))
+            .chain((2..).map(|n| format!("{name} (copy {n})")))
+            .find(|candidate| !views.iter().any(|(_, open, _)| open == candidate))
+            .expect("there are finitely many views");
+        let history = self.table_history(id).cloned().map(|mut history| {
+            history.break_history();
+            history
+        });
+        let copy = self.add_named_view(pane, &copy_name)?;
+        if let Some(history) = history {
+            self.table_histories.insert(copy, history);
+        }
+        Ok(copy)
+    }
+
     pub fn close_view(&mut self, id: u64) -> Result<()> {
         let views = self.views();
         let Some(position) = views.iter().position(|view| view.0 == id) else {

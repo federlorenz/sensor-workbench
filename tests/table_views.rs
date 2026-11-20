@@ -1911,3 +1911,65 @@ fn aggregations_give_standard_errors_and_confidence_intervals() -> anyhow::Resul
     assert!(aggregate(100).is_err());
     Ok(())
 }
+
+#[test]
+fn views_can_be_renamed_and_duplicated_with_their_applied_steps() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut doc = Document::new(temp.path().to_path_buf(), "revision".into());
+    let full = doc.add_table(TableLayout::Full)?;
+    let coverage = doc.add_view(ViewPane::Coverage)?;
+    let name = |doc: &Document, id: u64| {
+        doc.views()
+            .into_iter()
+            .find(|(view, _, _)| *view == id)
+            .map(|(_, name, _)| name)
+            .unwrap()
+    };
+
+    // Renaming: trimmed, not empty, not another open view's name, and not
+    // the main view.
+    doc.rename_view(full, "  Hourly PM  ")?;
+    assert_eq!(name(&doc, full), "Hourly PM");
+    let coverage_name = name(&doc, coverage);
+    assert!(doc.rename_view(full, " ").is_err());
+    assert!(doc.rename_view(full, &coverage_name).is_err());
+    assert!(doc.rename_view(0, "Main").is_err());
+    doc.rename_view(full, "Hourly PM")?;
+
+    // A copy keeps the applied steps up to the current one only.
+    let history = doc.table_history_mut(full)?;
+    for edit in [
+        TableEdit::Sort {
+            by: Some(Sort {
+                field: "timestamp".into(),
+                descending: true,
+            }),
+        },
+        TableEdit::ClearFilters,
+        TableEdit::Sort { by: None },
+    ] {
+        history.push(edit)?;
+    }
+    history.undo();
+    let copy = doc.duplicate_view(full)?;
+    assert_eq!(doc.active_view(), copy);
+    assert_eq!(name(&doc, copy), "Hourly PM (copy)");
+    let copied = doc.table_history(copy).unwrap();
+    assert_eq!((copied.cursor(), copied.edits().len()), (2, 2));
+    assert!(copied.settings()? == doc.table_history(full).unwrap().settings()?);
+    // The original keeps its whole history.
+    assert_eq!(doc.table_history(full).unwrap().edits().len(), 3);
+    let second = doc.duplicate_view(full)?;
+    assert_eq!(name(&doc, second), "Hourly PM (copy 2)");
+    let coverage_copy = doc.duplicate_view(coverage)?;
+    assert_eq!(name(&doc, coverage_copy), format!("{coverage_name} (copy)"));
+    assert!(doc
+        .views()
+        .iter()
+        .any(|(id, _, pane)| *id == coverage_copy && *pane == ViewPane::Coverage));
+
+    // Names are recorded in the dataset, so they are kept when it is saved.
+    let restored: Document = serde_json::from_str(&serde_json::to_string(&doc)?)?;
+    assert_eq!(name(&restored, full), "Hourly PM");
+    Ok(())
+}

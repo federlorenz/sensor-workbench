@@ -339,7 +339,17 @@ cargo run --locked
    same checks, so one that depended on it is left undone and marked in
    red. Removing is not itself an undoable step. A saved view opens even when
    its undone steps no longer fit; only the applied steps must.
-   Use the **Save** icon in the left sidebar to name the current view and save
+   Double-click a Full, Simplified or Coverages view's tab to rename it:
+   type the name, then press Enter or click elsewhere to keep it, or Escape
+   to keep the old one. Names must not be empty or another open tab's, and
+   are kept with the dataset. Right-click a tab for **Duplicate tab**, which
+   opens a copy named "*name* (copy)" holding the applied steps up to the
+   current one (so that step is the copy's last; undone steps are not
+   copied) and showing the table or plot as the original does, and **Save
+   tab**, which saves the view in the open dataset under its tab name,
+   replacing a saved view of that name. A saved view is a copy: renaming a
+   tab does not rename what was saved under its old name.
+   Use the **Save view as…** icon in the left sidebar to name the current view and save
    its edits and undo/redo position in the open dataset. The **Load** icon
    lists saved Full, Simplified, and Coverage views, and includes an option
    to delete a saved view. **Dataset → Save dataset** writes these changes to
