@@ -26,9 +26,10 @@ use sensor_workbench::{
     dataset::Value,
     line_plot::{LineIdentity, PlotSeries as PreparedSeries, SeriesData},
     plot_view::{
-        BarStatistic, HistogramLayout, LegendPosition, LineStyle, PlotAxes, PlotCanvas,
-        PlotComponents, PlotGeneral, PlotLegend, PlotReferences, PlotType, PlotVisual, Reference,
-        ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
+        arrange_panels, typed_title, BarStatistic, HistogramLayout, LegendPosition, LineStyle,
+        PanelKey, PanelRef, PlotAxes, PlotCanvas, PlotComponents, PlotGeneral, PlotLegend,
+        PlotReferences, PlotType, PlotVisual, Reference, ReferenceAxis, ReferenceLine, ScatterFit,
+        ScatterView,
     },
     query::display_view_cell,
     records,
@@ -224,7 +225,15 @@ fn legend_entries(
 
 struct Panel {
     title: Option<String>,
+    /// The panel variables' values, which identify the panel in a designed
+    /// order.
+    values: Vec<serde_json::Value>,
     series: Vec<usize>,
+}
+
+/// A table value as a panel's identity: the value itself, not its display.
+fn panel_value(value: &Value) -> serde_json::Value {
+    serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
 }
 
 /// A panel for each heatmap series, which would hide each other in one,
@@ -236,6 +245,12 @@ fn heatmap_panels(series: &[PreparedSeries]) -> Vec<Panel> {
         .enumerate()
         .map(|(index, line)| Panel {
             title: titled.then(|| line.label.clone()),
+            values: line
+                .identity
+                .groups()
+                .iter()
+                .map(|(_, value)| panel_value(value))
+                .collect(),
             series: vec![index],
         })
         .collect()
@@ -252,18 +267,27 @@ fn plot_panels(plot: &PreparedPlot, variables: &[String]) -> Vec<Panel> {
 
 /// The titles of a plot's panels in sorted order, for designing their
 /// layout; empty for a plot of one untitled panel.
-pub(super) fn panel_titles(plot: &PreparedPlot, variables: &[String]) -> Vec<String> {
+pub(super) fn panel_keys(plot: &PreparedPlot, variables: &[String]) -> Vec<PanelKey> {
     let panels = plot_panels(plot, variables);
     if panels.len() < 2 {
         return Vec::new();
     }
-    panels.into_iter().filter_map(|panel| panel.title).collect()
+    panels
+        .into_iter()
+        .filter_map(|panel| {
+            Some(PanelKey {
+                title: panel.title?,
+                values: panel.values,
+            })
+        })
+        .collect()
 }
 
 fn panels(series: &[PreparedSeries], variables: &[String]) -> Vec<Panel> {
     if variables.is_empty() {
         return vec![Panel {
             title: None,
+            values: Vec::new(),
             series: (0..series.len()).collect(),
         }];
     }
@@ -278,6 +302,7 @@ fn panels(series: &[PreparedSeries], variables: &[String]) -> Vec<Panel> {
     groups
         .into_iter()
         .map(|(values, series)| {
+            let identity = values.iter().map(|value| panel_value(value)).collect();
             let title = variables
                 .iter()
                 .zip(values)
@@ -293,6 +318,7 @@ fn panels(series: &[PreparedSeries], variables: &[String]) -> Vec<Panel> {
                 .join(", ");
             Panel {
                 title: Some(title),
+                values: identity,
                 series,
             }
         })
@@ -377,7 +403,7 @@ fn thin_to_columns(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct PanelLayout<'a> {
     pub columns: Option<u32>,
-    pub order: &'a [Option<String>],
+    pub order: &'a [Option<PanelRef>],
     /// An X range to use in place of the plot's own, shared with other
     /// plots of a figure.
     pub shared_x: Option<(f64, f64)>,
@@ -398,6 +424,37 @@ pub(super) struct PanelLayout<'a> {
     pub x_label_area: Option<i32>,
     /// Only work out where the plotting box goes; draw nothing.
     pub measure_only: bool,
+    /// Extra room at the left, to line a plotting box up with others.
+    pub left_margin: i32,
+    /// Where to report the room the panels were laid out in, so a preview
+    /// can lay them out as the drawing does.
+    pub space: Option<&'a std::cell::Cell<Option<LayoutSpace>>>,
+}
+
+/// The room a grid of cells was laid out in, and the smallest a cell may
+/// be, in pixels of the drawing: what automatic columns are chosen from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LayoutSpace {
+    pub size: (i32, i32),
+    pub minimum: (i32, i32),
+}
+
+/// The columns automatic panel layout gives `count` cells: as many as fit,
+/// closest to square cells. None when they do not fit at all.
+pub(super) fn auto_panel_columns(count: usize, space: LayoutSpace) -> Option<usize> {
+    let LayoutSpace {
+        size: (width, height),
+        minimum: (min_width, min_height),
+    } = space;
+    if count <= 1 {
+        return Some(1);
+    }
+    (1..=count.min((width / min_width.max(1)).max(0) as usize))
+        .filter(|columns| height / count.div_ceil(*columns) as i32 >= min_height)
+        .min_by_key(|columns| {
+            let rows = count.div_ceil(*columns) as i32;
+            (width / *columns as i32 - height / rows).abs()
+        })
 }
 
 /// Where a plot's (last) plotting box was drawn, in pixels of its area,
@@ -765,16 +822,6 @@ impl PreparedPlot {
     /// Whether every series runs over time.
     pub(super) fn time_x(&self) -> bool {
         !self.series.is_empty() && self.series.iter().all(|line| line.time_x)
-    }
-
-    /// The unit every Y column shares, if they share one.
-    pub(super) fn shared_unit(&self) -> Option<String> {
-        let first = self.y_units.first()?;
-        self.y_units
-            .iter()
-            .all(|unit| unit == first)
-            .then(|| first.clone())
-            .flatten()
     }
 
     /// The geometry for these settings, built once and reused by redraws
@@ -1533,15 +1580,26 @@ fn draw_plot<DB: DrawingBackend>(
     // pixels into pixels on this area.
     let base = area.get_base_pixel();
     let local = |(x, y): (i32, i32)| (x - base.0, y - base.1);
-    let panels = plot_panels(plot, panel_variables);
-    // The grid cells, in the designed order, with blank cells as None.
+    let mut panels = plot_panels(plot, panel_variables);
+    // The grid cells, in the designed order, with blank cells as None, and
+    // the titles typed for panels.
     let cells: Vec<Option<usize>> = {
-        let titles: Vec<String> = panels
+        let keys: Vec<PanelKey> = panels
             .iter()
-            .filter_map(|panel| panel.title.clone())
+            .filter_map(|panel| {
+                Some(PanelKey {
+                    title: panel.title.clone()?,
+                    values: panel.values.clone(),
+                })
+            })
             .collect();
-        if panels.len() > 1 && titles.len() == panels.len() {
-            sensor_workbench::plot_view::arrange_panels(&titles, panel_layout.order)
+        if panels.len() > 1 && keys.len() == panels.len() {
+            for (panel, key) in panels.iter_mut().zip(&keys) {
+                if let Some(title) = typed_title(panel_layout.order, key) {
+                    panel.title = Some(title.to_owned());
+                }
+            }
+            arrange_panels(&keys, panel_layout.order)
         } else {
             (0..panels.len()).map(Some).collect()
         }
@@ -1807,6 +1865,13 @@ fn draw_plot<DB: DrawingBackend>(
     };
     let min_width = y_area + px(90);
     let min_height = x_area + title_space + px(80);
+    let space = LayoutSpace {
+        size: chart_size,
+        minimum: (min_width, min_height),
+    };
+    if let Some(report) = panel_layout.space {
+        report.set(Some(space));
+    }
     let fits = |columns: usize| {
         chart_size.0 / columns as i32 >= min_width
             && chart_size.1 / count.div_ceil(columns) as i32 >= min_height
@@ -1823,15 +1888,9 @@ fn draw_plot<DB: DrawingBackend>(
         );
         columns
     } else {
-        (1..=count.min((chart_size.0 / min_width).max(0) as usize))
-            .filter(|columns| chart_size.1 / count.div_ceil(*columns) as i32 >= min_height)
-            .min_by_key(|columns| {
-                let rows = count.div_ceil(*columns) as i32;
-                (chart_size.0 / *columns as i32 - chart_size.1 / rows).abs()
-            })
-            .ok_or_else(|| {
-                anyhow!("Increase the canvas width or height to fit all {panel_count} panels")
-            })?
+        auto_panel_columns(count, space).ok_or_else(|| {
+            anyhow!("Increase the canvas width or height to fit all {panel_count} panels")
+        })?
     };
     let rows = count.div_ceil(columns);
     {
@@ -1886,7 +1945,7 @@ fn draw_plot<DB: DrawingBackend>(
                 ChartBuilder::on(&chart_area)
                     .margin_top(px(18))
                     .margin_right(px(18) + panel_layout.right_margin)
-                    .margin_left(px(6))
+                    .margin_left(px(6) + panel_layout.left_margin)
                     .margin_bottom(px(6))
                     .x_label_area_size(x_area)
                     .y_label_area_size(y_area)
@@ -3832,9 +3891,15 @@ mod tests {
 
         // A designed layout: the second room first, a blank cell, then the
         // first room, in three columns, leaves the middle third empty.
-        let titles = panel_titles(&plot, &by_room);
-        assert_eq!(titles.len(), 2);
-        let order = [Some(titles[1].clone()), None, Some(titles[0].clone())];
+        let keys = panel_keys(&plot, &by_room);
+        assert_eq!(keys.len(), 2);
+        let by_values = |key: &PanelKey| {
+            Some(sensor_workbench::plot_view::PanelRef::Values {
+                values: key.values.clone(),
+                title: None,
+            })
+        };
+        let order = [by_values(&keys[1]), None, by_values(&keys[0])];
         let panelled = |layout: PanelLayout<'_>, visual: &PlotVisual| {
             let colors = series_colors(&plot, &by_room, &mut SeriesColors::default())?;
             render_bitmap(

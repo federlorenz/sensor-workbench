@@ -84,6 +84,10 @@ pub struct FigureParts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columns: Option<u32>,
     pub cells: Vec<Option<FigurePart>>,
+    /// Each row's share of the height, in proportion to the others; rows
+    /// not given, like an empty list, count as 1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_heights: Vec<f64>,
 }
 
 impl FigureParts {
@@ -159,6 +163,10 @@ pub struct FigureOptions {
     /// only along the bottom of each column.
     #[serde(skip_serializing_if = "is_false")]
     pub share_x: bool,
+    /// Overlay parts whose X comes from differently named columns, when
+    /// their units agree.
+    #[serde(skip_serializing_if = "is_false")]
+    pub different_x: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +239,13 @@ impl FigureEdit {
                         .is_none_or(|columns| (1..=MAX_COLUMNS).contains(&columns)),
                     "Enter between 1 and {MAX_COLUMNS} columns"
                 );
+                ensure!(
+                    parts
+                        .row_heights
+                        .iter()
+                        .all(|height| height.is_finite() && (0.01..=100.0).contains(height)),
+                    "Row heights are proportions between 0.01 and 100"
+                );
                 for part in parts.parts() {
                     ensure!(
                         (1..=MAX_COLUMNS).contains(&part.span),
@@ -280,6 +295,7 @@ impl FigureHistory {
             parts: FigureParts {
                 columns: None,
                 cells: parts.into_iter().map(Some).collect(),
+                row_heights: Vec::new(),
             },
         })?;
         if mode != FigureMode::Grid {
@@ -429,34 +445,57 @@ impl FigureSteps {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartX {
     Time,
-    /// Numbers, from these columns.
-    Numbers(Vec<String>),
+    /// Numbers from these columns, in this unit if known.
+    Numbers {
+        columns: Vec<String>,
+        unit: Option<String>,
+    },
     /// Categories of a column, as a bar plot's.
     Categories(String),
 }
 
-/// What decides whether parts can be overlaid: their plot type, X, and the
-/// unit of their Y.
+/// What decides whether parts can be overlaid: their plot type, X, and each
+/// Y column with its unit, if known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartAxes {
+    pub title: String,
     pub plot_type: PlotType,
     pub x: PartX,
-    pub y_unit: Option<String>,
+    pub y: Vec<(String, Option<String>)>,
 }
 
-/// Why these parts cannot share one set of axes, if they cannot. Lines and
-/// scatter points overlay when their X is the same kind: all times, or all
-/// numbers. At most two Y units: the first part's on the left, the other on
-/// the right.
-pub fn overlay_issue(parts: &[PartAxes]) -> Option<String> {
+/// How overlaid parts share the axes: which go on the right, and what each
+/// side shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayPlan {
+    pub right: Vec<bool>,
+    /// Such as "Left: PM2.5 (µg/m³) · Right: Temperature (°C)".
+    pub summary: String,
+    /// The X columns, when the parts run over different ones, for the axis
+    /// title.
+    pub x_columns: Option<Vec<String>>,
+}
+
+fn unit_name(unit: &Option<String>) -> &str {
+    unit.as_deref().unwrap_or("unit unknown")
+}
+
+/// How these parts can share one set of axes, or why they cannot.
+///
+/// Lines and scatter points overlay when their X is the same kind. Numbers
+/// from differently named columns overlay only when `different_x` allows it
+/// and their units agree (or are not known). Each part's Y columns share one
+/// unit, an unknown unit counting as its own; there are two at most: the
+/// first part's on the left, the other on the right.
+pub fn overlay_plan(parts: &[PartAxes], different_x: bool) -> Result<OverlayPlan, String> {
     if parts.len() < 2 {
-        return Some("Overlay needs at least two plots.".into());
+        return Err("Overlay needs at least two plots.".into());
     }
     if let Some(part) = parts
         .iter()
         .find(|part| !matches!(part.plot_type, PlotType::Line | PlotType::Scatter))
     {
-        return Some(if part.plot_type == PlotType::Bar {
+        return Err(if part.plot_type == PlotType::Bar {
             "Overlay needs line or scatter plots. A bar plot's X is a text column's \
              categories, which lines and points cannot run over."
                 .into()
@@ -469,26 +508,118 @@ pub fn overlay_issue(parts: &[PartAxes]) -> Option<String> {
     }
     let time = parts.iter().filter(|part| part.x == PartX::Time).count();
     if time != 0 && time != parts.len() {
-        return Some("Overlaid plots need the same kind of X: all times or all numbers.".into());
+        return Err("Overlaid plots need the same kind of X: all times or all numbers.".into());
     }
-    let mut units: Vec<&Option<String>> = Vec::new();
+    // Numbers from differently named columns.
+    let mut x_columns: Vec<(&Vec<String>, &Option<String>)> = Vec::new();
     for part in parts {
-        if !units.contains(&&part.y_unit) {
-            units.push(&part.y_unit);
+        if let PartX::Numbers { columns, unit } = &part.x {
+            if !x_columns.iter().any(|(known, _)| *known == columns) {
+                x_columns.push((columns, unit));
+            }
         }
     }
-    (units.len() > 2)
-        .then(|| "Overlay shows two Y units at most, one on each side; use a grid for more.".into())
-}
-
-/// Which side each part's Y axis is on in an overlay: the first part's unit
-/// on the left, any other on the right.
-pub fn right_axes(parts: &[PartAxes]) -> Vec<bool> {
-    let left = parts.first().map(|part| &part.y_unit);
-    parts
-        .iter()
-        .map(|part| Some(&part.y_unit) != left)
-        .collect()
+    let named = |columns: &[(&Vec<String>, &Option<String>)]| {
+        columns
+            .iter()
+            .map(|(columns, unit)| format!("{} ({})", columns.join(", "), unit_name(unit)))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    };
+    let different = x_columns.len() > 1;
+    if different {
+        if !different_x {
+            return Err(format!(
+                "These plots run over different X columns: {}. Tick “Overlay different X \
+                 columns” under Options if they measure the same quantity.",
+                named(&x_columns)
+            ));
+        }
+        let mut known: Vec<&String> = x_columns
+            .iter()
+            .filter_map(|(_, unit)| unit.as_ref())
+            .collect();
+        known.dedup();
+        known.sort();
+        known.dedup();
+        if known.len() > 1 {
+            return Err(format!(
+                "These plots' X columns are in different units: {}. One axis cannot show both.",
+                named(&x_columns)
+            ));
+        }
+    }
+    // Each part's Y in one unit.
+    let mut part_units = Vec::with_capacity(parts.len());
+    for part in parts {
+        let mut units: Vec<&Option<String>> = Vec::new();
+        for (_, unit) in &part.y {
+            if !units.contains(&unit) {
+                units.push(unit);
+            }
+        }
+        if units.len() > 1 {
+            return Err(format!(
+                "“{}” plots Y columns in different units ({}); put them in separate views to \
+                 overlay them.",
+                part.title,
+                units
+                    .iter()
+                    .map(|unit| unit_name(unit))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ));
+        }
+        part_units.push(units.first().copied().cloned().flatten());
+    }
+    let left = part_units[0].clone();
+    let right: Vec<bool> = part_units.iter().map(|unit| *unit != left).collect();
+    let mut sides: Vec<&Option<String>> = Vec::new();
+    for unit in &part_units {
+        if !sides.contains(&unit) {
+            sides.push(unit);
+        }
+    }
+    if sides.len() > 2 {
+        return Err(format!(
+            "Overlay shows two Y units at most, one on each side, and these plots have {}: {}. \
+             Use a grid for more.",
+            sides.len(),
+            sides
+                .iter()
+                .map(|unit| unit_name(unit))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let side = |on_right: bool| {
+        let columns: Vec<&str> = parts
+            .iter()
+            .zip(&right)
+            .filter(|(_, right)| **right == on_right)
+            .flat_map(|(part, _)| part.y.iter().map(|(column, _)| column.as_str()))
+            .collect();
+        let unit = part_units
+            .iter()
+            .zip(&right)
+            .find(|(_, right)| **right == on_right)
+            .map(|(unit, _)| unit_name(unit).to_owned());
+        unit.map(|unit| format!("{} ({unit})", columns.join(", ")))
+    };
+    let mut summary = format!("Left: {}", side(false).unwrap_or_default());
+    if let Some(right_side) = side(true) {
+        summary.push_str(&format!(" · Right: {right_side}"));
+    }
+    Ok(OverlayPlan {
+        right,
+        summary,
+        x_columns: different.then(|| {
+            x_columns
+                .iter()
+                .flat_map(|(columns, _)| columns.iter().cloned())
+                .collect()
+        }),
+    })
 }
 
 #[cfg(test)]
@@ -591,45 +722,119 @@ mod tests {
 
     #[test]
     fn parts_overlay_only_on_matching_axes() {
-        let axes = |plot_type, x: PartX, unit: &str| PartAxes {
+        let axes = |title: &str, plot_type, x: PartX, y: &[(&str, &str)]| PartAxes {
+            title: title.into(),
             plot_type,
             x,
-            y_unit: (!unit.is_empty()).then(|| unit.to_owned()),
+            y: y.iter()
+                .map(|(column, unit)| {
+                    (
+                        (*column).to_owned(),
+                        (!unit.is_empty()).then(|| (*unit).to_owned()),
+                    )
+                })
+                .collect(),
         };
-        let time = |plot_type, unit| axes(plot_type, PartX::Time, unit);
-        let hours = || PartX::Numbers(vec!["hour_of_day".into()]);
-        let pm = time(PlotType::Line, "µg/m³");
-        let temperature = time(PlotType::Scatter, "°C");
-        assert_eq!(overlay_issue(&[pm.clone(), temperature.clone()]), None);
-        assert_eq!(
-            right_axes(&[pm.clone(), temperature.clone()]),
-            [false, true]
-        );
+        let numbers = |column: &str, unit: &str| PartX::Numbers {
+            columns: vec![column.into()],
+            unit: (!unit.is_empty()).then(|| unit.to_owned()),
+        };
+        let pm = axes("PM", PlotType::Line, PartX::Time, &[("pm25", "µg/m³")]);
+        let temperature = axes("T", PlotType::Line, PartX::Time, &[("temperature", "°C")]);
+        let plan = overlay_plan(&[pm.clone(), temperature.clone()], false).unwrap();
+        assert_eq!(plan.right, [false, true]);
+        assert_eq!(plan.summary, "Left: pm25 (µg/m³) · Right: temperature (°C)");
+        assert_eq!(plan.x_columns, None);
+
         // A third unit, another kind of X, or a histogram cannot share.
-        let humidity = time(PlotType::Line, "%");
-        assert!(overlay_issue(&[pm.clone(), temperature.clone(), humidity])
-            .unwrap()
-            .contains("two Y units"));
+        let humidity = axes("RH", PlotType::Line, PartX::Time, &[("rh", "%")]);
         assert!(
-            overlay_issue(&[pm.clone(), axes(PlotType::Line, hours(), "µg/m³")])
-                .unwrap()
-                .contains("same kind of X")
+            overlay_plan(&[pm.clone(), temperature.clone(), humidity], false)
+                .unwrap_err()
+                .contains("two Y units")
         );
-        assert!(overlay_issue(&[pm.clone(), time(PlotType::Histogram, "")])
-            .unwrap()
+        let hourly = axes(
+            "Hourly",
+            PlotType::Line,
+            numbers("hour_of_day", ""),
+            &[("pm25", "µg/m³")],
+        );
+        assert!(overlay_plan(&[pm.clone(), hourly], false)
+            .unwrap_err()
+            .contains("same kind of X"));
+        let histogram = axes("H", PlotType::Histogram, PartX::Time, &[("pm25", "")]);
+        assert!(overlay_plan(&[pm.clone(), histogram], false)
+            .unwrap_err()
             .contains("histogram"));
-        assert!(overlay_issue(std::slice::from_ref(&pm)).is_some());
-        // Bars run over a text column's categories, which lines cannot.
-        let bars = axes(PlotType::Bar, PartX::Categories("room".into()), "µg/m³");
-        assert!(overlay_issue(&[bars, pm]).unwrap().contains("text column"));
-        // Points and lines over the same kind of numbers overlay.
-        assert_eq!(
-            overlay_issue(&[
-                axes(PlotType::Scatter, hours(), "µg/m³"),
-                axes(PlotType::Line, hours(), "µg/m³"),
-            ]),
-            None
+        assert!(overlay_plan(std::slice::from_ref(&pm), false).is_err());
+        let bars = axes(
+            "B",
+            PlotType::Bar,
+            PartX::Categories("room".into()),
+            &[("pm25", "")],
         );
+        assert!(overlay_plan(&[bars, pm.clone()], false)
+            .unwrap_err()
+            .contains("text column"));
+
+        // An unknown unit is a unit of its own, and a plot of two units is
+        // refused rather than put on one side.
+        let unknown = axes("Other", PlotType::Line, PartX::Time, &[("other", "")]);
+        let plan = overlay_plan(&[pm.clone(), unknown], false).unwrap();
+        assert_eq!(
+            plan.summary,
+            "Left: pm25 (µg/m³) · Right: other (unit unknown)"
+        );
+        let mixed = axes(
+            "Gases",
+            PlotType::Line,
+            PartX::Time,
+            &[("pm25", "µg/m³"), ("co", "ppm")],
+        );
+        let error = overlay_plan(&[pm.clone(), mixed], false).unwrap_err();
+        assert!(
+            error.contains("“Gases”") && error.contains("µg/m³ and ppm"),
+            "{error}"
+        );
+        let half_known = axes(
+            "Half",
+            PlotType::Line,
+            PartX::Time,
+            &[("a", "µg/m³"), ("b", "")],
+        );
+        assert!(overlay_plan(&[pm.clone(), half_known], false).is_err());
+
+        // Points over differently named X columns need the tick, and units
+        // that agree (or are unknown).
+        let reference = axes(
+            "Ref",
+            PlotType::Scatter,
+            numbers("ref_a", "µg/m³"),
+            &[("s", "µg/m³")],
+        );
+        let other = axes(
+            "Ref B",
+            PlotType::Scatter,
+            numbers("ref_b", "µg/m³"),
+            &[("s", "µg/m³")],
+        );
+        let error = overlay_plan(&[reference.clone(), other.clone()], false).unwrap_err();
+        assert!(error.contains("ref_a (µg/m³) and ref_b (µg/m³)"), "{error}");
+        let plan = overlay_plan(&[reference.clone(), other], true).unwrap();
+        assert_eq!(plan.x_columns, Some(vec!["ref_a".into(), "ref_b".into()]));
+        let humid = axes(
+            "RH",
+            PlotType::Scatter,
+            numbers("rh", "%"),
+            &[("s", "µg/m³")],
+        );
+        assert!(overlay_plan(&[reference.clone(), humid], true)
+            .unwrap_err()
+            .contains("different units"));
+        let unlabelled = axes("U", PlotType::Scatter, numbers("x", ""), &[("s", "µg/m³")]);
+        assert!(overlay_plan(&[reference.clone(), unlabelled], true).is_ok());
+        // The same X column needs no tick.
+        assert!(overlay_plan(&[reference.clone(), reference], false).is_ok());
     }
 
     #[test]
