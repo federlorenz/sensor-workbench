@@ -1,6 +1,7 @@
 mod cadence;
 pub mod calculated;
 pub mod colormap;
+pub mod combined;
 pub mod dataset;
 pub use dataset::Dataset;
 pub mod ingest;

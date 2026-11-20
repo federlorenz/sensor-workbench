@@ -63,6 +63,7 @@ impl Appearance {
             panel_layout: PanelLayout {
                 columns: self.panel_columns,
                 order: &self.panel_order,
+                ..PanelLayout::default()
             },
             colors,
             components: &self.components,

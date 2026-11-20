@@ -2098,3 +2098,70 @@ fn views_can_be_renamed_and_duplicated_with_their_applied_steps() -> anyhow::Res
     assert_eq!(name(&restored, full), "Hourly PM");
     Ok(())
 }
+
+#[test]
+fn combined_figures_are_saved_loaded_and_duplicated_as_views() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        combined::{FigureEdit, FigureHistory, FigureMode, FigureOptions, FigurePart, PartLabels},
+        plot_view::{PlotEdit, PlotGeneral},
+    };
+    let temp = tempfile::tempdir()?;
+    let mut doc = Document::new(temp.path().to_path_buf(), "revision".into());
+    let full = doc.add_table(TableLayout::Full)?;
+    doc.table_history_mut(full)?.push(TableEdit::Plot {
+        edit: PlotEdit::General {
+            settings: PlotGeneral {
+                x: vec!["timestamp".into()],
+                y: vec!["particle-monitor_PM2.5".into()],
+                ..PlotGeneral::default()
+            },
+        },
+    })?;
+    let part = FigurePart::from_history("PM", doc.table_history(full).unwrap());
+    let figure = doc.add_figure(FigureHistory::combine(
+        vec![part.clone(), part],
+        FigureMode::Grid,
+    )?)?;
+    assert_eq!(doc.active_view(), figure);
+    let (_, name, pane) = doc
+        .views()
+        .into_iter()
+        .find(|view| view.0 == figure)
+        .unwrap();
+    assert_eq!(
+        (name.as_str(), pane),
+        ("Combined figure 1", ViewPane::Combined)
+    );
+    doc.figure_history_mut(figure)?.apply(FigureEdit::Options {
+        options: FigureOptions {
+            labels: PartLabels::Letters,
+            ..FigureOptions::default()
+        },
+    })?;
+
+    // A copy keeps the applied steps; a saved figure loads as a new tab.
+    doc.figure_history_mut(figure)?.undo();
+    let copy = doc.duplicate_view(figure)?;
+    assert_eq!(doc.figure_history(copy).unwrap().edits().len(), 1);
+    doc.figure_history_mut(figure)?.redo();
+    doc.save_view(figure, "PM figure", false)?;
+    assert!(doc.is_saved_figure("PM figure"));
+    assert!(doc.save_view(figure, "PM figure", false).is_err());
+
+    // Open figure tabs, like table tabs, are not kept with the dataset;
+    // saved ones are.
+    let path = temp.path().join("dataset.json");
+    doc.save(&path)?;
+    let mut restored: Document = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert!(restored
+        .views()
+        .iter()
+        .all(|view| view.2 != ViewPane::Combined));
+    let loaded = restored.load_view("PM figure")?;
+    let settings = restored.figure_history(loaded).unwrap().settings();
+    assert_eq!(settings.parts.part_count(), 2);
+    assert_eq!(settings.options.labels, PartLabels::Letters);
+    restored.delete_saved_view("PM figure")?;
+    assert!(!restored.is_saved_figure("PM figure"));
+    Ok(())
+}

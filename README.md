@@ -268,6 +268,58 @@ cargo run --locked
    Applying other panel variables clears the order. Fixed columns that leave
    panels too small for the canvas say so; more columns than cells give one
    per cell.
+   To combine plots of several views into one figure, right-click a view
+   tab and choose **Combine with…**, or choose **New → Combined figure…**.
+   **Combine plots** lists the open Full and Simplified Views with their
+   plot type and Y columns; tick two or more, choose **Grid** or
+   **Overlay**, and press **Create**. The figure opens as a new tab, such
+   as “Combined figure 1”. Each plot in it is a copy of its view's applied
+   steps, so the figure stands on its own: it is kept by **Save tab** or
+   **Save view as…** (and loaded from **Load view** as a Combined figure),
+   duplicated by **Duplicate tab**, and is not changed by later edits to
+   the view. **Refresh** on a plot copies the steps of the open view of the
+   same name again, to pick up its changes; apply to keep them.
+   A figure has its own sections in the right sidebar, each with its own
+   Apply and a step in **History**:
+   - **Plots and layout**: **Columns** (**Automatic**, the columns whose
+     cells come closest to Matplotlib's 4:3, or **Fixed**), and the plots in
+     the order they fill the grid, left to right and then down, as
+     Matplotlib subplots do. Each plot has a title, a span of one or more
+     columns (a wide time series can run across the top; a plot too wide
+     for what is left of a row starts the next one), ◀ ▶ to move it, and
+     **Remove**. **Add blank cell** leaves a gap, and **Add plot** adds
+     another open view's plot.
+   - **Options**: **Grid** or **Overlay**, **Labels** ((a), (b), (c) in each
+     cell's corner, optionally with the plot's title), and **Share X
+     range**: in a grid, time series take one time range, line up their
+     plotting boxes, and show dates only along the bottom of each column,
+     as Matplotlib's `sharex`.
+   - **Legend**: one legend for the figure (each group once, with the same
+     colour in every plot), or **A legend for each plot** with each plot's
+     own legend settings. Heatmaps keep their colour bars.
+   - **Visual** and **Canvas**: the figure's size, font, text sizes, DPI,
+     background and gridlines, used by every plot. Each plot keeps its own
+     axes, components and reference lines.
+   - **Export**: PNG or SVG of the figure as applied.
+   - **History**: the figure's steps. Click a step to go to just before
+     it, × to remove it (the first step, which holds the plots as made,
+     stays); **Undo**, **Redo**, **Redo all** and **Break history** work as
+     for views. A step applied after Undo replaces the next step and keeps
+     the later ones. **Export steps…** saves the figure as a steps file
+     (format `sensor-workbench-figure`), which **Import steps…** opens as a
+     new figure.
+   **Overlay** draws the plots on one set of axes. It takes line and
+   scatter plots over the same kind of X (all times, or all numbers),
+   without panels, and at most two Y units: the first plot's on the left,
+   the other on a right-hand axis with its own range, as Matplotlib's
+   `twinx`. Every plot's series gets its own colour, and legend entries are
+   named by plot title. Box plots, histograms and heatmaps have their own
+   kinds of axes, and bar plots run over a text column's categories, which
+   lines and points cannot, so they combine in a grid only; when the plots
+   cannot be overlaid, **Options** says why and the figure shows it. A
+   plot that cannot be prepared shows why in its cell, and the rest draw.
+   The plots are prepared in the background, and kept while the figure is
+   shown, so changing its layout, labels or appearance only redraws it.
    Plotters draws the legend as part of the figure. The **Legend** section
    controls its position, placement inside or outside the axes, and columns.
    Use **Visual** to set the canvas width and height, the PNG export DPI,

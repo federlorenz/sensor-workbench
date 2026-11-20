@@ -1312,6 +1312,8 @@ pub enum ViewPane {
     Table,
     Figure,
     Coverage,
+    /// Several plots combined into one figure.
+    Combined,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1349,6 +1351,10 @@ pub struct Document {
     saved_tables: BTreeMap<String, crate::table_view::TableHistory>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     saved_coverages: BTreeSet<String>,
+    #[serde(default, skip_serializing)]
+    figure_histories: BTreeMap<u64, crate::combined::FigureHistory>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    saved_figures: BTreeMap<String, crate::combined::FigureHistory>,
 }
 
 impl Document {
@@ -1364,6 +1370,8 @@ impl Document {
             table_histories: BTreeMap::new(),
             saved_tables: BTreeMap::new(),
             saved_coverages: BTreeSet::new(),
+            figure_histories: BTreeMap::new(),
+            saved_figures: BTreeMap::new(),
         }
     }
 
@@ -1376,6 +1384,13 @@ impl Document {
             .table_histories
             .values()
             .chain(self.saved_tables.values())
+        {
+            history.validate()?;
+        }
+        for history in self
+            .figure_histories
+            .values()
+            .chain(self.saved_figures.values())
         {
             history.validate()?;
         }
@@ -1434,6 +1449,29 @@ impl Document {
         Ok(self.table_histories.entry(view).or_default())
     }
 
+    pub fn figure_history(&self, view: u64) -> Option<&crate::combined::FigureHistory> {
+        self.figure_histories.get(&view)
+    }
+
+    pub fn figure_history_mut(&mut self, view: u64) -> Result<&mut crate::combined::FigureHistory> {
+        self.figure_histories
+            .get_mut(&view)
+            .context("Unknown combined figure")
+    }
+
+    /// Open a combined figure with these steps, and select it.
+    pub fn add_figure(&mut self, history: crate::combined::FigureHistory) -> Result<u64> {
+        history.validate()?;
+        let id = self.add_numbered_view(ViewPane::Combined, "Combined figure")?;
+        self.figure_histories.insert(id, history);
+        Ok(id)
+    }
+
+    /// Whether a saved view is a combined figure.
+    pub fn is_saved_figure(&self, name: &str) -> bool {
+        self.saved_figures.contains_key(name)
+    }
+
     pub fn saved_table_names(&self) -> impl Iterator<Item = &str> {
         self.saved_tables.keys().map(String::as_str)
     }
@@ -1441,6 +1479,7 @@ impl Document {
     pub fn saved_view_names(&self) -> impl Iterator<Item = &str> {
         self.saved_table_names()
             .chain(self.saved_coverages.iter().map(String::as_str))
+            .chain(self.saved_figures.keys().map(String::as_str))
     }
 
     pub fn saved_table_layout(&self, name: &str) -> Option<crate::table_view::TableLayout> {
@@ -1464,7 +1503,25 @@ impl Document {
                     "A saved view with that name already exists"
                 );
                 self.saved_tables.remove(name);
+                self.saved_figures.remove(name);
                 self.saved_coverages.insert(name.to_owned());
+                Ok(())
+            }
+            ViewPane::Combined => {
+                let name = name.trim();
+                ensure!(!name.is_empty(), "Enter a view name");
+                ensure!(
+                    replace || !self.saved_view_names().any(|saved| saved == name),
+                    "A saved view with that name already exists"
+                );
+                let history = self
+                    .figure_histories
+                    .get(&view)
+                    .context("Unknown combined figure")?
+                    .clone();
+                self.saved_tables.remove(name);
+                self.saved_coverages.remove(name);
+                self.saved_figures.insert(name.to_owned(), history);
                 Ok(())
             }
             ViewPane::Figure => anyhow::bail!("This view cannot be saved"),
@@ -1474,13 +1531,17 @@ impl Document {
     pub fn load_view(&mut self, name: &str) -> Result<u64> {
         if self.saved_coverages.contains(name) {
             self.add_named_view(ViewPane::Coverage, name)
+        } else if let Some(history) = self.saved_figures.get(name).cloned() {
+            let id = self.add_named_view(ViewPane::Combined, name)?;
+            self.figure_histories.insert(id, history);
+            Ok(id)
         } else {
             self.load_table(name)
         }
     }
 
     pub fn delete_saved_view(&mut self, name: &str) -> Result<()> {
-        if self.saved_coverages.remove(name) {
+        if self.saved_coverages.remove(name) || self.saved_figures.remove(name).is_some() {
             Ok(())
         } else {
             self.delete_table(name)
@@ -1502,6 +1563,7 @@ impl Document {
         );
         let history = self.table_history(view).cloned().unwrap_or_default();
         self.saved_coverages.remove(name);
+        self.saved_figures.remove(name);
         self.saved_tables.insert(name.to_owned(), history);
         Ok(())
     }
@@ -1551,7 +1613,9 @@ impl Document {
             .iter()
             .filter(|entry| entry.command == "add_named_view")
             .filter_map(|entry| serde_json::from_str::<NamedView>(entry.payload.get()).ok())
-            .filter(|view| view.pane == ViewPane::Table && view.id != 0)
+            .filter(|view| {
+                matches!(view.pane, ViewPane::Table | ViewPane::Combined) && view.id != 0
+            })
             .map(|view| view.id)
             .collect();
         let mut before_cursor = 0;
@@ -1573,6 +1637,7 @@ impl Document {
             self.active_view = self.views().first().map_or(0, |view| view.0);
         }
         self.table_histories.clear();
+        self.figure_histories.clear();
     }
 
     pub fn active_view(&self) -> u64 {
@@ -1588,6 +1653,7 @@ impl Document {
             ViewPane::Table => "Table",
             ViewPane::Figure => "Plot",
             ViewPane::Coverage => "Coverage",
+            ViewPane::Combined => "Combined figure",
         };
         self.add_numbered_view(pane, label)
     }
@@ -1671,9 +1737,16 @@ impl Document {
             history.break_history();
             history
         });
+        let figure = self.figure_history(id).cloned().map(|mut history| {
+            history.break_history();
+            history
+        });
         let copy = self.add_named_view(pane, &copy_name)?;
         if let Some(history) = history {
             self.table_histories.insert(copy, history);
+        }
+        if let Some(history) = figure {
+            self.figure_histories.insert(copy, history);
         }
         Ok(copy)
     }
@@ -1685,6 +1758,7 @@ impl Document {
         };
         self.record_view_change("remove_view", serde_json::json!({"id": id}))?;
         self.table_histories.remove(&id);
+        self.figure_histories.remove(&id);
         if self.active_view == id {
             self.active_view = views
                 .get(position + 1)
