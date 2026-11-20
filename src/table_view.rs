@@ -729,6 +729,25 @@ impl TableHistory {
         Ok(())
     }
 
+    /// Remove a step. Applied steps after it become undone, for the caller
+    /// to redo with checks, as they may no longer fit without it; returns
+    /// how many there are.
+    pub fn remove_step(&mut self, index: usize) -> Result<usize> {
+        ensure!(index < self.edits.len(), "There is no step {}", index + 1);
+        self.edits.remove(index);
+        self.drafts.remove(&index);
+        let later = self.drafts.split_off(&index);
+        self.drafts
+            .extend(later.into_iter().map(|(at, draft)| (at - 1, draft)));
+        if index >= self.cursor {
+            return Ok(0);
+        }
+        let later = self.cursor - index - 1;
+        self.cursor = index;
+        self.restore_before = false;
+        Ok(later)
+    }
+
     /// Remove every step after the current one.
     pub fn break_history(&mut self) -> usize {
         let removed = self.edits.len() - self.cursor;
@@ -1001,6 +1020,33 @@ mod tests {
             )
             .is_err());
         assert_eq!(history.edits(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_step_leaves_the_applied_steps_after_it_to_redo() -> Result<()> {
+        let draft = |text: &str| serde_json::value::to_raw_value(text).unwrap();
+        let mut history = TableHistory::new(TableLayout::Full);
+        for (edit, text) in [
+            (filter("a", 1.0), "one"),
+            (sort("a"), "two"),
+            (filter("b", 2.0), "three"),
+            (sort("b"), "four"),
+        ] {
+            history.push_with_draft(edit, draft(text))?;
+        }
+        history.undo();
+        // An undone step goes without moving the current step.
+        assert_eq!(history.remove_step(3)?, 0);
+        assert_eq!((history.cursor(), history.edits().len()), (3, 3));
+        // An applied step goes, and the applied steps after it are left to
+        // redo; their sidebar inputs move down with them.
+        assert_eq!(history.remove_step(0)?, 2);
+        assert_eq!(history.cursor(), 0);
+        assert_eq!(history.edits(), [sort("a"), filter("b", 2.0)]);
+        assert_eq!(history.draft(0).unwrap().get(), "\"two\"");
+        assert_eq!(history.draft(1).unwrap().get(), "\"three\"");
+        assert!(history.remove_step(2).is_err());
         Ok(())
     }
 

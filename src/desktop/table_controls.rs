@@ -286,6 +286,11 @@ pub(super) enum Action {
     RedoAll,
     /// Remove every step after the current one.
     BreakHistory,
+    /// Move to just after this many steps: undo back, or redo forward with
+    /// checks.
+    JumpTo(usize),
+    /// Remove the step at this position.
+    Remove(usize),
 }
 
 /// The next step to redo, when it no longer fits after the steps before it:
@@ -357,23 +362,56 @@ pub(super) fn show_history(
     insert: &mut bool,
 ) -> Option<Action> {
     let error = ui.visuals().error_fg_color;
+    let mut action = None;
+    let cursor = history.cursor();
+    // Click a step to move to just after it, or Start to undo them all.
+    let start = ui
+        .add_enabled(
+            idle,
+            egui::SelectableLabel::new(cursor == 0, egui::RichText::new("Start").weak()),
+        )
+        .on_hover_text("Undo every step");
+    if start.clicked() && cursor != 0 {
+        action = Some(Action::JumpTo(0));
+    }
     for (index, edit) in history.edits().iter().enumerate() {
         let label = format!("{}. {}", index + 1, edit.label());
-        match blocked {
-            Some((at, reason)) if *at == index => {
-                ui.colored_label(error, format!("{label}: cannot be applied"));
-                ui.indent(index, |ui| ui.colored_label(error, reason));
+        let reason = match blocked {
+            Some((at, reason)) if *at == index => Some(reason),
+            _ => None,
+        };
+        let text = match reason {
+            Some(_) => egui::RichText::new(label).color(error),
+            None if index < cursor => egui::RichText::new(label),
+            None => egui::RichText::new(label).weak(),
+        };
+        ui.horizontal_top(|ui| {
+            // Long steps wrap rather than run past the sidebar.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            let remove = ui
+                .add_enabled(idle, egui::Button::new("🗑").small().frame(false))
+                .on_hover_text(format!("Remove step {}", index + 1));
+            if remove.clicked() {
+                action = Some(Action::Remove(index));
             }
-            _ if index < history.cursor() => {
-                ui.label(label);
+            let step = ui
+                .add_enabled(idle, egui::SelectableLabel::new(index + 1 == cursor, text))
+                .on_hover_text(if index < cursor {
+                    format!("Go back to step {}", index + 1)
+                } else {
+                    format!("Redo up to step {}", index + 1)
+                });
+            if step.clicked() && index + 1 != cursor {
+                action = Some(Action::JumpTo(index + 1));
             }
-            _ => {
-                ui.weak(label);
-            }
+        });
+        if let Some(reason) = reason {
+            ui.indent(index, |ui| {
+                ui.colored_label(error, format!("Cannot be applied: {reason}"))
+            });
         }
     }
     let later = history.edits().len() - history.cursor();
-    let mut action = None;
     ui.horizontal_wrapped(|ui| {
         let redo_all = ui
             .add_enabled(
@@ -1465,44 +1503,69 @@ impl Desktop {
         block
     }
 
-    /// Redo one step or all that fit, or remove the steps after the current
-    /// one.
+    /// Move through or change the history: redo one step or all that fit,
+    /// jump to a step, remove one, or remove the steps after the current one.
+    /// Redone steps are checked first and stop at one that no longer fits.
     fn apply_history_action(&mut self, view: u64, action: Action) -> Result<()> {
         let doc = self.document.as_ref().unwrap();
         let mut history = doc.table_history(view).cloned().unwrap_or_default();
-        if matches!(action, Action::BreakHistory) {
-            let at = history.cursor();
-            let removed = history.break_history();
-            *self.document.as_mut().unwrap().table_history_mut(view)? = history;
-            self.status = format!(
-                "Removed {removed} step{} after step {at}.",
-                if removed == 1 { "" } else { "s" }
-            );
-            self.error = false;
-            return Ok(());
-        }
         let revision = self.revision.as_ref().unwrap();
         let start = history.cursor();
-        let (redone, failure) = if matches!(action, Action::RedoAll) {
-            sensor_workbench::steps::redo_all(&mut history, revision)
-        } else {
-            match sensor_workbench::steps::next_step(&history, revision) {
-                None => (0, None),
-                Some(step) => match step.and_then(|step| history.redo_as(step)) {
-                    Ok(()) => (1, None),
-                    Err(error) => (0, Some(error)),
-                },
+        // Steps whose effect may change: their sidebar sections are restored
+        // and, for table steps, the table prepared again.
+        let mut affected: Vec<TableEdit> = Vec::new();
+        let mut done = String::new();
+        let mut redo_limit = 0;
+        match action {
+            Action::BreakHistory => {
+                let removed = history.break_history();
+                done = format!(
+                    "Removed {removed} step{} after step {start}. ",
+                    if removed == 1 { "" } else { "s" }
+                );
             }
-        };
-        let redone_edits = history.edits()[start..start + redone].to_vec();
-        let plot_edits: Vec<_> = redone_edits
+            Action::Redo => redo_limit = 1,
+            Action::RedoAll => redo_limit = usize::MAX,
+            Action::JumpTo(target) if target <= start => {
+                affected.extend_from_slice(&history.edits()[target..start]);
+                while history.cursor() > target {
+                    history.undo();
+                }
+                done = if target == 0 {
+                    "Moved to the start, before step 1. ".to_owned()
+                } else {
+                    format!("Moved to step {target}. ")
+                };
+            }
+            Action::JumpTo(target) => redo_limit = target - start,
+            Action::Remove(index) => {
+                let removed = history.edits()[index].clone();
+                // The applied steps after it are redone without it.
+                affected.extend_from_slice(&history.edits()[index..start.max(index)]);
+                redo_limit = history.remove_step(index)?;
+                done = format!("Removed step {} ({}). ", index + 1, removed.label());
+            }
+            Action::Edit(_) | Action::Undo => unreachable!(),
+        }
+        let from = history.cursor();
+        let (redone, failure) =
+            sensor_workbench::steps::redo_steps(&mut history, revision, redo_limit);
+        affected.extend_from_slice(&history.edits()[from..from + redone]);
+        if !matches!(action, Action::Remove(_)) {
+            done.push_str(&match redone {
+                0 => String::new(),
+                1 => "Redid 1 step. ".to_owned(),
+                count => format!("Redid {count} steps. "),
+            });
+        }
+        let plot_edits: Vec<_> = affected
             .iter()
             .filter_map(|edit| match edit {
                 TableEdit::Plot { edit } => Some(edit.clone()),
                 _ => None,
             })
             .collect();
-        let table_changed = plot_edits.len() < redone_edits.len();
+        let table_changed = plot_edits.len() < affected.len();
         if !plot_edits.is_empty() {
             let settings = history.plot_settings();
             if plot_edits.iter().all(appearance_only) {
@@ -1516,44 +1579,36 @@ impl Desktop {
                 }
             }
         }
+        let label = |index: usize| {
+            history
+                .edits()
+                .get(index)
+                .map(TableEdit::label)
+                .unwrap_or_default()
+        };
+        let failure = failure.map(|error| {
+            let index = from + redone;
+            format!(
+                "Step {} ({}) cannot be applied: {error:#}",
+                index + 1,
+                label(index)
+            )
+        });
         if table_changed {
             self.install_table_history(view, history)?;
         } else {
             *self.document.as_mut().unwrap().table_history_mut(view)? = history;
         }
-        let done = match redone {
-            0 => String::new(),
-            1 => "Redid 1 step. ".to_owned(),
-            count => format!("Redid {count} steps. "),
+        self.error = failure.is_some();
+        self.status = match failure {
+            Some(failure) => format!("{done}{failure}"),
+            None => done.trim_end().to_owned(),
         };
-        match failure {
-            Some(error) => {
-                let index = start + redone;
-                let doc = self.document.as_ref().unwrap();
-                let label = doc
-                    .table_history(view)
-                    .and_then(|history| history.edits().get(index))
-                    .map(TableEdit::label)
-                    .unwrap_or_default();
-                self.status = format!(
-                    "{done}Step {} ({label}) cannot be applied: {error:#}",
-                    index + 1
-                );
-                self.error = true;
-            }
-            None => {
-                self.status = done.trim_end().to_owned();
-                self.error = false;
-            }
-        }
         Ok(())
     }
 
     pub(super) fn apply_table_action(&mut self, view: u64, action: Action) -> Result<()> {
-        if matches!(
-            action,
-            Action::Redo | Action::RedoAll | Action::BreakHistory
-        ) {
+        if !matches!(action, Action::Edit(_) | Action::Undo) {
             return self.apply_history_action(view, action);
         }
         let doc = self.document.as_ref().unwrap();
@@ -1579,7 +1634,7 @@ impl Desktop {
                 .cursor()
                 .checked_sub(1)
                 .and_then(|i| history.edits().get(i)),
-            Action::Redo | Action::RedoAll | Action::BreakHistory => None,
+            _ => None,
         };
         let Some(affected) = affected else {
             return Ok(());
@@ -1598,7 +1653,7 @@ impl Desktop {
                 validate_view(self.revision.as_ref().unwrap(), &history.settings()?)?;
             }
             Action::Undo => history.undo(),
-            Action::Redo | Action::RedoAll | Action::BreakHistory => unreachable!(),
+            _ => unreachable!(),
         }
         if let Some(edit) = plot {
             let settings = history.plot_settings();
@@ -2170,10 +2225,55 @@ mod tests {
             assert_eq!(history(&desktop).cursor(), 2);
         }
 
-        // Breaking the history removes it, leaving nothing to redo.
+        // Clicking a step moves to it: back by undoing, forward by redoing
+        // with checks, stopping at the step that no longer fits.
+        desktop.apply_table_action(view, Action::JumpTo(0))?;
+        assert_eq!(history(&desktop).cursor(), 0);
+        assert_eq!(desktop.status, "Moved to the start, before step 1.");
+        desktop.apply_table_action(view, Action::JumpTo(3))?;
+        assert_eq!(history(&desktop).cursor(), 2);
+        assert!(desktop.error);
+        assert!(desktop.status.starts_with("Redid 2 steps. Step 3 (Sort"));
+        desktop.apply_table_action(view, Action::JumpTo(1))?;
+        assert_eq!(desktop.status, "Moved to step 1.");
+        assert!(!desktop.error);
+        assert_eq!(history(&desktop).cursor(), 1);
+        desktop.apply_table_action(view, Action::JumpTo(2))?;
+
+        // Removing the aggregation makes the sort fit again: the history
+        // after it is kept, and the sort is ready to redo.
+        let mut removing = desktop
+            .document
+            .as_ref()
+            .unwrap()
+            .table_history(view)
+            .unwrap()
+            .clone();
+        removing.remove_step(1)?;
+        assert!(
+            sensor_workbench::steps::next_step(&removing, desktop.revision.as_ref().unwrap())
+                .unwrap()
+                .is_ok()
+        );
+        // Removing an applied step redoes the applied steps after it.
+        desktop.apply_table_action(view, Action::Redo)?;
+        assert!(desktop.error);
+        desktop.apply_table_action(view, Action::Remove(0))?;
+        assert_eq!(desktop.status, "Removed step 1 (Set plot type and axes).");
+        assert_eq!(
+            (history(&desktop).cursor(), history(&desktop).edits().len()),
+            (1, 2)
+        );
+        assert!(desktop
+            .active_table_state()
+            .unwrap()
+            .settings
+            .is_aggregated());
+
+        // Breaking the history removes the sort, leaving nothing to redo.
         desktop.apply_table_action(view, Action::BreakHistory)?;
-        assert_eq!(desktop.status, "Removed 1 step after step 2.");
-        assert_eq!(history(&desktop).edits().len(), 2);
+        assert_eq!(desktop.status, "Removed 1 step after step 1.");
+        assert_eq!(history(&desktop).edits().len(), 1);
         assert_eq!(desktop.redo_block(view), None);
         Ok(())
     }
