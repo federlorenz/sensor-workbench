@@ -31,7 +31,7 @@ fn add(
     calendar: Option<(usize, &CalendarGrouping)>,
     values: &[usize],
     statistics: &[Statistic],
-    included: Option<&[bool]>,
+    included: Option<&[Option<&[bool]>]>,
 ) -> Result<()> {
     let batch = partial(
         columns, kinds, len, keys, time, calendar, values, statistics, included,
@@ -80,7 +80,7 @@ pub(super) fn partial(
     calendar: Option<(usize, &CalendarGrouping)>,
     values: &[usize],
     statistics: &[Statistic],
-    included: Option<&[bool]>,
+    included: Option<&[Option<&[bool]>]>,
 ) -> Result<BatchGroups> {
     let mut output = BatchGroups::new();
     let mut selected = Vec::new();
@@ -108,7 +108,7 @@ pub(super) fn partial(
             if index % 4096 == 0 {
                 check_cancelled()?;
             }
-            if included.is_some_and(|mask| !mask[index]) {
+            if included.is_some_and(|mask| mask[index].is_none()) {
                 continue;
             }
             let window = if let Some((timestamps, bin)) = time {
@@ -163,9 +163,24 @@ pub(super) fn partial(
         group_keys.rotate_left(keys.len());
         group_kinds.rotate_left(keys.len());
     }
-    let numerical: Vec<_> = values
+    // With completeness screening, a measurement's readings in a window
+    // where it is incomplete are left out, while the others' are kept.
+    let numerical: Vec<Float64Chunked> = values
         .iter()
-        .map(|&index| Ok(project(index)?.cast(&DataType::Float64)?.f64()?.clone()))
+        .enumerate()
+        .map(|(measurement, &index)| {
+            let column = project(index)?.cast(&DataType::Float64)?.f64()?.clone();
+            Ok(match included {
+                Some(masks) => column
+                    .into_iter()
+                    .zip(&selected)
+                    .map(|(value, &row)| {
+                        value.filter(|_| masks[row as usize].is_some_and(|mask| mask[measurement]))
+                    })
+                    .collect(),
+                None => column,
+            })
+        })
         .collect::<Result<_>>()?;
     let height = if subset { selected.len() } else { len };
     let extrema_only = statistics.iter().all(|statistic| {

@@ -1243,18 +1243,20 @@ fn calendar_groups_screen_each_monitor_window_before_pooling() -> anyhow::Result
     let summary = ViewIndex::new(&workspace, &revision, &replay.settings()?)?;
     assert_eq!(summary.fields()[..2], ["weekday", "hour_of_day"]);
     assert!(summary.field_kinds()[..2] == [FieldKind::Record, FieldKind::Record]);
+    // Each measurement is screened on its own: a bad status reading removes
+    // the status of its minute, while that minute's PM2.5 still counts.
     assert_eq!(
         summary.read(&workspace, &revision, 0..2)?,
         vec![vec![
             Value::Record(0),
             Value::Record(0),
-            Value::Number(34.0),
-            Value::Record(5),
+            Value::Number(70.0),
+            Value::Record(10),
             Value::Number(3.4),
             Value::Record(5),
         ]]
     );
-    for (unit, threshold, expected) in [(TimeUnit::Minute, 66, 11), (TimeUnit::Second, 100, 11)] {
+    for (unit, threshold, expected) in [(TimeUnit::Minute, 66, 13), (TimeUnit::Second, 100, 14)] {
         let mut history = history.clone();
         history.undo();
         history.push(TableEdit::Aggregate {
@@ -1283,7 +1285,7 @@ fn calendar_groups_screen_each_monitor_window_before_pooling() -> anyhow::Result
     let chained = ViewIndex::new(&workspace, &revision, &replay.settings()?)?;
     assert_eq!(
         chained.read(&workspace, &revision, 0..1)?[0][1],
-        Value::Number(34.0)
+        Value::Number(70.0)
     );
     Ok(())
 }
@@ -1752,6 +1754,129 @@ fn source_local_time_drives_table_plot_and_saved_calendar_aggregation() -> anyho
             .table(&fields)?
             .read(0..3)?,
         vec![timestamps(&[utc, utc]); 3]
+    );
+    Ok(())
+}
+
+#[test]
+fn completeness_screens_each_measurement_at_its_own_cadence() -> anyhow::Result<()> {
+    use sensor_workbench::table_view::{
+        Aggregation, CompletenessScreen, Statistic, TableHistory, TimeBin, TimeUnit,
+    };
+
+    // Rows every 10 s with a temperature in each and PM2.5 once a minute.
+    // Temperature is missing for the last third of the second five minutes,
+    // and the third five minutes has only half a minute of rows.
+    let mut log = String::from("timestamp,pm25,temperature_c\n");
+    for step in 0..(10 * 6 + 4) {
+        let seconds = step * 10;
+        let pm = if seconds % 60 == 0 {
+            (seconds / 60 + 1).to_string()
+        } else {
+            String::new()
+        };
+        let temperature = if (400..500).contains(&seconds) {
+            String::new()
+        } else {
+            "20".to_owned()
+        };
+        log.push_str(&format!(
+            "2026-01-05T00:{:02}:{:02}Z,{pm},{temperature}\n",
+            seconds / 60,
+            seconds % 60
+        ));
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    fs::write(root.join("monitor.csv"), log)?;
+    let workspace = temp.path().join("workspace");
+    let mut revision = ingest::scan(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    revision.sources[0].schema.sampling_seconds = Some(10);
+    assert_eq!(
+        revision.sources[0].field_cadence_ms.as_ref().unwrap()["PM2.5"],
+        60_000
+    );
+
+    let pm = "particle-monitor_PM2.5";
+    let temperature = "particle-monitor_Temperature";
+    let five_minutes = || TimeBin {
+        field: "timestamp".into(),
+        amount: 5,
+        unit: TimeUnit::Minute,
+    };
+    let aggregate =
+        |revision: &sensor_workbench::model::Revision| -> anyhow::Result<Vec<Vec<Value>>> {
+            let mut history = TableHistory::new(TableLayout::Full);
+            history.push(TableEdit::Columns {
+                fields: Some(vec!["timestamp".into(), pm.into(), temperature.into()]),
+            })?;
+            history.push(TableEdit::Aggregate {
+                specification: Aggregation {
+                    confidence: 95,
+                    time_basis: Default::default(),
+                    group_by: Vec::new(),
+                    values: vec![pm.into(), temperature.into()],
+                    statistics: vec![Statistic::Mean, Statistic::Count],
+                    time: Some(five_minutes()),
+                    calendar: None,
+                    completeness: Some(CompletenessScreen {
+                        interval: five_minutes(),
+                        minimum_percent: 100,
+                    }),
+                },
+            })?;
+            let index = ViewIndex::new(&workspace, revision, &history.settings()?)?;
+            Ok(index
+                .read(&workspace, revision, 0..index.row_count())?
+                .into_iter()
+                .map(|row| row[1..].to_vec())
+                .collect())
+        };
+    // PM2.5 is judged by five readings expected in five minutes, not by the
+    // thirty rows. The incomplete temperature is blank, its count too, while
+    // that window's PM2.5 stays; the third window, incomplete for both, goes.
+    assert_eq!(
+        aggregate(&revision)?,
+        vec![
+            vec![
+                Value::Number(3.0),
+                Value::Record(5),
+                Value::Number(20.0),
+                Value::Record(30),
+            ],
+            vec![
+                Value::Number(8.0),
+                Value::Record(5),
+                Value::Missing,
+                Value::Missing,
+            ],
+        ]
+    );
+
+    // A cadence declared for the field comes before the measured one.
+    let field = revision.sources[0]
+        .schema
+        .fields
+        .iter_mut()
+        .find(|field| field.name == "PM2.5")
+        .unwrap();
+    field.sampling_seconds = Some(30);
+    // A schema change makes a new revision, which is not given the earlier
+    // revision's kept results.
+    revision.id.push_str("-declared");
+    assert_eq!(
+        aggregate(&revision)?,
+        vec![vec![
+            Value::Missing,
+            Value::Missing,
+            Value::Number(20.0),
+            Value::Record(30),
+        ]]
     );
     Ok(())
 }

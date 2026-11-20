@@ -279,6 +279,20 @@ fn median(samples: &mut [f64]) -> f64 {
     }
 }
 
+/// The `q` quantile with linear interpolation between the readings either
+/// side of its position, NumPy's default: q · (n − 1) from the smallest.
+fn quantile(samples: &mut [f64], q: f64) -> f64 {
+    let position = q * (samples.len() - 1) as f64;
+    let low = position.floor() as usize;
+    let fraction = position - low as f64;
+    let (_, lower, above) = samples.select_nth_unstable_by(low, f64::total_cmp);
+    let lower = *lower;
+    match above.iter().copied().min_by(f64::total_cmp) {
+        Some(higher) if fraction > 0.0 => lower + (higher - lower) * fraction,
+        _ => lower,
+    }
+}
+
 impl Measures {
     fn add(&mut self, value: &Value) {
         if let Some(number) = numeric(value) {
@@ -314,6 +328,10 @@ impl Measures {
         )
     }
 
+    fn samples(&mut self) -> &mut [f64] {
+        self.extra.as_mut().unwrap().samples.as_mut().unwrap()
+    }
+
     /// The sample standard deviation (n − 1).
     fn std(&self) -> f64 {
         let variance = self.extra.as_ref().unwrap().variance.as_ref().unwrap();
@@ -329,7 +347,9 @@ impl Measures {
             Statistic::Mean => self.sum / self.count as f64,
             Statistic::Min => self.min,
             Statistic::Max => self.max,
-            Statistic::Median => median(self.extra.as_mut().unwrap().samples.as_mut().unwrap()),
+            Statistic::Median => median(self.samples()),
+            Statistic::Q1 => quantile(self.samples(), 0.25),
+            Statistic::Q3 => quantile(self.samples(), 0.75),
             Statistic::Std | Statistic::Se | Statistic::CiLow | Statistic::CiHigh
                 if self.count < 2 =>
             {
@@ -587,7 +607,10 @@ fn compute(
     } else {
         None
     };
-    let track_median = spec.statistics.contains(&Statistic::Median);
+    let track_median = spec
+        .statistics
+        .iter()
+        .any(|statistic| matches!(statistic, Statistic::Median | Statistic::Q1 | Statistic::Q3));
     let track_std = spec.statistics.iter().any(|statistic| {
         matches!(
             statistic,
@@ -678,14 +701,19 @@ fn compute(
                 if offset % 1024 == 0 {
                     check_cancelled()?;
                 }
-                if let Some((monitor, column, spec, screened)) = &screening {
-                    if !screened
-                        .key(&row[*monitor], &row[*column], &spec.interval, zone)?
-                        .is_some_and(|key| screened.allows(key))
-                    {
-                        continue;
+                // Which measurements count in this reading's window.
+                let counted = match &screening {
+                    Some((monitor, column, spec, screened)) => {
+                        match screened
+                            .key(&row[*monitor], &row[*column], &spec.interval, zone)?
+                            .and_then(|key| screened.allows(key))
+                        {
+                            Some(mask) => Some(mask),
+                            None => continue,
+                        }
                     }
-                }
+                    None => None,
+                };
                 let window = if let Some((column, bin)) = time.zip(spec.time.as_ref()) {
                     let Value::Timestamp(timestamp) = row[column] else {
                         continue;
@@ -711,8 +739,12 @@ fn compute(
                 }
                 key.rotate_left(group_columns_before_calendar);
                 let measurements = groups.entry(key).or_insert_with(fresh);
-                for (measurement, &column) in measurements.iter_mut().zip(&values) {
-                    measurement.add(&row[column]);
+                for (offset, (measurement, &column)) in
+                    measurements.iter_mut().zip(&values).enumerate()
+                {
+                    if counted.is_none_or(|mask| mask[offset]) {
+                        measurement.add(&row[column]);
+                    }
                 }
             }
             Ok(())
@@ -726,6 +758,12 @@ fn compute(
         // Restore the displayed column order before attaching the statistics.
         key.rotate_right(group_columns_before_calendar);
         for measure in &mut measurements {
+            // A measurement screened out of every window in this row is
+            // blank, its count too, rather than counting zero readings.
+            if screening.is_some() && measure.count == 0 {
+                key.extend(spec.statistics.iter().map(|_| Value::Missing));
+                continue;
+            }
             key.extend(
                 spec.statistics
                     .iter()
@@ -878,5 +916,32 @@ mod interval_tests {
         ] {
             assert_eq!(one.result_at(statistic, 95), Value::Missing);
         }
+    }
+
+    #[test]
+    fn quartiles_interpolate_as_numpy_does() {
+        // np.percentile(values, [25, 50, 75]) with the default "linear" method.
+        for (values, expected) in [
+            (vec![4.0, 1.0, 3.0, 2.0], [1.75, 2.5, 3.25]),
+            (vec![5.0, 1.0, 4.0, 2.0, 3.0], [2.0, 3.0, 4.0]),
+            (vec![3.0, 1.0, 2.0], [1.5, 2.0, 2.5]),
+            (vec![10.0, 0.0, 7.0, 2.0, 2.0, 9.0], [2.0, 4.5, 8.5]),
+            (vec![7.0], [7.0, 7.0, 7.0]),
+        ] {
+            let mut measures = Measures {
+                extra: Some(Box::new(ExtraMeasures {
+                    samples: Some(Vec::new()),
+                    variance: None,
+                })),
+                ..Measures::default()
+            };
+            for &value in &values {
+                measures.add_number(value);
+            }
+            let got = [Statistic::Q1, Statistic::Median, Statistic::Q3]
+                .map(|statistic| measures.result(statistic));
+            assert_eq!(got, expected.map(Value::Number), "{values:?}");
+        }
+        assert_eq!(Measures::default().result(Statistic::Q3), Value::Missing);
     }
 }
