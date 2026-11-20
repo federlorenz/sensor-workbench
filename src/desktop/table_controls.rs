@@ -280,8 +280,17 @@ impl Controls {
 pub(super) enum Action {
     Edit(TableEdit),
     Undo,
+    /// Redo the next step, if it still fits.
     Redo,
+    /// Redo steps until the last, or one that no longer fits.
+    RedoAll,
+    /// Remove every step after the current one.
+    BreakHistory,
 }
+
+/// The next step to redo, when it no longer fits after the steps before it:
+/// its position in the history, and why.
+pub(super) type RedoBlock = Option<(usize, String)>;
 
 fn toolbar_icon(
     ui: &mut egui::Ui,
@@ -310,6 +319,7 @@ pub(super) fn history_buttons(
     ui: &mut egui::Ui,
     idle: bool,
     history: Option<&TableHistory>,
+    blocked: &RedoBlock,
 ) -> Option<Action> {
     let undo = toolbar_icon(
         ui,
@@ -317,11 +327,15 @@ pub(super) fn history_buttons(
         egui::include_image!("../../assets/phosphor/arrow-u-up-left.png"),
         "Undo",
     );
+    let label = match blocked {
+        Some((index, reason)) => format!("Redo: step {} cannot be applied. {reason}", index + 1),
+        None => "Redo".to_owned(),
+    };
     let redo = toolbar_icon(
         ui,
-        idle && history.is_some_and(|h| h.cursor() < h.edits().len()),
+        idle && blocked.is_none() && history.is_some_and(|h| h.cursor() < h.edits().len()),
         egui::include_image!("../../assets/phosphor/arrow-u-up-right.png"),
-        "Redo",
+        &label,
     );
     if undo {
         Some(Action::Undo)
@@ -332,15 +346,64 @@ pub(super) fn history_buttons(
     }
 }
 
-pub(super) fn show_history(ui: &mut egui::Ui, history: &TableHistory) {
+/// The view's steps: applied ones, then undone ones to redo, with the next
+/// step marked when it no longer fits, and buttons to redo all or remove the
+/// undone steps.
+pub(super) fn show_history(
+    ui: &mut egui::Ui,
+    history: &TableHistory,
+    blocked: &RedoBlock,
+    idle: bool,
+) -> Option<Action> {
+    let error = ui.visuals().error_fg_color;
     for (index, edit) in history.edits().iter().enumerate() {
         let label = format!("{}. {}", index + 1, edit.label());
-        if index < history.cursor() {
-            ui.label(label);
-        } else {
-            ui.weak(label);
+        match blocked {
+            Some((at, reason)) if *at == index => {
+                ui.colored_label(error, format!("{label}: cannot be applied"));
+                ui.indent(index, |ui| ui.colored_label(error, reason));
+            }
+            _ if index < history.cursor() => {
+                ui.label(label);
+            }
+            _ => {
+                ui.weak(label);
+            }
         }
     }
+    let later = history.edits().len() - history.cursor();
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        let redo_all = ui
+            .add_enabled(
+                idle && later > 0 && blocked.is_none(),
+                egui::Button::new("Redo all"),
+            )
+            .on_hover_text("Redo the undone steps in order, stopping at one that no longer fits.");
+        if let Some((at, reason)) = blocked {
+            redo_all.on_disabled_hover_text(format!("Step {} cannot be applied. {reason}", at + 1));
+        } else if redo_all.clicked() {
+            action = Some(Action::RedoAll);
+        }
+        if ui
+            .add_enabled(idle && later > 0, egui::Button::new("Break history"))
+            .on_hover_text(format!(
+                "Remove the {later} step{} after step {}, to start a new history from here.",
+                if later == 1 { "" } else { "s" },
+                history.cursor()
+            ))
+            .clicked()
+        {
+            action = Some(Action::BreakHistory);
+        }
+    });
+    if later > 0 && blocked.is_none() {
+        ui.weak(
+            "Undone steps stay after a new change, and are redone on top of it while they \
+             still fit.",
+        );
+    }
+    action
 }
 
 /// What the History section's step buttons asked for.
@@ -698,6 +761,9 @@ impl Desktop {
         let history = doc
             .filter(|_| self.tab == Tab::Table)
             .and_then(|doc| doc.table_history(doc.active_view()));
+        let blocked = active
+            .filter(|_| history.is_some())
+            .and_then(|view| self.redo_block(view));
         let idle = self.job.is_none();
         let mut action = None;
         let selectable = self.selectable_display_view();
@@ -732,7 +798,7 @@ impl Desktop {
                     name: self.view_name.clone(),
                 });
             }
-            action = history_buttons(ui, idle, history);
+            action = history_buttons(ui, idle, history, &blocked);
             if selectable.is_some() {
                 cycle = toolbar_icon(
                     ui,
@@ -948,6 +1014,7 @@ impl Desktop {
         }
         let empty = TableHistory::default();
         let history = doc.table_history(view).unwrap_or(&empty);
+        let blocked = self.redo_block(view);
         let mut expanded = self.table_controls.section;
         let controls = &mut self.table_controls.drafts;
         let mut action = None;
@@ -1261,7 +1328,10 @@ impl Desktop {
                                     .push_id(index, |ui| ui.small_button("Remove").clicked())
                                     .inner
                                 {
-                                    action = Some(Action::Edit(TableEdit::RemoveFilter { index }));
+                                    action = Some(Action::Edit(TableEdit::RemoveFilter {
+                                        index,
+                                        filter: None,
+                                    }));
                                 }
                             });
                         }
@@ -1296,7 +1366,9 @@ impl Desktop {
                     }
                 }
                 Section::History => {
-                    show_history(ui, history);
+                    if let Some(chosen) = show_history(ui, history, &blocked, idle) {
+                        action = Some(chosen);
+                    }
                     steps_action = steps_buttons(ui, history, idle);
                 }
             },
@@ -1359,7 +1431,120 @@ impl Desktop {
         }
     }
 
+    /// Whether the view's next step to redo no longer fits, and why.
+    pub(super) fn redo_block(&self, view: u64) -> RedoBlock {
+        use std::hash::{Hash, Hasher};
+        let doc = self.document.as_ref()?;
+        let history = doc.table_history(view)?;
+        let revision = self.revision.as_ref()?;
+        history.edits().get(history.cursor())?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (view, &revision.id, serde_json::to_string(history).ok()?).hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some((checked, block)) = &*self.redo_check.borrow() {
+            if *checked == key {
+                return block.clone();
+            }
+        }
+        let block = match sensor_workbench::steps::next_step(history, revision)? {
+            Ok(_) => None,
+            Err(error) => Some((history.cursor(), format!("{error:#}"))),
+        };
+        *self.redo_check.borrow_mut() = Some((key, block.clone()));
+        block
+    }
+
+    /// Redo one step or all that fit, or remove the steps after the current
+    /// one.
+    fn apply_history_action(&mut self, view: u64, action: Action) -> Result<()> {
+        let doc = self.document.as_ref().unwrap();
+        let mut history = doc.table_history(view).cloned().unwrap_or_default();
+        if matches!(action, Action::BreakHistory) {
+            let at = history.cursor();
+            let removed = history.break_history();
+            *self.document.as_mut().unwrap().table_history_mut(view)? = history;
+            self.status = format!(
+                "Removed {removed} step{} after step {at}.",
+                if removed == 1 { "" } else { "s" }
+            );
+            self.error = false;
+            return Ok(());
+        }
+        let revision = self.revision.as_ref().unwrap();
+        let start = history.cursor();
+        let (redone, failure) = if matches!(action, Action::RedoAll) {
+            sensor_workbench::steps::redo_all(&mut history, revision)
+        } else {
+            match sensor_workbench::steps::next_step(&history, revision) {
+                None => (0, None),
+                Some(step) => match step.and_then(|step| history.redo_as(step)) {
+                    Ok(()) => (1, None),
+                    Err(error) => (0, Some(error)),
+                },
+            }
+        };
+        let redone_edits = history.edits()[start..start + redone].to_vec();
+        let plot_edits: Vec<_> = redone_edits
+            .iter()
+            .filter_map(|edit| match edit {
+                TableEdit::Plot { edit } => Some(edit.clone()),
+                _ => None,
+            })
+            .collect();
+        let table_changed = plot_edits.len() < redone_edits.len();
+        if !plot_edits.is_empty() {
+            let settings = history.plot_settings();
+            if plot_edits.iter().all(appearance_only) {
+                self.plot_display.update_appearance(view, &settings);
+            } else {
+                self.plot_generation = self.plot_generation.wrapping_add(1);
+            }
+            if let Some(controls) = self.plot_controls.get_mut(&view) {
+                for edit in &plot_edits {
+                    controls.restore(edit, settings.clone());
+                }
+            }
+        }
+        if table_changed {
+            self.install_table_history(view, history)?;
+        } else {
+            *self.document.as_mut().unwrap().table_history_mut(view)? = history;
+        }
+        let done = match redone {
+            0 => String::new(),
+            1 => "Redid 1 step. ".to_owned(),
+            count => format!("Redid {count} steps. "),
+        };
+        match failure {
+            Some(error) => {
+                let index = start + redone;
+                let doc = self.document.as_ref().unwrap();
+                let label = doc
+                    .table_history(view)
+                    .and_then(|history| history.edits().get(index))
+                    .map(TableEdit::label)
+                    .unwrap_or_default();
+                self.status = format!(
+                    "{done}Step {} ({label}) cannot be applied: {error:#}",
+                    index + 1
+                );
+                self.error = true;
+            }
+            None => {
+                self.status = done.trim_end().to_owned();
+                self.error = false;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_table_action(&mut self, view: u64, action: Action) -> Result<()> {
+        if matches!(
+            action,
+            Action::Redo | Action::RedoAll | Action::BreakHistory
+        ) {
+            return self.apply_history_action(view, action);
+        }
         let doc = self.document.as_ref().unwrap();
         let mut history = doc.table_history(view).cloned().unwrap_or_default();
         let affected = match &action {
@@ -1368,7 +1553,7 @@ impl Desktop {
                 .cursor()
                 .checked_sub(1)
                 .and_then(|i| history.edits().get(i)),
-            Action::Redo => history.edits().get(history.cursor()),
+            Action::Redo | Action::RedoAll | Action::BreakHistory => None,
         };
         let Some(affected) = affected else {
             return Ok(());
@@ -1387,20 +1572,11 @@ impl Desktop {
                 validate_view(self.revision.as_ref().unwrap(), &history.settings()?)?;
             }
             Action::Undo => history.undo(),
-            Action::Redo => history.redo(),
+            Action::Redo | Action::RedoAll | Action::BreakHistory => unreachable!(),
         }
         if let Some(edit) = plot {
             let settings = history.plot_settings();
-            if matches!(
-                edit,
-                sensor_workbench::plot_view::PlotEdit::Legend { .. }
-                    | sensor_workbench::plot_view::PlotEdit::Visual { .. }
-                    | sensor_workbench::plot_view::PlotEdit::Canvas { .. }
-                    | sensor_workbench::plot_view::PlotEdit::Panel { .. }
-                    | sensor_workbench::plot_view::PlotEdit::Components { .. }
-                    | sensor_workbench::plot_view::PlotEdit::Axes { .. }
-                    | sensor_workbench::plot_view::PlotEdit::References { .. }
-            ) {
+            if appearance_only(&edit) {
                 self.plot_display.update_appearance(view, &settings);
             } else {
                 self.plot_generation = self.plot_generation.wrapping_add(1);
@@ -1432,6 +1608,21 @@ impl Desktop {
         self.table_session = self.table_session.wrapping_add(1);
         Ok(())
     }
+}
+
+/// Whether a plot step changes only how the prepared plot is drawn.
+fn appearance_only(edit: &sensor_workbench::plot_view::PlotEdit) -> bool {
+    use sensor_workbench::plot_view::PlotEdit;
+    matches!(
+        edit,
+        PlotEdit::Legend { .. }
+            | PlotEdit::Visual { .. }
+            | PlotEdit::Canvas { .. }
+            | PlotEdit::Panel { .. }
+            | PlotEdit::Components { .. }
+            | PlotEdit::Axes { .. }
+            | PlotEdit::References { .. }
+    )
 }
 
 pub(super) fn heading(field: &str) -> &str {
@@ -1849,6 +2040,105 @@ mod tests {
     }
 
     #[test]
+    fn redo_reports_a_step_that_no_longer_fits_and_break_history_removes_it() -> Result<()> {
+        use sensor_workbench::{
+            ingest,
+            model::Config,
+            plot_view::{PlotEdit, PlotGeneral, PlotType},
+            table_view::{Aggregation, Statistic},
+        };
+        use std::path::Path;
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(Path::new("demo/logs"), &workspace, &config)?;
+        let mut doc = Document::new(workspace, revision.id.clone());
+        let view = doc.add_table(TableLayout::Full)?;
+        doc.select_view(view);
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision);
+        let pm = "particle-monitor_PM2.5";
+        let history = |desktop: &Desktop| {
+            desktop
+                .document
+                .as_ref()
+                .unwrap()
+                .table_history(view)
+                .unwrap()
+                .clone()
+        };
+        let plot = TableEdit::Plot {
+            edit: PlotEdit::General {
+                settings: PlotGeneral {
+                    plot_type: PlotType::Histogram,
+                    x: Vec::new(),
+                    y: vec![pm.into()],
+                    rows: Vec::new(),
+                },
+            },
+        };
+        let sort = TableEdit::Sort {
+            by: Some(Sort {
+                field: pm.into(),
+                descending: true,
+            }),
+        };
+        for edit in [plot.clone(), sort] {
+            desktop.apply_table_action(view, Action::Edit(edit))?;
+        }
+        desktop.apply_table_action(view, Action::Undo)?;
+        desktop.apply_table_action(view, Action::Undo)?;
+        // A plot step and the sort are redone together.
+        desktop.apply_table_action(view, Action::RedoAll)?;
+        assert_eq!(history(&desktop).cursor(), 2);
+        assert_eq!(desktop.status, "Redid 2 steps.");
+        assert!(!desktop.error);
+        desktop.apply_table_action(view, Action::Undo)?;
+
+        // After aggregating, the sort's column is gone: redo stops there.
+        desktop.apply_table_action(
+            view,
+            Action::Edit(TableEdit::Aggregate {
+                specification: Aggregation {
+                    confidence: 95,
+                    time_basis: Default::default(),
+                    group_by: vec!["room".into()],
+                    values: vec![pm.into()],
+                    statistics: vec![Statistic::Mean],
+                    time: None,
+                    calendar: None,
+                    completeness: None,
+                },
+            }),
+        )?;
+        assert_eq!(
+            (history(&desktop).cursor(), history(&desktop).edits().len()),
+            (2, 3)
+        );
+        let (at, reason) = desktop.redo_block(view).expect("the sort no longer fits");
+        assert_eq!(at, 2);
+        assert!(reason.contains(pm), "{reason}");
+        for action in [Action::Redo, Action::RedoAll] {
+            desktop.apply_table_action(view, action)?;
+            assert!(desktop.error);
+            assert!(
+                desktop.status.starts_with("Step 3 (Sort"),
+                "{}",
+                desktop.status
+            );
+            assert_eq!(history(&desktop).cursor(), 2);
+        }
+
+        // Breaking the history removes it, leaving nothing to redo.
+        desktop.apply_table_action(view, Action::BreakHistory)?;
+        assert_eq!(desktop.status, "Removed 1 step after step 2.");
+        assert_eq!(history(&desktop).edits().len(), 2);
+        assert_eq!(desktop.redo_block(view), None);
+        Ok(())
+    }
+
+    #[test]
     fn background_views_keep_their_prepared_tables_within_the_cap() -> Result<()> {
         use sensor_workbench::{ingest, model::Config, query::ViewIndex};
         use std::path::Path;
@@ -2064,8 +2354,21 @@ mod tests {
             .unwrap()
             .table_history(view)
             .unwrap();
-        assert_eq!(history.edits().len(), 1);
+        // The undone aggregation stays after the new sort, to be redone on
+        // top of it with the sidebar inputs saved with it.
+        assert_eq!(history.edits().len(), 2);
+        assert_eq!(history.cursor(), 1);
         assert!(matches!(history.edits()[0], TableEdit::Sort { .. }));
+        assert!(matches!(history.edits()[1], TableEdit::Aggregate { .. }));
+        assert_eq!(desktop.redo_block(view), None);
+        desktop.apply_table_action(view, Action::Redo)?;
+        let settings = &desktop.active_table_state().unwrap().settings;
+        assert!(settings.is_aggregated());
+        assert_eq!(
+            serde_json::to_value(&desktop.table_controls.drafts)?["aggregate"],
+            after["aggregate"]
+        );
+        desktop.apply_table_action(view, Action::Undo)?;
         desktop.apply_table_action(view, Action::Undo)?;
         assert_eq!(
             serde_json::to_value(&desktop.table_controls.drafts)?,

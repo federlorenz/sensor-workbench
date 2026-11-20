@@ -790,10 +790,11 @@ impl Desktop {
             return;
         };
         let idle = self.job.is_none();
+        let blocked = self.redo_block(view);
         let mut action = ui
             .horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                history_buttons(ui, idle, Some(history))
+                history_buttons(ui, idle, Some(history), &blocked)
             })
             .inner;
         let mut steps_action = None;
@@ -870,7 +871,9 @@ impl Desktop {
             ],
             |ui, section| {
                 if section == History {
-                    show_history(ui, history);
+                    if let Some(chosen) = show_history(ui, history, &blocked, idle) {
+                        action = Some(chosen);
+                    }
                     steps_action = steps_buttons(ui, history, idle);
                     return;
                 }

@@ -106,9 +106,9 @@ pub fn apply(steps: &Steps, revision: &Revision) -> Applied {
     let mut failure = None;
     let mut applied = 0;
     for (index, step) in steps.steps.iter().enumerate() {
-        match apply_step(&history, step, revision) {
-            Ok(next) => {
-                history = next;
+        match check_step(&history, step, revision) {
+            Ok(step) => {
+                history.push(step).expect("a checked step applies");
                 applied += 1;
             }
             Err(error) => {
@@ -143,11 +143,30 @@ pub fn apply(steps: &Steps, revision: &Revision) -> Applied {
     }
 }
 
-fn apply_step(
-    history: &TableHistory,
-    step: &TableEdit,
-    revision: &Revision,
-) -> Result<TableHistory> {
+/// Check the history's next step against the dataset, as Redo applies it:
+/// None when there is no step to redo, or the step ready to apply, or why it
+/// no longer fits after the steps before it.
+pub fn next_step(history: &TableHistory, revision: &Revision) -> Option<Result<TableEdit>> {
+    let step = history.edits().get(history.cursor())?;
+    Some(check_step(history, step, revision))
+}
+
+/// Redo steps until one does not fit, or there are none left; returns how
+/// many were redone, and why the next could not be, if one could not.
+pub fn redo_all(history: &mut TableHistory, revision: &Revision) -> (usize, Option<anyhow::Error>) {
+    let mut redone = 0;
+    while let Some(step) = next_step(history, revision) {
+        match step.and_then(|step| history.redo_as(step)) {
+            Ok(()) => redone += 1,
+            Err(error) => return (redone, Some(error)),
+        }
+    }
+    (redone, None)
+}
+
+/// A step checked against the dataset's columns and the history's applied
+/// steps, with a calculation's result type worked out again.
+fn check_step(history: &TableHistory, step: &TableEdit, revision: &Revision) -> Result<TableEdit> {
     let settings = history.settings()?;
     // A calculation's result type is worked out from the columns it reads,
     // which may differ in this dataset.
@@ -166,12 +185,13 @@ fn apply_step(
         step => step.clone(),
     };
     let mut next = history.clone();
-    next.push(step)?;
+    next.break_history();
+    next.push(step.clone())?;
     let settings = next.settings()?;
     validate_view(revision, &settings)?;
     let fields = view_columns(revision, &settings).selected;
     table_field_kinds(revision, &settings, &fields)?;
-    Ok(next)
+    Ok(step)
 }
 
 #[cfg(test)]
@@ -341,6 +361,63 @@ mod tests {
         let applied = apply(&steps, &revision);
         assert!(applied.is_complete());
         assert!(!applied.plot_issues.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn redo_stops_at_a_step_that_no_longer_fits_until_it_is_fixed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let calculate = |target: &str, expression: String| TableEdit::ColumnValues {
+            edit: ColumnEdit::Calculate {
+                target: target.into(),
+                expression,
+                kind: ColumnKind::Number,
+            },
+        };
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(calculate("double", format!("col('{PM}') * 2")))?;
+        history.push(TableEdit::Sort {
+            by: Some(Sort {
+                field: "double".into(),
+                descending: true,
+            }),
+        })?;
+        history.undo();
+        history.undo();
+        // Aggregating first leaves no PM column for the calculation to read.
+        let mut aggregate = self::steps()[2].clone();
+        if let TableEdit::Aggregate { specification } = &mut aggregate {
+            specification.values = vec![PM.into()];
+        }
+        history.push(aggregate)?;
+        validate_view(&revision, &history.settings()?)?;
+        assert_eq!(history.edits().len(), 3);
+        let error = next_step(&history, &revision).unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains(PM), "{error:#}");
+        let (redone, failure) = redo_all(&mut history, &revision);
+        assert_eq!(redone, 0);
+        assert!(failure.is_some());
+        assert_eq!((history.cursor(), history.edits().len()), (1, 3));
+
+        // A step that puts the column back lets both redo.
+        history.push(calculate(PM, format!("col('{PM}_mean')")))?;
+        if let Err(error) = next_step(&history, &revision).unwrap() {
+            panic!("{error:#}");
+        }
+        let (redone, failure) = redo_all(&mut history, &revision);
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(redone, 2);
+        assert_eq!(history.cursor(), history.edits().len());
+        assert!(next_step(&history, &revision).is_none());
+        let settings = history.settings()?;
+        assert_eq!(settings.sort.unwrap().field, "double");
+        validate_view(&revision, &history.settings()?)?;
         Ok(())
     }
 

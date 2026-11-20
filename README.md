@@ -284,7 +284,24 @@ cargo run --locked
    next operation. The **Undo** and **Redo** icons are at the top of the
    table sidebar. **Undo** restores the table and sidebar inputs from before
    Apply, and **Redo** restores the post-Apply state. **History** lists
-   the operations.
+   the operations: applied ones, then undone ones (dimmed). Applying a
+   change after undoing inserts it after the current step and keeps the
+   undone steps after it, so they can be redone on top of the change.
+   **Redo** redoes the next step and **Redo all** redoes them in order to
+   the end. Each step is checked first against the view's columns and the
+   steps before it, as importing steps checks them, with a calculation's
+   result type worked out again; a step that no longer fits (such as a sort
+   by a column an inserted aggregation removed) is not applied, and redoing
+   stops there. That step is shown in red in **History** on both sidebars
+   with the reason, **Redo** and **Redo all** are unavailable and their
+   tooltips give the reason, and the status bar repeats it. The step stays
+   in the history: once a later change makes it fit again (say, a
+   calculated column restoring the missing column), it can be redone.
+   **Remove filter** steps record the filter they removed, so they remove
+   the same filter wherever inserted steps moved it. **Break history**
+   deletes every step after the current one, to start a clean history from
+   there; it is not itself an undoable step. A saved view opens even when
+   its undone steps no longer fit; only the applied steps must.
    Use the **Save** icon in the left sidebar to name the current view and save
    its edits and undo/redo position in the open dataset. The **Load** icon
    lists saved Full, Simplified, and Coverage views, and includes an option

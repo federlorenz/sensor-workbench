@@ -480,6 +480,9 @@ struct Desktop {
     background: background::KeptViews<background::Kept>,
     app_settings: app_settings::AppSettings,
     show_memory_settings: bool,
+    /// Whether a view's next step to redo fits, for its history and the
+    /// source revision; checked once per change, not every frame.
+    redo_check: std::cell::RefCell<Option<(u64, table_controls::RedoBlock)>>,
     show_activity: bool,
     sources_open: bool,
     source_table: source_table::SourcesTable,
@@ -897,6 +900,7 @@ impl Default for Desktop {
             ),
             app_settings: app_settings::AppSettings::default(),
             show_memory_settings: false,
+            redo_check: Default::default(),
             show_activity: false,
             sources_open: false,
             source_table: source_table::SourcesTable::default(),
