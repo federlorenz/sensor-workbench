@@ -748,6 +748,12 @@ impl TableHistory {
         Ok(later)
     }
 
+    /// Show the next step's saved sidebar inputs, as after undoing it, so
+    /// that it can be changed or replaced.
+    pub fn restore_next_draft(&mut self) {
+        self.restore_before = self.cursor < self.edits.len();
+    }
+
     /// Remove every step after the current one.
     pub fn break_history(&mut self) -> usize {
         let removed = self.edits.len() - self.cursor;

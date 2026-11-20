@@ -831,7 +831,8 @@ impl PlotEdit {
         Ok(())
     }
 
-    pub(crate) fn apply(&self, plot: &mut PlotSettings) {
+    /// Set the section of `plot` this edit applies to.
+    pub fn apply(&self, plot: &mut PlotSettings) {
         match self {
             Self::General { settings } => plot.general.clone_from(settings),
             Self::Grouping { columns } => plot.groups.clone_from(columns),
