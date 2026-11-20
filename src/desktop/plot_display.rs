@@ -1,4 +1,5 @@
 use super::{
+    background::{Kept, Part, Prepared},
     plot_render::{
         export, render_bitmap, series_colors, ExportFormat, Figure, PreparedPlot, SeriesColors,
     },
@@ -139,9 +140,70 @@ pub(super) struct PlotDisplay {
     appearance: Appearance,
     fixed_preview: bool,
     colors: BTreeMap<u64, SeriesColors>,
+    /// What `data`, or the plot being prepared, was prepared from.
+    prepared: Option<Prepared>,
+}
+
+/// A plot kept for a view in the background, with its drawn preview.
+pub(super) struct KeptPlot {
+    data: Arc<PreparedPlot>,
+    chart: Option<egui::TextureHandle>,
+    chart_dpi: f64,
+    appearance: Appearance,
 }
 
 impl PlotDisplay {
+    /// Hand over the shown plot to keep in the background, with its view,
+    /// what it was prepared from and its size in bytes. Only a finished plot
+    /// is handed over; the display is left empty either way.
+    pub(super) fn take_for_background(&mut self) -> Option<(u64, Prepared, KeptPlot, usize)> {
+        let kept = match (self.key, self.prepared.take(), self.data.take()) {
+            (Some(key), Some(prepared), Some(data)) if self.pending.is_none() => {
+                let chart_bytes = self
+                    .chart
+                    .as_ref()
+                    .map_or(0, |chart| chart.size().into_iter().product::<usize>() * 4);
+                let bytes = data.memory_bytes() + chart_bytes;
+                Some((
+                    key.view,
+                    prepared,
+                    KeptPlot {
+                        data,
+                        chart: self.chart.take(),
+                        chart_dpi: self.chart_dpi,
+                        appearance: self.appearance.clone(),
+                    },
+                    bytes,
+                ))
+            }
+            _ => None,
+        };
+        self.hide();
+        kept
+    }
+
+    /// Show a plot kept in the background.
+    fn restore(&mut self, prepared: Prepared, kept: KeptPlot) {
+        self.pending = None;
+        self.data = Some(kept.data);
+        self.chart = kept.chart;
+        self.chart_dpi = kept.chart_dpi;
+        self.appearance = kept.appearance;
+        self.message.clear();
+        self.prepared = Some(prepared);
+    }
+
+    /// The view whose plot is held, if any.
+    pub(super) fn view(&self) -> Option<u64> {
+        self.key.map(|key| key.view)
+    }
+
+    /// Whether `forget_stale` would drop the plot.
+    pub(super) fn is_stale(&self, table: u64, settings: u64) -> bool {
+        self.key
+            .is_some_and(|key| key.table != table || key.settings != settings)
+    }
+
     /// Drop a plot prepared for other table or plot settings.
     pub(super) fn forget_stale(&mut self, table: u64, settings: u64) {
         if self
@@ -157,6 +219,7 @@ impl PlotDisplay {
         self.pending = None;
         self.data = None;
         self.chart = None;
+        self.prepared = None;
         self.message.clear();
     }
 
@@ -336,6 +399,19 @@ impl PlotDisplay {
 }
 
 impl Desktop {
+    /// Keep the shown plot in the background, if it is finished.
+    pub(super) fn keep_plot_in_background(&mut self) {
+        if let Some((view, prepared, kept, bytes)) = self.plot_display.take_for_background() {
+            self.background.keep(
+                view,
+                Part::Plot,
+                prepared,
+                Kept::Plot(Box::new(kept)),
+                bytes,
+            );
+        }
+    }
+
     pub(super) fn show_plot(&mut self, ui: &mut egui::Ui) {
         let Some(view) = self.selectable_display_view() else {
             return;
@@ -348,6 +424,10 @@ impl Desktop {
         let available = ui.available_size();
         let pixels_per_point = ui.ctx().pixels_per_point();
         if self.plot_display.key != Some(key) {
+            // Another view's plot is kept in the background.
+            if self.plot_display.view().is_some_and(|shown| shown != view) {
+                self.keep_plot_in_background();
+            }
             self.plot_display.hide();
             self.plot_display.key = Some(key);
             if let Err(error) = self.start_line_plot(ui.ctx(), view, available) {
@@ -415,6 +495,17 @@ impl Desktop {
                 .join("\n");
             return Ok(());
         }
+        let prepared = Prepared {
+            revision: revision.id.clone(),
+            table: table.settings.clone(),
+            plot: Some(settings.clone()),
+        };
+        if let Some(Kept::Plot(kept)) = self.background.take(view, Part::Plot, &prepared) {
+            self.plot_display.restore(prepared, *kept);
+            self.plot_display.update_appearance(view, &settings);
+            return Ok(());
+        }
+        self.plot_display.prepared = Some(prepared);
         self.plot_display.update_appearance(view, &settings);
         let workspace = doc.workspace.clone();
         let keep_alive = self.project_workspace.clone();
@@ -449,5 +540,46 @@ impl Desktop {
             },
         ));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sensor_workbench::table_view::TableSettings;
+
+    #[test]
+    fn a_finished_plot_moves_to_the_background_and_back() {
+        let prepared = Prepared {
+            revision: "r".into(),
+            table: TableSettings::default(),
+            plot: Some(PlotSettings::default()),
+        };
+        let mut display = PlotDisplay {
+            key: Some(PlotKey {
+                view: 7,
+                table: 1,
+                settings: 2,
+            }),
+            prepared: Some(prepared.clone()),
+            data: Some(Arc::new(PreparedPlot::new(
+                Vec::new(),
+                Default::default(),
+                Vec::new(),
+            ))),
+            chart_dpi: 120.0,
+            ..PlotDisplay::default()
+        };
+        assert_eq!(display.view(), Some(7));
+        assert!(display.is_stale(1, 3) && !display.is_stale(1, 2));
+        let (view, kept_from, kept, bytes) = display.take_for_background().unwrap();
+        assert!(view == 7 && kept_from == prepared && bytes == 0);
+        // The display is empty afterwards, and an empty one hands over nothing.
+        assert!(display.data.is_none() && display.key.is_none());
+        assert!(display.take_for_background().is_none());
+
+        display.restore(kept_from, kept);
+        assert!(display.data.is_some() && display.prepared.is_some());
+        assert_eq!(display.chart_dpi, 120.0);
     }
 }

@@ -17,6 +17,7 @@ epaint_default_fonts = "0.31"
 plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "svg_backend", "line_series", "ab_glyph"] }
 png = "0.18"
 polars = { version = "0.46", default-features = false, features = ["parquet"] }
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 rayon = "1"
 rustc-hash = "2.1"
 regex = "1"

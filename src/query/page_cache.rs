@@ -56,6 +56,11 @@ fn parquet_reader(
 }
 
 impl PageCache {
+    /// The decoded columns kept, in bytes.
+    pub(super) fn bytes(&self) -> usize {
+        self.state.lock().map_or(0, |state| state.bytes)
+    }
+
     fn state(&self) -> Result<std::sync::MutexGuard<'_, State>> {
         self.state
             .lock()

@@ -1419,7 +1419,47 @@ pub struct ViewIndex {
     time_basis: TimeBasis,
 }
 
+/// Roughly how much memory rows of values take: every cell's fixed size,
+/// and text sampled from up to 1,000 evenly spread rows.
+pub fn rows_memory_bytes(rows: &Rows) -> usize {
+    let cells: usize = rows.iter().map(Vec::len).sum();
+    let step = (rows.len() / 1000).max(1);
+    let sampled: Vec<&Vec<Value>> = rows.iter().step_by(step).collect();
+    let text: usize = sampled
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|value| value.memory_bytes() - std::mem::size_of::<Value>())
+        .sum();
+    let text = text * rows.len() / sampled.len().max(1);
+    cells * std::mem::size_of::<Value>() + rows.len() * std::mem::size_of::<Vec<Value>>() + text
+}
+
 impl ViewIndex {
+    /// Roughly how much memory the index keeps: its row selections and sort
+    /// order, aggregated rows, and cached sorted pages. Kept to decide how
+    /// many background views to keep, so an estimate within some tens of
+    /// percent is enough.
+    pub fn memory_bytes(&self) -> usize {
+        let selections: usize = self
+            .blocks
+            .iter()
+            .map(|block| {
+                std::mem::size_of::<ViewBlock>()
+                    + match &block.selection {
+                        Selection::Rows(rows) => rows.len() * std::mem::size_of::<IdxSize>(),
+                        Selection::None | Selection::All => 0,
+                    }
+            })
+            .sum();
+        let order = match &self.order {
+            Some(ViewOrder::Locations(rows)) => rows.len() * std::mem::size_of::<ViewRow>(),
+            Some(ViewOrder::Ranks(ranks)) => ranks.len() * std::mem::size_of::<IdxSize>(),
+            None => 0,
+        };
+        let aggregated = self.aggregate_rows.as_deref().map_or(0, rows_memory_bytes);
+        selections + order + aggregated + self.page_cache.bytes()
+    }
+
     pub fn new(workspace: &Path, revision: &Revision, settings: &TableSettings) -> Result<Self> {
         if settings.aggregate.is_none() && settings.column_edits.is_empty() {
             validate_view(revision, settings)?;

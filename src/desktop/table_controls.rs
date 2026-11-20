@@ -61,6 +61,9 @@ impl TableState {
 
 pub(super) struct PreparedTable {
     pub(super) version: TableVersion,
+    /// What the table was prepared from, so that it can be kept for its view
+    /// in the background and used again while those settings stand.
+    pub(super) prepared: Option<super::background::Prepared>,
     pub(super) result: Result<RawTable, String>,
 }
 
@@ -518,6 +521,61 @@ impl Desktop {
         Some(state)
     }
 
+    /// What a table for the current view is prepared from.
+    fn prepared_for(&mut self, version: TableVersion) -> Option<super::background::Prepared> {
+        let state = self
+            .active_table_state()
+            .filter(|state| state.version == version)?;
+        Some(super::background::Prepared {
+            revision: self.revision.as_ref()?.id.clone(),
+            table: state.settings.clone(),
+            plot: None,
+        })
+    }
+
+    /// Keep the prepared table in the background for its view, if it is
+    /// ready.
+    pub(super) fn keep_table_in_background(&mut self) {
+        let Some(table) = self.prepared_table.take() else {
+            return;
+        };
+        if let (Some(prepared), Ok(raw)) = (table.prepared, table.result) {
+            let bytes = raw.memory_bytes();
+            self.background.keep(
+                table.version.view,
+                super::background::Part::Table,
+                prepared,
+                super::background::Kept::Table(Box::new(raw)),
+                bytes,
+            );
+        }
+    }
+
+    /// Show the current view's table from the background, if it was kept
+    /// with the view's current settings. Returns whether it was.
+    pub(super) fn restore_table_from_background(&mut self) -> bool {
+        let Some(version) = self.table_version() else {
+            return false;
+        };
+        let Some(prepared) = self.prepared_for(version) else {
+            return false;
+        };
+        let Some(super::background::Kept::Table(raw)) =
+            self.background
+                .take(version.view, super::background::Part::Table, &prepared)
+        else {
+            return false;
+        };
+        self.status = format!("{} matching records", raw.index.row_count());
+        self.error = false;
+        self.prepared_table = Some(PreparedTable {
+            version,
+            prepared: Some(prepared),
+            result: Ok(*raw),
+        });
+        true
+    }
+
     pub(super) fn prepared_for_current_view(&self) -> Option<&PreparedTable> {
         let version = self.table_version()?;
         self.prepared_table
@@ -559,8 +617,10 @@ impl Desktop {
             && !result
                 .as_ref()
                 .is_err_and(|error| error.is::<records::ReadCancelled>());
+        let prepared = self.prepared_for(version);
         self.prepared_table = Some(PreparedTable {
             version,
+            prepared,
             result: result
                 .map(|index| RawTable::with_index(TableRows::View(index)))
                 .map_err(|error| format!("{error:#}")),
@@ -1785,6 +1845,81 @@ mod tests {
             }),
         )?;
         assert!(desktop.prepared_for_current_view().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn background_views_keep_their_prepared_tables_within_the_cap() -> Result<()> {
+        use sensor_workbench::{ingest, model::Config, query::ViewIndex};
+        use std::path::Path;
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(Path::new("demo/logs"), &workspace, &config)?;
+        let mut doc = Document::new(workspace.clone(), revision.id.clone());
+        let first = doc.add_table(TableLayout::Full)?;
+        let second = doc.add_table(TableLayout::Full)?;
+        doc.select_view(first);
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision);
+        desktop.cycle_view_display(first);
+        assert_eq!(desktop.table_display(), ViewDisplay::Table);
+        let select = |desktop: &mut Desktop, view| {
+            desktop.document.as_mut().unwrap().select_view(view);
+            desktop.keep_hidden_views_in_background(ViewDisplay::Table);
+        };
+        let prepare = |desktop: &mut Desktop| -> Result<()> {
+            let version = desktop.table_version().unwrap();
+            let state = desktop.active_table_state().unwrap();
+            let index = ViewIndex::new(
+                &workspace,
+                desktop.revision.as_ref().unwrap(),
+                &state.settings,
+            )?;
+            desktop.finish_table(version, Ok(index));
+            Ok(())
+        };
+        // A sorted table, so its index has an order to count.
+        desktop.apply_table_action(
+            first,
+            Action::Edit(TableEdit::Sort {
+                by: Some(Sort {
+                    field: "timestamp".into(),
+                    descending: true,
+                }),
+            }),
+        )?;
+        prepare(&mut desktop)?;
+        assert!(desktop.prepared_for_current_view().is_some());
+
+        // Leaving the view keeps its table in the background, and going back
+        // shows it without preparing it again.
+        select(&mut desktop, second);
+        assert!(desktop.prepared_table.is_none());
+        assert_eq!(desktop.background.len(), 1);
+        let kept = desktop.background.bytes();
+        assert!(kept > 960 * 8, "{kept}");
+        assert!(!desktop.restore_table_from_background());
+        select(&mut desktop, first);
+        assert!(desktop.restore_table_from_background());
+        assert!(desktop.prepared_for_current_view().is_some());
+        assert_eq!(desktop.background.len(), 0);
+
+        // An edit to a background view makes its kept table out of date.
+        select(&mut desktop, second);
+        desktop.apply_table_action(first, Action::Edit(TableEdit::Sort { by: None }))?;
+        select(&mut desktop, first);
+        assert!(!desktop.restore_table_from_background());
+        assert_eq!(desktop.background.len(), 0);
+
+        // With the cap off, nothing is kept.
+        prepare(&mut desktop)?;
+        desktop.background.set_limit(0);
+        select(&mut desktop, second);
+        assert_eq!(desktop.background.len(), 0);
+        select(&mut desktop, first);
+        assert!(!desktop.restore_table_from_background());
         Ok(())
     }
 

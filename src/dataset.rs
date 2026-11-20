@@ -518,6 +518,15 @@ pub enum Value {
 }
 
 impl Value {
+    /// Roughly how much memory the value takes, with any text it owns.
+    pub fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Text(text) => text.capacity(),
+                _ => 0,
+            }
+    }
+
     fn compare(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {
             (Self::Missing, Self::Missing) => Some(Ordering::Equal),
