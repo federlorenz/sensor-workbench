@@ -252,18 +252,21 @@ enum Tab {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 enum ViewDisplay {
-    #[default]
+    /// Not a Full or Simplified view's tab, so neither is shown. Not a
+    /// choice on the display switch.
     Nothing,
+    /// What a view shows first.
+    #[default]
     Table,
     Plot,
 }
 
 impl ViewDisplay {
+    /// The display switch toggles a view between its table and its plot.
     fn next(self) -> Self {
         match self {
-            Self::Nothing => Self::Table,
             Self::Table => Self::Plot,
-            Self::Plot => Self::Nothing,
+            Self::Plot | Self::Nothing => Self::Table,
         }
     }
 

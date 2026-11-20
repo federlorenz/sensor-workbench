@@ -75,10 +75,10 @@ cargo run --locked
    **Length** displays source duration as days, hours, minutes, seconds, and milliseconds
    (for example, `1d 01:02:05.007`). CSV exports use milliseconds.
    New and loaded Full and Simplified views start with a blank central pane.
-   The display icon beside **Undo** and **Redo** cycles through **Nothing**,
-   **Table**, and **Plot**. Display modes belong to the open tab. The sidebar
-   controls still work with the central pane hidden. Table preparation and
-   viewport reads run only while **Table** is shown. A prepared table and a
+   The display icon beside **Undo** and **Redo** switches a Full or
+   Simplified view between **Table**, which a view shows first, and
+   **Plot**. Each tab keeps its own choice. Table preparation and viewport
+   reads run only while **Table** is shown. A prepared table and a
    prepared plot are kept while hidden, so switching between **Table** and
    **Plot** shows them again at once unless the view's settings changed
    meanwhile. Recent aggregation results are also kept and shared: the table

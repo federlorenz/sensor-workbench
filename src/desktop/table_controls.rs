@@ -1949,8 +1949,9 @@ mod tests {
         assert_eq!(serde_json::to_value(&desktop.table_controls.drafts)?, draft);
         desktop.start_calculation(&ctx, "derived".into(), "42".into());
         deliver(&mut desktop, false)?;
-        assert_eq!(desktop.table_display(), ViewDisplay::Nothing);
-        assert!(desktop.prepared_for_current_view().is_none());
+        // A new view shows its table, so the calculated table is shown.
+        assert_eq!(desktop.table_display(), ViewDisplay::Table);
+        assert!(desktop.prepared_for_current_view().is_some());
         let state = desktop.active_table_state().unwrap();
         assert!(
             view_columns(desktop.revision.as_ref().unwrap(), &state.settings)
@@ -1976,7 +1977,7 @@ mod tests {
     }
 
     #[test]
-    fn display_is_lazy_per_view_and_cancels_preparation_when_hidden() -> Result<()> {
+    fn display_switches_per_view_and_cancels_preparation_for_the_plot() -> Result<()> {
         use sensor_workbench::{ingest, model::Config};
         use std::path::Path;
 
@@ -1992,37 +1993,36 @@ mod tests {
         desktop.start_document(doc, revision);
         let ctx = egui::Context::default();
 
+        // A view starts on its table.
         assert_eq!(desktop.selectable_display_view(), Some(simplified));
-        assert_eq!(desktop.table_display(), ViewDisplay::Nothing);
-        desktop.prepare_table(&ctx);
-        assert!(desktop.job.is_none());
-        assert!(desktop.table.is_none() && desktop.prepared_table.is_none());
-
-        desktop.cycle_view_display(simplified);
         assert_eq!(desktop.table_display(), ViewDisplay::Table);
         desktop.prepare_table(&ctx);
         let token = Arc::clone(desktop.query_job.as_ref().unwrap());
         assert!(desktop.preparing_table);
+        // Switching to the plot stops preparing the table.
         desktop.cycle_view_display(simplified);
         assert_eq!(desktop.table_display(), ViewDisplay::Plot);
         assert!(token.requested());
         assert!(desktop.job.is_none() && desktop.prepared_table.is_none());
         desktop.prepare_table(&ctx);
         assert!(desktop.job.is_none());
+        // The switch toggles between the two.
         desktop.cycle_view_display(simplified);
-        assert_eq!(desktop.table_display(), ViewDisplay::Nothing);
+        assert_eq!(desktop.table_display(), ViewDisplay::Table);
+        desktop.cycle_view_display(simplified);
+        assert_eq!(desktop.table_display(), ViewDisplay::Plot);
 
+        // Each view keeps its own display; a newly loaded one shows its table.
         desktop.document.as_mut().unwrap().select_view(full);
         desktop.activate_view();
-        desktop.cycle_view_display(full);
         assert_eq!(desktop.table_display(), ViewDisplay::Table);
         let reopened = desktop.document.as_mut().unwrap().load_view("Detailed")?;
         desktop.activate_view();
         assert_eq!(desktop.selectable_display_view(), Some(reopened));
-        assert_eq!(desktop.table_display(), ViewDisplay::Nothing);
-        desktop.document.as_mut().unwrap().select_view(full);
-        desktop.activate_view();
         assert_eq!(desktop.table_display(), ViewDisplay::Table);
+        desktop.document.as_mut().unwrap().select_view(simplified);
+        desktop.activate_view();
+        assert_eq!(desktop.table_display(), ViewDisplay::Plot);
         desktop.document.as_mut().unwrap().select_view(0);
         desktop.activate_view();
         assert_eq!(desktop.selectable_display_view(), None);
@@ -2156,7 +2156,6 @@ mod tests {
         let view = doc.add_table(TableLayout::Full)?;
         let mut desktop = Desktop::default();
         desktop.start_document(doc, revision);
-        desktop.cycle_view_display(view);
         assert_eq!(desktop.table_display(), ViewDisplay::Table);
         let version = desktop.table_version().unwrap();
         let state = desktop.active_table_state().unwrap();
@@ -2168,8 +2167,8 @@ mod tests {
         desktop.finish_table(version, Ok(index));
         assert!(desktop.prepared_for_current_view().is_some());
 
-        // Table, Plot, Nothing and back to Table: the table is not prepared again.
-        for _ in 0..3 {
+        // Plot and back to Table: the table is not prepared again.
+        for _ in 0..2 {
             desktop.cycle_view_display(view);
             assert!(desktop.prepared_for_current_view().is_some());
         }
@@ -2370,7 +2369,6 @@ mod tests {
         doc.select_view(first);
         let mut desktop = Desktop::default();
         desktop.start_document(doc, revision);
-        desktop.cycle_view_display(first);
         assert_eq!(desktop.table_display(), ViewDisplay::Table);
         let select = |desktop: &mut Desktop, view| {
             desktop.document.as_mut().unwrap().select_view(view);
