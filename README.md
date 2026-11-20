@@ -84,8 +84,23 @@ cargo run --locked
    meanwhile. Recent aggregation results are also kept and shared: the table
    and its plot aggregate once, and edits after an aggregation (filters,
    sorting, calculated columns) reuse its result rather than aggregating
-   the source data again. **Plot** mode shows the
-   **General**, **Grouping**, **Axes**, **Legend**, **Visual**, **Canvas**, **Components**, **Panel**, and **History**
+   the source data again. Tabs you move away from keep their prepared
+   table (with its scroll position) and plot in the background, so going
+   back to a tab shows it at once while its steps and plot settings are
+   unchanged; a tab whose steps changed meanwhile is prepared again. They
+   share a memory cap set under **Settings → Background memory**:
+   **Automatic** is a tenth of the computer's memory, between 512 MB and
+   4 GB; **Custom** takes a size in megabytes; **Off** keeps only the tab on
+   screen. When the cap is reached the least recently viewed tab's table or
+   plot is dropped first, and anything larger than half the cap is not kept,
+   so one very large plot cannot push out every other tab. Sizes are
+   estimated from rows, points and cached pages, so the cap is approximate.
+   The window shows what is kept now. The choice is saved in `settings.toml`
+   in the user's configuration folder (`~/.config/sensor-workbench` on
+   Linux, `~/Library/Application Support/Sensor Workbench` on macOS,
+   `%APPDATA%\Sensor Workbench` on Windows, or the file named by
+   `SENSOR_WORKBENCH_SETTINGS`). **Plot** mode shows the
+   **General**, **Grouping**, **Axes**, **Reference lines**, **Legend**, **Visual**, **Canvas**, **Components**, **Panel**, and **History**
    sections in the right sidebar. Use **General** to choose a plot type and
    axes from the active view's columns. Use **Grouping** to select any of
    those columns. Use **Apply** in each plot section to commit its settings.

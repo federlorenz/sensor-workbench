@@ -107,6 +107,35 @@ pub(super) struct PreparedPlot {
 }
 
 impl PreparedPlot {
+    /// Roughly how much memory the plot keeps: every series' readings and
+    /// bands, and the cached marks that hold more than a few numbers per
+    /// series (moved scatter points, heatmap cells, box outliers).
+    pub fn memory_bytes(&self) -> usize {
+        let series: usize = self
+            .series
+            .iter()
+            .map(|line| line.data.memory_bytes() + line.bands.memory_bytes())
+            .sum();
+        let marks = self.geometry.lock().map_or(0, |cached| {
+            cached.as_ref().map_or(0, |(_, geometry)| {
+                geometry
+                    .marks
+                    .iter()
+                    .map(|marks| match marks {
+                        Marks::Points(scatter) => scatter.moved.as_ref().map_or(0, Vec::len) * 16,
+                        Marks::Cells(cells) => cells.len() * 24,
+                        Marks::Boxes(boxes) => boxes
+                            .iter()
+                            .map(|(_, stats)| 64 + stats.outliers.len() * 8)
+                            .sum(),
+                        _ => 0,
+                    })
+                    .sum()
+            })
+        });
+        series + marks
+    }
+
     pub fn new(
         series: Vec<PreparedSeries>,
         general: PlotGeneral,

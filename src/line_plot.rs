@@ -154,6 +154,42 @@ pub enum SeriesData {
     Cells(Vec<((Value, Value), Vec<f64>)>),
 }
 
+impl SeriesData {
+    /// Roughly how much memory the series' readings take.
+    pub fn memory_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let readings = |values: &Vec<f64>| size_of::<Vec<f64>>() + values.len() * 8;
+        match self {
+            Self::Paths(paths) => paths
+                .iter()
+                .map(|path| size_of::<Vec<()>>() + path.len() * size_of::<(f64, Option<f64>)>())
+                .sum(),
+            Self::Points(points) => points.len() * size_of::<(f64, f64)>(),
+            Self::Values(values) => values
+                .iter()
+                .map(|(category, values)| category.memory_bytes() + readings(values))
+                .sum(),
+            Self::Cells(cells) => cells
+                .iter()
+                .map(|((column, row), values)| {
+                    column.memory_bytes() + row.memory_bytes() + readings(values)
+                })
+                .sum(),
+        }
+    }
+}
+
+impl Bands {
+    /// Roughly how much memory the bands' paths take.
+    pub fn memory_bytes(&self) -> usize {
+        [&self.sd, &self.se, &self.ci]
+            .into_iter()
+            .flatten()
+            .map(|path| path.len() * std::mem::size_of::<Option<(f64, f64)>>())
+            .sum()
+    }
+}
+
 /// The most distinct values a heatmap axis shows: more cells than this
 /// would be thinner than a pixel on a typical canvas.
 pub const MAX_HEATMAP_VALUES: usize = 1000;

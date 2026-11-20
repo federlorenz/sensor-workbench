@@ -30,7 +30,12 @@ pub fn launch() -> eframe::Result {
             cc.egui_ctx.set_theme(egui::Theme::Dark);
             cc.egui_ctx.set_style(workbench_style(true));
             cc.egui_ctx.set_zoom_factor(1.1);
-            Ok(Box::new(Desktop::default()))
+            let settings = app_settings::AppSettings::load();
+            Ok(Box::new(Desktop {
+                background: background::KeptViews::new(settings.background_limit()),
+                app_settings: settings,
+                ..Desktop::default()
+            }))
         }),
     )
 }
@@ -347,6 +352,8 @@ enum Finished {
     },
 }
 
+mod app_settings;
+mod background;
 mod plot_controls;
 mod plot_display;
 mod plot_fonts;
@@ -469,6 +476,10 @@ struct Desktop {
     plot_controls: BTreeMap<u64, plot_controls::Controls>,
     plot_display: plot_display::PlotDisplay,
     plot_generation: u64,
+    /// Tables and plots of views not on screen, kept to show them at once.
+    background: background::KeptViews<background::Kept>,
+    app_settings: app_settings::AppSettings,
+    show_memory_settings: bool,
     show_activity: bool,
     sources_open: bool,
     source_table: source_table::SourcesTable,
@@ -643,6 +654,24 @@ struct RawTable {
 }
 
 impl RawTable {
+    /// Roughly how much memory the table keeps: its index and the text of
+    /// the rows read for the grid.
+    fn memory_bytes(&self) -> usize {
+        let index = match &*self.index {
+            TableRows::View(index) => index.memory_bytes(),
+            TableRows::Imported(_) => 0,
+        };
+        let text: usize = self
+            .cache
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.rows)
+            .flatten()
+            .map(|cell| std::mem::size_of::<String>() + cell.capacity())
+            .sum();
+        index + text
+    }
+
     fn new(index: records::TableIndex) -> Self {
         Self::with_index(TableRows::Imported(index))
     }
@@ -863,6 +892,11 @@ impl Default for Desktop {
             plot_controls: BTreeMap::new(),
             plot_display: plot_display::PlotDisplay::default(),
             plot_generation: 0,
+            background: background::KeptViews::new(
+                app_settings::AppSettings::default().background_limit(),
+            ),
+            app_settings: app_settings::AppSettings::default(),
+            show_memory_settings: false,
             show_activity: false,
             sources_open: false,
             source_table: source_table::SourcesTable::default(),
@@ -2121,6 +2155,7 @@ impl Desktop {
                                                     self.view_displays.remove(&id);
                                                     self.plot_controls.remove(&id);
                                                     self.plot_display.remove_view(id);
+                                                    self.background.forget_view(id);
                                                     changed |= active;
                                                 }
                                                 Err(error) => close_error = Some(error),
@@ -2250,10 +2285,36 @@ impl Desktop {
         }
     }
 
+    /// Move other views' prepared tables and plots to the background, and
+    /// drop this view's plot once it is out of date.
+    fn keep_hidden_views_in_background(&mut self, display: ViewDisplay) {
+        let active_view = self.document.as_ref().map(|doc| doc.active_view());
+        if display != ViewDisplay::Plot
+            && self
+                .plot_display
+                .is_stale(self.table_session, self.plot_generation)
+        {
+            if self.plot_display.view() != active_view {
+                self.keep_plot_in_background();
+            }
+            self.plot_display
+                .forget_stale(self.table_session, self.plot_generation);
+        }
+        if self
+            .prepared_table
+            .as_ref()
+            .is_some_and(|prepared| Some(prepared.version.view) != active_view)
+        {
+            self.keep_table_in_background();
+        }
+    }
+
     /// Forget the prepared table, as when the dataset changes.
     fn discard_table_display(&mut self) {
         self.hide_table_display();
         self.prepared_table = None;
+        // The sources changed or the dataset closed, so nothing kept fits.
+        self.background.clear();
     }
 
     /// Stop showing the table. A finished preparation is kept, so switching
@@ -2286,6 +2347,7 @@ impl Desktop {
         if configured {
             self.table = None;
         }
+        let ready = ready || (configured && self.restore_table_from_background());
         if configured && !ready {
             if ui.is_enabled() && self.job.is_none() {
                 self.prepare_table(ctx);
@@ -3050,6 +3112,10 @@ impl eframe::App for Desktop {
                                 }
                             }
                         });
+                        if ui.button("Background memory…").clicked() {
+                            self.show_memory_settings = true;
+                            ui.close_menu();
+                        }
                         ui.menu_button("UI size", |ui| {
                             for percent in [90, 100, 110, 120, 130, 140, 150] {
                                 let size = percent as f32 / 100.0;
@@ -3161,18 +3227,9 @@ impl eframe::App for Desktop {
         // being prepared finishes in the background, so switching back shows
         // it at once. Once the table or plot settings change it is out of
         // date, and is dropped.
-        if display != ViewDisplay::Plot {
-            self.plot_display
-                .forget_stale(self.table_session, self.plot_generation);
-        }
+        self.keep_hidden_views_in_background(display);
         if display != ViewDisplay::Table {
             self.hide_table_display();
-        } else if self.prepared_table.as_ref().is_some_and(|prepared| {
-            self.document
-                .as_ref()
-                .is_some_and(|doc| prepared.version.view != doc.active_view())
-        }) {
-            self.prepared_table = None;
         }
         egui::CentralPanel::default()
             .frame(
@@ -3260,6 +3317,7 @@ impl eframe::App for Desktop {
         self.source_table_modal(ctx);
         self.dataset_popup(ctx, parent);
         self.show_attention_dialog(ctx);
+        self.memory_settings(ctx);
         if self.show_about {
             let modal = egui::Modal::new(egui::Id::new("about")).show(ctx, |ui| {
                 ui.heading("Sensor Workbench");
@@ -3268,6 +3326,107 @@ impl eframe::App for Desktop {
             });
             if modal.inner || modal.should_close() {
                 self.show_about = false;
+            }
+        }
+    }
+}
+
+impl Desktop {
+    /// Settings → Background memory: the cap on what views not on screen
+    /// keep, saved with the app's settings when the window closes.
+    fn memory_settings(&mut self, ctx: &egui::Context) {
+        if !self.show_memory_settings {
+            return;
+        }
+        const MB: usize = 1024 * 1024;
+        #[derive(Clone, Copy, PartialEq)]
+        enum Choice {
+            Automatic,
+            Custom,
+            Off,
+        }
+        let automatic = background::automatic_limit();
+        let total = background::total_memory();
+        let current = self.app_settings.background_memory_mb;
+        let mut choice = match current {
+            None => Choice::Automatic,
+            Some(0) => Choice::Off,
+            Some(_) => Choice::Custom,
+        };
+        let mut megabytes = current
+            .filter(|&megabytes| megabytes > 0)
+            .unwrap_or(((automatic + MB / 2) / MB) as u64);
+        let largest = total.map_or(65_536, |bytes| (bytes / MB as u64).max(64));
+        let modal = egui::Modal::new(egui::Id::new("memory_settings")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading("Background memory");
+            ui.label(
+                "Views you are not looking at keep their prepared table and plot, so that \
+                 going back to them shows them at once. The least recently viewed are \
+                 dropped first when this memory is full, and prepared again when shown; a \
+                 table or plot larger than half of it is not kept.",
+            );
+            ui.add_space(6.0);
+            let memory = total.map_or_else(
+                || "this computer’s memory".to_owned(),
+                |bytes| format!("{} of memory", background::describe(bytes as usize)),
+            );
+            ui.radio_value(
+                &mut choice,
+                Choice::Automatic,
+                format!(
+                    "Automatic: {} (a tenth of {memory}, between 512 MB and 4 GB)",
+                    background::describe(automatic)
+                ),
+            );
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut choice, Choice::Custom, "Custom");
+                let response = ui.add_enabled(
+                    choice == Choice::Custom,
+                    egui::DragValue::new(&mut megabytes)
+                        .range(64..=largest)
+                        .speed(16.0)
+                        .suffix(" MB"),
+                );
+                if response.gained_focus() || response.drag_started() {
+                    choice = Choice::Custom;
+                }
+            });
+            ui.radio_value(
+                &mut choice,
+                Choice::Off,
+                "Off: keep only the view on screen",
+            );
+            ui.add_space(6.0);
+            ui.weak(format!(
+                "Kept now: {} {}, about {} of {}.",
+                self.background.len(),
+                if self.background.len() == 1 {
+                    "table or plot"
+                } else {
+                    "tables and plots"
+                },
+                background::describe(self.background.bytes()),
+                background::describe(self.background.limit()),
+            ));
+            ui.weak("This is in addition to the view on screen and the dataset’s shared caches.");
+            ui.button("Close").clicked()
+        });
+        let chosen = match choice {
+            Choice::Automatic => None,
+            Choice::Custom => Some(megabytes),
+            Choice::Off => Some(0),
+        };
+        if chosen != current {
+            self.app_settings.background_memory_mb = chosen;
+            self.background
+                .set_limit(self.app_settings.background_limit());
+        }
+        if modal.inner || modal.should_close() {
+            self.show_memory_settings = false;
+            if let Err(error) = self.app_settings.save() {
+                self.status = format!("{error:#}");
+                self.error = true;
             }
         }
     }
