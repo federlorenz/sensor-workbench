@@ -2063,7 +2063,9 @@ fn draw_figure<DB: DrawingBackend>(
                                     .filter_map(|(x, y)| y.map(|y| (*x, y)))
                                     .collect();
                                 if let [point] = readings[..] {
-                                    if window.contains(point) {
+                                    // A value with no neighbour has no line;
+                                    // a dot keeps it visible unless hidden.
+                                    if !components.hide_isolated && window.contains(point) {
                                         area.draw(&Circle::new(
                                             to_pixel(point.0, point.1),
                                             px(3),
@@ -4170,6 +4172,81 @@ mod tests {
         let panels = heatmap_panels(&series);
         assert_eq!(panels.len(), 2);
         assert!(panels.iter().all(|panel| panel.title.is_some()));
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_line_values_are_dots_unless_hidden() -> Result<()> {
+        use sensor_workbench::plot_view::PlotType;
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("logs/House/Kitchen");
+        std::fs::create_dir_all(&folder)?;
+        // One reading a minute, with minute 40 alone between two gaps.
+        let mut body = String::from("timestamp,pm25,temperature_c\n");
+        for minute in (0..30).chain([40]).chain(50..80) {
+            body.push_str(&format!(
+                "2026-10-01T{:02}:{:02}:00Z,{},20\n",
+                minute / 60,
+                minute % 60,
+                if minute == 40 { 30.0 } else { 10.0 }
+            ));
+        }
+        std::fs::write(folder.join("measure.csv"), body)?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            &temp.path().join("logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let settings = PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Line,
+                x: vec!["timestamp".into()],
+                y: vec!["particle-monitor_PM2.5".into()],
+                rows: Vec::new(),
+            },
+            ..PlotSettings::default()
+        };
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &settings)?,
+            settings.general.clone(),
+            vec![None],
+        );
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+        let draw = |hide_isolated| {
+            render_bitmap(
+                &Figure {
+                    plot: &plot,
+                    legend: &settings.legend,
+                    visual: &settings.visual,
+                    canvas: &settings.canvas,
+                    panel_variables: &[],
+                    colors: &colors,
+                    components: &PlotComponents {
+                        hide_isolated,
+                        ..PlotComponents::default()
+                    },
+                    axes: &PlotAxes::default(),
+                    references: &PlotReferences::default(),
+                },
+                96.0,
+            )
+        };
+        let (shown, hidden) = (draw(false)?, draw(true)?);
+        // Only the dot differs: the lines and the axis range, which still
+        // reaches the isolated value, are the same.
+        let differing = shown
+            .pixels
+            .iter()
+            .zip(&hidden.pixels)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!((10..200).contains(&differing), "{differing}");
+        let RGBColor(r, g, b) = colors[0];
+        let blue = egui::Color32::from_rgb(r, g, b);
+        let count = |image: &egui::ColorImage| image.pixels.iter().filter(|p| **p == blue).count();
+        assert!(count(&shown) > count(&hidden));
         Ok(())
     }
 }

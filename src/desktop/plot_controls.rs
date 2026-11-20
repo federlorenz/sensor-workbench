@@ -517,6 +517,13 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                     " %",
                 );
             });
+            ui.checkbox(&mut components.hide_isolated, "Hide isolated values")
+                .on_hover_text(
+                    "A value with no neighbour within the expected interval (such as an hour \
+                     between two missing hours) has no line to draw. It is shown as a dot, or \
+                     left out when ticked, as Matplotlib's plain line style leaves it out. \
+                     The axis range still includes it.",
+                );
         }
         PlotType::Scatter => {
             number(
