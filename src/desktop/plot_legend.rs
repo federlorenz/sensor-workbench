@@ -136,8 +136,7 @@ impl LegendLayout {
         (x, y): (i32, i32),
         font: &FontDesc<'_>,
         (background, foreground): (RGBColor, RGBColor),
-        colors: impl Iterator<Item = RGBColor>,
-        key: LegendKey,
+        keys: impl Iterator<Item = (RGBColor, LegendKey)>,
     ) -> Result<()> {
         let (w, h) = self.size();
         let error = |error| anyhow!("{error}");
@@ -167,7 +166,7 @@ impl LegendLayout {
                 y + self.padding + self.row / 2 + self.row * (index / columns) as i32,
             )
         };
-        for (index, (label, color)) in self.labels.iter().zip(colors).enumerate() {
+        for (index, (label, (color, key))) in self.labels.iter().zip(keys).enumerate() {
             let (x, y) = position(index);
             let half_height = (self.row / 3).max(1);
             match key {

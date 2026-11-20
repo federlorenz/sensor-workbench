@@ -245,6 +245,8 @@ enum Tab {
     Empty,
     Table,
     Figure,
+    /// A combined figure of several plots.
+    Combined,
     Coverage,
     Sources,
     ScanReport,
@@ -286,6 +288,8 @@ enum TabAction {
     Rename(u64, String),
     Duplicate(u64),
     Save(u64),
+    /// Open Combine plots with this view ticked.
+    Combine(u64),
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -366,6 +370,7 @@ enum Finished {
 
 mod app_settings;
 mod background;
+mod combined_view;
 mod plot_controls;
 mod plot_display;
 mod plot_fonts;
@@ -510,6 +515,9 @@ struct Desktop {
     sources_sidebar: Option<SourcesSidebar>,
     show_dataset_tools: bool,
     show_table_export: bool,
+    /// Combined figure tabs: their sections, drawing and the Combine plots
+    /// window.
+    figures: combined_view::Figures,
 }
 
 fn imported_row_count(revision: &Revision) -> usize {
@@ -931,6 +939,7 @@ impl Default for Desktop {
             sources_sidebar: Some(SourcesSidebar::Summary),
             show_dataset_tools: false,
             show_table_export: false,
+            figures: combined_view::Figures::default(),
         }
     }
 }
@@ -1052,6 +1061,7 @@ impl Desktop {
                     ViewPane::Table => Tab::Table,
                     ViewPane::Figure => Tab::Figure,
                     ViewPane::Coverage => Tab::Coverage,
+                    ViewPane::Combined => Tab::Combined,
                 }
             }
             None => {
@@ -2162,12 +2172,15 @@ impl Desktop {
                         let views = self.visible_views();
                         if let Some(doc) = &mut self.document {
                             let mut close_error = None;
-                            for (id, name, _) in views {
+                            for (id, name, pane) in views {
                                 ui.push_id(id, |ui| {
                                     ui.horizontal(|ui| {
                                         let selected = matches!(
                                             self.tab,
-                                            Tab::Table | Tab::Figure | Tab::Coverage
+                                            Tab::Table
+                                                | Tab::Figure
+                                                | Tab::Coverage
+                                                | Tab::Combined
                                         ) && doc.active_view() == id;
                                         // A tab being renamed is a text field:
                                         // Enter or clicking away keeps the name,
@@ -2225,6 +2238,19 @@ impl Desktop {
                                                 tab_action = Some(TabAction::Save(id));
                                                 ui.close_menu();
                                             }
+                                            if pane == ViewPane::Table
+                                                && id != 0
+                                                && ui
+                                                    .button("Combine with…")
+                                                    .on_hover_text(
+                                                        "Combine this view's plot with others \
+                                                         into one figure",
+                                                    )
+                                                    .clicked()
+                                            {
+                                                tab_action = Some(TabAction::Combine(id));
+                                                ui.close_menu();
+                                            }
                                         });
                                         if ui
                                             .small_button("×")
@@ -2235,6 +2261,7 @@ impl Desktop {
                                             match doc.close_view(id) {
                                                 Ok(()) => {
                                                     self.view_displays.remove(&id);
+                                                    self.figures.remove_view(id);
                                                     self.plot_controls.remove(&id);
                                                     self.plot_display.remove_view(id);
                                                     self.background.forget_view(id);
@@ -2325,6 +2352,10 @@ impl Desktop {
                     let name = name_of(doc, copy);
                     (format!("Opened a copy of “{original}” as “{name}”."), true)
                 })
+            }
+            TabAction::Combine(id) => {
+                self.open_combine_dialog(Some(id));
+                return false;
             }
             TabAction::Save(id) => {
                 let name = name_of(doc, id);
@@ -3170,6 +3201,7 @@ impl eframe::App for Desktop {
             || self.show_dataset_tools
             || self.show_table_export
             || self.table_controls.dialog.is_some()
+            || self.figures.dialog.is_some()
             || self.source_table.modal_open();
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
@@ -3364,6 +3396,8 @@ impl eframe::App for Desktop {
                     !modal_open && (self.job.is_none() || self.loading_table_categories),
                     |ui| self.table_sidebar(ui),
                 );
+            } else if self.tab == Tab::Combined {
+                ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, false));
             }
         }) {
             self.left_sidebar_open = !self.left_sidebar_open;
@@ -3372,6 +3406,8 @@ impl eframe::App for Desktop {
         if show_sidebar(ctx, false, self.right_sidebar_open, modal_open, |ui| {
             if display == ViewDisplay::Plot {
                 ui.add_enabled_ui(!modal_open, |ui| self.plot_sidebar(ui));
+            } else if self.tab == Tab::Combined {
+                ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, true));
             }
         }) {
             self.right_sidebar_open = !self.right_sidebar_open;
@@ -3435,6 +3471,7 @@ impl eframe::App for Desktop {
                             Tab::Figure => {
                                 ui.weak("Figure tools are unavailable in this build.");
                             }
+                            Tab::Combined => self.show_combined(ui),
                             Tab::Coverage => {
                                 ui.weak("Coverage tools are unavailable in this build.");
                             }
@@ -3467,6 +3504,7 @@ impl eframe::App for Desktop {
             self.show_table_export = !(modal.inner || modal.should_close() || self.job.is_some());
         }
         self.view_dialog(ctx);
+        self.combine_dialog(ctx);
         self.source_table_modal(ctx);
         self.dataset_popup(ctx, parent);
         self.show_attention_dialog(ctx);

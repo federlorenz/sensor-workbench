@@ -604,6 +604,10 @@ impl Desktop {
     pub(super) fn import_steps(&mut self, path: &std::path::Path) -> Result<()> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("Could not read {}", path.display()))?;
+        // Exported figure steps open as a combined figure.
+        if self.import_figure_steps(&text, path)? {
+            return Ok(());
+        }
         let steps = sensor_workbench::steps::Steps::from_json(&text)?;
         let revision = self.revision.clone().context("Open a dataset first")?;
         let applied = sensor_workbench::steps::apply(&steps, &revision);
@@ -902,6 +906,7 @@ impl Desktop {
         let selectable = self.selectable_display_view();
         let display = self.table_display();
         let mut cycle = false;
+        let mut figure_action = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if toolbar_icon(
@@ -922,7 +927,8 @@ impl Desktop {
             }
             if toolbar_icon(
                 ui,
-                idle && doc.is_some() && matches!(self.tab, Tab::Table | Tab::Coverage),
+                idle && doc.is_some()
+                    && matches!(self.tab, Tab::Table | Tab::Coverage | Tab::Combined),
                 egui::include_image!("../../assets/toolbar/save.png"),
                 "Save view as…",
             ) {
@@ -931,7 +937,27 @@ impl Desktop {
                     name: self.view_name.clone(),
                 });
             }
-            action = history_buttons(ui, idle, history, &blocked);
+            if self.tab == Tab::Combined {
+                let figure = active.and_then(|view| doc?.figure_history(view));
+                if toolbar_icon(
+                    ui,
+                    idle && figure.is_some_and(|history| history.cursor() > 0),
+                    egui::include_image!("../../assets/phosphor/arrow-u-up-left.png"),
+                    "Undo",
+                ) {
+                    figure_action = Some(super::combined_view::FigureAction::Undo);
+                }
+                if toolbar_icon(
+                    ui,
+                    idle && figure.is_some_and(|history| history.cursor() < history.edits().len()),
+                    egui::include_image!("../../assets/phosphor/arrow-u-up-right.png"),
+                    "Redo",
+                ) {
+                    figure_action = Some(super::combined_view::FigureAction::Redo);
+                }
+            } else {
+                action = history_buttons(ui, idle, history, &blocked);
+            }
             if selectable.is_some() {
                 cycle = toolbar_icon(
                     ui,
@@ -948,6 +974,11 @@ impl Desktop {
         ui.separator();
         if let (Some(view), Some(action)) = (active, action) {
             if let Err(error) = self.apply_table_action(view, action) {
+                self.show_error(error);
+            }
+        }
+        if let (Some(view), Some(action)) = (active, figure_action) {
+            if let Err(error) = self.apply_figure_action(view, action) {
                 self.show_error(error);
             }
         }
@@ -976,6 +1007,7 @@ impl Desktop {
                     ),
                     ("Sources View", None, None),
                     ("Coverages View", Some(ViewPane::Coverage), None),
+                    ("Combined figure…", Some(ViewPane::Combined), None),
                 ] {
                     let sources = pane.is_none();
                     let enabled = if sources {
@@ -984,6 +1016,10 @@ impl Desktop {
                         self.document.is_some()
                     };
                     if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                        if pane == Some(ViewPane::Combined) {
+                            self.open_combine_dialog(None);
+                            return true;
+                        }
                         if sources {
                             self.sources_open = true;
                             self.tab = Tab::Sources;
@@ -1045,6 +1081,7 @@ impl Desktop {
                                         Some(TableLayout::Full) => "Full View",
                                         Some(TableLayout::Simplified) => "Simplified View",
                                         Some(TableLayout::Legacy) => "Table",
+                                        None if doc.is_saved_figure(name) => "Combined figure",
                                         None => "Coverages View",
                                     };
                                     if ui

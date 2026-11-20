@@ -53,7 +53,7 @@ fn legend_controls(ui: &mut egui::Ui, legend: &mut PlotLegend) {
     });
 }
 
-fn visual_controls(ui: &mut egui::Ui, visual: &mut PlotVisual) {
+pub(super) fn visual_controls(ui: &mut egui::Ui, visual: &mut PlotVisual) {
     ui.checkbox(&mut visual.resize_preview, "Resize preview");
     ui.checkbox(&mut visual.concise_dates, "Concise date labels")
         .on_hover_text(

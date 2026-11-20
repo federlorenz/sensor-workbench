@@ -371,6 +371,11 @@ impl LineIdentity {
             .find_map(|(name, value)| (name == field).then_some(value))
     }
 
+    /// The grouping columns and their values, in order.
+    pub fn groups(&self) -> &[(String, Value)] {
+        &self.groups
+    }
+
     /// The grouping columns this identity distinguishes, in order.
     pub fn group_fields(&self) -> Vec<&str> {
         self.groups

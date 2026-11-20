@@ -1,3 +1,5 @@
+pub(super) mod combined;
+
 use super::{
     plot_fonts,
     plot_legend::{self, LegendKey, LegendLayout},
@@ -376,6 +378,35 @@ fn thin_to_columns(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
 pub(super) struct PanelLayout<'a> {
     pub columns: Option<u32>,
     pub order: &'a [Option<String>],
+    /// An X range to use in place of the plot's own, shared with other
+    /// plots of a figure.
+    pub shared_x: Option<(f64, f64)>,
+    /// A Y range to use in place of the plot's own, shared with plots
+    /// overlaid on the same axis.
+    pub shared_y: Option<(f64, f64)>,
+    /// Leave out the X tick labels and title, for a plot with another below
+    /// it on a shared time axis.
+    pub hide_x_labels: bool,
+    /// Draw only the marks, onto axes another plot drew, for an overlay.
+    pub marks_only: bool,
+    /// Extra room at the right, for a second Y axis.
+    pub right_margin: i32,
+    /// The Y label area's width to use, so plots line up exactly: overlaid,
+    /// or above each other on a shared axis.
+    pub y_label_area: Option<i32>,
+    /// The X label area's height to use, so overlaid plots line up.
+    pub x_label_area: Option<i32>,
+    /// Only work out where the plotting box goes; draw nothing.
+    pub measure_only: bool,
+}
+
+/// Where a plot's (last) plotting box was drawn, in pixels of its area,
+/// with the label areas that placed it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PlotBox {
+    pub x: std::ops::Range<i32>,
+    pub y: std::ops::Range<i32>,
+    pub label_areas: (i32, i32),
 }
 
 pub(super) struct Figure<'a> {
@@ -422,10 +453,11 @@ pub(super) fn render_line(
 /// reference pixel of the canvas. The figure is drawn at twice the size and
 /// averaged down, which smooths lines and text: Plotters' bitmap backend draws
 /// lines without anti-aliasing.
-pub(super) fn render_bitmap(figure: &Figure<'_>, dpi: f64) -> Result<egui::ColorImage> {
+pub(super) fn render_bitmap(figure: &impl Drawable, dpi: f64) -> Result<egui::ColorImage> {
     let scale = dpi / f64::from(PlotVisual::REFERENCE_DPI);
     let side = |pixels: u32| ((f64::from(pixels) * scale).round() as usize).max(1);
-    let (width, height) = (side(figure.visual.width), side(figure.visual.height));
+    let visual = figure.visual();
+    let (width, height) = (side(visual.width), side(visual.height));
     anyhow::ensure!(
         width.max(height) <= 2 * PlotVisual::MAX_BITMAP_SIDE as usize,
         "The plot is too large to draw"
@@ -437,7 +469,7 @@ pub(super) fn render_bitmap(figure: &Figure<'_>, dpi: f64) -> Result<egui::Color
     {
         let area =
             BitMapBackend::with_buffer(&mut buffer, (wide as u32, high as u32)).into_drawing_area();
-        draw_figure(&area, figure, scale * factor as f64)?;
+        figure.draw_onto(&area, scale * factor as f64)?;
     }
     Ok(egui::ColorImage::from_rgb(
         [width, height],
@@ -489,14 +521,15 @@ impl ExportFormat {
 /// Write the figure to a file. PNG uses the visual settings' DPI; SVG declares
 /// the canvas size in reference pixels, which viewers show at 96 DPI.
 pub(super) fn export(
-    figure: &Figure<'_>,
+    figure: &impl Drawable,
     format: ExportFormat,
     path: &std::path::Path,
 ) -> Result<()> {
-    figure.visual.validate()?;
+    let visual = figure.visual();
+    visual.validate()?;
     match format {
         ExportFormat::Png => {
-            let image = render_bitmap(figure, f64::from(figure.visual.dpi))?;
+            let image = render_bitmap(figure, f64::from(visual.dpi))?;
             let [width, height] = image.size;
             let file = std::io::BufWriter::new(
                 std::fs::File::create(path)
@@ -506,7 +539,7 @@ pub(super) fn export(
             encoder.set_color(png::ColorType::Rgb);
             encoder.set_depth(png::BitDepth::Eight);
             // Record the DPI so that documents place the image at the canvas size.
-            let per_metre = (f64::from(figure.visual.dpi) / 0.0254).round() as u32;
+            let per_metre = (f64::from(visual.dpi) / 0.0254).round() as u32;
             encoder.set_pixel_dims(Some(png::PixelDimensions {
                 xppu: per_metre,
                 yppu: per_metre,
@@ -527,12 +560,12 @@ pub(super) fn export(
             // the canvas size for quarter-pixel detail, then declare the canvas
             // size so that viewers show it at its intended size.
             const DETAIL: u32 = 4;
-            let (width, height) = (figure.visual.width, figure.visual.height);
+            let (width, height) = (visual.width, visual.height);
             let mut svg = String::new();
             {
                 let area = SVGBackend::with_string(&mut svg, (width * DETAIL, height * DETAIL))
                     .into_drawing_area();
-                draw_figure(&area, figure, f64::from(DETAIL))?;
+                figure.draw_onto(&area, f64::from(DETAIL))?;
             }
             let drawn = format!(r#"width="{}" height="{}""#, width * DETAIL, height * DETAIL);
             let svg = svg.replacen(&drawn, &format!(r#"width="{width}" height="{height}""#), 1);
@@ -577,6 +610,7 @@ struct Bar {
     error: Option<f64>,
 }
 
+#[derive(Clone)]
 enum XAxis {
     /// Times in milliseconds, ticked as `AutoDateLocator` does.
     Time,
@@ -728,6 +762,21 @@ fn panel_ranges(
 }
 
 impl PreparedPlot {
+    /// Whether every series runs over time.
+    pub(super) fn time_x(&self) -> bool {
+        !self.series.is_empty() && self.series.iter().all(|line| line.time_x)
+    }
+
+    /// The unit every Y column shares, if they share one.
+    pub(super) fn shared_unit(&self) -> Option<String> {
+        let first = self.y_units.first()?;
+        self.y_units
+            .iter()
+            .all(|unit| unit == first)
+            .then(|| first.clone())
+            .flatten()
+    }
+
     /// The geometry for these settings, built once and reused by redraws
     /// that change only the legend, appearance, axes or resolution.
     fn geometry(
@@ -1409,6 +1458,47 @@ fn draw_figure<DB: DrawingBackend>(
     figure: &Figure<'_>,
     pixel_scale: f64,
 ) -> Result<()> {
+    draw_plot(area, figure, pixel_scale)?;
+    area.present()
+        .map_err(|error| anyhow!("{error}"))
+        .context("Could not draw the line plot")
+}
+
+/// What can be drawn as a bitmap or exported: a plot, or a figure of
+/// several.
+pub(super) trait Drawable {
+    fn visual(&self) -> &PlotVisual;
+
+    /// Draw onto the whole area, where `pixel_scale` pixels make a reference
+    /// pixel, and present it.
+    fn draw_onto<DB: DrawingBackend>(
+        &self,
+        area: &DrawingArea<DB, Shift>,
+        pixel_scale: f64,
+    ) -> Result<()>;
+}
+
+impl Drawable for Figure<'_> {
+    fn visual(&self) -> &PlotVisual {
+        self.visual
+    }
+
+    fn draw_onto<DB: DrawingBackend>(
+        &self,
+        area: &DrawingArea<DB, Shift>,
+        pixel_scale: f64,
+    ) -> Result<()> {
+        draw_figure(area, self, pixel_scale)
+    }
+}
+
+/// Draw a plot onto an area, which may be one cell of a larger figure.
+/// Returns where its plotting box went.
+fn draw_plot<DB: DrawingBackend>(
+    area: &DrawingArea<DB, Shift>,
+    figure: &Figure<'_>,
+    pixel_scale: f64,
+) -> Result<Option<PlotBox>> {
     let Figure {
         plot,
         legend: settings,
@@ -1420,13 +1510,29 @@ fn draw_figure<DB: DrawingBackend>(
         components,
         axes,
         references,
-    } = *figure;
+    } = figure;
+    let (plot, settings, visual, canvas, colors, components, axes, references) = (
+        *plot,
+        *settings,
+        *visual,
+        *canvas,
+        *colors,
+        *components,
+        *axes,
+        *references,
+    );
+    let panel_variables: &[String] = panel_variables;
+    let mut plot_box = None;
     let [r, g, b] = canvas.background;
     let background = RGBColor(r, g, b);
     let luminance = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
     let foreground = if luminance < 128_000 { WHITE } else { BLACK };
     let series = &plot.series;
     let heatmap = plot.general.plot_type == PlotType::Heatmap;
+    // Where this area starts on the canvas, to turn Plotters' backend
+    // pixels into pixels on this area.
+    let base = area.get_base_pixel();
+    let local = |(x, y): (i32, i32)| (x - base.0, y - base.1);
     let panels = plot_panels(plot, panel_variables);
     // The grid cells, in the designed order, with blank cells as None.
     let cells: Vec<Option<usize>> = {
@@ -1452,7 +1558,21 @@ fn draw_figure<DB: DrawingBackend>(
     let references = references
         .resolve(plot_type, matches!(geometry.x_axis, XAxis::Time))
         .map_err(|error| anyhow!("{error}. Change it under Reference lines."))?;
-    let ranges = panel_ranges(plot_type, &geometry, &panels, axes, &references)?;
+    let mut ranges = panel_ranges(plot_type, &geometry, &panels, axes, &references)?;
+    for range in &mut ranges {
+        if let Some(x) = panel_layout.shared_x {
+            range.0 = x;
+        }
+        if let Some(y) = panel_layout.shared_y {
+            range.1 = y;
+        }
+    }
+    // An overlaid plot leaves reference lines to the plot that drew the axes.
+    let references = if panel_layout.marks_only {
+        Vec::new()
+    } else {
+        references
+    };
     let magnitude = ranges
         .iter()
         .map(|(_, y)| y.0.abs().max(y.1.abs()))
@@ -1518,7 +1638,11 @@ fn draw_figure<DB: DrawingBackend>(
             typed.trim().to_owned()
         }
     };
-    let x_label = titled(&axes.x_title, automatic_x);
+    let x_label = if panel_layout.hide_x_labels {
+        String::new()
+    } else {
+        titled(&axes.x_title, automatic_x)
+    };
     let y_label = titled(&axes.y_title, automatic_y);
     let legend_key = match plot_type {
         PlotType::Line => LegendKey::Line,
@@ -1567,15 +1691,21 @@ fn draw_figure<DB: DrawingBackend>(
     };
     let y_title_height = text_size(&title_font, &y_label)?.1;
     // Where the X title starts below the axis, with or without the shared date.
+    let tick_row = if panel_layout.hide_x_labels {
+        0
+    } else {
+        tick_height
+    };
     let x_title_top = |offset_row: bool| {
-        label_distance
-            + tick_height
-            + if offset_row { row_gap + tick_height } else { 0 }
-            + title_gap
+        label_distance + tick_row + if offset_row { row_gap + tick_row } else { 0 } + title_gap
     };
     let x_area_for = |offset_row: bool| x_title_top(offset_row) + x_title_height + px(2);
-    let x_area = x_area_for(visual.concise_dates && visual.date_offset);
-    let y_area = label_distance + widest_y_label + title_gap + y_title_height + px(2);
+    let x_area = panel_layout
+        .x_label_area
+        .unwrap_or_else(|| x_area_for(visual.concise_dates && visual.date_offset));
+    let y_area = panel_layout
+        .y_label_area
+        .unwrap_or(label_distance + widest_y_label + title_gap + y_title_height + px(2));
     let all_entries = legend_entries(plot, colors, panel_variables, 0..series.len());
     let font = (family, px(visual.legend_size)).into_font();
     use LegendPosition::*;
@@ -1706,7 +1836,9 @@ fn draw_figure<DB: DrawingBackend>(
     let rows = count.div_ceil(columns);
     {
         let draw_error = |error| anyhow!("{error}");
-        area.fill(&background).map_err(draw_error)?;
+        if !panel_layout.marks_only && !panel_layout.measure_only {
+            area.fill(&background).map_err(draw_error)?;
+        }
         let cell_width = chart_size.0 / columns as i32;
         // The top and bottom of the plotting boxes, which the colour bar spans.
         let mut plotted_rows = (i32::MAX, i32::MIN);
@@ -1753,7 +1885,7 @@ fn draw_figure<DB: DrawingBackend>(
             let chart_builder = |x_axis, y_axis, x_area| {
                 ChartBuilder::on(&chart_area)
                     .margin_top(px(18))
-                    .margin_right(px(18))
+                    .margin_right(px(18) + panel_layout.right_margin)
                     .margin_left(px(6))
                     .margin_bottom(px(6))
                     .x_label_area_size(x_area)
@@ -1892,18 +2024,40 @@ fn draw_figure<DB: DrawingBackend>(
             let x_ticks = x_ticks_at.len().max(1);
             // The X label area holds a row for the shared date only when
             // there is one to show.
-            let shared_date = shared_offset.as_ref().filter(|_| visual.date_offset);
+            let shared_date = shared_offset
+                .as_ref()
+                .filter(|_| visual.date_offset && !panel_layout.hide_x_labels);
+            let used_x_area = panel_layout
+                .x_label_area
+                .unwrap_or_else(|| x_area_for(shared_date.is_some()));
             let mut chart = chart_builder(
                 given(x_ticks_at.clone(), x_minor),
                 given_y(y_major, y_minor),
-                x_area_for(shared_date.is_some()),
+                used_x_area,
             )?;
-            let (x_pixels, y_pixels) = chart.plotting_area().get_pixel_range();
+            // Plotters gives backend pixels; this area may be one cell of a
+            // figure, so drawing on it takes pixels relative to its corner.
+            let (x_pixels, y_pixels) = {
+                let (x, y) = chart.plotting_area().get_pixel_range();
+                (
+                    x.start - base.0..x.end - base.0,
+                    y.start - base.1..y.end - base.1,
+                )
+            };
             plotted_rows = (
                 plotted_rows.0.min(y_pixels.start),
                 plotted_rows.1.max(y_pixels.end),
             );
-            if let Some((title, font, width, top)) = title_row {
+            plot_box = Some(PlotBox {
+                x: x_pixels.clone(),
+                y: y_pixels.clone(),
+                label_areas: (y_area, used_x_area),
+            });
+            if panel_layout.measure_only {
+                return Ok(plot_box);
+            }
+            if let Some((title, font, width, top)) = title_row.filter(|_| !panel_layout.marks_only)
+            {
                 // Centred on the plotting box, but kept inside the cell when the
                 // title is wider than the box.
                 let half = width / 2;
@@ -1929,7 +2083,7 @@ fn draw_figure<DB: DrawingBackend>(
             // spans lie beneath its grid.
             {
                 let plotting = chart.plotting_area();
-                let map = |x: f64, y: f64| plotting.map_coordinate(&(x, y / scale));
+                let map = |x: f64, y: f64| local(plotting.map_coordinate(&(x, y / scale)));
                 for (line, reference) in &references {
                     let Reference::Range(low, high) = *reference else {
                         continue;
@@ -1950,9 +2104,10 @@ fn draw_figure<DB: DrawingBackend>(
             }
             let mut major_positions = BTreeSet::new();
             // Gridlines would run through a heatmap's cells.
-            if !heatmap && (canvas.major_grid || canvas.minor_grid) {
+            if !heatmap && !panel_layout.marks_only && (canvas.major_grid || canvas.minor_grid) {
                 coords.draw_mesh(BoldPoints(y_ticks), BoldPoints(x_ticks), |line| {
                     let (key, start, end) = endpoints(line);
+                    let (start, end) = (local(start), local(end));
                     major_positions.insert(key);
                     // Categories get no vertical gridlines, which would run
                     // through their boxes and bars.
@@ -1972,6 +2127,8 @@ fn draw_figure<DB: DrawingBackend>(
                     LightPoints::new(x_ticks, x_ticks * 4),
                     |line| {
                         let (key, start, end) = endpoints(line);
+                        let (start, end) = (local(start), local(end));
+                        let (start, end) = (local(start), local(end));
                         if !major_positions.contains(&key) {
                             area.draw(&PathElement::new(
                                 [start, end],
@@ -1983,88 +2140,93 @@ fn draw_figure<DB: DrawingBackend>(
                     },
                 )?;
             }
-            // Plotters draws the left and bottom axes just outside the plotting
-            // area. Close the frame with the top and right edges on the same
-            // lines, so all four sides have one width.
-            area.draw(&PathElement::new(
-                [
-                    (x_pixels.start - 1, y_pixels.start - 1),
-                    (x_pixels.end, y_pixels.start - 1),
-                    (x_pixels.end, y_pixels.end),
-                ],
-                foreground.stroke_width(hairline),
-            ))
-            .map_err(draw_error)?;
-            chart
-                .configure_mesh()
-                .x_labels(x_ticks)
-                .y_labels(y_ticks)
-                .label_style(tick_font.color(&foreground))
-                .disable_mesh()
-                // Plotters sizes tick marks in backend pixels; scale them with
-                // the rest of the figure so they keep their length at any DPI.
-                .set_all_tick_mark_size(tick_mark)
-                .axis_style(foreground.stroke_width(hairline))
-                .x_label_formatter(&|value| {
-                    x_ticks_at
-                        .iter()
-                        .position(|tick| tick == value)
-                        .map_or_else(String::new, |index| x_tick_labels[index].clone())
-                })
-                .y_label_formatter(&|value| {
-                    if heatmap {
-                        geometry
-                            .rows
-                            .get(value.round() as usize)
-                            .cloned()
-                            .unwrap_or_default()
-                    } else {
-                        format_y(*value)
-                    }
-                })
-                .draw()
+            if !panel_layout.marks_only {
+                // Plotters draws the left and bottom axes just outside the plotting
+                // area. Close the frame with the top and right edges on the same
+                // lines, so all four sides have one width.
+                area.draw(&PathElement::new(
+                    [
+                        (x_pixels.start - 1, y_pixels.start - 1),
+                        (x_pixels.end, y_pixels.start - 1),
+                        (x_pixels.end, y_pixels.end),
+                    ],
+                    foreground.stroke_width(hairline),
+                ))
                 .map_err(draw_error)?;
-            if let Some(shared_date) = shared_date {
-                // The shared date, under the right end of the tick labels.
-                let style = TextStyle::from(tick_font.clone())
-                    .color(&foreground)
-                    .pos(Pos::new(HPos::Right, VPos::Top));
-                let top = y_pixels.end + label_distance + tick_height + row_gap;
-                area.draw_text(shared_date, &style, (x_pixels.end, top))
+                chart
+                    .configure_mesh()
+                    .x_labels(x_ticks)
+                    .y_labels(y_ticks)
+                    .label_style(tick_font.color(&foreground))
+                    .disable_mesh()
+                    // Plotters sizes tick marks in backend pixels; scale them with
+                    // the rest of the figure so they keep their length at any DPI.
+                    .set_all_tick_mark_size(tick_mark)
+                    .axis_style(foreground.stroke_width(hairline))
+                    .x_label_formatter(&|value| {
+                        x_ticks_at
+                            .iter()
+                            .position(|tick| tick == value)
+                            .filter(|_| !panel_layout.hide_x_labels)
+                            .map_or_else(String::new, |index| x_tick_labels[index].clone())
+                    })
+                    .y_label_formatter(&|value| {
+                        if heatmap {
+                            geometry
+                                .rows
+                                .get(value.round() as usize)
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            format_y(*value)
+                        }
+                    })
+                    .draw()
                     .map_err(draw_error)?;
-            }
-            // Axis titles sit just beyond the tick labels, centred on the box.
-            let x_title = TextStyle::from(title_font.clone())
-                .color(&foreground)
-                .pos(Pos::new(HPos::Center, VPos::Top));
-            if !x_label.is_empty() {
+                if let Some(shared_date) = shared_date {
+                    // The shared date, under the right end of the tick labels.
+                    let style = TextStyle::from(tick_font.clone())
+                        .color(&foreground)
+                        .pos(Pos::new(HPos::Right, VPos::Top));
+                    let top = y_pixels.end + label_distance + tick_height + row_gap;
+                    area.draw_text(shared_date, &style, (x_pixels.end, top))
+                        .map_err(draw_error)?;
+                }
+                // Axis titles sit just beyond the tick labels, centred on the box.
+                let x_title = TextStyle::from(title_font.clone())
+                    .color(&foreground)
+                    .pos(Pos::new(HPos::Center, VPos::Top));
+                if !x_label.is_empty() {
+                    area.draw_text(
+                        &x_label,
+                        &x_title,
+                        (
+                            (x_pixels.start + x_pixels.end) / 2,
+                            y_pixels.end + x_title_top(shared_date.is_some()),
+                        ),
+                    )
+                    .map_err(draw_error)?;
+                }
+                let y_title =
+                    TextStyle::from(title_font.clone().transform(FontTransform::Rotate270))
+                        .color(&foreground)
+                        .pos(Pos::new(HPos::Center, VPos::Center));
                 area.draw_text(
-                    &x_label,
-                    &x_title,
+                    &y_label,
+                    &y_title,
                     (
-                        (x_pixels.start + x_pixels.end) / 2,
-                        y_pixels.end + x_title_top(shared_date.is_some()),
+                        x_pixels.start
+                            - label_distance
+                            - widest_y_label
+                            - title_gap
+                            - y_title_height / 2,
+                        (y_pixels.start + y_pixels.end) / 2,
                     ),
                 )
                 .map_err(draw_error)?;
             }
-            let y_title = TextStyle::from(title_font.clone().transform(FontTransform::Rotate270))
-                .color(&foreground)
-                .pos(Pos::new(HPos::Center, VPos::Center));
-            area.draw_text(
-                &y_label,
-                &y_title,
-                (
-                    x_pixels.start
-                        - label_distance
-                        - widest_y_label
-                        - title_gap
-                        - y_title_height / 2,
-                    (y_pixels.start + y_pixels.end) / 2,
-                ),
-            )
-            .map_err(draw_error)?;
-            let to_pixel = |x: f64, y: f64| chart.plotting_area().map_coordinate(&(x, y / scale));
+            let to_pixel =
+                |x: f64, y: f64| local(chart.plotting_area().map_coordinate(&(x, y / scale)));
             for &index in &panel.series {
                 let line = &series[index];
                 let color = colors[index];
@@ -2613,8 +2775,7 @@ fn draw_figure<DB: DrawingBackend>(
                         position,
                         &font,
                         (background, foreground),
-                        entries.iter().map(|(_, color)| *color),
-                        legend_key,
+                        entries.iter().map(|(_, color)| (*color, legend_key)),
                     )?;
                 }
             }
@@ -2677,15 +2838,11 @@ fn draw_figure<DB: DrawingBackend>(
                 position,
                 &font,
                 (background, foreground),
-                all_entries.iter().map(|(_, color)| *color),
-                legend_key,
+                all_entries.iter().map(|(_, color)| (*color, legend_key)),
             )?;
         }
-        area.present()
-            .map_err(draw_error)
-            .context("Could not draw the line plot")?;
     }
-    Ok(())
+    Ok(plot_box)
 }
 
 #[cfg(test)]
@@ -3709,6 +3866,7 @@ mod tests {
             PanelLayout {
                 columns: Some(3),
                 order: &order,
+                ..PanelLayout::default()
             },
             &scatter.visual,
         )?;
@@ -3726,6 +3884,7 @@ mod tests {
             PanelLayout {
                 columns: Some(2),
                 order: &[],
+                ..PanelLayout::default()
             },
             &narrow,
         )
