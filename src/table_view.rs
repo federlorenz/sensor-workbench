@@ -1,7 +1,7 @@
 //! Saved operations for a table view. The history contains settings, never records.
 use crate::dataset::{Condition, FieldKind, Value};
 use crate::plot_view::{PlotEdit, PlotSettings};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
@@ -468,6 +468,11 @@ pub enum TableEdit {
     },
     RemoveFilter {
         index: usize,
+        /// The filter removed, recorded when the step is applied, so that a
+        /// step redone after others were inserted before it removes the same
+        /// filter, wherever it now is. Absent in histories saved before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<OwnedFilter>,
     },
     ClearFilters,
     TimeBasis {
@@ -500,7 +505,11 @@ impl TableEdit {
                     format!("Show all values for {field}")
                 }
             }
-            Self::RemoveFilter { index } => format!("Remove filter {}", index + 1),
+            Self::RemoveFilter {
+                filter: Some(filter),
+                ..
+            } => format!("Remove filter on {}", filter.field),
+            Self::RemoveFilter { index, .. } => format!("Remove filter {}", index + 1),
             Self::ClearFilters => "Clear filters".into(),
             Self::TimeBasis { basis } => format!("Use {}", basis.label()),
             Self::Aggregate { specification } => {
@@ -633,7 +642,9 @@ impl TableHistory {
             self.version == 1 && self.cursor <= self.edits.len(),
             "Invalid or unsupported table history version or cursor"
         );
-        self.replay(self.edits.len())?;
+        // Steps after the cursor are checked when they are redone: one may
+        // no longer fit after a step inserted before it.
+        self.replay(self.cursor)?;
         Ok(())
     }
 
@@ -649,11 +660,45 @@ impl TableHistory {
         self.cursor
     }
 
+    /// Apply a step after the current one. Steps that were undone stay after
+    /// it, to be redone on top of it; `break_history` removes them.
     pub fn push(&mut self, edit: TableEdit) -> Result<()> {
-        apply(&mut self.settings()?, &edit)?;
+        let mut settings = self.settings()?;
+        let edit = match edit {
+            TableEdit::RemoveFilter {
+                index,
+                filter: None,
+            } => TableEdit::RemoveFilter {
+                index,
+                filter: settings.filters.get(index).cloned(),
+            },
+            edit => edit,
+        };
+        apply(&mut settings, &edit)?;
+        // Sidebar inputs saved with later steps move along with them.
+        let later = self.drafts.split_off(&self.cursor);
+        self.drafts
+            .extend(later.into_iter().map(|(index, draft)| (index + 1, draft)));
+        self.edits.insert(self.cursor, edit);
+        self.cursor += 1;
+        self.restore_before = false;
+        Ok(())
+    }
+
+    /// Remove every step after the current one.
+    pub fn break_history(&mut self) -> usize {
+        let removed = self.edits.len() - self.cursor;
         self.edits.truncate(self.cursor);
         self.drafts.retain(|&index, _| index < self.cursor);
-        self.edits.push(edit);
+        removed
+    }
+
+    /// Redo the next step as `edit`: the same step, with what depends on the
+    /// dataset (a calculation's result type) worked out again.
+    pub fn redo_as(&mut self, edit: TableEdit) -> Result<()> {
+        ensure!(self.cursor < self.edits.len(), "There is no step to redo");
+        apply(&mut self.settings()?, &edit)?;
+        self.edits[self.cursor] = edit;
         self.cursor += 1;
         self.restore_before = false;
         Ok(())
@@ -755,13 +800,27 @@ fn apply(settings: &mut TableSettings, edit: &TableEdit) -> Result<()> {
                 settings.filter_stages.push(settings.column_edits.len());
             }
         }
-        TableEdit::RemoveFilter { index } => {
-            ensure!(
-                *index < settings.filters.len(),
-                "Invalid table filter index"
-            );
-            settings.filters.remove(*index);
-            settings.filter_stages.remove(*index);
+        TableEdit::RemoveFilter { index, filter } => {
+            let index = match filter {
+                None => {
+                    ensure!(
+                        *index < settings.filters.len(),
+                        "Invalid table filter index"
+                    );
+                    *index
+                }
+                // The same filter, preferring the position it was at.
+                Some(filter) if settings.filters.get(*index) == Some(filter) => *index,
+                Some(filter) => settings
+                    .filters
+                    .iter()
+                    .position(|applied| applied == filter)
+                    .with_context(|| {
+                        format!("The view has no such filter on {} to remove", filter.field)
+                    })?,
+            };
+            settings.filters.remove(index);
+            settings.filter_stages.remove(index);
         }
         TableEdit::ClearFilters => {
             settings.filters.clear();
@@ -795,4 +854,111 @@ fn apply(settings: &mut TableSettings, edit: &TableEdit) -> Result<()> {
         TableEdit::Plot { edit } => edit.validate()?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::{Condition, Value};
+
+    fn filter(field: &str, above: f64) -> TableEdit {
+        TableEdit::AddFilter {
+            filter: OwnedFilter {
+                field: field.into(),
+                condition: Condition::Gt(Value::Number(above)),
+            },
+        }
+    }
+
+    fn sort(field: &str) -> TableEdit {
+        TableEdit::Sort {
+            by: Some(Sort {
+                field: field.into(),
+                descending: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn new_steps_go_before_undone_ones_until_the_history_is_broken() -> Result<()> {
+        let mut history = TableHistory::new(TableLayout::Full);
+        let draft = |text: &str| serde_json::value::to_raw_value(text).unwrap();
+        history.push_with_draft(filter("a", 1.0), draft("first"))?;
+        history.push_with_draft(sort("a"), draft("second"))?;
+        history.undo();
+        history.undo();
+        history.push_with_draft(filter("b", 2.0), draft("inserted"))?;
+        // The undone steps stay after the new one, with their sidebar inputs.
+        assert_eq!(history.cursor(), 1);
+        assert_eq!(history.edits().len(), 3);
+        assert_eq!(history.edits()[1], filter("a", 1.0));
+        let drafts: Vec<_> = (0..3)
+            .map(|index| history.draft(index).map(|draft| draft.get().to_owned()))
+            .collect();
+        assert_eq!(
+            drafts,
+            [
+                Some("\"inserted\"".to_owned()),
+                Some("\"first\"".to_owned()),
+                Some("\"second\"".to_owned())
+            ]
+        );
+        history.redo_as(history.edits()[1].clone())?;
+        assert_eq!(history.settings()?.filters.len(), 2);
+
+        // Breaking the history removes the steps after the current one.
+        assert_eq!(history.break_history(), 1);
+        assert_eq!(history.edits().len(), 2);
+        assert!(history.draft(2).is_none());
+        assert_eq!(history.break_history(), 0);
+        assert!(history.redo_as(sort("a")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_filter_is_found_wherever_inserted_steps_moved_it() -> Result<()> {
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(filter("a", 1.0))?;
+        history.push(filter("b", 2.0))?;
+        history.push(TableEdit::RemoveFilter {
+            index: 1,
+            filter: None,
+        })?;
+        // The step records the filter it removed.
+        let removal = history.edits()[2].clone();
+        assert_eq!(removal.label(), "Remove filter on b");
+        history.undo();
+        history.undo();
+        history.undo();
+        // A filter inserted first moves "b" to the end; removing it still
+        // removes "b", not whatever is second.
+        history
+            .push(TableEdit::RemoveFilter {
+                index: 0,
+                filter: None,
+            })
+            .unwrap_err();
+        history.push(filter("c", 3.0))?;
+        history.redo_as(history.edits()[1].clone())?;
+        history.redo_as(history.edits()[2].clone())?;
+        history.redo_as(history.edits()[3].clone())?;
+        let fields: Vec<_> = history
+            .settings()?
+            .filters
+            .iter()
+            .map(|filter| filter.field.clone())
+            .collect();
+        assert_eq!(fields, ["c", "a"]);
+
+        // A filter that is gone cannot be removed again, and a saved history
+        // whose undone steps no longer fit still opens.
+        history.undo();
+        history.push(TableEdit::ClearFilters)?;
+        assert!(matches!(history.edits()[4], TableEdit::RemoveFilter { .. }));
+        let error = history.redo_as(history.edits()[4].clone()).unwrap_err();
+        assert!(error.to_string().contains("no such filter on b"), "{error}");
+        let saved: TableHistory = serde_json::from_str(&serde_json::to_string(&history)?)?;
+        saved.validate()?;
+        Ok(())
+    }
 }

@@ -122,6 +122,9 @@ fn table_views_replay_save_and_follow_dataset_revisions() -> anyhow::Result<()> 
     let history = doc.table_history_mut(view)?;
     history.undo();
     history.push(TableEdit::ClearFilters)?;
+    // The undone step stays after the new one until the history is broken.
+    assert_eq!((history.cursor(), history.edits().len()), (4, 5));
+    assert_eq!(history.break_history(), 1);
     history.redo();
     assert_eq!(history.edits().len(), 4);
     assert!(history.settings()?.filters.is_empty());
