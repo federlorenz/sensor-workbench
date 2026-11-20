@@ -605,6 +605,95 @@ impl TableSettings {
     }
 }
 
+/// The sidebar section a step is made in: a table section on the left, the
+/// table time above them, or a plot section on the right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepSection {
+    TableTime,
+    Columns,
+    AddColumn,
+    MapValues,
+    CalculateValues,
+    CastValues,
+    Aggregate,
+    Filters,
+    Sort,
+    PlotGeneral,
+    PlotGrouping,
+    PlotAxes,
+    PlotReferences,
+    PlotLegend,
+    PlotVisual,
+    PlotCanvas,
+    PlotComponents,
+    PlotPanel,
+}
+
+impl StepSection {
+    /// The section each kind of step is made in.
+    pub fn of(edit: &TableEdit) -> Self {
+        use crate::plot_view::PlotEdit;
+        match edit {
+            TableEdit::TimeBasis { .. } => Self::TableTime,
+            TableEdit::Columns { .. } => Self::Columns,
+            TableEdit::ColumnValues { edit } => match edit {
+                ColumnEdit::Add { .. } => Self::AddColumn,
+                ColumnEdit::Map { .. } => Self::MapValues,
+                ColumnEdit::Calculate { .. } => Self::CalculateValues,
+                ColumnEdit::Cast { .. } => Self::CastValues,
+            },
+            TableEdit::AddFilter { .. }
+            | TableEdit::SetFilter { .. }
+            | TableEdit::RemoveFilter { .. }
+            | TableEdit::ClearFilters => Self::Filters,
+            TableEdit::Aggregate { .. } => Self::Aggregate,
+            TableEdit::Sort { .. } => Self::Sort,
+            TableEdit::Plot { edit } => match edit {
+                PlotEdit::General { .. } => Self::PlotGeneral,
+                PlotEdit::Grouping { .. } => Self::PlotGrouping,
+                PlotEdit::Axes { .. } => Self::PlotAxes,
+                PlotEdit::References { .. } => Self::PlotReferences,
+                PlotEdit::Legend { .. } => Self::PlotLegend,
+                PlotEdit::Visual { .. } => Self::PlotVisual,
+                PlotEdit::Canvas { .. } => Self::PlotCanvas,
+                PlotEdit::Components { .. } => Self::PlotComponents,
+                PlotEdit::Panel { .. } => Self::PlotPanel,
+            },
+        }
+    }
+}
+
+/// What a view showed in its central pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepView {
+    #[default]
+    Table,
+    Plot,
+}
+
+/// Where a step was made: its sidebar section, and what the view showed
+/// just before it was applied. Going back to the step shows them again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepContext {
+    pub section: StepSection,
+    pub view: StepView,
+}
+
+/// Move entries keyed by step position after one is inserted at `at`.
+fn shift_after_insert<T>(map: &mut BTreeMap<usize, T>, at: usize) {
+    let later = map.split_off(&at);
+    map.extend(later.into_iter().map(|(index, value)| (index + 1, value)));
+}
+
+/// Drop the entry for the step removed at `at`, and move later ones down.
+fn shift_after_remove<T>(map: &mut BTreeMap<usize, T>, at: usize) {
+    map.remove(&at);
+    let later = map.split_off(&at);
+    map.extend(later.into_iter().map(|(index, value)| (index - 1, value)));
+}
+
 /// Where a step applied after undoing goes: in place of the next undone
 /// step, or before it, keeping it to redo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -624,6 +713,10 @@ pub struct TableHistory {
     // Sidebar input before each edit, separate from the replayable data operations.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     drafts: BTreeMap<usize, Box<RawValue>>,
+    /// Where each step was made. Steps saved before this was recorded have
+    /// none; `context` works theirs out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    contexts: BTreeMap<usize, StepContext>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     restore_before: bool,
 }
@@ -642,6 +735,7 @@ impl TableHistory {
             edits: Vec::new(),
             cursor: 0,
             drafts: BTreeMap::new(),
+            contexts: BTreeMap::new(),
             restore_before: false,
         }
     }
@@ -697,6 +791,7 @@ impl TableHistory {
                 let edit = self.checked(edit)?;
                 self.edits[self.cursor] = edit;
                 self.drafts.remove(&self.cursor);
+                self.contexts.remove(&self.cursor);
                 self.cursor += 1;
                 self.restore_before = false;
                 Ok(())
@@ -719,10 +814,9 @@ impl TableHistory {
     /// it, to be redone on top of it; `break_history` removes them.
     pub fn push(&mut self, edit: TableEdit) -> Result<()> {
         let edit = self.checked(edit)?;
-        // Sidebar inputs saved with later steps move along with them.
-        let later = self.drafts.split_off(&self.cursor);
-        self.drafts
-            .extend(later.into_iter().map(|(index, draft)| (index + 1, draft)));
+        // Sidebar inputs and contexts saved with later steps move along.
+        shift_after_insert(&mut self.drafts, self.cursor);
+        shift_after_insert(&mut self.contexts, self.cursor);
         self.edits.insert(self.cursor, edit);
         self.cursor += 1;
         self.restore_before = false;
@@ -735,10 +829,8 @@ impl TableHistory {
     pub fn remove_step(&mut self, index: usize) -> Result<usize> {
         ensure!(index < self.edits.len(), "There is no step {}", index + 1);
         self.edits.remove(index);
-        self.drafts.remove(&index);
-        let later = self.drafts.split_off(&index);
-        self.drafts
-            .extend(later.into_iter().map(|(at, draft)| (at - 1, draft)));
+        shift_after_remove(&mut self.drafts, index);
+        shift_after_remove(&mut self.contexts, index);
         if index >= self.cursor {
             return Ok(0);
         }
@@ -759,7 +851,33 @@ impl TableHistory {
         let removed = self.edits.len() - self.cursor;
         self.edits.truncate(self.cursor);
         self.drafts.retain(|&index, _| index < self.cursor);
+        self.contexts.retain(|&index, _| index < self.cursor);
         removed
+    }
+
+    /// Record what the view showed just before step `index` was applied.
+    pub fn set_view(&mut self, index: usize, view: StepView) {
+        if let Some(edit) = self.edits.get(index) {
+            let section = StepSection::of(edit);
+            self.contexts.insert(index, StepContext { section, view });
+        }
+    }
+
+    /// Where step `index` was made. For a step saved without one, its
+    /// section follows from its kind, and plot steps are taken to have been
+    /// made with the plot shown, table steps with the table.
+    pub fn context(&self, index: usize) -> Option<StepContext> {
+        let edit = self.edits.get(index)?;
+        Some(self.contexts.get(&index).copied().unwrap_or_else(|| {
+            let view = match edit {
+                TableEdit::Plot { .. } => StepView::Plot,
+                _ => StepView::Table,
+            };
+            StepContext {
+                section: StepSection::of(edit),
+                view,
+            }
+        }))
     }
 
     /// Redo the next step as `edit`: the same step, with what depends on the
@@ -1053,6 +1171,55 @@ mod tests {
         assert_eq!(history.draft(0).unwrap().get(), "\"two\"");
         assert_eq!(history.draft(1).unwrap().get(), "\"three\"");
         assert!(history.remove_step(2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn each_step_keeps_where_it_was_made() -> Result<()> {
+        use crate::plot_view::{PlotEdit, PlotLegend};
+        let legend = TableEdit::Plot {
+            edit: PlotEdit::Legend {
+                settings: PlotLegend::default(),
+            },
+        };
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(sort("a"))?;
+        history.set_view(0, StepView::Plot);
+        history.push(legend.clone())?;
+        // Without a record, a step's section follows from its kind and its
+        // view from whether it is a plot step.
+        let context = |history: &TableHistory, index| history.context(index).unwrap();
+        assert_eq!(
+            context(&history, 0),
+            StepContext {
+                section: StepSection::Sort,
+                view: StepView::Plot
+            }
+        );
+        assert_eq!(
+            context(&history, 1),
+            StepContext {
+                section: StepSection::PlotLegend,
+                view: StepView::Plot
+            }
+        );
+        // Records move with their steps.
+        history.undo();
+        history.undo();
+        history.push(filter("b", 1.0))?;
+        history.set_view(0, StepView::Table);
+        assert_eq!(context(&history, 1).view, StepView::Plot);
+        assert_eq!(context(&history, 1).section, StepSection::Sort);
+        history.remove_step(0)?;
+        assert_eq!(context(&history, 0).section, StepSection::Sort);
+        assert_eq!(context(&history, 0).view, StepView::Plot);
+        // They are saved with the history.
+        let text = serde_json::to_string(&history)?;
+        assert!(text.contains(r#""section":"sort","view":"plot""#), "{text}");
+        let saved: TableHistory = serde_json::from_str(&text)?;
+        assert_eq!(context(&saved, 0), context(&history, 0));
+        history.break_history();
+        assert!(history.context(0).is_none());
         Ok(())
     }
 

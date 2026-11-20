@@ -106,8 +106,9 @@ cargo run --locked
    those columns. Use **Apply** in each plot section to commit its settings.
    Both sidebars show the same **History** and share **Undo** and **Redo**.
    **Export steps…** under **History** saves the view's applied table and
-   plot steps, in order, as a JSON steps file; undone steps and sidebar
-   inputs are left out. **Import steps…** applies a steps file to a new view
+   plot steps, in order, as a JSON steps file, with each step's sidebar
+   section and view (`contexts`); undone steps and sidebar inputs are left
+   out. **Import steps…** applies a steps file to a new view
    of the open dataset, such as another dataset with the same columns. Each
    step is checked against the dataset's columns and the steps before it;
    if one does not fit, the steps before it are kept as a new view and the
@@ -288,8 +289,22 @@ cargo run --locked
    removes them. Applying another filter narrows the current result, even when
    it uses the same column. Applying an operation prepares its form for the
    next operation. The **Undo** and **Redo** icons are at the top of the
-   table sidebar. **Undo** restores the table and sidebar inputs from before
-   Apply, and **Redo** restores the post-Apply state. **History** lists
+   table sidebar. Each step is recorded when **Apply** (or a button that
+   acts at once, such as **Clear sort**, a filter's **Remove**, or a
+   **Table time** choice) is pressed, with the settings applied, the sidebar
+   section they came from, that section's own inputs, and whether the view
+   showed its table or its plot just then. Only one section's settings are
+   applied at a time; inputs left unapplied in other sections stay there
+   while you work, but are not part of the step. **Undo**, **Redo**, **Redo
+   all** and clicking a step in **History** all show the step they reach as
+   it was just before Apply: its section opens (on whichever sidebar it
+   belongs to) with its inputs, the central pane shows the table or plot as
+   it did then, and every other section is at its default; for plot
+   sections that is the settings in effect at that step. Redoing to the end
+   shows the last step's section as right after Apply. Views saved before
+   these were recorded take a step's section from its kind, the plot for
+   plot steps and the table otherwise, and its inputs from what was saved.
+   **History** lists
    the operations: applied ones, then undone ones (dimmed). Applying a
    change after undoing replaces the next undone step: go back to step 7,
    change it, and the change becomes step 7 while steps 8 onwards stay, to
@@ -315,7 +330,8 @@ cargo run --locked
    applied, it and the steps after it are undone, and it is highlighted.
    Its sidebar section opens with the inputs it was applied with (for a
    plot step, its settings), so that changing and applying them replaces
-   it. Going back undoes; going forward redoes with the same checks,
+   it, and the central pane shows what it did then. Going back undoes;
+   going forward redoes with the same checks,
    stopping at a step that no longer fits. **End**, after the last step,
    applies every step the same way. The 🗑 button beside
    a step removes it. Removing an undone step changes nothing else; removing

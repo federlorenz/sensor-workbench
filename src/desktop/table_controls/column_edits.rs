@@ -5,7 +5,7 @@ use sensor_workbench::{
     dataset::{Condition, FieldKind, Value},
     model::{is_reserved_metadata_name, Revision},
     query::{parse_table_literal, table_field_kind},
-    table_view::{ColumnCast, ColumnEdit, ColumnKind, MapRule, TableSettings},
+    table_view::{ColumnCast, ColumnEdit, ColumnKind, MapRule, StepSection, TableSettings},
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,25 @@ impl ColumnControls {
             }
         }
         if !fields.contains(&self.cast_field) {
+            self.cast_field.clear();
+            self.cast_to = None;
+        }
+    }
+
+    /// Clear every form but the one for this section.
+    pub(super) fn keep_only(&mut self, section: StepSection) {
+        if section != StepSection::AddColumn {
+            self.name.clear();
+            self.kind = ColumnKind::default();
+        }
+        if section != StepSection::MapValues {
+            self.mapping = Mapping::default();
+        }
+        if section != StepSection::CalculateValues {
+            self.calculation_name.clear();
+            self.expression.clear();
+        }
+        if section != StepSection::CastValues {
             self.cast_field.clear();
             self.cast_to = None;
         }
