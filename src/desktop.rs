@@ -486,6 +486,9 @@ struct Desktop {
     /// Whether a change applied after undoing is inserted before the next
     /// undone step, rather than replacing it. Shared by both History sections.
     insert_steps: bool,
+    /// Where a change being applied in the background went, for the status
+    /// bar once it finishes.
+    placed: Option<String>,
     show_activity: bool,
     sources_open: bool,
     source_table: source_table::SourcesTable,
@@ -905,6 +908,7 @@ impl Default for Desktop {
             show_memory_settings: false,
             redo_check: Default::default(),
             insert_steps: false,
+            placed: None,
             show_activity: false,
             sources_open: false,
             source_table: source_table::SourcesTable::default(),
