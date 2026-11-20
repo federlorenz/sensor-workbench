@@ -285,8 +285,12 @@ cargo run --locked
    table sidebar. **Undo** restores the table and sidebar inputs from before
    Apply, and **Redo** restores the post-Apply state. **History** lists
    the operations: applied ones, then undone ones (dimmed). Applying a
-   change after undoing inserts it after the current step and keeps the
-   undone steps after it, so they can be redone on top of the change.
+   change after undoing replaces the next undone step: go back to step 7,
+   change it, and the change becomes step 7 while steps 8 onwards stay, to
+   be redone on top of it. With **Insert step** ticked (under **History** on
+   either sidebar; one setting for both) the change is inserted as step 7
+   instead, and the old step 7 stays as step 8. The hint below the box, and
+   the status bar after applying, say which happened.
    **Redo** redoes the next step and **Redo all** redoes them in order to
    the end. Each step is checked first against the view's columns and the
    steps before it, as importing steps checks them, with a calculation's

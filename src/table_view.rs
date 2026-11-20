@@ -605,6 +605,15 @@ impl TableSettings {
     }
 }
 
+/// Where a step applied after undoing goes: in place of the next undone
+/// step, or before it, keeping it to redo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepPlacement {
+    #[default]
+    Replace,
+    Insert,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TableHistory {
     version: u32,
@@ -660,9 +669,9 @@ impl TableHistory {
         self.cursor
     }
 
-    /// Apply a step after the current one. Steps that were undone stay after
-    /// it, to be redone on top of it; `break_history` removes them.
-    pub fn push(&mut self, edit: TableEdit) -> Result<()> {
+    /// A step checked against the applied steps, with the filter a "Remove
+    /// filter" step removes recorded.
+    fn checked(&self, edit: TableEdit) -> Result<TableEdit> {
         let mut settings = self.settings()?;
         let edit = match edit {
             TableEdit::RemoveFilter {
@@ -675,6 +684,41 @@ impl TableHistory {
             edit => edit,
         };
         apply(&mut settings, &edit)?;
+        Ok(edit)
+    }
+
+    /// Apply a step after the current one, placed as asked when undone steps
+    /// follow; with none, both placements add it at the end.
+    pub fn apply_step(&mut self, edit: TableEdit, placement: StepPlacement) -> Result<()> {
+        match placement {
+            StepPlacement::Insert => self.push(edit),
+            StepPlacement::Replace if self.cursor == self.edits.len() => self.push(edit),
+            StepPlacement::Replace => {
+                let edit = self.checked(edit)?;
+                self.edits[self.cursor] = edit;
+                self.drafts.remove(&self.cursor);
+                self.cursor += 1;
+                self.restore_before = false;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn apply_step_with_draft(
+        &mut self,
+        edit: TableEdit,
+        draft: Box<RawValue>,
+        placement: StepPlacement,
+    ) -> Result<()> {
+        self.apply_step(edit, placement)?;
+        self.drafts.insert(self.cursor - 1, draft);
+        Ok(())
+    }
+
+    /// Insert a step after the current one. Steps that were undone stay after
+    /// it, to be redone on top of it; `break_history` removes them.
+    pub fn push(&mut self, edit: TableEdit) -> Result<()> {
+        let edit = self.checked(edit)?;
         // Sidebar inputs saved with later steps move along with them.
         let later = self.drafts.split_off(&self.cursor);
         self.drafts
@@ -912,6 +956,51 @@ mod tests {
         assert!(history.draft(2).is_none());
         assert_eq!(history.break_history(), 0);
         assert!(history.redo_as(sort("a")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_after_undoing_replaces_the_next_step_unless_inserted() -> Result<()> {
+        let draft = |text: &str| serde_json::value::to_raw_value(text).unwrap();
+        let mut history = TableHistory::new(TableLayout::Full);
+        for (edit, text) in [
+            (filter("a", 1.0), "one"),
+            (sort("a"), "two"),
+            (filter("b", 2.0), "three"),
+        ] {
+            history.apply_step_with_draft(edit, draft(text), StepPlacement::Replace)?;
+        }
+        assert_eq!(history.edits().len(), 3);
+        history.undo();
+        history.undo();
+        // Changing step 2 replaces it, with its sidebar inputs; step 3 stays.
+        history.apply_step_with_draft(sort("b"), draft("changed"), StepPlacement::Replace)?;
+        assert_eq!(
+            history.edits(),
+            [filter("a", 1.0), sort("b"), filter("b", 2.0)]
+        );
+        assert_eq!(
+            (history.cursor(), history.draft(1).unwrap().get()),
+            (2, "\"changed\"")
+        );
+        assert_eq!(history.draft(2).unwrap().get(), "\"three\"");
+        // Inserting keeps step 2 after the new one.
+        history.undo();
+        history.apply_step(sort("c"), StepPlacement::Insert)?;
+        assert_eq!(history.edits().len(), 4);
+        assert_eq!(history.edits()[2], sort("b"));
+        // A step that does not apply changes nothing.
+        let before = history.edits().to_vec();
+        assert!(history
+            .apply_step(
+                TableEdit::RemoveFilter {
+                    index: 9,
+                    filter: None
+                },
+                StepPlacement::Replace
+            )
+            .is_err());
+        assert_eq!(history.edits(), before);
         Ok(())
     }
 

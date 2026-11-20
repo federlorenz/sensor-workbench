@@ -12,8 +12,8 @@ use sensor_workbench::{
     },
     records,
     table_view::{
-        ColumnCast, ColumnEdit, OwnedFilter, Sort, TableEdit, TableHistory, TableLayout,
-        TableSettings, TimeBasis, WINDOW_START,
+        ColumnCast, ColumnEdit, OwnedFilter, Sort, StepPlacement, TableEdit, TableHistory,
+        TableLayout, TableSettings, TimeBasis, WINDOW_START,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -354,6 +354,7 @@ pub(super) fn show_history(
     history: &TableHistory,
     blocked: &RedoBlock,
     idle: bool,
+    insert: &mut bool,
 ) -> Option<Action> {
     let error = ui.visuals().error_fg_color;
     for (index, edit) in history.edits().iter().enumerate() {
@@ -397,11 +398,19 @@ pub(super) fn show_history(
             action = Some(Action::BreakHistory);
         }
     });
-    if later > 0 && blocked.is_none() {
-        ui.weak(
-            "Undone steps stay after a new change, and are redone on top of it while they \
-             still fit.",
-        );
+    ui.checkbox(insert, "Insert step").on_hover_text(
+        "Off: a change applied after undoing replaces the next undone step. On: it is \
+         inserted before it instead. Either way, the steps after it stay, to be redone on \
+         top of it while they still fit.",
+    );
+    if later > 0 {
+        let step = history.cursor() + 1;
+        let hint = if *insert {
+            format!("A change is inserted as step {step}.")
+        } else {
+            format!("A change replaces step {step}.")
+        };
+        ui.add(egui::Label::new(egui::RichText::new(hint).weak()).wrap());
     }
     action
 }
@@ -1366,7 +1375,9 @@ impl Desktop {
                     }
                 }
                 Section::History => {
-                    if let Some(chosen) = show_history(ui, history, &blocked, idle) {
+                    if let Some(chosen) =
+                        show_history(ui, history, &blocked, idle, &mut self.insert_steps)
+                    {
                         action = Some(chosen);
                     }
                     steps_action = steps_buttons(ui, history, idle);
@@ -1547,6 +1558,21 @@ impl Desktop {
         }
         let doc = self.document.as_ref().unwrap();
         let mut history = doc.table_history(view).cloned().unwrap_or_default();
+        let placement = if self.insert_steps {
+            StepPlacement::Insert
+        } else {
+            StepPlacement::Replace
+        };
+        // Where an applied change went, when undone steps follow it.
+        let placed = (matches!(action, Action::Edit(_))
+            && history.cursor() < history.edits().len())
+        .then(|| {
+            let step = history.cursor() + 1;
+            match placement {
+                StepPlacement::Replace => format!("Replaced step {step}."),
+                StepPlacement::Insert => format!("Inserted as step {step}."),
+            }
+        });
         let affected = match &action {
             Action::Edit(edit) => Some(edit),
             Action::Undo => history
@@ -1563,12 +1589,12 @@ impl Desktop {
             _ => None,
         };
         match action {
-            Action::Edit(edit) if plot.is_some() => history.push(edit)?,
+            Action::Edit(edit) if plot.is_some() => history.apply_step(edit, placement)?,
             Action::Edit(edit) => {
                 let version = self.table_version().unwrap();
                 self.table_controls.select_view(version, doc);
                 let draft = serde_json::value::to_raw_value(&self.table_controls.drafts)?;
-                history.push_with_draft(edit, draft)?;
+                history.apply_step_with_draft(edit, draft, placement)?;
                 validate_view(self.revision.as_ref().unwrap(), &history.settings()?)?;
             }
             Action::Undo => history.undo(),
@@ -1585,11 +1611,11 @@ impl Desktop {
                 controls.restore(&edit, settings);
             }
             *self.document.as_mut().unwrap().table_history_mut(view)? = history;
-            self.status = "Plot settings updated.".into();
+            self.status = placed.unwrap_or_else(|| "Plot settings updated.".into());
         } else {
             self.install_table_history(view, history)?;
             if self.job.is_none() {
-                self.status = "Table view updated.".into();
+                self.status = placed.unwrap_or_else(|| "Table view updated.".into());
             }
         }
         if self.job.is_none() {
@@ -2084,7 +2110,7 @@ mod tests {
                 descending: true,
             }),
         };
-        for edit in [plot.clone(), sort] {
+        for edit in [plot.clone(), sort.clone()] {
             desktop.apply_table_action(view, Action::Edit(edit))?;
         }
         desktop.apply_table_action(view, Action::Undo)?;
@@ -2096,7 +2122,21 @@ mod tests {
         assert!(!desktop.error);
         desktop.apply_table_action(view, Action::Undo)?;
 
-        // After aggregating, the sort's column is gone: redo stops there.
+        // Replacing is the default: aggregating in place of the undone sort.
+        desktop.apply_table_action(view, Action::Edit(plot.clone()))?;
+        assert_eq!(desktop.status, "Replaced step 2.");
+        assert_eq!(history(&desktop).edits().len(), 2);
+        assert!(matches!(
+            history(&desktop).edits()[1],
+            TableEdit::Plot { .. }
+        ));
+        desktop.apply_table_action(view, Action::Undo)?;
+        desktop.apply_table_action(view, Action::Edit(sort.clone()))?;
+        desktop.apply_table_action(view, Action::Undo)?;
+
+        // Inserted, an aggregation leaves the sort's column gone: redo stops
+        // there.
+        desktop.insert_steps = true;
         desktop.apply_table_action(
             view,
             Action::Edit(TableEdit::Aggregate {
@@ -2265,9 +2305,10 @@ mod tests {
         }))?;
         let before = serde_json::to_value(&desktop.table_controls.drafts)?;
         let ctx = egui::Context::default();
-        desktop.start_table_edit(&ctx, "Aggregating table…", |_, _| {
+        let applied = spec.clone();
+        desktop.start_table_edit(&ctx, "Aggregating table…", move |_, _| {
             Ok(TableEdit::Aggregate {
-                specification: spec,
+                specification: applied,
             })
         });
         let result = desktop
@@ -2354,26 +2395,51 @@ mod tests {
             .unwrap()
             .table_history(view)
             .unwrap();
-        // The undone aggregation stays after the new sort, to be redone on
-        // top of it with the sidebar inputs saved with it.
-        assert_eq!(history.edits().len(), 2);
-        assert_eq!(history.cursor(), 1);
+        // By default the sort replaces the undone aggregation.
+        assert_eq!(history.edits().len(), 1);
         assert!(matches!(history.edits()[0], TableEdit::Sort { .. }));
-        assert!(matches!(history.edits()[1], TableEdit::Aggregate { .. }));
-        assert_eq!(desktop.redo_block(view), None);
-        desktop.apply_table_action(view, Action::Redo)?;
-        let settings = &desktop.active_table_state().unwrap().settings;
-        assert!(settings.is_aggregated());
-        assert_eq!(
-            serde_json::to_value(&desktop.table_controls.drafts)?["aggregate"],
-            after["aggregate"]
-        );
-        desktop.apply_table_action(view, Action::Undo)?;
         desktop.apply_table_action(view, Action::Undo)?;
         assert_eq!(
             serde_json::to_value(&desktop.table_controls.drafts)?,
             before
         );
+
+        // With Insert step, the undone step stays after the new one, to be
+        // redone on top of it with the sidebar inputs saved with it.
+        desktop.apply_table_action(
+            view,
+            Action::Edit(TableEdit::Aggregate {
+                specification: spec.clone(),
+            }),
+        )?;
+        desktop.insert_steps = true;
+        desktop.apply_table_action(view, Action::Undo)?;
+        desktop.apply_table_action(
+            view,
+            Action::Edit(TableEdit::Sort {
+                by: Some(Sort {
+                    field: field.into(),
+                    descending: false,
+                }),
+            }),
+        )?;
+        assert_eq!(desktop.status, "Inserted as step 1.");
+        let history = desktop
+            .document
+            .as_ref()
+            .unwrap()
+            .table_history(view)
+            .unwrap();
+        assert_eq!((history.cursor(), history.edits().len()), (1, 2));
+        assert!(matches!(history.edits()[0], TableEdit::Sort { .. }));
+        assert!(matches!(history.edits()[1], TableEdit::Aggregate { .. }));
+        assert_eq!(desktop.redo_block(view), None);
+        desktop.apply_table_action(view, Action::Redo)?;
+        assert!(desktop
+            .active_table_state()
+            .unwrap()
+            .settings
+            .is_aggregated());
         Ok(())
     }
 
