@@ -1188,11 +1188,15 @@ mod tests {
         )?;
         assert_eq!(desktop.plot_controls[&view].draft.legend, legend);
 
+        // Going back to the legend step shows its section as just before
+        // Apply, while the legend in effect is the default again.
         desktop.apply_table_action(view, Action::Undo)?;
+        assert_eq!(desktop.plot_controls[&view].draft.legend, legend);
         assert_eq!(
-            desktop.plot_controls[&view].draft.legend,
+            desktop.plot_controls[&view].applied.legend,
             PlotLegend::default()
         );
+        assert!(desktop.plot_section == Some(Section::Legend));
         assert!(desktop
             .active_table_state()
             .unwrap()
@@ -1276,8 +1280,9 @@ mod tests {
         assert_eq!(desktop.plot_generation, plot_generation);
         assert_eq!(desktop.plot_controls[&loaded].draft.visual, visual);
         desktop.apply_table_action(loaded, Action::Undo)?;
+        assert_eq!(desktop.plot_controls[&loaded].draft.visual, visual);
         assert_eq!(
-            desktop.plot_controls[&loaded].draft.visual,
+            desktop.plot_controls[&loaded].applied.visual,
             PlotVisual::default()
         );
         desktop.apply_table_action(loaded, Action::Redo)?;
@@ -1300,8 +1305,9 @@ mod tests {
         assert_eq!(desktop.plot_generation, plot_generation);
         assert_eq!(desktop.plot_controls[&loaded].draft.axes, axes);
         desktop.apply_table_action(loaded, Action::Undo)?;
+        assert_eq!(desktop.plot_controls[&loaded].draft.axes, axes);
         assert_eq!(
-            desktop.plot_controls[&loaded].draft.axes,
+            desktop.plot_controls[&loaded].applied.axes,
             PlotAxes::default()
         );
         // Limits that are not numbers are refused.
@@ -1336,8 +1342,9 @@ mod tests {
         )?;
         assert_eq!(desktop.plot_generation, plot_generation);
         desktop.apply_table_action(loaded, Action::Undo)?;
+        assert_eq!(desktop.plot_controls[&loaded].draft.canvas, canvas);
         assert_eq!(
-            desktop.plot_controls[&loaded].draft.canvas,
+            desktop.plot_controls[&loaded].applied.canvas,
             Default::default()
         );
         desktop.apply_table_action(loaded, Action::Redo)?;
@@ -1366,7 +1373,9 @@ mod tests {
         )?;
         assert_eq!(desktop.plot_generation, plot_generation);
         desktop.apply_table_action(loaded, Action::Undo)?;
-        assert!(!desktop.plot_controls[&loaded].draft.panel.enabled);
+        assert!(desktop.plot_controls[&loaded].draft.panel.enabled);
+        assert!(!desktop.plot_controls[&loaded].applied.panel.enabled);
+        assert!(desktop.plot_section == Some(Section::Panel));
         desktop.apply_table_action(loaded, Action::Redo)?;
         let doc = desktop.document.as_mut().unwrap();
         doc.save_view(loaded, "Custom appearance", false)?;

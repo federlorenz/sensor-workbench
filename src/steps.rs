@@ -5,7 +5,7 @@ use crate::{
     line_plot::validate_plot,
     model::Revision,
     query::{table_calculation_kind, table_field_kinds, validate_view, view_columns},
-    table_view::{ColumnEdit, TableEdit, TableHistory, TableLayout},
+    table_view::{ColumnEdit, StepContext, TableEdit, TableHistory, TableLayout},
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,10 @@ pub struct Steps {
     /// Which columns a new view starts with.
     pub layout: TableLayout,
     pub steps: Vec<TableEdit>,
+    /// Where each step was made (its sidebar section, and whether the table
+    /// or the plot was shown), in step order. Optional when reading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contexts: Vec<StepContext>,
 }
 
 impl Steps {
@@ -33,6 +37,9 @@ impl Steps {
             version: VERSION,
             layout: history.layout(),
             steps: history.edits()[..history.cursor()].to_vec(),
+            contexts: (0..history.cursor())
+                .filter_map(|index| history.context(index))
+                .collect(),
         }
     }
 
@@ -109,6 +116,9 @@ pub fn apply(steps: &Steps, revision: &Revision) -> Applied {
         match check_step(&history, step, revision) {
             Ok(step) => {
                 history.push(step).expect("a checked step applies");
+                if let Some(context) = steps.contexts.get(index) {
+                    history.set_view(index, context.view);
+                }
                 applied += 1;
             }
             Err(error) => {
@@ -304,8 +314,16 @@ mod tests {
         history.push(TableEdit::ClearFilters)?;
         history.undo();
 
+        history.set_view(1, crate::table_view::StepView::Plot);
         let exported = Steps::from_history(&history);
         assert_eq!(exported.steps.len(), 5);
+        // Each step's section and view travel with it.
+        assert_eq!(exported.contexts.len(), 5);
+        assert_eq!(
+            exported.contexts[1].section,
+            crate::table_view::StepSection::CalculateValues
+        );
+        assert_eq!(exported.contexts[1].view, crate::table_view::StepView::Plot);
         let json = exported.to_json()?;
         assert!(json.contains("\"format\": \"sensor-workbench-steps\""));
         let read = Steps::from_json(&json)?;
@@ -320,6 +338,9 @@ mod tests {
             assert!(applied.plot_issues.is_empty());
             assert!(applied.history.settings()? == history.settings()?);
             assert_eq!(applied.history.plot_settings(), history.plot_settings());
+            if !steps.contexts.is_empty() {
+                assert_eq!(applied.history.context(1), history.context(1));
+            }
         }
         let table = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
         assert!(table.row_count() > 0);
@@ -340,6 +361,7 @@ mod tests {
             version: VERSION,
             layout: TableLayout::Full,
             steps: self::steps(),
+            contexts: Vec::new(),
         };
         // Another dataset might name its monitor's column differently.
         if let TableEdit::Aggregate { specification } = &mut steps.steps[2] {

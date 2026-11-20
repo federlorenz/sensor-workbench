@@ -12,8 +12,8 @@ use sensor_workbench::{
     },
     records,
     table_view::{
-        ColumnCast, ColumnEdit, OwnedFilter, Sort, StepPlacement, TableEdit, TableHistory,
-        TableLayout, TableSettings, TimeBasis, WINDOW_START,
+        ColumnCast, ColumnEdit, OwnedFilter, Sort, StepPlacement, StepSection, StepView, TableEdit,
+        TableHistory, TableLayout, TableSettings, TimeBasis, WINDOW_START,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -90,22 +90,17 @@ enum Section {
 impl Section {
     /// The sidebar section that makes this kind of table step; None for the
     /// table time, set above the sections, and for plot steps.
-    fn of(edit: &TableEdit) -> Option<Self> {
-        Some(match edit {
-            TableEdit::Columns { .. } => Self::Columns,
-            TableEdit::ColumnValues { edit } => match edit {
-                ColumnEdit::Add { .. } => Self::AddColumn,
-                ColumnEdit::Map { .. } => Self::MapValues,
-                ColumnEdit::Cast { .. } => Self::CastValues,
-                ColumnEdit::Calculate { .. } => Self::CalculateValues,
-            },
-            TableEdit::AddFilter { .. }
-            | TableEdit::SetFilter { .. }
-            | TableEdit::RemoveFilter { .. }
-            | TableEdit::ClearFilters => Self::Filters,
-            TableEdit::Aggregate { .. } => Self::Aggregate,
-            TableEdit::Sort { .. } => Self::Sort,
-            TableEdit::TimeBasis { .. } | TableEdit::Plot { .. } => return None,
+    fn of(section: StepSection) -> Option<Self> {
+        Some(match section {
+            StepSection::Columns => Self::Columns,
+            StepSection::AddColumn => Self::AddColumn,
+            StepSection::MapValues => Self::MapValues,
+            StepSection::CastValues => Self::CastValues,
+            StepSection::CalculateValues => Self::CalculateValues,
+            StepSection::Filters => Self::Filters,
+            StepSection::Aggregate => Self::Aggregate,
+            StepSection::Sort => Self::Sort,
+            _ => return None,
         })
     }
 
@@ -185,25 +180,40 @@ impl Default for FilterDraft {
 }
 
 impl Drafts {
+    /// The left sidebar's forms at the history's position. Just before a
+    /// step (after going back to it), that step's section holds the inputs
+    /// it was applied with; after the last applied step, its section is as
+    /// right after Apply. Every other section, and every section beside a
+    /// plot step, is at its default.
     fn from_history(history: &TableHistory) -> Self {
-        let table_edit = |index: usize| {
+        let cursor = history.cursor();
+        let table_step = |index: usize| {
             history
                 .edits()
                 .get(index)
                 .filter(|edit| !matches!(edit, TableEdit::Plot { .. }))
         };
-        let before = history
-            .restoring_draft_before_edit()
-            .then(|| table_edit(history.cursor()))
-            .flatten()
-            .map(|edit| (history.cursor(), edit));
-        let Some((index, edit)) = before.or_else(|| {
-            (0..history.cursor())
-                .rev()
-                .find_map(|index| table_edit(index).map(|edit| (index, edit)))
-        }) else {
-            return Self::default();
-        };
+        if history.restoring_draft_before_edit() {
+            return table_step(cursor)
+                .map_or_else(Self::default, |edit| Self::saved(history, cursor, edit));
+        }
+        match cursor
+            .checked_sub(1)
+            .and_then(|index| table_step(index).map(|edit| (index, edit)))
+        {
+            Some((index, edit)) => {
+                let mut drafts = Self::saved(history, index, edit);
+                drafts.reset_after(edit);
+                drafts
+            }
+            None => Self::default(),
+        }
+    }
+
+    /// The inputs saved with a table step, in its own section only. Steps
+    /// saved before only their own section was kept carry every section's
+    /// inputs; those without any rebuild an aggregation's from the step.
+    fn saved(history: &TableHistory, index: usize, edit: &TableEdit) -> Self {
         let mut drafts = history
             .draft(index)
             .and_then(|snapshot| serde_json::from_str(snapshot.get()).ok())
@@ -215,10 +225,37 @@ impl Drafts {
                 }
                 drafts
             });
-        if before.is_none() {
-            drafts.reset_after(edit);
-        }
+        drafts.keep_only(StepSection::of(edit));
         drafts
+    }
+
+    /// A copy holding only one section's inputs, to save with a step.
+    fn snapshot(&self, section: StepSection) -> Result<Box<serde_json::value::RawValue>> {
+        let mut copy: Self = serde_json::from_value(serde_json::to_value(self)?)?;
+        copy.keep_only(section);
+        Ok(serde_json::value::to_raw_value(&copy)?)
+    }
+
+    /// Clear every section's inputs but this one's.
+    fn keep_only(&mut self, section: StepSection) {
+        if section != StepSection::Columns {
+            self.column_order.clear();
+            self.columns.clear();
+        }
+        if section != StepSection::Filters {
+            self.filter_field.clear();
+            self.filter_kind = None;
+            self.filter_draft = FilterDraft::default();
+            self.categories = None;
+        }
+        if section != StepSection::Sort {
+            self.sort_field.clear();
+            self.descending = false;
+        }
+        if section != StepSection::Aggregate {
+            self.aggregate = aggregate::AggregateControls::default();
+        }
+        self.column_edits.keep_only(section);
     }
 
     fn reset_after(&mut self, edit: &TableEdit) {
@@ -791,20 +828,21 @@ impl Desktop {
         };
         let version = state.version;
         let mut history = doc.table_history(version.view).cloned().unwrap_or_default();
-        let draft = serde_json::value::to_raw_value(&self.table_controls.drafts);
+        let drafts = serde_json::to_value(&self.table_controls.drafts);
         let workspace = doc.workspace.clone();
         let keep_workspace = self.project_workspace.clone();
         // Placed as the other steps are: replacing the next undone step
         // unless Insert step is ticked.
         let placement = self.placement();
         self.placed = placed_message(&history, placement);
+        let shown = self.step_view();
         self.run_query(ctx, status, move || {
             let _keep_workspace = keep_workspace;
-            history.apply_step_with_draft(
-                create_edit(&revision, &state.settings)?,
-                draft?,
-                placement,
-            )?;
+            let edit = create_edit(&revision, &state.settings)?;
+            let drafts: Drafts = serde_json::from_value(drafts?)?;
+            let draft = drafts.snapshot(StepSection::of(&edit))?;
+            history.apply_step_with_draft(edit, draft, placement)?;
+            history.set_view(history.cursor() - 1, shown);
             let settings = history.settings()?;
             let index = ViewIndex::new(&workspace, &revision, &settings)?;
             records::check_cancelled()?;
@@ -822,7 +860,11 @@ impl Desktop {
         if self.table_version() != Some(version) {
             return;
         }
-        if let Err(error) = self.install_table_history(version.view, history) {
+        let applied = history
+            .cursor()
+            .checked_sub(1)
+            .map(|index| history.edits()[index].clone());
+        if let Err(error) = self.install_table_history(version.view, history, applied.into()) {
             self.show_error(error);
             return;
         }
@@ -1568,6 +1610,12 @@ impl Desktop {
                     if removed == 1 { "" } else { "s" }
                 );
             }
+            Action::Undo if start == 0 => return Ok(()),
+            Action::Undo => {
+                affected.push(history.edits()[start - 1].clone());
+                history.undo();
+                done = format!("Moved to before step {start}. ");
+            }
             Action::Redo => redo_limit = 1,
             Action::RedoAll => redo_limit = usize::MAX,
             Action::JumpTo(target) if target <= start => {
@@ -1585,22 +1633,22 @@ impl Desktop {
                 redo_limit = history.remove_step(index)?;
                 done = format!("Removed step {} ({}). ", index + 1, removed.label());
             }
-            Action::Edit(_) | Action::Undo => unreachable!(),
+            Action::Edit(_) => unreachable!(),
         }
         let from = history.cursor();
         let (redone, failure) =
             sensor_workbench::steps::redo_steps(&mut history, revision, redo_limit);
         affected.extend_from_slice(&history.edits()[from..from + redone]);
-        // The step gone to: its saved inputs fill its sidebar section, which
-        // opens, so that it can be changed and applied again in its place.
-        let mut opened = None;
-        if matches!(action, Action::JumpTo(_)) {
-            if let Some(step) = history.edits().get(history.cursor()).cloned() {
-                history.restore_next_draft();
-                opened = Some(step);
-            }
+        // Moving through the history shows the step gone to as it was just
+        // before it was applied.
+        let navigating = matches!(
+            action,
+            Action::Undo | Action::Redo | Action::RedoAll | Action::JumpTo(_)
+        );
+        if navigating {
+            history.restore_next_draft();
         }
-        if !matches!(action, Action::Remove(_)) {
+        if !matches!(action, Action::Remove(_) | Action::Undo) {
             done.push_str(&match redone {
                 0 => String::new(),
                 1 => "Redid 1 step. ".to_owned(),
@@ -1620,8 +1668,6 @@ impl Desktop {
             })
             .collect();
         let table_changed = plot_edits.len() < affected.len();
-        let table_changed = table_changed
-            || matches!(&opened, Some(step) if !matches!(step, TableEdit::Plot { .. }));
         if !plot_edits.is_empty() {
             let settings = history.plot_settings();
             if plot_edits.iter().all(appearance_only) {
@@ -1651,23 +1697,12 @@ impl Desktop {
             )
         });
         if table_changed {
-            self.install_table_history(view, history)?;
+            self.install_table_history(view, history, DraftsUpdate::Keep)?;
         } else {
             *self.document.as_mut().unwrap().table_history_mut(view)? = history;
         }
-        match &opened {
-            Some(TableEdit::Plot { edit }) => {
-                if let Some(controls) = self.plot_controls.get_mut(&view) {
-                    controls.show_step(edit);
-                }
-                self.plot_section = Some(super::plot_controls::Section::of(edit));
-            }
-            Some(step) => {
-                if let Some(section) = Section::of(step) {
-                    self.table_controls.section = Some(section);
-                }
-            }
-            None => {}
+        if navigating {
+            self.show_history_position(view);
         }
         self.error = failure.is_some();
         self.status = match failure {
@@ -1678,7 +1713,7 @@ impl Desktop {
     }
 
     pub(super) fn apply_table_action(&mut self, view: u64, action: Action) -> Result<()> {
-        if !matches!(action, Action::Edit(_) | Action::Undo) {
+        if !matches!(action, Action::Edit(_)) {
             return self.apply_history_action(view, action);
         }
         let doc = self.document.as_ref().unwrap();
@@ -1686,33 +1721,29 @@ impl Desktop {
         let placement = self.placement();
         let placed =
             placed_message(&history, placement).filter(|_| matches!(action, Action::Edit(_)));
-        let affected = match &action {
-            Action::Edit(edit) => Some(edit),
-            Action::Undo => history
-                .cursor()
-                .checked_sub(1)
-                .and_then(|i| history.edits().get(i)),
-            _ => None,
+        let Action::Edit(edit) = action else {
+            unreachable!()
         };
-        let Some(affected) = affected else {
-            return Ok(());
-        };
-        let plot = match affected {
+        let plot = match &edit {
             TableEdit::Plot { edit } => Some(edit.clone()),
             _ => None,
         };
-        match action {
-            Action::Edit(edit) if plot.is_some() => history.apply_step(edit, placement)?,
-            Action::Edit(edit) => {
-                let version = self.table_version().unwrap();
-                self.table_controls.select_view(version, doc);
-                let draft = serde_json::value::to_raw_value(&self.table_controls.drafts)?;
-                history.apply_step_with_draft(edit, draft, placement)?;
-                validate_view(self.revision.as_ref().unwrap(), &history.settings()?)?;
-            }
-            Action::Undo => history.undo(),
-            _ => unreachable!(),
+        // Each step keeps what the view showed and only its own section's
+        // inputs, to show them again when the history goes back to it.
+        let shown = self.step_view();
+        if plot.is_some() {
+            history.apply_step(edit.clone(), placement)?;
+        } else {
+            let version = self.table_version().unwrap();
+            self.table_controls.select_view(version, doc);
+            let draft = self
+                .table_controls
+                .drafts
+                .snapshot(StepSection::of(&edit))?;
+            history.apply_step_with_draft(edit.clone(), draft, placement)?;
+            validate_view(self.revision.as_ref().unwrap(), &history.settings()?)?;
         }
+        history.set_view(history.cursor() - 1, shown);
         if let Some(edit) = plot {
             let settings = history.plot_settings();
             if appearance_only(&edit) {
@@ -1726,7 +1757,9 @@ impl Desktop {
             *self.document.as_mut().unwrap().table_history_mut(view)? = history;
             self.status = placed.unwrap_or_else(|| "Plot settings updated.".into());
         } else {
-            self.install_table_history(view, history)?;
+            // Only the applied section's form is cleared; others keep their
+            // inputs.
+            self.install_table_history(view, history, Some(edit).into())?;
             if self.job.is_none() {
                 self.status = placed.unwrap_or_else(|| "Table view updated.".into());
             }
@@ -1737,15 +1770,102 @@ impl Desktop {
         Ok(())
     }
 
-    fn install_table_history(&mut self, view: u64, history: TableHistory) -> Result<()> {
+    fn install_table_history(
+        &mut self,
+        view: u64,
+        history: TableHistory,
+        drafts: DraftsUpdate,
+    ) -> Result<()> {
         let version = self.table_version().unwrap();
         self.table_controls
             .select_view(version, self.document.as_ref().unwrap());
-        let drafts = Drafts::from_history(&history);
+        match drafts {
+            DraftsUpdate::Keep => {}
+            DraftsUpdate::ResetAfter(edit) => self.table_controls.drafts.reset_after(&edit),
+        }
         *self.document.as_mut().unwrap().table_history_mut(view)? = history;
-        self.table_controls.drafts = drafts;
         self.table_session = self.table_session.wrapping_add(1);
         Ok(())
+    }
+
+    /// What the central pane shows, as a step records it.
+    fn step_view(&self) -> StepView {
+        match self.table_display() {
+            ViewDisplay::Plot => StepView::Plot,
+            ViewDisplay::Table | ViewDisplay::Nothing => StepView::Table,
+        }
+    }
+
+    /// Show the history's position: the next step as it was just before it
+    /// was applied (or, at the end, the last step as right after Apply). Its
+    /// section opens with its inputs and the central pane shows what it did
+    /// then; every other section is at its default, which for plot sections
+    /// is the settings in effect.
+    pub(super) fn show_history_position(&mut self, view: u64) {
+        let Some(history) = self
+            .document
+            .as_ref()
+            .and_then(|doc| doc.table_history(view))
+            .cloned()
+        else {
+            return;
+        };
+        let cursor = history.cursor();
+        let before = cursor < history.edits().len();
+        let Some(index) = (if before {
+            Some(cursor)
+        } else {
+            cursor.checked_sub(1)
+        }) else {
+            return;
+        };
+        let step = history.edits()[index].clone();
+        let context = history.context(index).expect("a step at the position");
+        if let Some(version) = self.table_version().filter(|version| version.view == view) {
+            self.table_controls
+                .select_view(version, self.document.as_ref().unwrap());
+            self.table_controls.drafts = Drafts::from_history(&history);
+        }
+        let mut controls = super::plot_controls::Controls::new(history.plot_settings());
+        match &step {
+            TableEdit::Plot { edit } => {
+                if before {
+                    controls.show_step(edit);
+                }
+                self.plot_section = Some(super::plot_controls::Section::of(edit));
+            }
+            _ => {
+                if let Some(section) = Section::of(context.section) {
+                    self.table_controls.section = Some(section);
+                }
+            }
+        }
+        self.plot_controls.insert(view, controls);
+        if self.selectable_display_view() == Some(view) {
+            let display = match context.view {
+                StepView::Table => ViewDisplay::Table,
+                StepView::Plot => ViewDisplay::Plot,
+            };
+            self.view_displays.insert(view, display);
+            if display != ViewDisplay::Table {
+                self.hide_table_display();
+            }
+        }
+    }
+}
+
+/// How applying or moving through the history changes the left sidebar's
+/// forms.
+enum DraftsUpdate {
+    /// Leave them as they are.
+    Keep,
+    /// Clear the form of the section that made this step.
+    ResetAfter(TableEdit),
+}
+
+impl From<Option<TableEdit>> for DraftsUpdate {
+    fn from(edit: Option<TableEdit>) -> Self {
+        edit.map_or(Self::Keep, Self::ResetAfter)
     }
 }
 
@@ -2355,6 +2475,71 @@ mod tests {
     }
 
     #[test]
+    fn going_back_to_a_step_shows_its_section_inputs_and_view() -> Result<()> {
+        use sensor_workbench::{ingest, model::Config};
+        use std::path::Path;
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(Path::new("demo/logs"), &workspace, &config)?;
+        let mut doc = Document::new(workspace, revision.id.clone());
+        let view = doc.add_table(TableLayout::Full)?;
+        doc.select_view(view);
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision);
+        let drafts =
+            |desktop: &Desktop| serde_json::to_value(&desktop.table_controls.drafts).unwrap();
+
+        // With the plot shown, sort while another section holds unsent input.
+        desktop.cycle_view_display(view);
+        assert_eq!(desktop.table_display(), ViewDisplay::Plot);
+        // The sidebar shows the view's forms, as drawing it does.
+        desktop.table_controls.select_view(
+            desktop.table_version().unwrap(),
+            desktop.document.as_ref().unwrap(),
+        );
+        desktop.table_controls.drafts.filter_field = "room".into();
+        desktop.table_controls.drafts.sort_field = "timestamp".into();
+        desktop.table_controls.drafts.descending = true;
+        desktop.apply_table_action(
+            view,
+            Action::Edit(TableEdit::Sort {
+                by: Some(Sort {
+                    field: "timestamp".into(),
+                    descending: true,
+                }),
+            }),
+        )?;
+        // Apply clears only the sort form; the unsent filter input stays.
+        assert_eq!(drafts(&desktop)["sort_field"], "");
+        assert_eq!(drafts(&desktop)["filter_field"], "room");
+        let history = desktop
+            .document
+            .as_ref()
+            .unwrap()
+            .table_history(view)
+            .unwrap();
+        assert_eq!(history.context(0).unwrap().view, StepView::Plot);
+
+        // Going back reopens Sort with its inputs and shows the plot again;
+        // the filter section is at its default.
+        desktop.cycle_view_display(view);
+        desktop.table_controls.section = Some(Section::Columns);
+        desktop.apply_table_action(view, Action::Undo)?;
+        assert_eq!(desktop.table_display(), ViewDisplay::Plot);
+        assert!(desktop.table_controls.section == Some(Section::Sort));
+        assert_eq!(drafts(&desktop)["sort_field"], "timestamp");
+        assert_eq!(drafts(&desktop)["descending"], true);
+        assert_eq!(drafts(&desktop)["filter_field"], "");
+
+        // Redoing to the end shows the sort form as right after Apply.
+        desktop.apply_table_action(view, Action::Redo)?;
+        assert_eq!(drafts(&desktop)["sort_field"], "");
+        Ok(())
+    }
+
+    #[test]
     fn background_views_keep_their_prepared_tables_within_the_cap() -> Result<()> {
         use sensor_workbench::{ingest, model::Config, query::ViewIndex};
         use std::path::Path;
@@ -2507,6 +2692,11 @@ mod tests {
             serde_json::to_value(aggregate::AggregateControls::default())?
         );
 
+        // Going back shows the aggregation's own inputs from just before
+        // Apply; the other sections' unsent inputs are not part of the step.
+        let mut just_aggregate = serde_json::to_value(Drafts::default())?;
+        just_aggregate["aggregate"] = before["aggregate"].clone();
+        let defaults = serde_json::to_value(Drafts::default())?;
         desktop.apply_table_action(view, Action::Undo)?;
         assert!(!desktop
             .active_table_state()
@@ -2515,8 +2705,9 @@ mod tests {
             .is_aggregated());
         assert_eq!(
             serde_json::to_value(&desktop.table_controls.drafts)?,
-            before
+            just_aggregate
         );
+        assert!(desktop.table_controls.section == Some(Section::Aggregate));
         let doc = desktop.document.as_mut().unwrap();
         doc.save_table(view, "Hourly", false)?;
         let path = temp.path().join("hourly.swb");
@@ -2527,7 +2718,7 @@ mod tests {
             serde_json::to_value(Drafts::from_history(
                 saved_doc.table_history(loaded).unwrap()
             ))?,
-            before
+            just_aggregate
         );
 
         // Switch away and back before redoing the edit.
@@ -2540,15 +2731,19 @@ mod tests {
         }
         assert_eq!(
             serde_json::to_value(&desktop.table_controls.drafts)?,
-            before
+            just_aggregate
         );
+        // Redoing to the end shows the section as right after Apply.
         desktop.apply_table_action(view, Action::Redo)?;
         assert!(desktop
             .active_table_state()
             .unwrap()
             .settings
             .is_aggregated());
-        assert_eq!(serde_json::to_value(&desktop.table_controls.drafts)?, after);
+        assert_eq!(
+            serde_json::to_value(&desktop.table_controls.drafts)?,
+            defaults
+        );
 
         desktop.apply_table_action(view, Action::Undo)?;
         desktop.apply_table_action(
@@ -2576,8 +2771,9 @@ mod tests {
         desktop.apply_table_action(view, Action::Undo)?;
         assert_eq!(
             serde_json::to_value(&desktop.table_controls.drafts)?,
-            before
+            defaults
         );
+        assert!(desktop.table_controls.section == Some(Section::Sort));
 
         // An aggregation, applied in the background, replaces an undone step
         // the same way, or is inserted with Insert step.
