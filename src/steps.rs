@@ -154,8 +154,20 @@ pub fn next_step(history: &TableHistory, revision: &Revision) -> Option<Result<T
 /// Redo steps until one does not fit, or there are none left; returns how
 /// many were redone, and why the next could not be, if one could not.
 pub fn redo_all(history: &mut TableHistory, revision: &Revision) -> (usize, Option<anyhow::Error>) {
+    redo_steps(history, revision, usize::MAX)
+}
+
+/// Redo up to `limit` steps, stopping at one that does not fit.
+pub fn redo_steps(
+    history: &mut TableHistory,
+    revision: &Revision,
+    limit: usize,
+) -> (usize, Option<anyhow::Error>) {
     let mut redone = 0;
-    while let Some(step) = next_step(history, revision) {
+    while redone < limit {
+        let Some(step) = next_step(history, revision) else {
+            break;
+        };
         match step.and_then(|step| history.redo_as(step)) {
             Ok(()) => redone += 1,
             Err(error) => return (redone, Some(error)),

@@ -304,7 +304,14 @@ cargo run --locked
    **Remove filter** steps record the filter they removed, so they remove
    the same filter wherever inserted steps moved it. **Break history**
    deletes every step after the current one, to start a clean history from
-   there; it is not itself an undoable step. A saved view opens even when
+   there; it is not itself an undoable step. Click a step in **History** to
+   move to just after it (the current step is highlighted), or **Start** to
+   undo every step: moving back undoes, and moving forward redoes with the
+   same checks, stopping at a step that no longer fits. The 🗑 button beside
+   a step removes it. Removing an undone step changes nothing else; removing
+   an applied step redoes the applied steps after it without it, with the
+   same checks, so one that depended on it is left undone and marked in
+   red. Removing is not itself an undoable step. A saved view opens even when
    its undone steps no longer fit; only the applied steps must.
    Use the **Save** icon in the left sidebar to name the current view and save
    its edits and undo/redo position in the open dataset. The **Load** icon
