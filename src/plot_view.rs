@@ -759,6 +759,45 @@ pub struct PlotPanel {
     pub enabled: bool,
     #[serde(alias = "variable", deserialize_with = "axis_columns", default)]
     pub variables: Vec<String>,
+    /// Panels per row, or None to choose the columns that fit the canvas.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub columns: Option<u32>,
+    /// Panels by title in the order they fill the grid, left to right and
+    /// then down, with None for a blank cell. Empty for sorted order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<Option<String>>,
+}
+
+impl PlotPanel {
+    /// The most columns a panel grid can be given.
+    pub const MAX_COLUMNS: u32 = 50;
+}
+
+/// The grid cells of panels titled `titles` (in their sorted order), in
+/// `order`: each cell holds a panel's index, or None when blank. Panels the
+/// order names but the plot lacks are skipped, those it does not name follow
+/// in sorted order, and blank cells at the end are dropped.
+pub fn arrange_panels(titles: &[String], order: &[Option<String>]) -> Vec<Option<usize>> {
+    let mut placed = vec![false; titles.len()];
+    let mut cells = Vec::with_capacity(titles.len());
+    for entry in order {
+        match entry {
+            None => cells.push(None),
+            Some(title) => {
+                if let Some(index) =
+                    (0..titles.len()).find(|&index| !placed[index] && titles[index] == *title)
+                {
+                    placed[index] = true;
+                    cells.push(Some(index));
+                }
+            }
+        }
+    }
+    cells.extend((0..titles.len()).filter(|&index| !placed[index]).map(Some));
+    while cells.last() == Some(&None) {
+        cells.pop();
+    }
+    cells
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -834,6 +873,13 @@ impl PlotEdit {
                 !settings.enabled || settings.variables.iter().any(|field| !field.is_empty()),
                 "Select at least one panel variable"
             );
+            anyhow::ensure!(
+                settings
+                    .columns
+                    .is_none_or(|columns| (1..=PlotPanel::MAX_COLUMNS).contains(&columns)),
+                "Enter between 1 and {} panel columns",
+                PlotPanel::MAX_COLUMNS
+            );
         }
         Ok(())
     }
@@ -857,6 +903,67 @@ impl PlotEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panels_fill_the_designed_order_with_blanks() -> anyhow::Result<()> {
+        let titles: Vec<String> = ["Room = a", "Room = b", "Room = c", "Room = d"]
+            .map(str::to_owned)
+            .into();
+        let named = |name: &str| Some(format!("Room = {name}"));
+        // Sorted order without a design.
+        assert_eq!(
+            arrange_panels(&titles, &[]),
+            [Some(0), Some(1), Some(2), Some(3)]
+        );
+        // Designed panels first, with their blanks; a panel the plot no
+        // longer has is skipped, and new ones follow in sorted order.
+        let order = [named("c"), None, named("gone"), named("a"), None, None];
+        assert_eq!(
+            arrange_panels(&titles, &order),
+            [Some(2), None, Some(0), None, None, Some(1), Some(3)]
+        );
+        // Blanks at the end leave no cells.
+        assert_eq!(
+            arrange_panels(
+                &titles,
+                &[named("d"), named("c"), named("b"), named("a"), None]
+            ),
+            [Some(3), Some(2), Some(1), Some(0)]
+        );
+
+        // The design round-trips, and older panels settings read as automatic
+        // and sorted.
+        let panel = PlotPanel {
+            enabled: true,
+            variables: vec!["room".into()],
+            columns: Some(3),
+            order: order.to_vec(),
+        };
+        let text = serde_json::to_string(&panel)?;
+        assert!(text.contains(r#""order":["Room = c",null,"#), "{text}");
+        assert_eq!(serde_json::from_str::<PlotPanel>(&text)?, panel);
+        let older: PlotPanel = serde_json::from_str(r#"{"enabled":true,"variable":"room"}"#)?;
+        assert_eq!((older.columns, older.order.len()), (None, 0));
+        assert_eq!(
+            serde_json::to_string(&older)?,
+            r#"{"enabled":true,"variables":["room"]}"#
+        );
+        for (columns, valid) in [
+            (Some(0), false),
+            (Some(1), true),
+            (Some(51), false),
+            (None, true),
+        ] {
+            let edit = PlotEdit::Panel {
+                settings: PlotPanel {
+                    columns,
+                    ..panel.clone()
+                },
+            };
+            assert_eq!(edit.validate().is_ok(), valid, "{columns:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn reference_lines_check_their_values() -> anyhow::Result<()> {

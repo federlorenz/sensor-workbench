@@ -253,6 +253,21 @@ cargo run --locked
    apply to every panel. An outside legend lists every remaining group,
    while an inside legend lists those in its own panel. Use **Apply panel
    settings** to redraw the plot.
+   **Design panels…** (once the panel variables are applied, with at least
+   two panels on screen) sets the grid: **Columns** is **Automatic** (the
+   columns that fit the canvas best) or **Fixed** at a number, and the cards
+   show the order the panels fill it, left to right and then down, as
+   Matplotlib subplots do. Drag a card by its title, or use ◀ ▶, to move it;
+   **Add blank cell** adds an empty cell to drag where a gap is wanted, such
+   as to line up rows, and **×** removes it; **Reset order** goes back to
+   sorted order. **Apply** draws it and records one Panel step, so the design
+   is kept by Undo, saved views, duplicated tabs and exported steps (as
+   `columns`, and `order` listing the panel titles with `null` for a blank).
+   Panels the order does not name, such as new ones after a filter, follow
+   in sorted order, and named panels the plot no longer has are skipped.
+   Applying other panel variables clears the order. Fixed columns that leave
+   panels too small for the canvas say so; more columns than cells give one
+   per cell.
    Plotters draws the legend as part of the figure. The **Legend** section
    controls its position, placement inside or outside the axes, and columns.
    Use **Visual** to set the canvas width and height, the PNG export DPI,
