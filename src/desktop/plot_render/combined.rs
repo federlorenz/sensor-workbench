@@ -2,7 +2,8 @@
 //! with the figure's size, font, background and legend.
 use super::{
     draw_plot, format_number, legend_entries, panel_ranges, plot_fonts, plot_legend, plot_panels,
-    Drawable, Figure, LegendKey, LegendLayout, PanelLayout, PlotBox, PreparedPlot, XAxis, PALETTE,
+    Drawable, Figure, LayoutSpace, LegendKey, LegendLayout, PanelLayout, PlotBox, PreparedPlot,
+    XAxis, PALETTE,
 };
 use anyhow::{anyhow, Result};
 use plotters::coord::{ranged1d::Ranged, types::RangedCoordf64};
@@ -13,8 +14,8 @@ use plotters::{
 };
 use sensor_workbench::{
     combined::{
-        overlay_issue, part_letter, right_axes, FigureMode, FigureSettings, PartAxes, PartLabels,
-        PartX, MAX_COLUMNS,
+        overlay_plan, part_letter, FigureMode, FigureSettings, PartAxes, PartLabels, PartX,
+        MAX_COLUMNS,
     },
     dataset::Value,
     plot_view::{LegendPosition, PlotLegend, PlotSettings, PlotType, PlotVisual},
@@ -25,6 +26,8 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(in crate::desktop) struct PreparedPart {
     pub plot: Arc<PreparedPlot>,
     pub settings: PlotSettings,
+    /// The unit of the X column, where the schema gives one.
+    pub x_unit: Option<String>,
 }
 
 /// What a figure cell shows.
@@ -40,6 +43,9 @@ pub(in crate::desktop) enum PartCell {
 pub(in crate::desktop) struct CombinedFigure<'a> {
     pub settings: &'a FigureSettings,
     pub cells: &'a [PartCell],
+    /// Where to report the room the grid was laid out in, so the sidebar's
+    /// sketch can lay it out as the drawing does.
+    pub space: Option<&'a std::cell::Cell<Option<LayoutSpace>>>,
 }
 
 impl Drawable for CombinedFigure<'_> {
@@ -102,20 +108,36 @@ pub(in crate::desktop) fn automatic_columns(
         .map(|(_, columns)| columns)
 }
 
-/// What a prepared part's axes are, to check whether parts can overlay.
-pub(in crate::desktop) fn part_axes(part: &PreparedPart) -> PartAxes {
+/// What a prepared part's axes are, to check whether parts can overlay:
+/// its X, and each Y column with its unit.
+pub(in crate::desktop) fn part_axes(part: &PreparedPart, title: &str) -> PartAxes {
     let general = &part.settings.general;
     let x = if general.plot_type == PlotType::Bar {
         PartX::Categories(general.x.first().cloned().unwrap_or_default())
     } else if part.plot.time_x() {
         PartX::Time
     } else {
-        PartX::Numbers(general.x.clone())
+        PartX::Numbers {
+            columns: general.x.clone(),
+            unit: part.x_unit.clone(),
+        }
     };
     PartAxes {
+        title: title.to_owned(),
         plot_type: general.plot_type,
         x,
-        y_unit: part.plot.shared_unit(),
+        y: general
+            .y
+            .iter()
+            .cloned()
+            .zip(
+                part.plot
+                    .y_units
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::repeat(None)),
+            )
+            .collect(),
     }
 }
 
@@ -347,7 +369,7 @@ fn draw_combined<DB: DrawingBackend>(
             })
             .collect();
         let outcome = if problems.is_empty() {
-            draw_overlay(&chart_area, settings, &ready, &colors, pixel_scale)
+            draw_overlay(&chart_area, settings, &ready, &titles, &colors, pixel_scale)
         } else {
             Err(anyhow!("{}", problems.join(" ")))
         };
@@ -372,6 +394,12 @@ fn draw_combined<DB: DrawingBackend>(
         .map(|cell| cell.as_ref().map_or(1, |part| part.span))
         .collect();
     let minimum = (px(150), px(120));
+    if let Some(report) = figure.space {
+        report.set(Some(LayoutSpace {
+            size: (chart.2, chart.3),
+            minimum,
+        }));
+    }
     let columns = match settings.parts.columns {
         Some(columns) => columns,
         None => automatic_columns(&spans, (chart.2, chart.3), minimum).ok_or_else(|| {
@@ -382,11 +410,14 @@ fn draw_combined<DB: DrawingBackend>(
     let columns = columns.clamp(1, spans.iter().sum::<u32>().max(1));
     let (places, rows) = place(&spans, columns);
     let cell_width = chart.2 / columns as i32;
-    let cell_height = chart.3 / rows.max(1) as i32;
+    // Rows share the height in proportion to their heights, equal unless set.
+    let tops = row_tops(&settings.parts.row_heights, rows, chart.3);
+    let row_top = |row: u32| chart.1 + tops[row as usize];
+    let row_height = |row: u32| tops[row as usize + 1] - tops[row as usize];
     anyhow::ensure!(
-        cell_width >= minimum.0 / 2 && cell_height >= minimum.1 / 2,
-        "Increase the canvas width or height, or use fewer columns, to fit all the figure's \
-         plots"
+        cell_width >= minimum.0 / 2 && (0..rows).all(|row| row_height(row) >= minimum.1 / 2),
+        "Increase the canvas width or height, or use fewer columns or more even row heights, \
+         to fit all the figure's plots"
     );
     let label_font = (family, px(visual.axis_label_size)).into_font();
     let label_style = TextStyle::from(label_font.clone())
@@ -432,15 +463,12 @@ fn draw_combined<DB: DrawingBackend>(
             })
     };
     let inner_area = |row: u32, column: u32, span: u32| {
-        let (x, y) = (
-            chart.0 + column as i32 * cell_width,
-            chart.1 + row as i32 * cell_height,
-        );
+        let (x, y) = (chart.0 + column as i32 * cell_width, row_top(row));
         area.clone().shrink(
             (x, y + label_height),
             (
                 cell_width * span as i32,
-                (cell_height - label_height).max(1),
+                (row_height(row) - label_height).max(1),
             ),
         )
     };
@@ -448,58 +476,103 @@ fn draw_combined<DB: DrawingBackend>(
         show: false,
         ..PlotLegend::default()
     };
-    // Time series on a shared axis line up: each takes the widest Y label
-    // area among them, so their plotting boxes start at one place.
-    let mut aligned = None;
+    let color_index = |part: &PreparedPart| {
+        ready
+            .iter()
+            .position(|other| std::ptr::eq(*other, part))
+            .unwrap_or(0)
+    };
+    let panel_variables: Vec<Vec<String>> = figure
+        .cells
+        .iter()
+        .map(|cell| match cell {
+            PartCell::Ready(part) => part.settings.panel_variables().cloned().collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    // Draw (or measure) a part in its cell, with its plotting box moved in
+    // by `margins` at the left and right.
+    let draw_part = |cell_index: usize, part: &PreparedPart, margins: (i32, i32), measure: bool| {
+        let (row, column, span) = places[cell_index];
+        let time = time_extents[cell_index].is_some();
+        let heatmap = part.settings.general.plot_type == PlotType::Heatmap;
+        let legend = if settings.legend.per_part || heatmap {
+            &part.settings.legend
+        } else {
+            &hidden
+        };
+        draw_plot(
+            &inner_area(row, column, span),
+            &Figure {
+                plot: &part.plot,
+                legend,
+                visual,
+                canvas: &settings.canvas,
+                panel_variables: &panel_variables[cell_index],
+                panel_layout: PanelLayout {
+                    columns: part.settings.panel.columns,
+                    order: &part.settings.panel.order,
+                    shared_x: shared_x.filter(|_| time),
+                    hide_x_labels: time && below(cell_index),
+                    measure_only: measure,
+                    left_margin: margins.0,
+                    right_margin: margins.1,
+                    ..PanelLayout::default()
+                },
+                colors: &colors[color_index(part)],
+                components: &part.settings.components,
+                axes: &part.settings.axes,
+                references: &part.settings.references,
+            },
+            pixel_scale,
+        )
+    };
+    // Time series on a shared axis line up at both ends: measured with the
+    // legends they draw, each plotting box is moved in to where the others
+    // in its columns start and end. Plots of several panels keep their own.
+    let mut margins = vec![(0, 0); figure.cells.len()];
     if shared_x.is_some() {
-        for (cell_index, (cell, &(row, column, span))) in
-            figure.cells.iter().zip(&places).enumerate()
-        {
-            let PartCell::Ready(part) = cell else {
+        let boxes: Vec<Option<PlotBox>> = figure
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(cell_index, cell)| match cell {
+                PartCell::Ready(part)
+                    if time_extents[cell_index].is_some()
+                        && panel_variables[cell_index].is_empty() =>
+                {
+                    draw_part(cell_index, part, (0, 0), true).ok().flatten()
+                }
+                _ => None,
+            })
+            .collect();
+        for (cell_index, drawn) in boxes.iter().enumerate() {
+            let Some(drawn) = drawn else {
                 continue;
             };
-            if time_extents[cell_index].is_none() {
-                continue;
-            }
-            let panel_variables: Vec<String> = part.settings.panel_variables().cloned().collect();
-            let measured = draw_plot(
-                &inner_area(row, column, span),
-                &Figure {
-                    plot: &part.plot,
-                    legend: &hidden,
-                    visual,
-                    canvas: &settings.canvas,
-                    panel_variables: &panel_variables,
-                    panel_layout: PanelLayout {
-                        columns: part.settings.panel.columns,
-                        order: &part.settings.panel.order,
-                        shared_x,
-                        hide_x_labels: below(cell_index),
-                        measure_only: true,
-                        ..PanelLayout::default()
-                    },
-                    colors: &colors[ready
-                        .iter()
-                        .position(|other| std::ptr::eq(*other, &**part))
-                        .unwrap_or(0)],
-                    components: &part.settings.components,
-                    axes: &part.settings.axes,
-                    references: &part.settings.references,
-                },
-                pixel_scale,
-            );
-            if let Ok(Some(drawn)) = measured {
-                aligned = aligned.max(Some(drawn.label_areas.0));
-            }
+            let (_, column, span) = places[cell_index];
+            let same: Vec<&PlotBox> = boxes
+                .iter()
+                .zip(&places)
+                .filter(|(_, place)| place.1 == column && place.2 == span)
+                .filter_map(|(other, _)| other.as_ref())
+                .collect();
+            let start = same
+                .iter()
+                .map(|other| other.x.start)
+                .max()
+                .unwrap_or(drawn.x.start);
+            let end = same
+                .iter()
+                .map(|other| other.x.end)
+                .min()
+                .unwrap_or(drawn.x.end);
+            margins[cell_index] = (start - drawn.x.start, drawn.x.end - end);
         }
     }
     let mut part_index = 0;
-    for (cell_index, (cell, &(row, column, span))) in figure.cells.iter().zip(&places).enumerate() {
-        let (x, y) = (
-            chart.0 + column as i32 * cell_width,
-            chart.1 + row as i32 * cell_height,
-        );
-        let (w, h) = (cell_width * span as i32, cell_height);
+    for (cell_index, (cell, &(row, column, _))) in figure.cells.iter().zip(&places).enumerate() {
+        let (x, y) = (chart.0 + column as i32 * cell_width, row_top(row));
         let letter_index = match cell {
             PartCell::Blank => continue,
             _ => {
@@ -522,52 +595,16 @@ fn draw_combined<DB: DrawingBackend>(
             area.draw_text(&text, &label_style, (x + px(6), y + px(4)))
                 .map_err(draw_error)?;
         }
-        let inner = area
-            .clone()
-            .shrink((x, y + label_height), (w, (h - label_height).max(1)));
         let message = match cell {
             PartCell::Blank => continue,
             PartCell::Problem(message) => Some(message.clone()),
-            PartCell::Ready(part) => {
-                let index = ready
-                    .iter()
-                    .position(|other| std::ptr::eq(*other, &**part))
-                    .unwrap_or(0);
-                let panel_variables: Vec<String> =
-                    part.settings.panel_variables().cloned().collect();
-                let heatmap = part.settings.general.plot_type == PlotType::Heatmap;
-                let legend = if settings.legend.per_part || heatmap {
-                    &part.settings.legend
-                } else {
-                    &hidden
-                };
-                let drawn = draw_plot(
-                    &inner,
-                    &Figure {
-                        plot: &part.plot,
-                        legend,
-                        visual,
-                        canvas: &settings.canvas,
-                        panel_variables: &panel_variables,
-                        panel_layout: PanelLayout {
-                            columns: part.settings.panel.columns,
-                            order: &part.settings.panel.order,
-                            shared_x: shared_x.filter(|_| time_extents[cell_index].is_some()),
-                            hide_x_labels: time_extents[cell_index].is_some() && below(cell_index),
-                            y_label_area: aligned.filter(|_| time_extents[cell_index].is_some()),
-                            ..PanelLayout::default()
-                        },
-                        colors: &colors[index],
-                        components: &part.settings.components,
-                        axes: &part.settings.axes,
-                        references: &part.settings.references,
-                    },
-                    pixel_scale,
-                );
-                drawn.err().map(|error| format!("{error:#}"))
-            }
+            PartCell::Ready(part) => draw_part(cell_index, part, margins[cell_index], false)
+                .err()
+                .map(|error| format!("{error:#}")),
         };
         if let Some(message) = message {
+            let (_, _, span) = places[cell_index];
+            let inner = inner_area(row, column, span);
             inner.fill(&background).map_err(draw_error)?;
             let weak = foreground.mix(0.6);
             let style = TextStyle::from((family, px(visual.tick_label_size)).into_font())
@@ -586,6 +623,31 @@ fn draw_combined<DB: DrawingBackend>(
     Ok(())
 }
 
+/// The top of each row, from 0, and the bottom of the last, at `height`:
+/// rows share the height in proportion to `heights`, missing or invalid
+/// ones counting as 1.
+pub(in crate::desktop) fn row_tops(heights: &[f64], rows: u32, height: i32) -> Vec<i32> {
+    let weight = |row: usize| {
+        heights
+            .get(row)
+            .copied()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(1.0)
+    };
+    let total: f64 = (0..rows as usize)
+        .map(weight)
+        .sum::<f64>()
+        .max(f64::MIN_POSITIVE);
+    let mut tops = Vec::with_capacity(rows as usize + 1);
+    let mut sum = 0.0;
+    tops.push(0);
+    for row in 0..rows as usize {
+        sum += weight(row);
+        tops.push((f64::from(height) * sum / total).round() as i32);
+    }
+    tops
+}
+
 /// Draw parts overlaid on one set of axes. The first part draws the axes,
 /// for the left Y unit; the others draw their marks into the same plotting
 /// box. Parts with
@@ -594,15 +656,18 @@ fn draw_overlay<DB: DrawingBackend>(
     area: &DrawingArea<DB, Shift>,
     settings: &FigureSettings,
     parts: &[&PreparedPart],
+    titles: &[String],
     colors: &[Vec<RGBColor>],
     pixel_scale: f64,
 ) -> Result<()> {
-    let axes: Vec<PartAxes> = parts.iter().map(|part| part_axes(part)).collect();
-    if let Some(issue) = overlay_issue(&axes) {
-        anyhow::bail!(
-            "These plots cannot share one set of axes. {issue} Choose Grid under Options."
-        );
-    }
+    let axes: Vec<PartAxes> = parts
+        .iter()
+        .zip(titles)
+        .map(|(part, title)| part_axes(part, title))
+        .collect();
+    let plan = overlay_plan(&axes, settings.options.different_x).map_err(|issue| {
+        anyhow!("These plots cannot share one set of axes. {issue} Or choose Grid under Options.")
+    })?;
     if parts
         .iter()
         .any(|part| part.settings.panel_variables().next().is_some())
@@ -612,7 +677,9 @@ fn draw_overlay<DB: DrawingBackend>(
              under Options."
         );
     }
-    let right = right_axes(&axes);
+    let right = plan.right;
+    // Differently named X columns share the axis title, unless one is typed.
+    let x_title = plan.x_columns.map(|columns| columns.join(" / "));
     let prepared: Vec<Arc<PreparedPlot>> =
         parts.iter().map(|part| Arc::clone(&part.plot)).collect();
     let extents: Vec<Extent> = parts
@@ -622,6 +689,7 @@ fn draw_overlay<DB: DrawingBackend>(
             let (extent, _) = part_extent(&PreparedPart {
                 plot: Arc::clone(plot),
                 settings: part.settings.clone(),
+                x_unit: part.x_unit.clone(),
             })?;
             Ok(extent)
         })
@@ -677,6 +745,13 @@ fn draw_overlay<DB: DrawingBackend>(
         show: false,
         ..PlotLegend::default()
     };
+    let axes_for = |axes: &sensor_workbench::plot_view::PlotAxes| {
+        let mut axes = axes.clone();
+        if let Some(title) = x_title.as_ref().filter(|_| axes.x_title.trim().is_empty()) {
+            axes.x_title.clone_from(title);
+        }
+        axes
+    };
     let mut plot_box: Option<PlotBox> = None;
     for index in order {
         let part = parts[index];
@@ -700,7 +775,7 @@ fn draw_overlay<DB: DrawingBackend>(
                 panel_layout: layout,
                 colors: &colors[index],
                 components: &part.settings.components,
-                axes: &part.settings.axes,
+                axes: &axes_for(&part.settings.axes),
                 references: &part.settings.references,
             },
             pixel_scale,
@@ -858,6 +933,7 @@ mod tests {
                 parts: FigureParts {
                     columns: Some(1),
                     cells: parts.iter().cloned().map(Some).collect(),
+                    row_heights: Vec::new(),
                 },
                 options: FigureOptions {
                     mode: if grid {
@@ -867,6 +943,7 @@ mod tests {
                     },
                     share_x: grid,
                     labels: PartLabels::Letters,
+                    different_x: false,
                 },
                 ..FigureSettings::default()
             };
@@ -885,11 +962,17 @@ mod tests {
                 let colors = figure_colors(&ready, true);
                 let mut buffer = vec![255; 1000 * 700 * 3];
                 let area = BitMapBackend::with_buffer(&mut buffer, (1000, 700)).into_drawing_area();
-                let outcome = draw_overlay(&area, &settings, &ready, &colors, 1.0);
+                let titles: Vec<String> = parts.iter().map(|part| part.title.clone()).collect();
+                let outcome = draw_overlay(&area, &settings, &ready, &titles, &colors, 1.0);
                 drop(area);
                 if name == "not-overlaid" {
                     let error = outcome.unwrap_err().to_string();
                     assert!(error.contains("histogram"), "{error}");
+                } else if name == "points-and-line" {
+                    // Points against temperature and a line against the hour
+                    // would share one X axis title: refused unless allowed.
+                    let error = outcome.unwrap_err().to_string();
+                    assert!(error.contains("different X columns"), "{error}");
                 } else {
                     outcome?;
                     // The right axis has text beyond the plotting box.
@@ -911,12 +994,130 @@ mod tests {
                     &CombinedFigure {
                         settings: &settings,
                         cells: &cells,
+                        space: None,
                     },
                     super::super::ExportFormat::Png,
                     &out.join(format!("{name}.png")),
                 )?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rows_share_the_height_in_proportion() {
+        assert_eq!(row_tops(&[], 2, 300), [0, 150, 300]);
+        assert_eq!(row_tops(&[2.0, 1.0], 2, 300), [0, 200, 300]);
+        // Rows not given, or given nonsense, count as 1.
+        assert_eq!(row_tops(&[3.0], 3, 500), [0, 300, 400, 500]);
+        assert_eq!(row_tops(&[f64::NAN, -1.0], 2, 100), [0, 50, 100]);
+    }
+
+    #[test]
+    fn shared_time_axes_line_up_at_both_ends() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        // Legends of different widths would give the two plots different
+        // plotting boxes; on a shared time axis they line up anyway.
+        let parts = [
+            part(
+                "PM",
+                PlotType::Line,
+                "timestamp",
+                "particle-monitor_PM2.5",
+                &[],
+            ),
+            part(
+                "Temperature",
+                PlotType::Line,
+                "timestamp",
+                "particle-monitor_Temperature",
+                &[],
+            ),
+        ];
+        let boxes = |share_x: bool| -> Result<Vec<(usize, usize)>> {
+            let settings = FigureSettings {
+                parts: FigureParts {
+                    columns: Some(1),
+                    cells: parts.iter().cloned().map(Some).collect(),
+                    row_heights: vec![2.0, 1.0],
+                },
+                options: FigureOptions {
+                    share_x,
+                    ..FigureOptions::default()
+                },
+                legend: sensor_workbench::combined::FigureLegend {
+                    per_part: true,
+                    ..Default::default()
+                },
+                ..FigureSettings::default()
+            };
+            let cells: Vec<PartCell> = parts
+                .iter()
+                .map(|part| PartCell::Ready(prepare_part(&workspace, &revision, part).unwrap()))
+                .collect();
+            let image = super::super::render_bitmap(
+                &CombinedFigure {
+                    settings: &settings,
+                    cells: &cells,
+                    space: None,
+                },
+                96.0,
+            )?;
+            if std::env::var_os("REVIEW_OUT").is_some() {
+                super::super::export(
+                    &CombinedFigure {
+                        settings: &settings,
+                        cells: &cells,
+                        space: None,
+                    },
+                    super::super::ExportFormat::Png,
+                    &PathBuf::from(std::env::var_os("REVIEW_OUT").unwrap())
+                        .join(format!("aligned-{share_x}.png")),
+                )?;
+            }
+            let [width, height] = image.size;
+            let dark = |x: usize, y: usize| {
+                let pixel = image.pixels[y * width + x];
+                pixel.r() < 90 && pixel.g() < 90 && pixel.b() < 90
+            };
+            // The top edge of each plotting box: the first long dark run in
+            // each row's band (the first two thirds, then the last third).
+            let band = |from: usize, to: usize| {
+                (from..to)
+                    .find_map(|y| {
+                        // The longest unbroken dark run in the row, so tick
+                        // labels beside the frame do not count.
+                        let (mut best, mut start) = ((0, 0), None);
+                        for x in 0..=width {
+                            match (x < width && dark(x, y), start) {
+                                (true, None) => start = Some(x),
+                                (false, Some(from)) => {
+                                    if x - from > best.1 - best.0 {
+                                        best = (from, x);
+                                    }
+                                    start = None;
+                                }
+                                _ => {}
+                            }
+                        }
+                        (best.1 - best.0 > width / 3).then_some(best)
+                    })
+                    .unwrap_or((0, 0))
+            };
+            Ok(vec![band(0, height * 2 / 3), band(height * 2 / 3, height)])
+        };
+        let shared = boxes(true)?;
+        assert_eq!(shared[0], shared[1], "{shared:?}");
+        // Without a shared axis, the legends leave the boxes unequal, and
+        // the first row is the taller.
+        let own = boxes(false)?;
+        assert_ne!(own[0], own[1], "{own:?}");
         Ok(())
     }
 

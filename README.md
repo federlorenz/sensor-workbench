@@ -257,12 +257,21 @@ cargo run --locked
    two panels on screen) sets the grid: **Columns** is **Automatic** (the
    columns that fit the canvas best) or **Fixed** at a number, and the cards
    show the order the panels fill it, left to right and then down, as
-   Matplotlib subplots do. Drag a card by its title, or use ◀ ▶, to move it;
-   **Add blank cell** adds an empty cell to drag where a gap is wanted, such
-   as to line up rows, and **×** removes it; **Reset order** goes back to
-   sorted order. **Apply** draws it and records one Panel step, so the design
-   is kept by Undo, saved views, duplicated tabs and exported steps (as
-   `columns`, and `order` listing the panel titles with `null` for a blank).
+   Matplotlib subplots do. The window shows the grid the plot will draw,
+   such as “Automatic · 3 columns × 2 rows at this canvas size”: automatic
+   columns are worked out from the room the plot was last drawn in, so the
+   preview wraps where the plot does. Drag a card by its name, or use ◀ ▶,
+   to move it; type in its **Title** to give the panel a title of its own
+   (empty keeps its own); **Add blank cell** adds an empty cell to drag where
+   a gap is wanted, such as to line up rows, and **×** removes it; **Reset
+   order** goes back to sorted order, keeping typed titles. **Apply** draws
+   it and records one Panel step, so the design is kept by Undo, saved
+   views, duplicated tabs and exported steps (as `columns`, and `order`
+   listing each panel by its grouping values, with any typed `title`, and
+   `null` for a blank). Panels are known by their values rather than their
+   titles, so a missing site and a site called “Missing” are told apart, and
+   a date keeps its place when the table's time basis changes; orders saved
+   by title are still read.
    Panels the order does not name, such as new ones after a filter, follow
    in sorted order, and named panels the plot no longer has are skipped.
    Applying other panel variables clears the order. Fixed columns that leave
@@ -288,12 +297,20 @@ cargo run --locked
      columns (a wide time series can run across the top; a plot too wide
      for what is left of a row starts the next one), ◀ ▶ to move it, and
      **Remove**. **Add blank cell** leaves a gap, and **Add plot** adds
-     another open view's plot.
+     another open view's plot. A sketch shows the grid as it will be drawn
+     at the canvas's shape, with its columns and rows (such as “Automatic ·
+     2 columns × 2 rows”, worked out from the room the figure was last
+     drawn in), spans, blanks and where the legend goes. **Row heights**
+     give each row its share of the height in any proportion, such as 2 and
+     1 for a top row twice as tall.
    - **Options**: **Grid** or **Overlay**, **Labels** ((a), (b), (c) in each
      cell's corner, optionally with the plot's title), and **Share X
-     range**: in a grid, time series take one time range, line up their
-     plotting boxes, and show dates only along the bottom of each column,
-     as Matplotlib's `sharex`.
+     range**: in a grid, time series take one time range and show dates only
+     along the bottom of each column, as Matplotlib's `sharex`. Their
+     plotting boxes line up at both ends, measured with the legends they
+     draw, so the same time sits at the same place in each; this holds for
+     plots in the same columns with the same span, and plots of several
+     panels keep their own.
    - **Legend**: one legend for the figure (each group once, with the same
      colour in every plot), or **A legend for each plot** with each plot's
      own legend settings. Heatmaps keep their colour bars.
@@ -310,9 +327,16 @@ cargo run --locked
      new figure.
    **Overlay** draws the plots on one set of axes. It takes line and
    scatter plots over the same kind of X (all times, or all numbers),
-   without panels, and at most two Y units: the first plot's on the left,
-   the other on a right-hand axis with its own range, as Matplotlib's
-   `twinx`. Every plot's series gets its own colour, and legend entries are
+   without panels. Numbers from differently named X columns overlay only
+   when **Overlay different X columns** is ticked and their units agree (or
+   are not known), such as two reference instruments; the X title then
+   names both. Units are checked for every Y column: a plot whose Y columns
+   are in different units cannot be overlaid as one, and a column without a
+   unit counts as a unit of its own (“unit unknown”). At most two units
+   are shown: the first plot's on the left, the other on a right-hand axis
+   with its own range, as Matplotlib's `twinx`. **Options** shows which
+   columns go on each side, such as “Left: PM2.5 (µg/m³) · Right:
+   Temperature (°C)”, before the overlay is applied. Every plot's series gets its own colour, and legend entries are
    named by plot title. Box plots, histograms and heatmaps have their own
    kinds of axes, and bar plots run over a text column's categories, which
    lines and points cannot, so they combine in a grid only; when the plots

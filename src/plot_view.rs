@@ -762,30 +762,80 @@ pub struct PlotPanel {
     /// Panels per row, or None to choose the columns that fit the canvas.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub columns: Option<u32>,
-    /// Panels by title in the order they fill the grid, left to right and
-    /// then down, with None for a blank cell. Empty for sorted order.
+    /// Panels in the order they fill the grid, left to right and then down,
+    /// with None for a blank cell. Empty for sorted order and own titles.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub order: Vec<Option<String>>,
+    pub order: Vec<Option<PanelRef>>,
+}
+
+/// A panel in a designed order: by its grouping values, with a title of
+/// its own if one was typed. Orders saved before panels had values name
+/// them by title.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PanelRef {
+    Values {
+        /// Each panel variable's value, as the table holds it, so a missing
+        /// value and the text "Missing" are told apart.
+        values: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Title(String),
+}
+
+/// A panel as drawn, for arranging: its grouping values and its title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelKey {
+    pub values: Vec<serde_json::Value>,
+    pub title: String,
 }
 
 impl PlotPanel {
     /// The most columns a panel grid can be given.
     pub const MAX_COLUMNS: u32 = 50;
+
+    /// The title typed for a panel, if any.
+    pub fn title_for(&self, panel: &PanelKey) -> Option<&str> {
+        typed_title(&self.order, panel)
+    }
 }
 
-/// The grid cells of panels titled `titles` (in their sorted order), in
-/// `order`: each cell holds a panel's index, or None when blank. Panels the
-/// order names but the plot lacks are skipped, those it does not name follow
-/// in sorted order, and blank cells at the end are dropped.
-pub fn arrange_panels(titles: &[String], order: &[Option<String>]) -> Vec<Option<usize>> {
-    let mut placed = vec![false; titles.len()];
-    let mut cells = Vec::with_capacity(titles.len());
+/// The title typed for a panel in a designed order, if any.
+pub fn typed_title<'a>(order: &'a [Option<PanelRef>], panel: &PanelKey) -> Option<&'a str> {
+    order
+        .iter()
+        .flatten()
+        .find_map(|reference| match reference {
+            PanelRef::Values { values, title } if *values == panel.values => title.as_deref(),
+            _ => None,
+        })
+}
+
+impl PanelRef {
+    /// Whether this names the panel: by its values, or by an older title.
+    pub fn names(&self, panel: &PanelKey) -> bool {
+        match self {
+            Self::Values { values, .. } => *values == panel.values,
+            Self::Title(title) => *title == panel.title,
+        }
+    }
+}
+
+/// The grid cells of `panels` (in their sorted order), in `order`: each cell
+/// holds a panel's index, or None when blank. Panels are found by their
+/// values, or by title in older orders. Panels the order names but the plot
+/// lacks are skipped, those it does not name follow in sorted order, and
+/// blank cells at the end are dropped.
+pub fn arrange_panels(panels: &[PanelKey], order: &[Option<PanelRef>]) -> Vec<Option<usize>> {
+    let mut placed = vec![false; panels.len()];
+    let mut cells = Vec::with_capacity(panels.len());
     for entry in order {
         match entry {
             None => cells.push(None),
-            Some(title) => {
-                if let Some(index) =
-                    (0..titles.len()).find(|&index| !placed[index] && titles[index] == *title)
+            Some(reference) => {
+                if let Some(index) = (0..panels.len())
+                    .find(|&index| !placed[index] && reference.names(&panels[index]))
                 {
                     placed[index] = true;
                     cells.push(Some(index));
@@ -793,7 +843,7 @@ pub fn arrange_panels(titles: &[String], order: &[Option<String>]) -> Vec<Option
             }
         }
     }
-    cells.extend((0..titles.len()).filter(|&index| !placed[index]).map(Some));
+    cells.extend((0..panels.len()).filter(|&index| !placed[index]).map(Some));
     while cells.last() == Some(&None) {
         cells.pop();
     }
@@ -906,42 +956,88 @@ mod tests {
 
     #[test]
     fn panels_fill_the_designed_order_with_blanks() -> anyhow::Result<()> {
-        let titles: Vec<String> = ["Room = a", "Room = b", "Room = c", "Room = d"]
-            .map(str::to_owned)
-            .into();
-        let named = |name: &str| Some(format!("Room = {name}"));
+        // Four rooms; the last is missing, and the third is the text "Missing",
+        // which shares its title with the missing one.
+        let text = |name: &str| serde_json::json!({ "Text": name });
+        let panels: Vec<PanelKey> = [
+            (text("a"), "Room = a"),
+            (text("b"), "Room = b"),
+            (text("Missing"), "Room = Missing"),
+            (serde_json::json!("Missing"), "Room = Missing"),
+        ]
+        .into_iter()
+        .map(|(value, title)| PanelKey {
+            values: vec![value],
+            title: title.into(),
+        })
+        .collect();
+        let by_value = |index: usize| {
+            Some(PanelRef::Values {
+                values: panels[index].values.clone(),
+                title: None,
+            })
+        };
         // Sorted order without a design.
         assert_eq!(
-            arrange_panels(&titles, &[]),
+            arrange_panels(&panels, &[]),
             [Some(0), Some(1), Some(2), Some(3)]
         );
         // Designed panels first, with their blanks; a panel the plot no
-        // longer has is skipped, and new ones follow in sorted order.
-        let order = [named("c"), None, named("gone"), named("a"), None, None];
+        // longer has is skipped, and new ones follow in sorted order. The
+        // missing room and the room called "Missing" are told apart.
+        let gone = Some(PanelRef::Values {
+            values: vec![text("gone")],
+            title: None,
+        });
+        let order = [by_value(3), None, gone, by_value(0), None, None];
         assert_eq!(
-            arrange_panels(&titles, &order),
-            [Some(2), None, Some(0), None, None, Some(1), Some(3)]
+            arrange_panels(&panels, &order),
+            [Some(3), None, Some(0), None, None, Some(1), Some(2)]
         );
-        // Blanks at the end leave no cells.
+        // Older orders name panels by title. A blank stays where panels the
+        // order does not name follow it.
         assert_eq!(
             arrange_panels(
-                &titles,
-                &[named("d"), named("c"), named("b"), named("a"), None]
+                &panels,
+                &[Some(PanelRef::Title("Room = b".into())), by_value(0), None]
+            ),
+            [Some(1), Some(0), None, Some(2), Some(3)]
+        );
+        assert_eq!(
+            arrange_panels(
+                &panels,
+                &[by_value(3), by_value(2), by_value(1), by_value(0), None]
             ),
             [Some(3), Some(2), Some(1), Some(0)]
         );
 
-        // The design round-trips, and older panels settings read as automatic
-        // and sorted.
+        // The design round-trips with a typed title; older title orders read
+        // too, and older panel settings read as automatic and sorted.
+        let titled = Some(PanelRef::Values {
+            values: panels[0].values.clone(),
+            title: Some("Kitchen".into()),
+        });
         let panel = PlotPanel {
             enabled: true,
             variables: vec!["room".into()],
             columns: Some(3),
-            order: order.to_vec(),
+            order: vec![by_value(3), None, titled],
         };
+        assert_eq!(panel.title_for(&panels[0]), Some("Kitchen"));
+        assert_eq!(panel.title_for(&panels[1]), None);
         let text = serde_json::to_string(&panel)?;
-        assert!(text.contains(r#""order":["Room = c",null,"#), "{text}");
+        assert!(
+            text.contains(r#""order":[{"values":["Missing"]},null,{"values":[{"Text":"a"}],"title":"Kitchen"}]"#),
+            "{text}"
+        );
         assert_eq!(serde_json::from_str::<PlotPanel>(&text)?, panel);
+        let older_order: PlotPanel = serde_json::from_str(
+            r#"{"enabled":true,"variables":["room"],"order":["Room = b",null]}"#,
+        )?;
+        assert_eq!(
+            older_order.order,
+            [Some(PanelRef::Title("Room = b".into())), None]
+        );
         let older: PlotPanel = serde_json::from_str(r#"{"enabled":true,"variable":"room"}"#)?;
         assert_eq!((older.columns, older.order.len()), (None, 0));
         assert_eq!(

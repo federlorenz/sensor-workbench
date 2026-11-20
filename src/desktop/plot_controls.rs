@@ -843,7 +843,8 @@ impl Desktop {
             .entry(view)
             .or_insert_with(|| Controls::new(history.plot_settings()));
         let display = &mut self.plot_display;
-        let panel_titles = display.panel_titles(view);
+        let panel_titles = display.panel_keys(view);
+        let panel_space = display.panel_space(view);
         let plot_issues = state
             .selected_columns(revision)
             .ok()
@@ -987,8 +988,11 @@ impl Desktop {
                                 "Show the plot, with at least two panels, first"
                             });
                         if design.clicked() {
-                            controls.designer =
-                                Some(PanelDesigner::new(applied, panel_titles.clone()));
+                            controls.designer = Some(PanelDesigner::new(
+                                applied,
+                                panel_titles.clone(),
+                                panel_space,
+                            ));
                         }
                         ui.weak(format!(
                             "Layout: {}, {}.",

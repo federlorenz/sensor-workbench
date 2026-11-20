@@ -3,8 +3,10 @@
 use super::{
     plot_controls::visual_controls,
     plot_render::{
-        combined::{part_axes, CombinedFigure, PartCell, PreparedPart},
-        export, render_bitmap, ExportFormat, PreparedPlot,
+        combined::{
+            automatic_columns, part_axes, place, row_tops, CombinedFigure, PartCell, PreparedPart,
+        },
+        export, render_bitmap, ExportFormat, LayoutSpace, PreparedPlot,
     },
     sidebar_sections, Desktop, SidebarTabColor, Tab,
 };
@@ -12,7 +14,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use sensor_workbench::{
     combined::{
-        overlay_issue, FigureEdit, FigureHistory, FigureMode, FigurePart, FigureSettings,
+        overlay_plan, FigureEdit, FigureHistory, FigureMode, FigurePart, FigureSettings,
         FigureSteps, PartAxes, PartLabels, MAX_COLUMNS,
     },
     line_plot::{column_unit, prepare_plot},
@@ -103,8 +105,14 @@ struct Drawn {
     cells: Vec<PartCell>,
 }
 
-/// What a drawing job hands back: parts it prepared, the cells, the image.
-type Finished = (Vec<CachedPart>, Vec<PartCell>, egui::ColorImage);
+/// What a drawing job hands back: parts it prepared, the cells, the image,
+/// and the room the grid was laid out in.
+type Finished = (
+    Vec<CachedPart>,
+    Vec<PartCell>,
+    egui::ColorImage,
+    Option<LayoutSpace>,
+);
 
 /// An open view that can join a figure: its name, and its plot's type and
 /// Y columns if it has a plot.
@@ -136,6 +144,8 @@ pub(super) struct Figures {
     failed: Option<(FigureSettings, f64, String)>,
     export: Option<(PathBuf, mpsc::Receiver<Result<()>>)>,
     export_message: String,
+    /// The room the shown figure's grid was laid out in, for the sketch.
+    space: Option<LayoutSpace>,
 }
 
 impl Figures {
@@ -189,7 +199,12 @@ pub(in crate::desktop) fn prepare_part(
             .iter()
             .map(|field| column_unit(revision, &table, field))
             .collect();
+        let x_unit = general
+            .x
+            .first()
+            .and_then(|field| column_unit(revision, &table, field));
         Ok(Some(Arc::new(PreparedPart {
+            x_unit,
             plot: Arc::new(PreparedPlot::new(series, general.clone(), units)),
             settings,
         })))
@@ -456,7 +471,8 @@ impl Desktop {
                 Ok(outcome) => {
                     let pending = figures.pending.take().unwrap();
                     match outcome {
-                        Ok((prepared, cells, image)) => {
+                        Ok((prepared, cells, image, space)) => {
+                            figures.space = space.or(figures.space);
                             // Keep only the parts this figure shows, for this revision.
                             figures.cache.extend(prepared);
                             figures.cache.retain(|cached| {
@@ -559,14 +575,16 @@ impl Desktop {
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    let space = std::cell::Cell::new(None);
                     let image = render_bitmap(
                         &CombinedFigure {
                             settings: &figure_settings,
                             cells: &cells,
+                            space: Some(&space),
                         },
                         dpi,
                     )?;
-                    Ok((prepared, cells, image))
+                    Ok((prepared, cells, image, space.get()))
                 });
                 let _ = send.send(outcome);
                 ctx.request_repaint();
@@ -624,6 +642,7 @@ impl Desktop {
             return;
         };
         let plot_views = self.plot_views();
+        let layout_space = self.figures.space;
         let idle = self.job.is_none();
         let figures = &mut self.figures;
         let controls = figures
@@ -633,18 +652,27 @@ impl Desktop {
         if controls.applied != history.settings() {
             *controls = FigureControls::new(history.settings());
         }
-        // Whether the prepared parts can share axes, once prepared.
-        let overlay_problem = figures.drawn.as_ref().and_then(|drawn| {
-            let axes: Vec<PartAxes> = drawn
+        // How the prepared parts would share axes, once prepared: as the
+        // options are typed, and whether they can at all.
+        let overlay_axes: Option<Vec<PartAxes>> = figures.drawn.as_ref().map(|drawn| {
+            drawn
                 .cells
                 .iter()
-                .filter_map(|cell| match cell {
-                    PartCell::Ready(part) => Some(part_axes(part)),
+                .zip(&drawn.settings.parts.cells)
+                .filter_map(|(cell, part)| match (cell, part) {
+                    (PartCell::Ready(prepared), Some(part)) => {
+                        Some(part_axes(prepared, &part.title))
+                    }
                     _ => None,
                 })
-                .collect();
-            overlay_issue(&axes)
+                .collect()
         });
+        let overlay_typed = overlay_axes
+            .as_ref()
+            .map(|axes| overlay_plan(axes, controls.draft.options.different_x));
+        let overlay_possible = overlay_axes
+            .as_ref()
+            .is_some_and(|axes| overlay_plan(axes, true).is_ok());
         let mut action = None;
         let mut steps = None;
         let mut export_format = None;
@@ -699,6 +727,10 @@ impl Desktop {
                             parts.columns = None;
                         }
                     });
+                    let legend = (!controls.draft.legend.per_part
+                        && controls.draft.legend.legend.show)
+                        .then_some(controls.draft.legend.legend.position);
+                    layout_sketch(ui, parts, &controls.draft.visual, legend, layout_space);
                     let count = parts.cells.len();
                     let mut moved = None;
                     let mut removed = None;
@@ -847,7 +879,7 @@ impl Desktop {
                     let options = &mut controls.draft.options;
                     ui.label("Layout");
                     for mode in FigureMode::ALL {
-                        let enabled = mode == FigureMode::Grid || overlay_problem.is_none();
+                        let enabled = mode == FigureMode::Grid || overlay_possible;
                         let response = ui.add_enabled(
                             enabled || options.mode == mode,
                             egui::RadioButton::new(options.mode == mode, mode.label()),
@@ -856,8 +888,21 @@ impl Desktop {
                             options.mode = mode;
                         }
                     }
-                    if let Some(problem) = &overlay_problem {
-                        ui.weak(problem);
+                    if options.mode == FigureMode::Overlay {
+                        ui.checkbox(&mut options.different_x, "Overlay different X columns")
+                            .on_hover_text(
+                                "Allow plots whose X comes from differently named columns, \
+                                 such as two reference instruments, when their units agree",
+                            );
+                    }
+                    match &overlay_typed {
+                        Some(Ok(plan)) if options.mode == FigureMode::Overlay => {
+                            ui.label(&plan.summary);
+                        }
+                        Some(Err(problem)) => {
+                            ui.weak(problem);
+                        }
+                        _ => {}
                     }
                     ui.label("Labels");
                     egui::ComboBox::from_id_salt("figure_labels")
@@ -1059,6 +1104,7 @@ impl Desktop {
                 &CombinedFigure {
                     settings: &settings,
                     cells: &cells,
+                    space: None,
                 },
                 format,
                 &target,
@@ -1123,6 +1169,162 @@ impl Desktop {
         self.status = format!("Imported {file} as {}.", self.view_name);
         self.error = false;
         Ok(true)
+    }
+}
+
+/// The figure's layout as the drawing makes it: how many columns and rows,
+/// each row's height, and a sketch of the cells, spans, blanks and legend at
+/// the canvas's shape. Automatic columns follow the room the last drawing
+/// had, so they match it.
+fn layout_sketch(
+    ui: &mut egui::Ui,
+    parts: &mut sensor_workbench::combined::FigureParts,
+    visual: &sensor_workbench::plot_view::PlotVisual,
+    legend: Option<LegendPosition>,
+    space: Option<LayoutSpace>,
+) {
+    let spans: Vec<u32> = parts
+        .cells
+        .iter()
+        .map(|cell| cell.as_ref().map_or(1, |part| part.span))
+        .collect();
+    let total = spans.iter().sum::<u32>().max(1);
+    let columns = match parts.columns {
+        Some(columns) => Some(columns.clamp(1, total)),
+        None => space.and_then(|space| automatic_columns(&spans, space.size, space.minimum)),
+    };
+    let Some(columns) = columns else {
+        ui.weak("Automatic columns: shown once the figure is drawn.");
+        return;
+    };
+    let (places, rows) = place(&spans, columns);
+    ui.weak(format!(
+        "{} · {columns} column{} × {rows} row{}",
+        if parts.columns.is_some() {
+            "Fixed"
+        } else {
+            "Automatic"
+        },
+        if columns == 1 { "" } else { "s" },
+        if rows == 1 { "" } else { "s" },
+    ));
+    // Row heights, in proportion to each other.
+    if rows > 1 {
+        let mut heights: Vec<f64> = (0..rows as usize)
+            .map(|row| parts.row_heights.get(row).copied().unwrap_or(1.0))
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Row heights");
+            for (row, height) in heights.iter_mut().enumerate() {
+                ui.add(
+                    egui::DragValue::new(height)
+                        .range(0.01..=100.0)
+                        .speed(0.05)
+                        .max_decimals(2),
+                )
+                .on_hover_text(format!(
+                    "Row {}'s share of the height, in proportion to the other rows",
+                    row + 1
+                ));
+            }
+        });
+        if heights.iter().all(|height| *height == 1.0) {
+            parts.row_heights.clear();
+        } else {
+            parts.row_heights = heights;
+        }
+    }
+    // The sketch, at the canvas's shape.
+    let width = ui.available_width();
+    let height = (width * visual.height as f32 / visual.width.max(1) as f32).min(180.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let stroke = egui::Stroke::new(1.0_f32, ui.visuals().weak_text_color());
+    painter.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
+    let mut grid = rect.shrink(3.0);
+    if let Some(position) = legend {
+        let strip = match position {
+            LegendPosition::Left => {
+                let strip = egui::Rect::from_min_size(
+                    grid.min,
+                    egui::vec2(grid.width() * 0.18, grid.height()),
+                );
+                grid.min.x = strip.max.x + 2.0;
+                strip
+            }
+            LegendPosition::Right => {
+                let strip = egui::Rect::from_min_max(
+                    egui::pos2(grid.max.x - grid.width() * 0.18, grid.min.y),
+                    grid.max,
+                );
+                grid.max.x = strip.min.x - 2.0;
+                strip
+            }
+            LegendPosition::Top | LegendPosition::TopLeft | LegendPosition::TopRight => {
+                let strip = egui::Rect::from_min_size(
+                    grid.min,
+                    egui::vec2(grid.width(), grid.height() * 0.12),
+                );
+                grid.min.y = strip.max.y + 2.0;
+                strip
+            }
+            _ => {
+                let strip = egui::Rect::from_min_max(
+                    egui::pos2(grid.min.x, grid.max.y - grid.height() * 0.12),
+                    grid.max,
+                );
+                grid.max.y = strip.min.y - 2.0;
+                strip
+            }
+        };
+        painter.rect_filled(strip, 2.0, ui.visuals().faint_bg_color);
+        painter.text(
+            strip.center(),
+            egui::Align2::CENTER_CENTER,
+            "legend",
+            egui::FontId::proportional(10.0),
+            ui.visuals().weak_text_color(),
+        );
+    }
+    let tops = row_tops(&parts.row_heights, rows, 1000);
+    let cell_width = grid.width() / columns as f32;
+    let mut letter = 0;
+    for (cell, &(row, column, span)) in parts.cells.iter().zip(&places) {
+        let top = grid.min.y + grid.height() * tops[row as usize] as f32 / 1000.0;
+        let bottom = grid.min.y + grid.height() * tops[row as usize + 1] as f32 / 1000.0;
+        let left = grid.min.x + cell_width * column as f32;
+        let cell_rect = egui::Rect::from_min_max(
+            egui::pos2(left, top),
+            egui::pos2(left + cell_width * span as f32, bottom),
+        )
+        .shrink(1.5);
+        match cell {
+            Some(_) => {
+                painter.rect_filled(
+                    cell_rect,
+                    2.0,
+                    ui.visuals().selection.bg_fill.gamma_multiply(0.5),
+                );
+                painter.text(
+                    cell_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("({})", sensor_workbench::combined::part_letter(letter)),
+                    egui::FontId::proportional(11.0),
+                    ui.visuals().strong_text_color(),
+                );
+                letter += 1;
+            }
+            None => {
+                painter.rect_stroke(cell_rect, 2.0, stroke, egui::StrokeKind::Inside);
+                painter.text(
+                    cell_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "blank",
+                    egui::FontId::proportional(10.0),
+                    ui.visuals().weak_text_color(),
+                );
+            }
+        }
     }
 }
 
@@ -1271,6 +1473,7 @@ mod tests {
             parts: FigureParts {
                 columns: Some(2),
                 cells: vec![Some(wide), Some(parts[1].clone()), Some(parts[2].clone())],
+                row_heights: Vec::new(),
             },
             options: FigureOptions {
                 labels: PartLabels::LettersAndTitles,
@@ -1298,6 +1501,7 @@ mod tests {
             &CombinedFigure {
                 settings: &settings,
                 cells: &cells,
+                space: None,
             },
             96.0,
         )?;
@@ -1308,6 +1512,7 @@ mod tests {
                 &CombinedFigure {
                     settings: &settings,
                     cells: &cells,
+                    space: None,
                 },
                 ExportFormat::Png,
                 &out.join("figure-first.png"),
@@ -1347,6 +1552,7 @@ mod tests {
             &CombinedFigure {
                 settings: &broken,
                 cells: &cells,
+                space: None,
             },
             96.0,
         )?;
@@ -1360,6 +1566,7 @@ mod tests {
                     &CombinedFigure {
                         settings,
                         cells: &cells,
+                        space: None,
                     },
                     ExportFormat::Png,
                     &out.join(format!("figure-{name}.png")),
@@ -1379,5 +1586,207 @@ mod tests {
         broken.parts.cells.insert(1, None);
         broken.parts.cells.swap(1, 2);
         broken
+    }
+
+    /// Timings for combined figures on a large dataset: run with
+    /// `SWB_BENCH=path/to/dataset.swb cargo test --release bench_figures -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_figures() -> Result<()> {
+        use sensor_workbench::{
+            project,
+            query::forget_cached_aggregations,
+            table_view::{
+                Aggregation, CalendarComponent, CalendarGrouping, CompletenessScreen, Statistic,
+                TimeBin, TimeUnit,
+            },
+        };
+        use std::time::Instant;
+        let Some(path) = std::env::var_os("SWB_BENCH") else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let (doc, revision, _workspace) = project::open_document(Path::new(&path))?;
+        let rows: usize = revision
+            .sources
+            .iter()
+            .flat_map(|source| &source.shards)
+            .map(|shard| shard.rows)
+            .sum();
+        println!(
+            "BENCH opened {} sources, {rows} rows in {:.1} s",
+            revision.sources.len(),
+            started.elapsed().as_secs_f64()
+        );
+        let co = "lascar_CO";
+        let view = |title: &str, aggregate: Option<Aggregation>, plot: PlotGeneral, group: bool| {
+            let mut history = TableHistory::new(TableLayout::Simplified);
+            if let Some(specification) = aggregate {
+                history
+                    .push(TableEdit::Aggregate { specification })
+                    .unwrap();
+            }
+            history
+                .push(TableEdit::Plot {
+                    edit: PlotEdit::General { settings: plot },
+                })
+                .unwrap();
+            if group {
+                history
+                    .push(TableEdit::Plot {
+                        edit: PlotEdit::Grouping {
+                            columns: ["identifier".to_owned()].into(),
+                        },
+                    })
+                    .unwrap();
+            }
+            FigurePart::from_history(title, &history)
+        };
+        let line = |x: &str, y: &str| PlotGeneral {
+            plot_type: PlotType::Line,
+            x: vec![x.into()],
+            y: vec![y.into()],
+            ..PlotGeneral::default()
+        };
+        let aggregation = |time: Option<TimeBin>, calendar: Option<CalendarGrouping>| Aggregation {
+            confidence: 95,
+            time_basis: Default::default(),
+            group_by: vec!["identifier".into()],
+            values: vec![co.into()],
+            statistics: vec![Statistic::Mean],
+            time,
+            calendar,
+            completeness: Some(CompletenessScreen {
+                interval: TimeBin {
+                    field: "timestamp".into(),
+                    amount: 1,
+                    unit: TimeUnit::Hour,
+                },
+                minimum_percent: 75,
+            }),
+        };
+        let raw = view("Raw CO", None, line("timestamp", co), true);
+        let hourly = view(
+            "Hourly CO",
+            Some(aggregation(
+                Some(TimeBin {
+                    field: "timestamp".into(),
+                    amount: 1,
+                    unit: TimeUnit::Hour,
+                }),
+                None,
+            )),
+            line("window_start", &format!("{co}_mean")),
+            true,
+        );
+        let by_hour = view(
+            "CO by hour of day",
+            Some(aggregation(
+                None,
+                Some(CalendarGrouping {
+                    field: "timestamp".into(),
+                    components: vec![CalendarComponent::HourOfDay],
+                }),
+            )),
+            PlotGeneral {
+                plot_type: PlotType::Scatter,
+                ..line("hour_of_day", &format!("{co}_mean"))
+            },
+            false,
+        );
+        let workspace = doc.workspace.clone();
+        let prepare = |part: &FigurePart| -> (f64, PartCell) {
+            let started = Instant::now();
+            let cell = match prepare_part(&workspace, &revision, part) {
+                Ok(part) => PartCell::Ready(part),
+                Err(message) => PartCell::Problem(message),
+            };
+            (started.elapsed().as_secs_f64(), cell)
+        };
+        let render = |settings: &FigureSettings, cells: &[PartCell]| -> Result<f64> {
+            let started = Instant::now();
+            render_bitmap(
+                &CombinedFigure {
+                    settings,
+                    cells,
+                    space: None,
+                },
+                96.0,
+            )?;
+            Ok(started.elapsed().as_secs_f64())
+        };
+        let figure = |parts: &[&FigurePart]| FigureSettings {
+            parts: FigureParts {
+                columns: None,
+                cells: parts.iter().map(|part| Some((*part).clone())).collect(),
+                row_heights: Vec::new(),
+            },
+            ..FigureSettings::default()
+        };
+
+        // Each view's own plot, as its tab prepares it (cold, then again
+        // with the aggregation results kept).
+        for part in [&raw, &hourly, &by_hour] {
+            forget_cached_aggregations();
+            let (cold, cell) = prepare(part);
+            let (warm, _) = prepare(part);
+            if let PartCell::Problem(message) = &cell {
+                println!("BENCH problem in {}: {message}", part.title);
+            }
+            println!(
+                "BENCH plot “{}”: {cold:.2} s cold, {warm:.2} s with aggregations kept",
+                part.title
+            );
+        }
+
+        // First combine, right after the views' plots were shown (their
+        // aggregations kept), and cold.
+        for (label, cold) in [("after the views", false), ("cold", true)] {
+            if cold {
+                forget_cached_aggregations();
+            }
+            let started = Instant::now();
+            let cells: Vec<PartCell> = [&raw, &hourly, &by_hour]
+                .into_iter()
+                .map(|part| prepare(part).1)
+                .collect();
+            let prepared = started.elapsed().as_secs_f64();
+            let drawn = render(&figure(&[&raw, &hourly, &by_hour]), &cells)?;
+            println!("BENCH first combine ({label}): prepare {prepared:.2} s, draw {drawn:.2} s");
+        }
+
+        // A layout-only edit: the prepared plots are kept; only drawing.
+        let cells: Vec<PartCell> = [&raw, &hourly, &by_hour]
+            .into_iter()
+            .map(|part| prepare(part).1)
+            .collect();
+        let mut settings = figure(&[&raw, &hourly, &by_hour]);
+        settings.parts.columns = Some(1);
+        settings.parts.row_heights = vec![2.0, 1.0, 1.0];
+        settings.options.share_x = true;
+        println!(
+            "BENCH layout-only edit: draw {:.2} s",
+            render(&settings, &cells)?
+        );
+
+        // Switching between two figures: only the shown figure's plots are
+        // kept, so going back prepares the others again (aggregations kept).
+        let started = Instant::now();
+        let other: Vec<PartCell> = [&hourly, &by_hour]
+            .into_iter()
+            .map(|part| prepare(part).1)
+            .collect();
+        let switch = started.elapsed().as_secs_f64();
+        let drawn = render(&figure(&[&hourly, &by_hour]), &other)?;
+        println!("BENCH switch to a second figure: prepare {switch:.2} s, draw {drawn:.2} s");
+        let started = Instant::now();
+        let back: Vec<PartCell> = [&raw, &hourly, &by_hour]
+            .into_iter()
+            .map(|part| prepare(part).1)
+            .collect();
+        let again = started.elapsed().as_secs_f64();
+        let drawn = render(&figure(&[&raw, &hourly, &by_hour]), &back)?;
+        println!("BENCH switch back: prepare {again:.2} s, draw {drawn:.2} s");
+        Ok(())
     }
 }
