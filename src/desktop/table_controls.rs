@@ -794,9 +794,17 @@ impl Desktop {
         let draft = serde_json::value::to_raw_value(&self.table_controls.drafts);
         let workspace = doc.workspace.clone();
         let keep_workspace = self.project_workspace.clone();
+        // Placed as the other steps are: replacing the next undone step
+        // unless Insert step is ticked.
+        let placement = self.placement();
+        self.placed = placed_message(&history, placement);
         self.run_query(ctx, status, move || {
             let _keep_workspace = keep_workspace;
-            history.push_with_draft(create_edit(&revision, &state.settings)?, draft?)?;
+            history.apply_step_with_draft(
+                create_edit(&revision, &state.settings)?,
+                draft?,
+                placement,
+            )?;
             let settings = history.settings()?;
             let index = ViewIndex::new(&workspace, &revision, &settings)?;
             records::check_cancelled()?;
@@ -823,6 +831,18 @@ impl Desktop {
         } else {
             self.status = format!("{} matching records", index.row_count());
             self.error = false;
+        }
+        if let Some(placed) = self.placed.take() {
+            self.status = format!("{placed} {}", self.status);
+        }
+    }
+
+    /// Where an applied change goes when undone steps follow it.
+    fn placement(&self) -> StepPlacement {
+        if self.insert_steps {
+            StepPlacement::Insert
+        } else {
+            StepPlacement::Replace
         }
     }
 
@@ -1663,21 +1683,9 @@ impl Desktop {
         }
         let doc = self.document.as_ref().unwrap();
         let mut history = doc.table_history(view).cloned().unwrap_or_default();
-        let placement = if self.insert_steps {
-            StepPlacement::Insert
-        } else {
-            StepPlacement::Replace
-        };
-        // Where an applied change went, when undone steps follow it.
-        let placed = (matches!(action, Action::Edit(_))
-            && history.cursor() < history.edits().len())
-        .then(|| {
-            let step = history.cursor() + 1;
-            match placement {
-                StepPlacement::Replace => format!("Replaced step {step}."),
-                StepPlacement::Insert => format!("Inserted as step {step}."),
-            }
-        });
+        let placement = self.placement();
+        let placed =
+            placed_message(&history, placement).filter(|_| matches!(action, Action::Edit(_)));
         let affected = match &action {
             Action::Edit(edit) => Some(edit),
             Action::Undo => history
@@ -1739,6 +1747,17 @@ impl Desktop {
         self.table_session = self.table_session.wrapping_add(1);
         Ok(())
     }
+}
+
+/// What applying a change will do when undone steps follow the current one.
+fn placed_message(history: &TableHistory, placement: StepPlacement) -> Option<String> {
+    (history.cursor() < history.edits().len()).then(|| {
+        let step = history.cursor() + 1;
+        match placement {
+            StepPlacement::Replace => format!("Replaced step {step}."),
+            StepPlacement::Insert => format!("Inserted as step {step}."),
+        }
+    })
 }
 
 /// Whether a plot step changes only how the prepared plot is drawn.
@@ -2561,6 +2580,55 @@ mod tests {
             serde_json::to_value(&desktop.table_controls.drafts)?,
             before
         );
+
+        // An aggregation, applied in the background, replaces an undone step
+        // the same way, or is inserted with Insert step.
+        let aggregate_in_background = |desktop: &mut Desktop| -> Result<()> {
+            let applied = spec.clone();
+            desktop.start_table_edit(&ctx, "Aggregating table…", move |_, _| {
+                Ok(TableEdit::Aggregate {
+                    specification: applied,
+                })
+            });
+            let Finished::TableEdited(version, history, index) = desktop
+                .job
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))??
+            else {
+                panic!("expected an aggregated table");
+            };
+            desktop.finish_table_edit(version, history, index);
+            Ok(())
+        };
+        let steps = |desktop: &Desktop| {
+            let history = desktop
+                .document
+                .as_ref()
+                .unwrap()
+                .table_history(view)
+                .unwrap();
+            (history.cursor(), history.edits().len())
+        };
+        aggregate_in_background(&mut desktop)?;
+        assert_eq!(steps(&desktop), (1, 1));
+        assert!(
+            desktop.status.starts_with("Replaced step 1. "),
+            "{}",
+            desktop.status
+        );
+        desktop.apply_table_action(view, Action::Undo)?;
+        desktop.insert_steps = true;
+        aggregate_in_background(&mut desktop)?;
+        assert_eq!(steps(&desktop), (1, 2));
+        assert!(
+            desktop.status.starts_with("Inserted as step 1. "),
+            "{}",
+            desktop.status
+        );
+        desktop.apply_table_action(view, Action::BreakHistory)?;
+        desktop.apply_table_action(view, Action::Undo)?;
+        desktop.insert_steps = false;
 
         // With Insert step, the undone step stays after the new one, to be
         // redone on top of it with the sidebar inputs saved with it.
