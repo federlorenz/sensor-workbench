@@ -239,6 +239,25 @@ fn heatmap_panels(series: &[PreparedSeries]) -> Vec<Panel> {
         .collect()
 }
 
+/// The panels a plot draws: titled heatmap groups, or panel-variable values.
+fn plot_panels(plot: &PreparedPlot, variables: &[String]) -> Vec<Panel> {
+    if plot.general.plot_type == PlotType::Heatmap {
+        heatmap_panels(&plot.series)
+    } else {
+        panels(&plot.series, variables)
+    }
+}
+
+/// The titles of a plot's panels in sorted order, for designing their
+/// layout; empty for a plot of one untitled panel.
+pub(super) fn panel_titles(plot: &PreparedPlot, variables: &[String]) -> Vec<String> {
+    let panels = plot_panels(plot, variables);
+    if panels.len() < 2 {
+        return Vec::new();
+    }
+    panels.into_iter().filter_map(|panel| panel.title).collect()
+}
+
 fn panels(series: &[PreparedSeries], variables: &[String]) -> Vec<Panel> {
     if variables.is_empty() {
         return vec![Panel {
@@ -351,12 +370,21 @@ fn thin_to_columns(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
 }
 
 /// Everything the figure needs apart from its target and resolution.
+/// How panels are laid out: columns per row (None to fit the canvas) and
+/// their designed order, as [`PlotPanel`](sensor_workbench::plot_view::PlotPanel) keeps them.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PanelLayout<'a> {
+    pub columns: Option<u32>,
+    pub order: &'a [Option<String>],
+}
+
 pub(super) struct Figure<'a> {
     pub plot: &'a PreparedPlot,
     pub legend: &'a PlotLegend,
     pub visual: &'a PlotVisual,
     pub canvas: &'a PlotCanvas,
     pub panel_variables: &'a [String],
+    pub panel_layout: PanelLayout<'a>,
     /// A colour for each series, from [`series_colors`].
     pub colors: &'a [RGBColor],
     pub components: &'a PlotComponents,
@@ -381,6 +409,7 @@ pub(super) fn render_line(
         visual,
         canvas,
         panel_variables,
+        panel_layout: PanelLayout::default(),
         colors: &colors,
         components: &PlotComponents::default(),
         axes: &PlotAxes::default(),
@@ -1386,6 +1415,7 @@ fn draw_figure<DB: DrawingBackend>(
         visual,
         canvas,
         panel_variables,
+        panel_layout,
         colors,
         components,
         axes,
@@ -1397,10 +1427,18 @@ fn draw_figure<DB: DrawingBackend>(
     let foreground = if luminance < 128_000 { WHITE } else { BLACK };
     let series = &plot.series;
     let heatmap = plot.general.plot_type == PlotType::Heatmap;
-    let panels = if heatmap {
-        heatmap_panels(series)
-    } else {
-        panels(series, panel_variables)
+    let panels = plot_panels(plot, panel_variables);
+    // The grid cells, in the designed order, with blank cells as None.
+    let cells: Vec<Option<usize>> = {
+        let titles: Vec<String> = panels
+            .iter()
+            .filter_map(|panel| panel.title.clone())
+            .collect();
+        if panels.len() > 1 && titles.len() == panels.len() {
+            sensor_workbench::plot_view::arrange_panels(&titles, panel_layout.order)
+        } else {
+            (0..panels.len()).map(Some).collect()
+        }
     };
     let family = plot_fonts::render_family(visual.font)?;
     let px = |pixels: u32| (f64::from(pixels) * pixel_scale).round() as i32;
@@ -1594,7 +1632,8 @@ fn draw_figure<DB: DrawingBackend>(
             }
         }
     }
-    let count = panels.len();
+    let count = cells.len();
+    let panel_count = panels.len();
     // The colour bar's ticks, and the strip it takes at the right.
     let color_range = match (geometry.cell_range, components.color_limits()) {
         (Some((low, high)), Ok((typed_low, typed_high))) => {
@@ -1638,8 +1677,21 @@ fn draw_figure<DB: DrawingBackend>(
     };
     let min_width = y_area + px(90);
     let min_height = x_area + title_space + px(80);
+    let fits = |columns: usize| {
+        chart_size.0 / columns as i32 >= min_width
+            && chart_size.1 / count.div_ceil(columns) as i32 >= min_height
+    };
     let columns = if count == 1 {
         1
+    } else if let Some(fixed) = panel_layout.columns {
+        // No empty columns: more columns than cells gives one per cell.
+        let columns = (fixed as usize).clamp(1, count);
+        anyhow::ensure!(
+            fits(columns),
+            "Increase the canvas width or height, or use fewer columns, to fit all \
+             {panel_count} panels. Change it under Panel → Design panels."
+        );
+        columns
     } else {
         (1..=count.min((chart_size.0 / min_width).max(0) as usize))
             .filter(|columns| chart_size.1 / count.div_ceil(*columns) as i32 >= min_height)
@@ -1648,7 +1700,7 @@ fn draw_figure<DB: DrawingBackend>(
                 (chart_size.0 / *columns as i32 - chart_size.1 / rows).abs()
             })
             .ok_or_else(|| {
-                anyhow!("Increase the canvas width or height to fit all {count} panels")
+                anyhow!("Increase the canvas width or height to fit all {panel_count} panels")
             })?
     };
     let rows = count.div_ceil(columns);
@@ -1659,11 +1711,15 @@ fn draw_figure<DB: DrawingBackend>(
         // The top and bottom of the plotting boxes, which the colour bar spans.
         let mut plotted_rows = (i32::MAX, i32::MIN);
         let cell_height = chart_size.1 / rows as i32;
-        for (index, panel) in panels.iter().enumerate() {
+        for (position, &cell) in cells.iter().enumerate() {
+            let Some(index) = cell else {
+                continue;
+            };
+            let panel = &panels[index];
             records::check_cancelled()?;
             let offset = (
-                chart_offset.0 + (index % columns) as i32 * cell_width,
-                chart_offset.1 + (index / columns) as i32 * cell_height,
+                chart_offset.0 + (position % columns) as i32 * cell_width,
+                chart_offset.1 + (position / columns) as i32 * cell_height,
             );
             let mut chart_area = area.clone().shrink(offset, (cell_width, cell_height));
             let ((x_min, x_max), (y_low, y_high)) = ranges[index];
@@ -3100,6 +3156,7 @@ mod tests {
             visual: &settings.visual,
             canvas: &settings.canvas,
             panel_variables: &[],
+            panel_layout: PanelLayout::default(),
             colors: &colors,
             components: &PlotComponents::default(),
             axes: &PlotAxes::default(),
@@ -3327,6 +3384,7 @@ mod tests {
                 visual: &settings.visual,
                 canvas: &settings.canvas,
                 panel_variables: &[],
+                panel_layout: PanelLayout::default(),
                 colors: &colors,
                 components: &components,
                 axes: &PlotAxes::default(),
@@ -3579,6 +3637,7 @@ mod tests {
                     visual: &scatter.visual,
                     canvas: &scatter.canvas,
                     panel_variables: &[],
+                    panel_layout: PanelLayout::default(),
                     colors: &colors,
                     components,
                     axes,
@@ -3613,6 +3672,66 @@ mod tests {
             },
             &components,
         )?;
+
+        // A designed layout: the second room first, a blank cell, then the
+        // first room, in three columns, leaves the middle third empty.
+        let titles = panel_titles(&plot, &by_room);
+        assert_eq!(titles.len(), 2);
+        let order = [Some(titles[1].clone()), None, Some(titles[0].clone())];
+        let panelled = |layout: PanelLayout<'_>, visual: &PlotVisual| {
+            let colors = series_colors(&plot, &by_room, &mut SeriesColors::default())?;
+            render_bitmap(
+                &Figure {
+                    plot: &plot,
+                    legend: &legend,
+                    visual,
+                    canvas: &scatter.canvas,
+                    panel_variables: &by_room,
+                    panel_layout: layout,
+                    colors: &colors,
+                    components: &components,
+                    axes: &PlotAxes::default(),
+                    references: &PlotReferences::default(),
+                },
+                96.0,
+            )
+        };
+        let inked = |image: &egui::ColorImage, from: f64, to: f64| {
+            let [width, height] = image.size;
+            (0..height).any(|y| {
+                ((from * width as f64) as usize..(to * width as f64) as usize).any(|x| {
+                    let pixel = image.pixels[y * width + x];
+                    pixel.r() < 200 || pixel.g() < 200 || pixel.b() < 200
+                })
+            })
+        };
+        let designed = panelled(
+            PanelLayout {
+                columns: Some(3),
+                order: &order,
+            },
+            &scatter.visual,
+        )?;
+        assert!(inked(&designed, 0.05, 0.3) && inked(&designed, 0.7, 0.95));
+        assert!(!inked(&designed, 0.4, 0.6));
+        // Without a design, the two panels fill two halves of the canvas.
+        let automatic = panelled(PanelLayout::default(), &scatter.visual)?;
+        assert!(inked(&automatic, 0.4, 0.6));
+        // Fixed columns the canvas cannot fit say so.
+        let narrow = PlotVisual {
+            width: 200,
+            ..scatter.visual.clone()
+        };
+        let error = panelled(
+            PanelLayout {
+                columns: Some(2),
+                order: &[],
+            },
+            &narrow,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("use fewer columns"), "{error}");
         Ok(())
     }
 
@@ -3702,6 +3821,7 @@ mod tests {
                     visual: &settings.visual,
                     canvas: &settings.canvas,
                     panel_variables: &[],
+                    panel_layout: PanelLayout::default(),
                     colors: &colors,
                     components: &components,
                     axes: &PlotAxes::default(),
@@ -3800,6 +3920,7 @@ mod tests {
                     visual: &settings.visual,
                     canvas: &settings.canvas,
                     panel_variables: &[],
+                    panel_layout: PanelLayout::default(),
                     colors: &colors,
                     components: &components,
                     axes: &PlotAxes {
@@ -3947,6 +4068,7 @@ mod tests {
                     visual: &scatter.visual,
                     canvas: &scatter.canvas,
                     panel_variables: &[],
+                    panel_layout: PanelLayout::default(),
                     colors: &colors,
                     components,
                     axes: &PlotAxes::default(),
@@ -4006,6 +4128,7 @@ mod tests {
                     visual: &line.visual,
                     canvas: &line.canvas,
                     panel_variables: &[],
+                    panel_layout: PanelLayout::default(),
                     colors: &line_colors,
                     components: &PlotComponents::default(),
                     axes: &PlotAxes::default(),
@@ -4109,6 +4232,7 @@ mod tests {
                     visual: &settings.visual,
                     canvas: &settings.canvas,
                     panel_variables: &[],
+                    panel_layout: PanelLayout::default(),
                     colors: &colors,
                     components,
                     axes: &PlotAxes::default(),
@@ -4222,6 +4346,7 @@ mod tests {
                     visual: &settings.visual,
                     canvas: &settings.canvas,
                     panel_variables: &[],
+                    panel_layout: PanelLayout::default(),
                     colors: &colors,
                     components: &PlotComponents {
                         hide_isolated,

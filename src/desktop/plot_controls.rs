@@ -7,6 +7,7 @@ use super::{
     Desktop, SidebarTabColor,
 };
 use eframe::egui;
+use panel_designer::{Outcome, PanelDesigner};
 use sensor_workbench::{
     dataset::FieldKind,
     line_plot::{band_issue, validate_plot},
@@ -18,6 +19,8 @@ use sensor_workbench::{
     },
     table_view::TableEdit,
 };
+
+mod panel_designer;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(super) enum Section {
@@ -145,6 +148,8 @@ fn export_controls(ui: &mut egui::Ui, display: &mut PlotDisplay) {
 pub(super) struct Controls {
     draft: PlotSettings,
     applied: PlotSettings,
+    /// The open Design panels window, if any.
+    designer: Option<PanelDesigner>,
 }
 
 impl Section {
@@ -169,6 +174,7 @@ impl Controls {
         Self {
             draft: settings.clone(),
             applied: settings,
+            designer: None,
         }
     }
 
@@ -837,6 +843,7 @@ impl Desktop {
             .entry(view)
             .or_insert_with(|| Controls::new(history.plot_settings()));
         let display = &mut self.plot_display;
+        let panel_titles = display.panel_titles(view);
         let plot_issues = state
             .selected_columns(revision)
             .ok()
@@ -960,14 +967,59 @@ impl Desktop {
                                 &mut panel.variables,
                             );
                         });
+                        let applied = &controls.applied.panel;
+                        // The window designs the panels on screen, so it waits
+                        // for the panel variables to be applied.
+                        let unapplied = panel.enabled != applied.enabled
+                            || panel.variables != applied.variables;
+                        let design = ui
+                            .add_enabled(
+                                !unapplied && panel_titles.len() >= 2,
+                                egui::Button::new("Design panels…"),
+                            )
+                            .on_hover_text(
+                                "Choose the number of columns and the order the panels fill \
+                                 them, with blank cells where wanted",
+                            )
+                            .on_disabled_hover_text(if unapplied {
+                                "Apply the panel variables first"
+                            } else {
+                                "Show the plot, with at least two panels, first"
+                            });
+                        if design.clicked() {
+                            controls.designer =
+                                Some(PanelDesigner::new(applied, panel_titles.clone()));
+                        }
+                        ui.weak(format!(
+                            "Layout: {}, {}.",
+                            applied.columns.map_or_else(
+                                || "automatic columns".to_owned(),
+                                |columns| format!(
+                                    "{columns} column{}",
+                                    if columns == 1 { "" } else { "s" }
+                                )
+                            ),
+                            if applied.order.is_empty() {
+                                "sorted order"
+                            } else {
+                                "designed order"
+                            }
+                        ));
                         let valid = !panel.variables.is_empty();
                         ui.add_enabled(
                             (!panel.enabled || valid) && *panel != controls.applied.panel,
                             egui::Button::new("Apply panel settings"),
                         )
                         .clicked()
-                        .then(|| PlotEdit::Panel {
-                            settings: panel.clone(),
+                        .then(|| {
+                            // Other variables give other panels, which the
+                            // designed order does not name.
+                            if panel.variables != controls.applied.panel.variables {
+                                panel.order.clear();
+                            }
+                            PlotEdit::Panel {
+                                settings: panel.clone(),
+                            }
                         })
                     } else if section == Canvas {
                         let canvas = &mut controls.draft.canvas;
@@ -1095,6 +1147,26 @@ impl Desktop {
                 });
             },
         );
+        if let Some(controls) = self.plot_controls.get_mut(&view) {
+            let Controls {
+                draft,
+                applied,
+                designer,
+            } = controls;
+            if let Some(open) = designer {
+                match open.show(ui.ctx(), &applied.panel) {
+                    Some(Outcome::Apply(settings)) => {
+                        draft.panel = settings.clone();
+                        *designer = None;
+                        action = Some(Action::Edit(TableEdit::Plot {
+                            edit: PlotEdit::Panel { settings },
+                        }));
+                    }
+                    Some(Outcome::Cancel) => *designer = None,
+                    None => {}
+                }
+            }
+        }
         if let Some(steps) = steps_action {
             self.run_steps_action(view, steps);
             return;
@@ -1364,6 +1436,7 @@ mod tests {
         let panel = sensor_workbench::plot_view::PlotPanel {
             enabled: true,
             variables: vec!["timestamp".into()],
+            ..Default::default()
         };
         desktop.apply_table_action(
             loaded,

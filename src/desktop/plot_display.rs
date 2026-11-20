@@ -1,7 +1,8 @@
 use super::{
     background::{Kept, Part, Prepared},
     plot_render::{
-        export, render_bitmap, series_colors, ExportFormat, Figure, PreparedPlot, SeriesColors,
+        export, render_bitmap, series_colors, ExportFormat, Figure, PanelLayout, PreparedPlot,
+        SeriesColors,
     },
     Desktop,
 };
@@ -40,6 +41,8 @@ struct Appearance {
     visual: PlotVisual,
     canvas: PlotCanvas,
     panel_variables: Vec<String>,
+    panel_columns: Option<u32>,
+    panel_order: Vec<Option<String>>,
     components: PlotComponents,
     axes: PlotAxes,
     references: PlotReferences,
@@ -57,6 +60,10 @@ impl Appearance {
             visual: &self.visual,
             canvas: &self.canvas,
             panel_variables: &self.panel_variables,
+            panel_layout: PanelLayout {
+                columns: self.panel_columns,
+                order: &self.panel_order,
+            },
             colors,
             components: &self.components,
             axes: &self.axes,
@@ -274,6 +281,18 @@ impl PlotDisplay {
         self.export = Some(Export { path, result });
     }
 
+    /// The titles of the panels `view`'s plot shows, in sorted order, for
+    /// designing their layout; empty while it has fewer than two or is not
+    /// prepared.
+    pub(super) fn panel_titles(&self, view: u64) -> Vec<String> {
+        match (&self.key, &self.data) {
+            (Some(key), Some(data)) if key.view == view => {
+                super::plot_render::panel_titles(data, &self.appearance.panel_variables)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The colours already given to the shown view's groups.
     fn view_colors(&self) -> SeriesColors {
         self.key
@@ -313,6 +332,8 @@ impl PlotDisplay {
             legend: settings.legend.clone(),
             canvas: settings.canvas.clone(),
             panel_variables: settings.panel_variables().cloned().collect(),
+            panel_columns: settings.panel.columns,
+            panel_order: settings.panel.order.clone(),
             components: settings.components.clone(),
             axes: settings.axes.clone(),
             references: settings.references.clone(),
