@@ -150,12 +150,14 @@ choice! {
 
 choice! {
     /// A shaded band around each line, from columns an aggregation adds next
-    /// to the line's mean: `_std`, `_se`, or `_ci95_low` and `_ci95_high`.
+    /// to the line's statistic: around a mean, `_std`, `_se`, or `_ci95_low`
+    /// and `_ci95_high`; around a median, `_q1` and `_q3`.
     ErrorBand {
         None => "None",
         Sd => "± standard deviation",
         Se => "± standard error",
         Ci => "Confidence interval",
+        Iqr => "Interquartile range",
     }
 }
 

@@ -2,14 +2,16 @@ use super::*;
 use crate::table_view::CompletenessScreen;
 use polars::prelude::DataType;
 use rayon::slice::ParallelSliceMut;
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::FxHashMap as HashMap;
 use std::collections::hash_map::Entry;
 
 type MonitorWindow = (usize, i64, Option<SourceTimeZone>);
 
+/// The monitor windows with at least one measurement complete enough, and
+/// which of the screened measurements are, in their order.
 pub(super) struct ScreenedWindows<'a> {
     monitor_ids: HashMap<&'a str, usize>,
-    allowed: HashSet<MonitorWindow>,
+    allowed: HashMap<MonitorWindow, Box<[bool]>>,
 }
 
 impl ScreenedWindows<'_> {
@@ -29,13 +31,15 @@ impl ScreenedWindows<'_> {
             .transpose()
     }
 
+    /// For each row, which measurements count in its window, or None when
+    /// none does.
     pub(super) fn batch(
         &self,
         monitors: &Column,
         times: &Column,
         interval: &TimeBin,
         zone: Option<SourceTimeZone>,
-    ) -> Result<Vec<bool>> {
+    ) -> Result<Vec<Option<&[bool]>>> {
         let times = times.cast(&DataType::Int64)?;
         let monitors = monitors.cast(&DataType::String)?;
         // Monitors usually repeat through a batch: look each up once.
@@ -46,7 +50,7 @@ impl ScreenedWindows<'_> {
             .zip(times.i64()?)
             .map(|(monitor, time)| {
                 let Some((name, time)) = monitor.zip(time) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let monitor = match last {
                     Some((previous, monitor)) if previous == name => monitor,
@@ -57,15 +61,16 @@ impl ScreenedWindows<'_> {
                     }
                 };
                 let Some(monitor) = monitor else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 Ok(self.allows((monitor, interval.start(time)?, zone)))
             })
             .collect()
     }
 
-    pub fn allows(&self, key: MonitorWindow) -> bool {
-        self.allowed.contains(&key)
+    /// Which measurements count in a monitor window, if any does.
+    pub fn allows(&self, key: MonitorWindow) -> Option<&[bool]> {
+        self.allowed.get(&key).map(|mask| &**mask)
     }
 }
 
@@ -136,7 +141,11 @@ fn screen_batches<'a>(
     local: bool,
     columnar: bool,
 ) -> Result<ScreenedWindows<'a>> {
-    let (mut result, mut cadences) = monitors(revision);
+    let names: Vec<String> = measurements
+        .iter()
+        .map(|&column| index.fields()[column].clone())
+        .collect();
+    let (mut result, mut cadences, fields) = monitors(revision, &names);
 
     // One bit per measurement and distinct (monitor, timestamp). A duplicate
     // contributes only measurements that were missing on earlier records at that time.
@@ -228,7 +237,14 @@ fn screen_batches<'a>(
         })?;
     }
 
-    finish(&mut result, &mut cadences, timing, observed, specification)?;
+    finish(
+        &mut result,
+        &mut cadences,
+        &fields,
+        timing,
+        observed,
+        specification,
+    )?;
     Ok(result)
 }
 
@@ -258,7 +274,11 @@ fn screen_sorted<'a>(
     measurements: &[usize],
     local: bool,
 ) -> Result<ScreenedWindows<'a>> {
-    let (mut result, mut cadences) = monitors(revision);
+    let names: Vec<String> = measurements
+        .iter()
+        .map(|&column| index.fields()[column].clone())
+        .collect();
+    let (mut result, mut cadences, fields) = monitors(revision, &names);
     let monitor_ids = &result.monitor_ids;
     let mut readings = Vec::<Reading>::new();
     index.map_column_batches(
@@ -369,17 +389,70 @@ fn screen_sorted<'a>(
     }
     flush(current, &mut counts);
     drop(readings);
-    finish(&mut result, &mut cadences, timing, observed, specification)?;
+    finish(
+        &mut result,
+        &mut cadences,
+        &fields,
+        timing,
+        observed,
+        specification,
+    )?;
     Ok(result)
 }
 
+/// How often a measurement is expected in a source: declared by its field
+/// in the schema, else measured for the field when the source was scanned.
+/// A per-reading calculated column follows the measurement it reads.
+/// Columns made by table steps have none, and use the monitor's.
+fn field_cadence(
+    columns: &DatasetColumns,
+    source: &Source,
+    name: &str,
+) -> (Option<i64>, Option<i64>) {
+    let original = columns
+        .original_field(source, name)
+        .map(str::to_owned)
+        .or_else(|| {
+            crate::calculated::measured_input(source, columns.calculated_field(source, name)?)
+        });
+    let Some(field) = original.and_then(|original| {
+        source
+            .schema
+            .fields
+            .iter()
+            .find(|field| field.name == original && field.kind == crate::model::Kind::Number)
+    }) else {
+        return (None, None);
+    };
+    let declared = field
+        .sampling_seconds
+        .filter(|seconds| *seconds > 0)
+        .map(|seconds| i64::from(seconds) * 1000);
+    let measured = source
+        .field_cadence_ms
+        .as_ref()
+        .and_then(|cadence| cadence.get(&field.name).copied())
+        .filter(|interval| *interval > 0);
+    (declared, measured)
+}
+
+/// Each measurement's cadence for each monitor, where its field has one:
+/// declared in a source's schema before measured, as for monitors.
+type FieldCadences = Vec<Vec<Option<i64>>>;
+
 /// The monitors and their cadences: declared by the schema, else measured.
-fn monitors(revision: &Revision) -> (ScreenedWindows<'_>, Vec<Option<i64>>) {
+/// With them, each screened measurement's own cadence where known.
+fn monitors<'a>(
+    revision: &'a Revision,
+    measurements: &[String],
+) -> (ScreenedWindows<'a>, Vec<Option<i64>>, FieldCadences) {
     let mut result = ScreenedWindows {
         monitor_ids: HashMap::default(),
-        allowed: HashSet::default(),
+        allowed: HashMap::default(),
     };
+    let columns = DatasetColumns::new(revision);
     let mut cadences = Vec::new();
+    let mut fields: Vec<Vec<(Option<i64>, Option<i64>)>> = Vec::new();
     for source in &revision.sources {
         let Some(id) = source.tags.get(IDENTIFIER).filter(|id| !id.is_empty()) else {
             continue;
@@ -390,25 +463,50 @@ fn monitors(revision: &Revision) -> (ScreenedWindows<'_>, Vec<Option<i64>>) {
             .map(|seconds| i64::from(seconds) * 1000);
         let measured = source.median_gap_ms.filter(|gap| *gap > 0);
         let cadence = declared.or(measured);
+        let source_fields: Vec<_> = measurements
+            .iter()
+            .map(|name| field_cadence(&columns, source, name))
+            .collect();
         match result.monitor_ids.entry(id.as_str()) {
             Entry::Vacant(entry) => {
                 entry.insert(cadences.len());
                 cadences.push(cadence);
+                fields.push(source_fields);
             }
             Entry::Occupied(entry) => {
-                let stored = &mut cadences[*entry.get()];
+                let monitor = *entry.get();
+                let stored = &mut cadences[monitor];
                 *stored = declared.or(*stored).or(measured);
+                for (stored, (declared, measured)) in fields[monitor].iter_mut().zip(source_fields)
+                {
+                    stored.0 = stored.0.or(declared);
+                    stored.1 = stored.1.or(measured);
+                }
             }
         }
     }
-    (result, cadences)
+    let fields = fields
+        .into_iter()
+        .map(|monitor| {
+            monitor
+                .into_iter()
+                .map(|(declared, measured)| declared.or(measured))
+                .collect()
+        })
+        .collect();
+    (result, cadences, fields)
 }
 
 /// Fill in cadences measured from the readings, then allow each window
 /// whose measurements reach the minimum share of the expected readings.
+/// Each measurement is screened on its own, against its own cadence (else
+/// its monitor's), so a measurement logged less often than its monitor's
+/// rows is not judged by the rows' count, and an incomplete measurement does
+/// not remove the others in its window.
 fn finish(
     result: &mut ScreenedWindows<'_>,
     cadences: &mut [Option<i64>],
+    fields: &FieldCadences,
     timing: Vec<Vec<i64>>,
     observed: HashMap<MonitorWindow, Vec<u64>>,
     specification: &CompletenessScreen,
@@ -426,20 +524,25 @@ fn finish(
         if index % 1024 == 0 {
             check_cancelled()?;
         }
-        if let Some(cadence) = cadences[window.0] {
-            let width = match window.2 {
-                Some(zone) => zone
-                    .wall_interval_width(window.1, nominal_width)
-                    .context("Completeness window is outside the supported time range")?,
-                None => nominal_width,
-            };
-            let expected = (width as f64 / cadence as f64).round_ties_even().max(1.0);
-            if counts
-                .iter()
-                .all(|&count| count as f64 * 100.0 >= expected * percent)
-            {
-                result.allowed.insert(window);
-            }
+        let width = match window.2 {
+            Some(zone) => zone
+                .wall_interval_width(window.1, nominal_width)
+                .context("Completeness window is outside the supported time range")?,
+            None => nominal_width,
+        };
+        let monitor = cadences[window.0];
+        let mask: Box<[bool]> = counts
+            .iter()
+            .zip(&fields[window.0])
+            .map(|(&count, field)| {
+                field.or(monitor).is_some_and(|cadence| {
+                    let expected = (width as f64 / cadence as f64).round_ties_even().max(1.0);
+                    count as f64 * 100.0 >= expected * percent
+                })
+            })
+            .collect();
+        if mask.iter().any(|&complete| complete) {
+            result.allowed.insert(window, mask);
         }
     }
     Ok(())

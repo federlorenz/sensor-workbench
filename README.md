@@ -74,7 +74,6 @@ cargo run --locked
    saved aggregations. The line plot uses the same time basis for `timestamp`.
    **Length** displays source duration as days, hours, minutes, seconds, and milliseconds
    (for example, `1d 01:02:05.007`). CSV exports use milliseconds.
-   New and loaded Full and Simplified views start with a blank central pane.
    The display icon beside **Undo** and **Redo** switches a Full or
    Simplified view between **Table**, which a view shows first, and
    **Plot**. Each tab keeps its own choice. Table preparation and viewport
@@ -154,10 +153,12 @@ cargo run --locked
    the plot using the applied settings. Sections with unavailable columns
    highlight the affected settings.
    **Components → Band** shades ± standard deviation, ± standard error, or the
-   confidence interval around each line of an aggregated `_mean` (or
-   `_median`) column, from the `_std`, `_se`, or `_ci95_low` and `_ci95_high`
-   columns the aggregation adds next to it, at **Band opacity** (20% by
-   default). Bands widen the Y range, stop where the line breaks, and are cut
+   confidence interval around each line of an aggregated `_mean` column, from
+   the `_std`, `_se`, or `_ci95_low` and `_ci95_high` columns the aggregation
+   adds next to it, or the **Interquartile range** (first to third quartile)
+   around each line of an aggregated `_median` column, from its `_q1` and
+   `_q3` columns, at **Band opacity** (20% by default). The spread and
+   interval describe the mean, so a median line never takes them. Bands widen the Y range, stop where the line breaks, and are cut
    at typed axis limits. A line without the band's columns has none, and
    **Components** says which statistic to add to the aggregation. Choosing a
    band redraws without reading the table again.
@@ -370,13 +371,25 @@ cargo run --locked
    transformations are evaluated when a page is read. Filtering and sorting
    scan just the columns they need. Whole-table statistics scan their input
    columns once per calculation step.
-   Aggregations offer `mean`, `sum`, `min`, `max`, `count`, `median`, `std`
+   Aggregations offer `mean`, `sum`, `min`, `max`, `count`, `median`, `q1`
+   and `q3` (the first and third quartiles, interpolated linearly between
+   readings as NumPy's `percentile` does by default), `std`
    (the sample standard deviation, n − 1), `se` (the standard error of the
    mean, std / √n) and `ci`: a confidence interval for the mean from Student's
    t distribution with n − 1 degrees of freedom, as two columns such as
    `pm25_ci95_low` and `pm25_ci95_high`. **Confidence level** sets its level,
    from 50% to 99% (95% by default), which the column names show. Groups with
    a single reading leave `std`, `se` and `ci` empty.
+   **Minimum completeness** keeps only readings from windows (such as each
+   monitor's hours) complete enough, before time bins or calendar parts pool
+   them. Each value column is screened on its own, against the readings
+   expected from its own cadence: the field's `sampling_seconds`, else the
+   cadence measured for that field at scan, else the monitor's. So a PM2.5
+   value logged once a minute by a monitor writing a row every 10 seconds
+   expects 60 readings an hour, not 360. A column incomplete in a window is
+   left out of it, while the window's other columns still count. A column
+   left out of every window an output row pools is blank in that row, its
+   `count` too, and a window incomplete for every column is not used.
 
 3. Choose **Dataset → Save dataset** and use the system save dialog to
    choose a folder and filename for the portable `.swb` file.
@@ -475,8 +488,9 @@ backend that supports file selection, with Zenity available as a fallback.
   scheduled blanks and breaks when the next reading is more than 25% late.
   For unknown cadence, blank rows continue to break the line. Older datasets
   infer cadence from their stored measurements as needed. Regular aggregated
-  plots use their time-bin width. This field setting does not affect
-  aggregation completeness or source lengths.
+  plots use their time-bin width. The field's cadence (declared or measured)
+  also sets how many readings of it an aggregation's completeness screen
+  expects. It does not affect source lengths.
 - Set `metadata_columns` at the top level of a schema (or inside a
   `[[schemas]]` entry). Each entry can be a text column name, `[name, kind]`, or
   `[name, kind, unit]`. For example:

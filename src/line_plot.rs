@@ -182,7 +182,7 @@ impl SeriesData {
 impl Bands {
     /// Roughly how much memory the bands' paths take.
     pub fn memory_bytes(&self) -> usize {
-        [&self.sd, &self.se, &self.ci]
+        [&self.sd, &self.se, &self.ci, &self.iqr]
             .into_iter()
             .flatten()
             .map(|path| path.len() * std::mem::size_of::<Option<(f64, f64)>>())
@@ -215,6 +215,8 @@ pub struct Bands {
     pub sd: Vec<BandPath>,
     pub se: Vec<BandPath>,
     pub ci: Vec<BandPath>,
+    /// First to third quartile, around a median.
+    pub iqr: Vec<BandPath>,
 }
 
 impl Bands {
@@ -225,29 +227,36 @@ impl Bands {
             ErrorBand::Sd => &self.sd,
             ErrorBand::Se => &self.se,
             ErrorBand::Ci => &self.ci,
+            ErrorBand::Iqr => &self.iqr,
         };
         (!paths.is_empty()).then_some(paths.as_slice())
     }
 }
 
 /// The columns bands around a line of `y` read: the spread an aggregation
-/// adds next to the mean (or median) the line shows, such as `pm25_std`,
-/// `pm25_se`, and `pm25_ci95_low` with `pm25_ci95_high`.
+/// adds next to the statistic the line shows. A mean line has `pm25_std`,
+/// `pm25_se`, and `pm25_ci95_low` with `pm25_ci95_high`, all of which
+/// describe a mean; a median line has its quartiles, `pm25_q1` with
+/// `pm25_q3`.
 #[derive(Debug, Default, PartialEq)]
 pub struct BandColumns {
     pub sd: Option<String>,
     pub se: Option<String>,
     pub ci: Option<(String, String)>,
+    pub iqr: Option<(String, String)>,
 }
 
 pub fn band_columns(y: &str, names: &[String]) -> BandColumns {
-    let Some(base) = y
-        .strip_suffix("_mean")
-        .or_else(|| y.strip_suffix("_median"))
-    else {
+    let present = |name: String| names.contains(&name).then_some(name);
+    if let Some(base) = y.strip_suffix("_median") {
+        return BandColumns {
+            iqr: present(format!("{base}_q1")).zip(present(format!("{base}_q3"))),
+            ..BandColumns::default()
+        };
+    }
+    let Some(base) = y.strip_suffix("_mean") else {
         return BandColumns::default();
     };
-    let present = |name: String| names.contains(&name).then_some(name);
     // The interval at 95% when there are several levels, else the first.
     let mut intervals: Vec<_> = names
         .iter()
@@ -273,16 +282,18 @@ pub fn band_columns(y: &str, names: &[String]) -> BandColumns {
             .into_iter()
             .next()
             .map(|(_, low, high)| (low, high)),
+        iqr: None,
     }
 }
 
 /// Why a band cannot be drawn around some lines, if it cannot.
 pub fn band_issue(names: &[String], y: &[String], band: ErrorBand) -> Option<String> {
-    let (statistic, wanted) = match band {
+    let (statistic, wanted, line) = match band {
         ErrorBand::None => return None,
-        ErrorBand::Sd => ("std", "_std"),
-        ErrorBand::Se => ("se", "_se"),
-        ErrorBand::Ci => ("ci", "_ci95_low and _ci95_high"),
+        ErrorBand::Sd => ("std", "_std", "_mean"),
+        ErrorBand::Se => ("se", "_se", "_mean"),
+        ErrorBand::Ci => ("ci", "_ci95_low and _ci95_high", "_mean"),
+        ErrorBand::Iqr => ("q1 and q3", "_q1 and _q3", "_median"),
     };
     let lacking: Vec<_> = y
         .iter()
@@ -291,15 +302,22 @@ pub fn band_issue(names: &[String], y: &[String], band: ErrorBand) -> Option<Str
             match band {
                 ErrorBand::Sd => columns.sd.is_none(),
                 ErrorBand::Se => columns.se.is_none(),
+                ErrorBand::Iqr => columns.iqr.is_none(),
                 _ => columns.ci.is_none(),
             }
         })
         .map(String::as_str)
         .collect();
     (!lacking.is_empty()).then(|| {
+        let kind = if line == "_mean" {
+            "Standard deviation, standard error and confidence bands describe a mean, and go \
+             around a line of an aggregation's _mean column"
+        } else {
+            "An interquartile band goes around a line of an aggregation's _median column"
+        };
         format!(
-            "No band for {}. Bands go around a line of an aggregation's _mean column; \
-             add {statistic} to the aggregation for its {wanted} columns.",
+            "No band for {}. {kind}; add {statistic} to the aggregation for its {wanted} \
+             columns.",
             lacking.join(", ")
         )
     })
@@ -445,7 +463,7 @@ pub fn prepare_plot(
     let y_slots: Vec<_> = plot.general.y.iter().map(|name| include(name)).collect();
     // Band columns are read whenever the table has them, so choosing a band
     // only redraws the plot.
-    let band_slots: Vec<[Option<usize>; 4]> = plot
+    let band_slots: Vec<[Option<usize>; 6]> = plot
         .general
         .y
         .iter()
@@ -456,6 +474,8 @@ pub fn prepare_plot(
                 columns.se.as_deref().map(&mut include),
                 columns.ci.as_ref().map(|(low, _)| include(low)),
                 columns.ci.as_ref().map(|(_, high)| include(high)),
+                columns.iqr.as_ref().map(|(low, _)| include(low)),
+                columns.iqr.as_ref().map(|(_, high)| include(high)),
             ]
         })
         .collect();
@@ -473,7 +493,7 @@ pub fn prepare_plot(
     let mut legacy_cache = None;
     let mut source_intervals = BTreeMap::<String, (usize, Vec<Option<i64>>)>::new();
     let window_ms = table.aggregation_time_bin().map(|bin| bin.width_ms());
-    type Band = [Option<(f64, f64)>; 3];
+    type Band = [Option<(f64, f64)>; 4];
     type Paths =
         BTreeMap<(Value, Option<usize>, Option<i64>), (Vec<(f64, Option<f64>)>, Vec<Band>)>;
     // Intern grouping values once per row and retain an independent path map
@@ -552,7 +572,7 @@ pub fn prepare_plot(
                     // Known cadences are measured per source. Keep those paths independent
                     // even when a user assigns several sources the same identifier.
                     let source_key = interval.and(intervals).map(|(id, _)| *id);
-                    let [sd, se, low, high] = band_slots[y_index]
+                    let [sd, se, low, high, q1, q3] = band_slots[y_index]
                         .map(|slot| slot.and_then(|slot| self::number(&row[slot])));
                     let spread = |spread: Option<f64>| {
                         number
@@ -563,7 +583,8 @@ pub fn prepare_plot(
                         .entry((identifier.clone(), source_key, interval))
                         .or_default();
                     path.0.push((time, number));
-                    path.1.push([spread(sd), spread(se), low.zip(high)]);
+                    path.1
+                        .push([spread(sd), spread(se), low.zip(high), q1.zip(q3)]);
                 }
             }
         }
@@ -603,7 +624,7 @@ pub fn prepare_plot(
                         for (point, spread) in path.into_iter().zip(band) {
                             if previous.is_some_and(|time| point.0 - time > max_gap) {
                                 with_breaks.push((point.0, None));
-                                band_breaks.push([None; 3]);
+                                band_breaks.push([None; 4]);
                             }
                             previous = Some(point.0);
                             with_breaks.push(point);
@@ -641,6 +662,7 @@ pub fn prepare_plot(
                         sd: band(0, slots[0].is_some()),
                         se: band(1, slots[1].is_some()),
                         ci: band(2, slots[2].is_some()),
+                        iqr: band(3, slots[4].is_some()),
                     },
                 });
             }
@@ -1076,7 +1098,12 @@ mod tests {
             "pm_ci90_high",
             "pm_ci95_low",
             "pm_ci95_high",
+            "pm_median",
+            "pm_q1",
+            "pm_q3",
+            "t_mean",
             "t_median",
+            "t_q1",
             "t_ci80_low",
         ]
         .map(str::to_owned)
@@ -1087,11 +1114,31 @@ mod tests {
                 sd: Some("pm_std".into()),
                 se: Some("pm_se".into()),
                 ci: Some(("pm_ci95_low".into(), "pm_ci95_high".into())),
+                iqr: None,
             }
         );
-        // An interval needs both ends; a raw column has no band.
+        // A median line has only its quartiles: the spread and interval
+        // describe the mean, not the median.
+        assert_eq!(
+            band_columns("pm_median", &names),
+            BandColumns {
+                iqr: Some(("pm_q1".into(), "pm_q3".into())),
+                ..BandColumns::default()
+            }
+        );
+        // An interval or quartile range needs both ends; a raw column has no
+        // band.
+        assert_eq!(band_columns("t_mean", &names), BandColumns::default());
         assert_eq!(band_columns("t_median", &names), BandColumns::default());
         assert_eq!(band_columns("pm", &names), BandColumns::default());
+        assert!(band_issue(&names, &["pm_median".into()], ErrorBand::Iqr).is_none());
+        let issue = band_issue(&names, &["pm_median".into()], ErrorBand::Ci).unwrap();
+        assert!(issue.contains("describe a mean"), "{issue}");
+        let issue = band_issue(&names, &["pm_mean".into()], ErrorBand::Iqr).unwrap();
+        assert!(
+            issue.contains("_median column") && issue.contains("add q1 and q3"),
+            "{issue}"
+        );
         assert!(band_issue(&names, &["pm_mean".into()], ErrorBand::Ci).is_none());
         let issue = band_issue(
             &names,
@@ -1125,6 +1172,9 @@ mod tests {
                     Statistic::Std,
                     Statistic::CiLow,
                     Statistic::CiHigh,
+                    Statistic::Median,
+                    Statistic::Q1,
+                    Statistic::Q3,
                 ],
                 time: Some(crate::table_view::TimeBin {
                     field: "timestamp".into(),
@@ -1190,6 +1240,44 @@ mod tests {
                             (row[low].clone(), row[high].clone())
                         );
                     }
+                }
+            }
+        }
+        assert!(checked > 10);
+
+        // A median line takes its quartiles, never the mean's spread.
+        let mut median_plot = plot.clone();
+        median_plot.general.y = vec![format!("{pm}_median")];
+        let series = prepare_plot(&workspace, &revision, &table, &median_plot)?;
+        let (median, q1, q3) = (
+            column(format!("{pm}_median")),
+            column(format!("{pm}_q1")),
+            column(format!("{pm}_q3")),
+        );
+        let mut checked = 0;
+        for line in &series {
+            for band in [ErrorBand::Sd, ErrorBand::Se, ErrorBand::Ci] {
+                assert!(line.bands.get(band).is_none());
+            }
+            let iqr = line.bands.get(ErrorBand::Iqr).expect("interquartile band");
+            for (path, iqr) in line.paths().iter().zip(iqr) {
+                for (&(time, value), iqr) in path.iter().zip(iqr) {
+                    let Some(value) = value else { continue };
+                    let row = rows
+                        .iter()
+                        .find(|row| {
+                            row[0] == *line.identity.group_value("room").unwrap()
+                                && row[1] == Value::Timestamp(time as i64)
+                        })
+                        .unwrap();
+                    assert_eq!(row[median], Value::Number(value));
+                    let (low, high) = iqr.unwrap();
+                    assert_eq!(
+                        (row[q1].clone(), row[q3].clone()),
+                        (Value::Number(low), Value::Number(high))
+                    );
+                    assert!(low <= value && value <= high);
+                    checked += 1;
                 }
             }
         }

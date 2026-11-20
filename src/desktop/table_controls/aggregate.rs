@@ -125,6 +125,11 @@ impl AggregateControls {
                 };
                 let mut response = ui.checkbox(&mut selected, label);
                 response = match stat {
+                    Statistic::Q1 | Statistic::Q3 => response.on_hover_text(
+                        "First or third quartile, interpolated linearly between readings as \
+                         NumPy's percentile does by default. With the median they give a \
+                         median line its interquartile band",
+                    ),
                     Statistic::Std => response.on_hover_text("Sample standard deviation (n − 1)"),
                     Statistic::Se => response.on_hover_text("Standard error of the mean: std / √n"),
                     Statistic::CiLow => response.on_hover_text(

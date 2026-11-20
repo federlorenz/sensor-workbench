@@ -505,8 +505,10 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                 ErrorBand::label,
             );
             ui.weak(
-                "Bands go around lines of an aggregated mean, from the std, se or ci \
-                 columns the aggregation adds next to it.",
+                "Standard deviation, standard error and confidence bands go around lines of \
+                 an aggregated mean, from the std, se or ci columns the aggregation adds next \
+                 to it. The interquartile range goes around lines of an aggregated median, \
+                 from its q1 and q3 columns.",
             );
             ui.add_enabled_ui(components.band != ErrorBand::None, |ui| {
                 number(

@@ -118,6 +118,10 @@ pub enum Statistic {
     Max,
     Count,
     Median,
+    /// The first and third quartiles, interpolated linearly between the
+    /// readings either side, as NumPy's `percentile` does by default.
+    Q1,
+    Q3,
     Std,
     /// Standard error of the mean: std / √n.
     Se,
@@ -128,13 +132,15 @@ pub enum Statistic {
 }
 
 impl Statistic {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Mean,
         Self::Sum,
         Self::Min,
         Self::Max,
         Self::Count,
         Self::Median,
+        Self::Q1,
+        Self::Q3,
         Self::Std,
         Self::Se,
         Self::CiLow,
@@ -149,6 +155,8 @@ impl Statistic {
             Self::Max => "max",
             Self::Count => "count",
             Self::Median => "median",
+            Self::Q1 => "q1",
+            Self::Q3 => "q3",
             Self::Std => "std",
             Self::Se => "se",
             Self::CiLow => "ci_low",
