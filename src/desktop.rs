@@ -279,6 +279,15 @@ impl ViewDisplay {
     }
 }
 
+/// What a view tab was asked to do.
+enum TabAction {
+    StartRename(u64, String),
+    CancelRename,
+    Rename(u64, String),
+    Duplicate(u64),
+    Save(u64),
+}
+
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 enum SourcesSidebar {
     Summary,
@@ -489,6 +498,9 @@ struct Desktop {
     /// Whether a change applied after undoing is inserted before the next
     /// undone step, rather than replacing it. Shared by both History sections.
     insert_steps: bool,
+    /// The tab being renamed, its name as typed, and whether its text field
+    /// still needs focus.
+    renaming: Option<(u64, String, bool)>,
     /// Where a change being applied in the background went, for the status
     /// bar once it finishes.
     placed: Option<String>,
@@ -911,6 +923,7 @@ impl Default for Desktop {
             show_memory_settings: false,
             redo_check: Default::default(),
             insert_steps: false,
+            renaming: None,
             placed: None,
             show_activity: false,
             sources_open: false,
@@ -2118,6 +2131,7 @@ impl Desktop {
 
     fn view_tabs(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
+        let mut tab_action = None;
         ui.horizontal(|ui| {
             if self.sources_open {
                 ui.horizontal(|ui| {
@@ -2155,10 +2169,63 @@ impl Desktop {
                                             self.tab,
                                             Tab::Table | Tab::Figure | Tab::Coverage
                                         ) && doc.active_view() == id;
-                                        if ui.selectable_label(selected, &name).clicked() {
+                                        // A tab being renamed is a text field:
+                                        // Enter or clicking away keeps the name,
+                                        // Escape keeps the old one.
+                                        if let Some((_, text, focus)) = self
+                                            .renaming
+                                            .as_mut()
+                                            .filter(|(renaming, _, _)| *renaming == id)
+                                        {
+                                            let response = ui.add(
+                                                egui::TextEdit::singleline(text)
+                                                    .desired_width(160.0),
+                                            );
+                                            if std::mem::take(focus) {
+                                                response.request_focus();
+                                            }
+                                            if ui
+                                                .input(|input| input.key_pressed(egui::Key::Escape))
+                                            {
+                                                tab_action = Some(TabAction::CancelRename);
+                                            } else if response.lost_focus() {
+                                                tab_action =
+                                                    Some(TabAction::Rename(id, text.clone()));
+                                            }
+                                            return;
+                                        }
+                                        let tab = ui.selectable_label(selected, &name);
+                                        let tab = if id == 0 {
+                                            tab
+                                        } else {
+                                            tab.on_hover_text(
+                                                "Double-click to rename; right-click to \
+                                                 duplicate or save",
+                                            )
+                                        };
+                                        if tab.double_clicked() && id != 0 {
+                                            tab_action =
+                                                Some(TabAction::StartRename(id, name.clone()));
+                                        } else if tab.clicked() {
                                             doc.select_view(id);
                                             changed = true;
                                         }
+                                        tab.context_menu(|ui| {
+                                            if ui.button("Duplicate tab").clicked() {
+                                                tab_action = Some(TabAction::Duplicate(id));
+                                                ui.close_menu();
+                                            }
+                                            if ui
+                                                .button("Save tab")
+                                                .on_hover_text(format!(
+                                                    "Save this view in the dataset as “{name}”"
+                                                ))
+                                                .clicked()
+                                            {
+                                                tab_action = Some(TabAction::Save(id));
+                                                ui.close_menu();
+                                            }
+                                        });
                                         if ui
                                             .small_button("×")
                                             .on_hover_text(format!("Close {name}"))
@@ -2209,8 +2276,79 @@ impl Desktop {
                 }
             });
         });
+        if let Some(action) = tab_action {
+            changed |= self.apply_tab_action(action);
+        }
         if changed {
             self.activate_view();
+        }
+    }
+
+    /// Rename, duplicate or save a view tab; returns whether another view
+    /// was selected.
+    fn apply_tab_action(&mut self, action: TabAction) -> bool {
+        let Some(doc) = self.document.as_mut() else {
+            return false;
+        };
+        let name_of = |doc: &sensor_workbench::model::Document, id: u64| {
+            doc.views()
+                .into_iter()
+                .find(|(view, _, _)| *view == id)
+                .map(|(_, name, _)| name)
+                .unwrap_or_default()
+        };
+        let result = match action {
+            TabAction::StartRename(id, name) => {
+                self.renaming = Some((id, name, true));
+                return false;
+            }
+            TabAction::CancelRename => {
+                self.renaming = None;
+                return false;
+            }
+            TabAction::Rename(id, name) => {
+                self.renaming = None;
+                doc.rename_view(id, &name).map(|()| {
+                    let name = name_of(doc, id);
+                    if doc.active_view() == id {
+                        self.view_name.clone_from(&name);
+                    }
+                    (format!("Renamed the view “{name}”."), false)
+                })
+            }
+            TabAction::Duplicate(id) => {
+                let original = name_of(doc, id);
+                doc.duplicate_view(id).map(|copy| {
+                    if let Some(display) = self.view_displays.get(&id).copied() {
+                        self.view_displays.insert(copy, display);
+                    }
+                    let name = name_of(doc, copy);
+                    (format!("Opened a copy of “{original}” as “{name}”."), true)
+                })
+            }
+            TabAction::Save(id) => {
+                let name = name_of(doc, id);
+                let exists = doc.saved_view_names().any(|saved| saved == name);
+                doc.save_view(id, &name, exists).map(|()| {
+                    let saved = if exists {
+                        format!("Replaced the saved view “{name}” in this dataset.")
+                    } else {
+                        format!("Saved the view “{name}” in this dataset.")
+                    };
+                    (saved, false)
+                })
+            }
+        };
+        match result {
+            Ok((status, selected)) => {
+                self.status = status;
+                self.error = false;
+                selected
+            }
+            Err(error) => {
+                self.show_error(error);
+                false
+            }
         }
     }
 
@@ -3450,6 +3588,62 @@ impl Desktop {
 #[cfg(test)]
 mod table_tests {
     use super::*;
+
+    #[test]
+    fn tabs_rename_duplicate_and_save_from_their_menu() -> Result<()> {
+        use sensor_workbench::table_view::{Sort, TableEdit, TableLayout};
+        let temp = tempfile::tempdir()?;
+        let mut doc = Document::new(temp.path().to_path_buf(), "revision".into());
+        let view = doc.add_table(TableLayout::Simplified)?;
+        doc.table_history_mut(view)?.push(TableEdit::Sort {
+            by: Some(Sort {
+                field: "timestamp".into(),
+                descending: false,
+            }),
+        })?;
+        let mut app = Desktop {
+            document: Some(doc),
+            ..Desktop::default()
+        };
+        app.activate_view();
+        app.view_displays.insert(view, ViewDisplay::Plot);
+
+        // Double-click starts renaming; Escape keeps the old name.
+        app.apply_tab_action(TabAction::StartRename(view, "Simplified Table 1".into()));
+        assert!(matches!(app.renaming, Some((id, _, true)) if id == view));
+        app.apply_tab_action(TabAction::CancelRename);
+        assert!(app.renaming.is_none());
+        app.apply_tab_action(TabAction::Rename(view, "Daily means".into()));
+        assert_eq!(app.view_name, "Daily means");
+        assert_eq!(app.status, "Renamed the view “Daily means”.");
+        // A name already open is refused.
+        app.apply_tab_action(TabAction::Rename(view, "Main view".into()));
+        assert!(app.error);
+
+        // Duplicating opens and selects the copy, showing what the original did.
+        assert!(app.apply_tab_action(TabAction::Duplicate(view)));
+        let doc = app.document.as_ref().unwrap();
+        let copy = doc.active_view();
+        assert_ne!(copy, view);
+        assert_eq!(app.view_displays.get(&copy), Some(&ViewDisplay::Plot));
+        assert_eq!(doc.table_history(copy).unwrap().edits().len(), 1);
+        assert_eq!(
+            app.status,
+            "Opened a copy of “Daily means” as “Daily means (copy)”."
+        );
+
+        // Saving uses the tab's name, replacing a saved view of that name.
+        app.apply_tab_action(TabAction::Save(view));
+        assert_eq!(app.status, "Saved the view “Daily means” in this dataset.");
+        app.apply_tab_action(TabAction::Save(view));
+        assert_eq!(
+            app.status,
+            "Replaced the saved view “Daily means” in this dataset."
+        );
+        let doc = app.document.as_ref().unwrap();
+        assert!(doc.saved_view_names().any(|name| name == "Daily means"));
+        Ok(())
+    }
 
     #[test]
     fn scanning_again_keeps_views_and_opens_the_combined_sources() -> Result<()> {

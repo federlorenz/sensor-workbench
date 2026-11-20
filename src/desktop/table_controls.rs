@@ -924,7 +924,7 @@ impl Desktop {
                 ui,
                 idle && doc.is_some() && matches!(self.tab, Tab::Table | Tab::Coverage),
                 egui::include_image!("../../assets/toolbar/save.png"),
-                "Save view",
+                "Save view as…",
             ) {
                 self.table_controls.dialog = active.map(|view| ViewDialog::Save {
                     view,
@@ -1009,7 +1009,7 @@ impl Desktop {
             let result = match &mut dialog {
                 ViewDialog::New => unreachable!(),
                 ViewDialog::Save { view, name } => {
-                    ui.heading("Save view");
+                    ui.heading("Save view as");
                     ui.label("View name");
                     ui.text_edit_singleline(name);
                     let exists = doc.saved_view_names().any(|saved| saved == name.trim());
