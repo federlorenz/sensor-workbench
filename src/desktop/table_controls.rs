@@ -88,6 +88,27 @@ enum Section {
 }
 
 impl Section {
+    /// The sidebar section that makes this kind of table step; None for the
+    /// table time, set above the sections, and for plot steps.
+    fn of(edit: &TableEdit) -> Option<Self> {
+        Some(match edit {
+            TableEdit::Columns { .. } => Self::Columns,
+            TableEdit::ColumnValues { edit } => match edit {
+                ColumnEdit::Add { .. } => Self::AddColumn,
+                ColumnEdit::Map { .. } => Self::MapValues,
+                ColumnEdit::Cast { .. } => Self::CastValues,
+                ColumnEdit::Calculate { .. } => Self::CalculateValues,
+            },
+            TableEdit::AddFilter { .. }
+            | TableEdit::SetFilter { .. }
+            | TableEdit::RemoveFilter { .. }
+            | TableEdit::ClearFilters => Self::Filters,
+            TableEdit::Aggregate { .. } => Self::Aggregate,
+            TableEdit::Sort { .. } => Self::Sort,
+            TableEdit::TimeBasis { .. } | TableEdit::Plot { .. } => return None,
+        })
+    }
+
     const TABS: [(Self, &'static str, SidebarTabColor); 9] = [
         (Self::Columns, "Columns", SidebarTabColor::Green),
         (Self::AddColumn, "Add column", SidebarTabColor::Teal),
@@ -364,16 +385,8 @@ pub(super) fn show_history(
     let error = ui.visuals().error_fg_color;
     let mut action = None;
     let cursor = history.cursor();
-    // Click a step to move to just after it, or Start to undo them all.
-    let start = ui
-        .add_enabled(
-            idle,
-            egui::SelectableLabel::new(cursor == 0, egui::RichText::new("Start").weak()),
-        )
-        .on_hover_text("Undo every step");
-    if start.clicked() && cursor != 0 {
-        action = Some(Action::JumpTo(0));
-    }
+    // Click a step to go to just before it, ready to change or replace it,
+    // or End to apply every step.
     for (index, edit) in history.edits().iter().enumerate() {
         let label = format!("{}. {}", index + 1, edit.label());
         let reason = match blocked {
@@ -395,20 +408,31 @@ pub(super) fn show_history(
                 action = Some(Action::Remove(index));
             }
             let step = ui
-                .add_enabled(idle, egui::SelectableLabel::new(index + 1 == cursor, text))
-                .on_hover_text(if index < cursor {
-                    format!("Go back to step {}", index + 1)
-                } else {
-                    format!("Redo up to step {}", index + 1)
-                });
-            if step.clicked() && index + 1 != cursor {
-                action = Some(Action::JumpTo(index + 1));
+                .add_enabled(idle, egui::SelectableLabel::new(index == cursor, text))
+                .on_hover_text(format!(
+                    "Go to just before step {}, to change or replace it",
+                    index + 1
+                ));
+            if step.clicked() && index != cursor {
+                action = Some(Action::JumpTo(index));
             }
         });
         if let Some(reason) = reason {
             ui.indent(index, |ui| {
                 ui.colored_label(error, format!("Cannot be applied: {reason}"))
             });
+        }
+    }
+    if !history.edits().is_empty() {
+        let end = history.edits().len();
+        let response = ui
+            .add_enabled(
+                idle,
+                egui::SelectableLabel::new(cursor == end, egui::RichText::new("End").weak()),
+            )
+            .on_hover_text("Apply every step, stopping at one that no longer fits");
+        if response.clicked() && cursor != end {
+            action = Some(Action::JumpTo(end));
         }
     }
     let later = history.edits().len() - history.cursor();
@@ -1531,11 +1555,7 @@ impl Desktop {
                 while history.cursor() > target {
                     history.undo();
                 }
-                done = if target == 0 {
-                    "Moved to the start, before step 1. ".to_owned()
-                } else {
-                    format!("Moved to step {target}. ")
-                };
+                done = format!("Moved to before step {}. ", target + 1);
             }
             Action::JumpTo(target) => redo_limit = target - start,
             Action::Remove(index) => {
@@ -1551,12 +1571,26 @@ impl Desktop {
         let (redone, failure) =
             sensor_workbench::steps::redo_steps(&mut history, revision, redo_limit);
         affected.extend_from_slice(&history.edits()[from..from + redone]);
+        // The step gone to: its saved inputs fill its sidebar section, which
+        // opens, so that it can be changed and applied again in its place.
+        let mut opened = None;
+        if matches!(action, Action::JumpTo(_)) {
+            if let Some(step) = history.edits().get(history.cursor()).cloned() {
+                history.restore_next_draft();
+                opened = Some(step);
+            }
+        }
         if !matches!(action, Action::Remove(_)) {
             done.push_str(&match redone {
                 0 => String::new(),
                 1 => "Redid 1 step. ".to_owned(),
                 count => format!("Redid {count} steps. "),
             });
+        }
+        if let Action::JumpTo(target) = action {
+            if target > start && history.cursor() == target && target < history.edits().len() {
+                done.push_str(&format!("Now before step {}. ", target + 1));
+            }
         }
         let plot_edits: Vec<_> = affected
             .iter()
@@ -1566,6 +1600,8 @@ impl Desktop {
             })
             .collect();
         let table_changed = plot_edits.len() < affected.len();
+        let table_changed = table_changed
+            || matches!(&opened, Some(step) if !matches!(step, TableEdit::Plot { .. }));
         if !plot_edits.is_empty() {
             let settings = history.plot_settings();
             if plot_edits.iter().all(appearance_only) {
@@ -1598,6 +1634,20 @@ impl Desktop {
             self.install_table_history(view, history)?;
         } else {
             *self.document.as_mut().unwrap().table_history_mut(view)? = history;
+        }
+        match &opened {
+            Some(TableEdit::Plot { edit }) => {
+                if let Some(controls) = self.plot_controls.get_mut(&view) {
+                    controls.show_step(edit);
+                }
+                self.plot_section = Some(super::plot_controls::Section::of(edit));
+            }
+            Some(step) => {
+                if let Some(section) = Section::of(step) {
+                    self.table_controls.section = Some(section);
+                }
+            }
+            None => {}
         }
         self.error = failure.is_some();
         self.status = match failure {
@@ -2225,17 +2275,25 @@ mod tests {
             assert_eq!(history(&desktop).cursor(), 2);
         }
 
-        // Clicking a step moves to it: back by undoing, forward by redoing
-        // with checks, stopping at the step that no longer fits.
+        // Clicking a step goes to just before it, opening its sidebar
+        // section: back by undoing, forward by redoing with checks.
         desktop.apply_table_action(view, Action::JumpTo(0))?;
         assert_eq!(history(&desktop).cursor(), 0);
-        assert_eq!(desktop.status, "Moved to the start, before step 1.");
+        assert_eq!(desktop.status, "Moved to before step 1.");
+        assert!(desktop.plot_section == Some(crate::desktop::plot_controls::Section::General));
+        desktop.apply_table_action(view, Action::JumpTo(1))?;
+        assert_eq!(desktop.status, "Redid 1 step. Now before step 2.");
+        assert!(desktop.table_controls.section == Some(Section::Aggregate));
+        // The aggregation's saved inputs fill its section, to change it.
+        assert!(history(&desktop).restoring_draft_before_edit());
+        // End applies every step, stopping at the one that no longer fits.
         desktop.apply_table_action(view, Action::JumpTo(3))?;
         assert_eq!(history(&desktop).cursor(), 2);
         assert!(desktop.error);
-        assert!(desktop.status.starts_with("Redid 2 steps. Step 3 (Sort"));
+        assert!(desktop.status.starts_with("Redid 1 step. Step 3 (Sort"));
+        assert!(desktop.table_controls.section == Some(Section::Sort));
         desktop.apply_table_action(view, Action::JumpTo(1))?;
-        assert_eq!(desktop.status, "Moved to step 1.");
+        assert_eq!(desktop.status, "Moved to before step 2.");
         assert!(!desktop.error);
         assert_eq!(history(&desktop).cursor(), 1);
         desktop.apply_table_action(view, Action::JumpTo(2))?;

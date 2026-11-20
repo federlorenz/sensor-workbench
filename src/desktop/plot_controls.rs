@@ -147,12 +147,35 @@ pub(super) struct Controls {
     applied: PlotSettings,
 }
 
+impl Section {
+    /// The sidebar section that makes this kind of plot step.
+    pub(super) fn of(edit: &PlotEdit) -> Self {
+        match edit {
+            PlotEdit::General { .. } => Self::General,
+            PlotEdit::Grouping { .. } => Self::Grouping,
+            PlotEdit::Legend { .. } => Self::Legend,
+            PlotEdit::Visual { .. } => Self::Visual,
+            PlotEdit::Canvas { .. } => Self::Canvas,
+            PlotEdit::Panel { .. } => Self::Panel,
+            PlotEdit::Components { .. } => Self::Components,
+            PlotEdit::Axes { .. } => Self::Axes,
+            PlotEdit::References { .. } => Self::References,
+        }
+    }
+}
+
 impl Controls {
     pub(super) fn new(settings: PlotSettings) -> Self {
         Self {
             draft: settings.clone(),
             applied: settings,
         }
+    }
+
+    /// Fill the edit's section of the sidebar with the edit's own settings,
+    /// to change it before applying it again.
+    pub(super) fn show_step(&mut self, edit: &PlotEdit) {
+        edit.apply(&mut self.draft);
     }
 
     pub(super) fn restore(&mut self, edit: &PlotEdit, settings: PlotSettings) {

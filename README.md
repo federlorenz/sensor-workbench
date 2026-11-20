@@ -305,9 +305,13 @@ cargo run --locked
    the same filter wherever inserted steps moved it. **Break history**
    deletes every step after the current one, to start a clean history from
    there; it is not itself an undoable step. Click a step in **History** to
-   move to just after it (the current step is highlighted), or **Start** to
-   undo every step: moving back undoes, and moving forward redoes with the
-   same checks, stopping at a step that no longer fits. The 🗑 button beside
+   go to just before it, as undoing it would: the steps before it are
+   applied, it and the steps after it are undone, and it is highlighted.
+   Its sidebar section opens with the inputs it was applied with (for a
+   plot step, its settings), so that changing and applying them replaces
+   it. Going back undoes; going forward redoes with the same checks,
+   stopping at a step that no longer fits. **End**, after the last step,
+   applies every step the same way. The 🗑 button beside
    a step removes it. Removing an undone step changes nothing else; removing
    an applied step redoes the applied steps after it without it, with the
    same checks, so one that depended on it is left undone and marked in
