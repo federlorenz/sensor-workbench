@@ -121,7 +121,13 @@ cargo run --locked
    points are joined in order of X, the axis is numeric and titled by the
    part's name ("Hour of day"), and weekdays (Monday = 0) and months are
    labelled Mon–Sun and Jan–Dec. X limits under **Axes** are then numbers.
-   All X columns of a line plot are datetimes, or all numbers. Each grouping combination and
+   All X columns of a line plot are datetimes, or all numbers. A line over
+   datetimes breaks where the next reading (or window) is more than its
+   expected interval, plus a quarter, away, as a missing value breaks a
+   Matplotlib line. A value with no neighbour on either side has no line
+   to draw, so it is marked with a dot; tick **Hide isolated values** under
+   **Components** to leave such values out, as Matplotlib's plain line
+   style does. The axis range still includes them. Each grouping combination and
    axis pairing uses one colour and legend entry. A group keeps its colour
    within the view when filters remove other groups, and each plot type and
    set of grouping columns starts from the first palette colour. The Y-axis title includes

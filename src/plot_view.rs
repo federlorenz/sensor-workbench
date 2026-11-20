@@ -199,6 +199,10 @@ pub struct PlotComponents {
     pub band: ErrorBand,
     /// Band opacity, in percent.
     pub band_opacity: u32,
+    /// Leave out line values with no neighbour within the expected interval,
+    /// as Matplotlib's plain line style does, rather than marking each with a
+    /// dot.
+    pub hide_isolated: bool,
     /// Scatter points as they are, or as a Bland–Altman plot of agreement.
     pub scatter_view: ScatterView,
     /// The line where Y equals X, or where the difference is zero in a
@@ -233,6 +237,7 @@ impl Default for PlotComponents {
             means: false,
             band: ErrorBand::default(),
             band_opacity: 20,
+            hide_isolated: false,
             scatter_view: ScatterView::default(),
             identity_line: false,
             fit: ScatterFit::default(),
