@@ -871,7 +871,9 @@ impl Desktop {
             ],
             |ui, section| {
                 if section == History {
-                    if let Some(chosen) = show_history(ui, history, &blocked, idle) {
+                    if let Some(chosen) =
+                        show_history(ui, history, &blocked, idle, &mut self.insert_steps)
+                    {
                         action = Some(chosen);
                     }
                     steps_action = steps_buttons(ui, history, idle);

@@ -483,6 +483,9 @@ struct Desktop {
     /// Whether a view's next step to redo fits, for its history and the
     /// source revision; checked once per change, not every frame.
     redo_check: std::cell::RefCell<Option<(u64, table_controls::RedoBlock)>>,
+    /// Whether a change applied after undoing is inserted before the next
+    /// undone step, rather than replacing it. Shared by both History sections.
+    insert_steps: bool,
     show_activity: bool,
     sources_open: bool,
     source_table: source_table::SourcesTable,
@@ -901,6 +904,7 @@ impl Default for Desktop {
             app_settings: app_settings::AppSettings::default(),
             show_memory_settings: false,
             redo_check: Default::default(),
+            insert_steps: false,
             show_activity: false,
             sources_open: false,
             source_table: source_table::SourcesTable::default(),
