@@ -46,6 +46,17 @@ pub(in crate::desktop) struct CombinedFigure<'a> {
     /// Where to report the room the grid was laid out in, so the sidebar's
     /// sketch can lay it out as the drawing does.
     pub space: Option<&'a std::cell::Cell<Option<LayoutSpace>>>,
+    /// Where to report the plots drawn as a message instead, such as an
+    /// overlay that cannot share axes: a figure with any is not exported.
+    pub problems: Option<&'a std::cell::RefCell<Vec<String>>>,
+}
+
+impl CombinedFigure<'_> {
+    fn report(&self, problem: String) {
+        if let Some(problems) = self.problems {
+            problems.borrow_mut().push(problem);
+        }
+    }
 }
 
 impl Drawable for CombinedFigure<'_> {
@@ -58,8 +69,20 @@ impl Drawable for CombinedFigure<'_> {
         area: &DrawingArea<DB, Shift>,
         pixel_scale: f64,
     ) -> Result<()> {
+        if let Some(problems) = self.problems {
+            problems.borrow_mut().clear();
+        }
         draw_combined(area, self, pixel_scale)?;
         area.present().map_err(|error| anyhow!("{error}"))
+    }
+
+    fn check(&self) -> Result<()> {
+        match self.problems.map(|problems| problems.borrow().join(" ")) {
+            Some(problems) if !problems.is_empty() => {
+                anyhow::bail!("The figure was not exported. {problems}")
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -379,6 +402,7 @@ fn draw_combined<DB: DrawingBackend>(
             Err(anyhow!("{}", problems.join(" ")))
         };
         if let Err(error) = outcome {
+            figure.report(format!("{error:#}"));
             chart_area.fill(&background).map_err(draw_error)?;
             let style = TextStyle::from((family, px(visual.tick_label_size)).into_font())
                 .color(&foreground)
@@ -455,18 +479,8 @@ fn draw_combined<DB: DrawingBackend>(
         .flatten()
         .copied()
         .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
-    let below = |index: usize| {
-        let (row, column, span) = places[index];
-        places
-            .iter()
-            .zip(&time_extents)
-            .any(|(&(other_row, other_column, other_span), time)| {
-                time.is_some()
-                    && other_row > row
-                    && other_column < column + span
-                    && column < other_column + other_span
-            })
-    };
+    let timed: Vec<bool> = time_extents.iter().map(Option::is_some).collect();
+    let below = |index: usize| covered_below(&places, &timed, index);
     let inner_area = |row: u32, column: u32, span: u32| {
         let (x, y) = (chart.0 + column as i32 * cell_width, row_top(row));
         area.clone().shrink(
@@ -608,6 +622,15 @@ fn draw_combined<DB: DrawingBackend>(
                 .map(|error| format!("{error:#}")),
         };
         if let Some(message) = message {
+            let title = settings
+                .parts
+                .parts()
+                .nth(letter_index)
+                .map_or("", |part| part.title.as_str());
+            figure.report(format!(
+                "({}) {title}: {message}",
+                part_letter(letter_index)
+            ));
             let (_, _, span) = places[cell_index];
             let inner = inner_area(row, column, span);
             inner.fill(&background).map_err(draw_error)?;
@@ -626,6 +649,22 @@ fn draw_combined<DB: DrawingBackend>(
         }
     }
     Ok(())
+}
+
+/// Whether time plots below the cell at `index` cover every column it spans,
+/// so its dates and X title can be left to them: a full-width plot over one
+/// half-width plot keeps its own.
+fn covered_below(places: &[(u32, u32, u32)], timed: &[bool], index: usize) -> bool {
+    let (row, column, span) = places[index];
+    (column..column + span).all(|covered| {
+        places
+            .iter()
+            .zip(timed)
+            .any(|(&(other_row, other_column, other_span), &time)| {
+                time && other_row > row
+                    && (other_column..other_column + other_span).contains(&covered)
+            })
+    })
 }
 
 /// The top of each row, from 0, and the bottom of the last, at `height`:
@@ -1009,6 +1048,7 @@ mod tests {
                             settings: &settings,
                             cells: &cells,
                             space: None,
+                            problems: None,
                         },
                         96.0,
                     )
@@ -1025,6 +1065,7 @@ mod tests {
                         settings: &settings,
                         cells: &cells,
                         space: None,
+                        problems: None,
                     },
                     super::super::ExportFormat::Png,
                     &out.join(format!("{name}.png")),
@@ -1041,6 +1082,22 @@ mod tests {
         // Rows not given, or given nonsense, count as 1.
         assert_eq!(row_tops(&[3.0], 3, 500), [0, 300, 400, 500]);
         assert_eq!(row_tops(&[f64::NAN, -1.0], 2, 100), [0, 50, 100]);
+    }
+
+    #[test]
+    fn dates_are_left_to_plots_below_only_where_they_cover_the_cell() {
+        // A full-width plot over one half-width plot keeps its dates; over
+        // two half-width plots it leaves them to them.
+        let one = [(0, 0, 2), (1, 0, 1)];
+        assert!(!covered_below(&one, &[true, true], 0));
+        let two = [(0, 0, 2), (1, 0, 1), (1, 1, 1)];
+        assert!(covered_below(&two, &[true, true, true], 0));
+        // Only time plots count, and nothing is below the bottom row.
+        assert!(!covered_below(&two, &[true, true, false], 0));
+        assert!(!covered_below(&two, &[true, true, true], 1));
+        // A half-width plot over a full-width one is covered.
+        let wide = [(0, 1, 1), (1, 0, 2)];
+        assert!(covered_below(&wide, &[true, true], 0));
     }
 
     #[test]
@@ -1100,6 +1157,7 @@ mod tests {
                     settings: &settings,
                     cells: &cells,
                     space: None,
+                    problems: None,
                 },
                 96.0,
             )?;
@@ -1109,6 +1167,7 @@ mod tests {
                         settings: &settings,
                         cells: &cells,
                         space: None,
+                        problems: None,
                     },
                     super::super::ExportFormat::Png,
                     &PathBuf::from(std::env::var_os("REVIEW_OUT").unwrap())

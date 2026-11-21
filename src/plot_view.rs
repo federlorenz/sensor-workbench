@@ -801,15 +801,28 @@ impl PlotPanel {
     }
 }
 
-/// The title typed for a panel in a designed order, if any.
+/// The title typed for a panel in a designed order, if any: by its values,
+/// or by its group in a heatmap design saved before panels were known by
+/// their measurement.
 pub fn typed_title<'a>(order: &'a [Option<PanelRef>], panel: &PanelKey) -> Option<&'a str> {
-    order
-        .iter()
-        .flatten()
-        .find_map(|reference| match reference {
-            PanelRef::Values { values, title } if *values == panel.values => title.as_deref(),
-            _ => None,
-        })
+    let title = |by_group: bool| {
+        order
+            .iter()
+            .flatten()
+            .find_map(|reference| match reference {
+                PanelRef::Values { values, title }
+                    if if by_group {
+                        reference.names_group_of(panel)
+                    } else {
+                        *values == panel.values
+                    } =>
+                {
+                    title.as_deref()
+                }
+                _ => None,
+            })
+    };
+    title(false).or_else(|| title(true))
 }
 
 impl PanelRef {
@@ -820,13 +833,35 @@ impl PanelRef {
             Self::Title(title) => *title == panel.title,
         }
     }
+
+    /// Whether this names the panel's group in a heatmap design saved before
+    /// heatmap panels were known by their measurement as well: the panel's
+    /// values are this entry's, then the measurement.
+    pub fn names_group_of(&self, panel: &PanelKey) -> bool {
+        match (self, panel.values.split_last()) {
+            (Self::Values { values, .. }, Some((last, group))) => {
+                values.as_slice() == group
+                    && last
+                        .as_object()
+                        .is_some_and(|last| last.len() == 1 && last.contains_key("measurement"))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this names the panel, as [`Self::names`] or by its group.
+    pub fn names_any(&self, panel: &PanelKey) -> bool {
+        self.names(panel) || self.names_group_of(panel)
+    }
 }
 
 /// The grid cells of `panels` (in their sorted order), in `order`: each cell
 /// holds a panel's index, or None when blank. Panels are found by their
 /// values, or by title in older orders. Panels the order names but the plot
 /// lacks are skipped, those it does not name follow in sorted order, and
-/// blank cells at the end are dropped.
+/// blank cells at the end are dropped. An entry of a heatmap design saved
+/// before panels were known by their measurement places its group's
+/// panels together, in sorted order.
 pub fn arrange_panels(panels: &[PanelKey], order: &[Option<PanelRef>]) -> Vec<Option<usize>> {
     let mut placed = vec![false; panels.len()];
     let mut cells = Vec::with_capacity(panels.len());
@@ -839,6 +874,13 @@ pub fn arrange_panels(panels: &[PanelKey], order: &[Option<PanelRef>]) -> Vec<Op
                 {
                     placed[index] = true;
                     cells.push(Some(index));
+                } else {
+                    for index in 0..panels.len() {
+                        if !placed[index] && reference.names_group_of(&panels[index]) {
+                            placed[index] = true;
+                            cells.push(Some(index));
+                        }
+                    }
                 }
             }
         }
@@ -1038,6 +1080,54 @@ mod tests {
             older_order.order,
             [Some(PanelRef::Title("Room = b".into())), None]
         );
+
+        // A heatmap design saved when its panels were known by their group
+        // alone: the group's panels, now known by their measurement too, get
+        // its title and place, together.
+        let text = |name: &str| serde_json::json!({ "Text": name });
+        let heatmap = |room: &str, measurement: &str| PanelKey {
+            values: vec![
+                text(room),
+                serde_json::json!({ "measurement": measurement }),
+            ],
+            title: format!("{room} · {measurement}"),
+        };
+        let one = [heatmap("a", "pm25"), heatmap("b", "pm25")];
+        let saved = [
+            Some(PanelRef::Values {
+                values: vec![text("b")],
+                title: Some("Bedroom".into()),
+            }),
+            None,
+        ];
+        assert_eq!(arrange_panels(&one, &saved), [Some(1), None, Some(0)]);
+        assert_eq!(typed_title(&saved, &one[1]), Some("Bedroom"));
+        assert_eq!(typed_title(&saved, &one[0]), None);
+        let two = [
+            heatmap("a", "pm25"),
+            heatmap("a", "temperature"),
+            heatmap("b", "pm25"),
+            heatmap("b", "temperature"),
+        ];
+        assert_eq!(
+            arrange_panels(&two, &saved),
+            [Some(2), Some(3), None, Some(0), Some(1)]
+        );
+        assert!([&two[2], &two[3]]
+            .iter()
+            .all(|panel| typed_title(&saved, panel) == Some("Bedroom")));
+        // A title saved for the panel itself comes first, and other panels'
+        // values are not taken for a group.
+        let own = [
+            Some(PanelRef::Values {
+                values: two[3].values.clone(),
+                title: Some("Bedroom temperature".into()),
+            }),
+            saved[0].clone(),
+        ];
+        assert_eq!(typed_title(&own, &two[3]), Some("Bedroom temperature"));
+        assert_eq!(typed_title(&own, &two[2]), Some("Bedroom"));
+        assert!(!saved[0].as_ref().unwrap().names_group_of(&panels[1]));
         let older: PlotPanel = serde_json::from_str(r#"{"enabled":true,"variable":"room"}"#)?;
         assert_eq!((older.columns, older.order.len()), (None, 0));
         assert_eq!(

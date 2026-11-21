@@ -592,6 +592,7 @@ pub(super) fn export(
     match format {
         ExportFormat::Png => {
             let image = render_bitmap(figure, f64::from(visual.dpi))?;
+            figure.check()?;
             let [width, height] = image.size;
             let file = std::io::BufWriter::new(
                 std::fs::File::create(path)
@@ -629,6 +630,7 @@ pub(super) fn export(
                     .into_drawing_area();
                 figure.draw_onto(&area, f64::from(DETAIL))?;
             }
+            figure.check()?;
             let drawn = format!(r#"width="{}" height="{}""#, width * DETAIL, height * DETAIL);
             let svg = svg.replacen(&drawn, &format!(r#"width="{width}" height="{height}""#), 1);
             std::fs::write(path, svg)
@@ -1528,6 +1530,12 @@ pub(super) trait Drawable {
         area: &DrawingArea<DB, Shift>,
         pixel_scale: f64,
     ) -> Result<()>;
+
+    /// After drawing for an export, whether the drawing may be written: an
+    /// error stops the export before anything is written.
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl Drawable for Figure<'_> {
@@ -1588,17 +1596,24 @@ fn draw_plot<DB: DrawingBackend>(
     let mut panels = plot_panels(plot, panel_variables);
     // The grid cells, in the designed order, with blank cells as None, and
     // the titles typed for panels.
+    // A lone panel keeps its design too, such as the one site a filter
+    // leaves, and a lone heatmap shows a title typed for it.
     let cells: Vec<Option<usize>> = {
         let keys: Vec<PanelKey> = panels
             .iter()
             .filter_map(|panel| {
+                let title = panel.title.clone().or_else(|| {
+                    heatmap
+                        .then(|| panel.series.first().map(|&line| series[line].label.clone()))
+                        .flatten()
+                })?;
                 Some(PanelKey {
-                    title: panel.title.clone()?,
+                    title,
                     values: panel.values.clone(),
                 })
             })
             .collect();
-        if panels.len() > 1 && keys.len() == panels.len() {
+        if !panels.is_empty() && keys.len() == panels.len() {
             for (panel, key) in panels.iter_mut().zip(&keys) {
                 if let Some(title) = typed_title(panel_layout.order, key) {
                     panel.title = Some(title.to_owned());
@@ -3961,6 +3976,62 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("use fewer columns"), "{error}");
+
+        // A renamed panel keeps its title when a filter leaves it alone.
+        let titled = |key: &PanelKey, title: &str| {
+            Some(sensor_workbench::plot_view::PanelRef::Values {
+                values: key.values.clone(),
+                title: Some(title.into()),
+            })
+        };
+        let kitchen = keys
+            .iter()
+            .position(|key| key.title.contains("Kitchen"))
+            .unwrap();
+        let order = [
+            titled(&keys[kitchen], "Cooking area"),
+            titled(&keys[1 - kitchen], "Sleeping area"),
+        ];
+        let mut filtered = TableHistory::new(TableLayout::Full);
+        filtered.push(sensor_workbench::table_view::TableEdit::SetFilter {
+            field: "room".into(),
+            condition: Some(sensor_workbench::dataset::Condition::Eq(
+                sensor_workbench::dataset::Value::Text("Kitchen".into()),
+            )),
+        })?;
+        let alone = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &filtered.settings()?, &scatter)?,
+            scatter.general.clone(),
+            vec![None],
+        );
+        assert_eq!(plot_panels(&alone, &by_room).len(), 1);
+        let colors = series_colors(&alone, &by_room, &mut SeriesColors::default())?;
+        let path = temp.path().join("alone.svg");
+        export(
+            &Figure {
+                plot: &alone,
+                legend: &legend,
+                visual: &scatter.visual,
+                canvas: &scatter.canvas,
+                panel_variables: &by_room,
+                panel_layout: PanelLayout {
+                    order: &order,
+                    ..PanelLayout::default()
+                },
+                colors: &colors,
+                components: &components,
+                axes: &PlotAxes::default(),
+                references: &PlotReferences::default(),
+            },
+            ExportFormat::Svg,
+            &path,
+        )?;
+        let svg = std::fs::read_to_string(&path)?;
+        assert!(
+            svg.contains("Cooking area"),
+            "the lone panel lost its title"
+        );
+        assert!(!svg.contains("Sleeping area"));
         Ok(())
     }
 
