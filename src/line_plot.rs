@@ -371,6 +371,11 @@ impl LineIdentity {
             .find_map(|(name, value)| (name == field).then_some(value))
     }
 
+    /// The Y column the series plots.
+    pub fn y(&self) -> &str {
+        &self.y
+    }
+
     /// The grouping columns and their values, in order.
     pub fn groups(&self) -> &[(String, Value)] {
         &self.groups

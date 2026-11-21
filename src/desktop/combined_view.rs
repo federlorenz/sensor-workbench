@@ -16,7 +16,7 @@ use eframe::egui;
 use sensor_workbench::{
     combined::{
         overlay_plan, FigureEdit, FigureHistory, FigureMode, FigurePart, FigureSettings,
-        FigureSteps, PartAxes, PartLabels, MAX_COLUMNS,
+        FigureSteps, PartAxes, PartLabels, PartX, MAX_COLUMNS,
     },
     line_plot::{column_unit, prepare_plot},
     model::{Revision, ViewPane},
@@ -76,6 +76,7 @@ impl FigureControls {
 pub(super) struct CombineDialog {
     selected: BTreeSet<u64>,
     mode: FigureMode,
+    different_x: bool,
 }
 
 #[derive(Debug)]
@@ -164,6 +165,14 @@ impl Figures {
         self.failed = None;
     }
 
+    /// The finished drawing of these settings, to export: an export is the
+    /// figure as drawn, never one still drawing or drawn before an edit.
+    fn exportable(&self, applied: &FigureSettings) -> Option<&Drawn> {
+        self.drawn
+            .as_ref()
+            .filter(|drawn| drawn.settings == *applied)
+    }
+
     /// The prepared part for these steps, if it is kept.
     fn cached(&self, revision: &str, part: &FigurePart) -> Option<Arc<PartCellResult>> {
         self.cache
@@ -175,6 +184,93 @@ impl Figures {
             })
             .map(|cached| Arc::clone(&cached.cell))
     }
+
+    /// What drawing a figure needs: for each cell, its kept part, or the
+    /// part to prepare (which may still be shared by a tab or figure).
+    fn plan(&self, revision: &str, settings: &FigureSettings) -> Planned {
+        settings
+            .parts
+            .cells
+            .iter()
+            .map(|cell| {
+                cell.as_ref()
+                    .map(|part| self.cached(revision, part).ok_or_else(|| part.clone()))
+            })
+            .collect()
+    }
+
+    /// Keep what a drawing prepared, with the kept parts the figure still
+    /// shows, for this revision.
+    fn keep_prepared(
+        &mut self,
+        prepared: Vec<CachedPart>,
+        revision: &str,
+        settings: &FigureSettings,
+    ) {
+        self.cache.extend(prepared);
+        self.cache.retain(|cached| {
+            cached.revision == revision
+                && settings
+                    .parts
+                    .parts()
+                    .any(|part| part.layout == cached.layout && part.steps == cached.steps)
+        });
+    }
+}
+
+/// For each cell of a figure: its kept part, the part to prepare, or None
+/// for a blank cell.
+type Planned = Vec<Option<std::result::Result<Arc<PartCellResult>, FigurePart>>>;
+
+/// The drawing job: prepare the parts not kept (taking any a tab or another
+/// figure shares), then draw the figure.
+fn draw_job(
+    planned: Planned,
+    workspace: &Path,
+    revision: &Revision,
+    shared: &SharedPlots,
+    settings: &FigureSettings,
+    dpi: f64,
+) -> Result<Finished> {
+    let mut prepared = Vec::new();
+    let cells = planned
+        .into_iter()
+        .map(|cell| -> Result<PartCell> {
+            records_check()?;
+            Ok(match cell {
+                None => PartCell::Blank,
+                Some(found) => {
+                    let result = match found {
+                        Ok(cached) => cached,
+                        Err(part) => {
+                            let result = Arc::new(prepare_part(workspace, revision, &part, shared));
+                            prepared.push(CachedPart {
+                                revision: revision.id.clone(),
+                                layout: part.layout,
+                                steps: part.steps.clone(),
+                                cell: Arc::clone(&result),
+                            });
+                            result
+                        }
+                    };
+                    match &*result {
+                        Ok(part) => PartCell::Ready(Arc::clone(part)),
+                        Err(message) => PartCell::Problem(message.clone()),
+                    }
+                }
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let space = std::cell::Cell::new(None);
+    let image = render_bitmap(
+        &CombinedFigure {
+            settings,
+            cells: &cells,
+            space: Some(&space),
+        },
+        dpi,
+    )?;
+    Ok((prepared, cells, image, space.get()))
 }
 
 /// Prepare a part's plot: its table from its steps, then its series, or the
@@ -209,12 +305,13 @@ pub(in crate::desktop) fn prepare_part(
         else {
             return Ok(None);
         };
-        let x_unit = general
+        let x_units = general
             .x
-            .first()
-            .and_then(|field| column_unit(revision, &table, field));
+            .iter()
+            .map(|field| column_unit(revision, &table, field))
+            .collect();
         Ok(Some(Arc::new(PreparedPart {
-            x_unit,
+            x_units,
             plot,
             settings,
         })))
@@ -224,6 +321,48 @@ pub(in crate::desktop) fn prepare_part(
         Ok(None) => Err(format!("No data to plot for “{}”", part.title)),
         Err(error) => Err(format!("{error:#}")),
     }
+}
+
+/// A view's plot axes as its schema describes them, without reading data:
+/// its type, X (time when every X column is a time) and each column's unit.
+/// An overlay cannot have panels, which is reported as the problem. None
+/// when a column's type is known only from the data.
+fn schema_axes(
+    revision: &Revision,
+    title: &str,
+    history: &sensor_workbench::table_view::TableHistory,
+) -> Option<std::result::Result<PartAxes, String>> {
+    let table = history.settings().ok()?;
+    let plot = history.plot_settings();
+    if plot.panel_variables().next().is_some() {
+        return Some(Err(format!(
+            "“{title}” has panels, which an overlay cannot have. Clear its Panel mode, or \
+             choose Grid."
+        )));
+    }
+    let general = &plot.general;
+    let unit = |field: &String| (field.clone(), column_unit(revision, &table, field));
+    let x = if general.plot_type == PlotType::Bar {
+        PartX::Categories(general.x.first().cloned().unwrap_or_default())
+    } else {
+        let kinds =
+            sensor_workbench::query::table_field_kinds(revision, &table, &general.x).ok()?;
+        if !kinds.is_empty()
+            && kinds
+                .iter()
+                .all(|kind| *kind == sensor_workbench::dataset::FieldKind::Timestamp)
+        {
+            PartX::Time
+        } else {
+            PartX::Numbers(general.x.iter().map(unit).collect())
+        }
+    };
+    Some(Ok(PartAxes {
+        title: title.to_owned(),
+        plot_type: general.plot_type,
+        x,
+        y: general.y.iter().map(unit).collect(),
+    }))
 }
 
 impl Desktop {
@@ -255,6 +394,7 @@ impl Desktop {
         self.figures.dialog = Some(CombineDialog {
             selected: preselected.into_iter().collect(),
             mode: FigureMode::Grid,
+            different_x: false,
         });
     }
 
@@ -263,6 +403,21 @@ impl Desktop {
             return;
         };
         let views = self.plot_views();
+        // The ticked plots' axes, as the schema describes them, to check an
+        // overlay before the figure is made. None for a plot whose columns'
+        // types are known only from its data.
+        let axes: Vec<Option<std::result::Result<PartAxes, String>>> =
+            match (&self.document, &self.revision) {
+                (Some(doc), Some(revision)) => views
+                    .iter()
+                    .filter(|(id, _, _)| dialog.selected.contains(id))
+                    .map(|(id, name, _)| {
+                        doc.table_history(*id)
+                            .and_then(|history| schema_axes(revision, name, history))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
         let mut create = false;
         let modal = egui::Modal::new(egui::Id::new("combine_plots")).show(ctx, |ui| {
             ui.set_width(460.0);
@@ -309,19 +464,56 @@ impl Desktop {
                     ui.radio_value(&mut dialog.mode, mode, mode.label());
                 }
             });
-            ui.weak(match dialog.mode {
-                FigureMode::Grid => "Each plot in its own cell, with its own axes.",
-                FigureMode::Overlay => {
-                    "One set of axes: line or scatter plots over the same kind of X, or lines \
-                     over a bar plot's categories, with at most two Y units. If the plots \
-                     cannot share axes, the figure says why."
+            // An overlay is checked as the figure will check it.
+            let mut problem = None;
+            match dialog.mode {
+                FigureMode::Grid => {
+                    ui.weak("Each plot in its own cell, with its own axes.");
                 }
-            });
+                FigureMode::Overlay => {
+                    ui.weak(
+                        "One set of axes: line or scatter plots over the same kind of X, \
+                         without panels, with at most two Y quantities.",
+                    );
+                    ui.checkbox(&mut dialog.different_x, "Overlay different X columns")
+                        .on_hover_text(
+                            "Allow plots whose X comes from differently named columns, such as \
+                             two reference instruments, when they measure the same quantity",
+                        );
+                    if let Some(Err(issue)) = axes.iter().flatten().find(|axes| axes.is_err()) {
+                        problem = Some(issue.clone());
+                    } else if axes.iter().all(Option::is_some) && axes.len() >= 2 {
+                        let known: Vec<PartAxes> =
+                            axes.iter().flatten().flatten().cloned().collect();
+                        match overlay_plan(&known, dialog.different_x) {
+                            Ok(plan) => {
+                                ui.label(plan.summary);
+                            }
+                            Err(issue) => problem = Some(issue),
+                        }
+                    } else if axes.iter().any(Option::is_none) {
+                        ui.weak(
+                            "Some columns' types are known only from the data; the figure \
+                             checks them once drawn.",
+                        );
+                    }
+                    if let Some(problem) = &problem {
+                        ui.colored_label(ui.visuals().warn_fg_color, problem);
+                    }
+                }
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 create = ui
-                    .add_enabled(dialog.selected.len() >= 2, egui::Button::new("Create"))
-                    .on_disabled_hover_text("Choose at least two plots")
+                    .add_enabled(
+                        dialog.selected.len() >= 2 && problem.is_none(),
+                        egui::Button::new("Create"),
+                    )
+                    .on_disabled_hover_text(if dialog.selected.len() < 2 {
+                        "Choose at least two plots"
+                    } else {
+                        "These plots cannot be overlaid; choose Grid, or other plots"
+                    })
                     .clicked();
                 ui.button("Cancel").clicked() || create
             })
@@ -350,7 +542,12 @@ impl Desktop {
             })
             .collect::<Result<Vec<_>>>()?;
         let count = parts.len();
-        let figure = doc.add_figure(FigureHistory::combine(parts, dialog.mode)?)?;
+        let options = sensor_workbench::combined::FigureOptions {
+            mode: dialog.mode,
+            different_x: dialog.mode == FigureMode::Overlay && dialog.different_x,
+            ..Default::default()
+        };
+        let figure = doc.add_figure(FigureHistory::combine(parts, options)?)?;
         let name = doc
             .views()
             .into_iter()
@@ -483,14 +680,7 @@ impl Desktop {
                     match outcome {
                         Ok((prepared, cells, image, space)) => {
                             figures.space = space.or(figures.space);
-                            // Keep only the parts this figure shows, for this revision.
-                            figures.cache.extend(prepared);
-                            figures.cache.retain(|cached| {
-                                cached.revision == revision.id
-                                    && pending.settings.parts.parts().any(|part| {
-                                        part.layout == cached.layout && part.steps == cached.steps
-                                    })
-                            });
+                            figures.keep_prepared(prepared, &revision.id, &pending.settings);
                             let texture = ui.ctx().load_texture(
                                 "combined_figure",
                                 image,
@@ -531,18 +721,7 @@ impl Desktop {
             .as_ref()
             .is_some_and(|pending| current(&pending.settings, pending.dpi));
         if !up_to_date && !running {
-            let cells: Vec<Option<std::result::Result<Arc<PartCellResult>, FigurePart>>> = settings
-                .parts
-                .cells
-                .iter()
-                .map(|cell| {
-                    cell.as_ref().map(|part| {
-                        figures
-                            .cached(&revision.id, part)
-                            .ok_or_else(|| part.clone())
-                    })
-                })
-                .collect();
+            let planned = figures.plan(&revision.id, &settings);
             let workspace = doc.workspace.clone();
             let shared = self.shared_plots.clone();
             let keep_alive = self.project_workspace.clone();
@@ -555,47 +734,14 @@ impl Desktop {
             thread::spawn(move || {
                 let _keep_alive = keep_alive;
                 let outcome = token.run(|| {
-                    let mut prepared = Vec::new();
-                    let cells = cells
-                        .into_iter()
-                        .map(|cell| -> Result<PartCell> {
-                            records_check()?;
-                            Ok(match cell {
-                                None => PartCell::Blank,
-                                Some(found) => {
-                                    let result = match found {
-                                        Ok(cached) => cached,
-                                        Err(part) => {
-                                            let result = Arc::new(prepare_part(
-                                                &workspace, &revision, &part, &shared,
-                                            ));
-                                            prepared.push(CachedPart {
-                                                revision: revision.id.clone(),
-                                                layout: part.layout,
-                                                steps: part.steps.clone(),
-                                                cell: Arc::clone(&result),
-                                            });
-                                            result
-                                        }
-                                    };
-                                    match &*result {
-                                        Ok(part) => PartCell::Ready(Arc::clone(part)),
-                                        Err(message) => PartCell::Problem(message.clone()),
-                                    }
-                                }
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let space = std::cell::Cell::new(None);
-                    let image = render_bitmap(
-                        &CombinedFigure {
-                            settings: &figure_settings,
-                            cells: &cells,
-                            space: Some(&space),
-                        },
+                    draw_job(
+                        planned,
+                        &workspace,
+                        &revision,
+                        &shared,
+                        &figure_settings,
                         dpi,
-                    )?;
-                    Ok((prepared, cells, image, space.get()))
+                    )
                 });
                 let _ = send.send(outcome);
                 ctx.request_repaint();
@@ -941,13 +1087,25 @@ impl Desktop {
                     }
                 }
                 Legend => {
+                    // An overlay's plots share one set of axes, so one legend.
+                    let overlaid = controls.applied.options.mode == FigureMode::Overlay;
                     let legend = &mut controls.draft.legend;
-                    ui.checkbox(&mut legend.per_part, "A legend for each plot")
-                        .on_hover_text(
-                            "Each plot draws its own legend, with its own legend settings, \
-                             instead of one legend for the figure",
-                        );
-                    ui.add_enabled_ui(!legend.per_part, |ui| {
+                    ui.add_enabled(
+                        !overlaid,
+                        egui::Checkbox::new(&mut legend.per_part, "A legend for each plot"),
+                    )
+                    .on_hover_text(
+                        "In a grid, each plot draws its own legend, with its own legend \
+                         settings, instead of one legend for the figure",
+                    )
+                    .on_disabled_hover_text(
+                        "An overlay has one legend, for the figure, as its plots share one \
+                         set of axes",
+                    );
+                    if overlaid {
+                        ui.weak("Overlaid plots have one legend for the figure.");
+                    }
+                    ui.add_enabled_ui(!legend.per_part || overlaid, |ui| {
                         ui.checkbox(&mut legend.legend.show, "Show legend");
                         ui.label("Legend position");
                         egui::ComboBox::from_id_salt("figure_legend_position")
@@ -1018,16 +1176,33 @@ impl Desktop {
                     }
                 }
                 Export => {
-                    ui.weak("Exports the figure as applied: PNG at the export DPI, SVG at the canvas size.");
+                    ui.weak(
+                        "Exports the figure as applied: PNG at the export DPI, SVG at the \
+                         canvas size.",
+                    );
+                    // Only a finished drawing of the applied figure: its
+                    // settings and its plots together.
+                    // As `Figures::exportable`, on the field the open
+                    // controls do not borrow.
+                    let ready = figures
+                        .drawn
+                        .as_ref()
+                        .is_some_and(|drawn| drawn.settings == controls.applied);
+                    if !ready {
+                        ui.weak("Drawing…");
+                    }
                     ui.horizontal(|ui| {
                         for format in [ExportFormat::Png, ExportFormat::Svg] {
                             if ui
                                 .add_enabled(
-                                    figures.drawn.is_some() && figures.export.is_none(),
+                                    ready && figures.export.is_none(),
                                     egui::Button::new(format!(
                                         "Export {}…",
                                         format.extension().to_uppercase()
                                     )),
+                                )
+                                .on_disabled_hover_text(
+                                    "Waits for the drawing of the applied figure to finish",
                                 )
                                 .clicked()
                             {
@@ -1080,17 +1255,22 @@ impl Desktop {
     }
 
     fn export_figure(&mut self, ctx: &egui::Context, view: u64, format: ExportFormat) {
-        let Some(drawn) = &self.figures.drawn else {
-            return;
-        };
-        let Some(settings) = self
+        // The finished drawing of the applied figure, its settings and plots
+        // together, so a change still being drawn cannot mix with the last.
+        let applied = self
             .document
             .as_ref()
             .and_then(|doc| doc.figure_history(view))
-            .map(FigureHistory::settings)
+            .map(FigureHistory::settings);
+        let Some(drawn) = applied
+            .as_ref()
+            .and_then(|applied| self.figures.exportable(applied))
         else {
+            self.figures.export_message =
+                "Wait for the figure to finish drawing, then export.".into();
             return;
         };
+        let settings = drawn.settings.clone();
         let extension = format.extension();
         let Some(mut path) = rfd::FileDialog::new()
             .set_title("Export figure")
@@ -1589,6 +1769,153 @@ mod tests {
         Ok(())
     }
 
+    /// Switching between two figures that share a part, through the path the
+    /// figure tab draws with: each plot is prepared once, a figure keeps the
+    /// parts it shows, and the shared plots give back the rest.
+    #[test]
+    fn switching_figures_prepares_each_plot_once() -> Result<()> {
+        use super::super::shared_plots::ShareCounts;
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let [one, two, three] = [
+            part("PM2.5 over time", PlotType::Line, "timestamp"),
+            part("PM2.5 readings", PlotType::Histogram, "timestamp"),
+            part("Spread", PlotType::Box, "identifier"),
+        ];
+        let figure = |parts: &[&FigurePart]| FigureSettings {
+            parts: FigureParts {
+                columns: None,
+                cells: parts.iter().map(|part| Some((*part).clone())).collect(),
+                row_heights: Vec::new(),
+            },
+            ..FigureSettings::default()
+        };
+        let first = figure(&[&one, &two]);
+        let second = figure(&[&two, &three]);
+        let shared = SharedPlots::default();
+        shared.lock().set_budget(1 << 30);
+        let mut figures = Figures::default();
+        let mut show = |settings: &FigureSettings| -> Result<Vec<PartCell>> {
+            let planned = figures.plan(&revision.id, settings);
+            let (prepared, cells, _, _) =
+                draw_job(planned, &workspace, &revision, &shared, settings, 96.0)?;
+            figures.keep_prepared(prepared, &revision.id, settings);
+            assert!(cells.iter().all(|cell| matches!(cell, PartCell::Ready(_))));
+            Ok(cells)
+        };
+        let counts = |prepared, reused| ShareCounts { prepared, reused };
+        let shown = show(&first)?;
+        assert_eq!(shared.lock().counts(), counts(2, 0));
+        // The second figure keeps the part it shares from the first.
+        let other = show(&second)?;
+        assert_eq!(shared.lock().counts(), counts(3, 0));
+        let same = |a: &PartCell, b: &PartCell| match (a, b) {
+            (PartCell::Ready(a), PartCell::Ready(b)) => Arc::ptr_eq(&a.plot, &b.plot),
+            _ => false,
+        };
+        assert!(same(&shown[1], &other[0]));
+        // Back to the first: the part the second dropped comes from the
+        // shared plots, not prepared again.
+        let back = show(&first)?;
+        assert_eq!(shared.lock().counts(), counts(3, 1));
+        assert!(same(&shown[0], &back[0]) && same(&shown[1], &back[1]));
+        Ok(())
+    }
+
+    #[test]
+    fn exports_wait_for_the_drawing_of_the_applied_figure() {
+        let ctx = egui::Context::default();
+        let first = FigureSettings::default();
+        let mut edited = first.clone();
+        edited.parts.columns = Some(3);
+        let mut figures = Figures::default();
+        assert!(figures.exportable(&first).is_none());
+        figures.drawn = Some(Drawn {
+            settings: first.clone(),
+            dpi: 96.0,
+            texture: ctx.load_texture(
+                "figure",
+                egui::ColorImage::new([1, 1], egui::Color32::WHITE),
+                egui::TextureOptions::default(),
+            ),
+            cells: Vec::new(),
+        });
+        assert!(figures.exportable(&first).is_some());
+        // After an edit, the old drawing is not exported as the new figure.
+        assert!(figures.exportable(&edited).is_none());
+    }
+
+    /// The Combine plots dialog checks an overlay from the views' schema,
+    /// before any data is read.
+    #[test]
+    fn the_combine_dialog_checks_overlays_from_the_schema() -> Result<()> {
+        use sensor_workbench::combined::{overlay_plan, PartX};
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let axes = |part: &FigurePart| -> Result<std::result::Result<PartAxes, String>> {
+            Ok(schema_axes(&revision, &part.title, &part.history()?).expect("known types"))
+        };
+        let temperature = {
+            let mut part = part("Temperature", PlotType::Line, "timestamp");
+            let mut history = part.history()?;
+            history.push(TableEdit::Plot {
+                edit: PlotEdit::General {
+                    settings: PlotGeneral {
+                        plot_type: PlotType::Line,
+                        x: vec!["timestamp".into()],
+                        y: vec!["particle-monitor_Temperature".into()],
+                        ..PlotGeneral::default()
+                    },
+                },
+            })?;
+            part.steps = FigurePart::from_history("Temperature", &history).steps;
+            part
+        };
+        let pm = axes(&part("PM2.5", PlotType::Line, "timestamp"))?.unwrap();
+        assert!(matches!(pm.x, PartX::Time));
+        assert_eq!(pm.y[0].1.as_deref(), Some("µg/m³"));
+        let warm = axes(&temperature)?.unwrap();
+        let plan = overlay_plan(&[pm.clone(), warm], false).map_err(anyhow::Error::msg)?;
+        assert_eq!(plan.right, [false, true]);
+        // A time X and a numeric X are not one axis.
+        let spread = axes(&part(
+            "By temperature",
+            PlotType::Scatter,
+            "particle-monitor_Temperature",
+        ))?
+        .unwrap();
+        assert!(matches!(spread.x, PartX::Numbers(_)));
+        let refused = overlay_plan(&[pm, spread], true).unwrap_err();
+        assert!(refused.contains("same kind of X"), "{refused}");
+        // A plot with panels is refused by name.
+        let mut history = part("Rooms", PlotType::Line, "timestamp").history()?;
+        history.push(TableEdit::Plot {
+            edit: PlotEdit::Panel {
+                settings: sensor_workbench::plot_view::PlotPanel {
+                    enabled: true,
+                    variables: vec!["identifier".into()],
+                    columns: None,
+                    order: Vec::new(),
+                },
+            },
+        })?;
+        let panels = schema_axes(&revision, "Rooms", &history)
+            .unwrap()
+            .unwrap_err();
+        assert!(panels.contains("“Rooms” has panels"), "{panels}");
+        Ok(())
+    }
+
     fn parts_with_problem(settings: &FigureSettings) -> FigureSettings {
         let mut broken = settings.clone();
         if let Some(Some(part)) = broken.parts.cells.get_mut(1) {
@@ -1764,16 +2091,41 @@ mod tests {
             println!("BENCH tab plot “{}”: {seconds:.2} s", part.title);
         }
 
+        // The figure tab's own path: plan, prepare what is not kept (taking
+        // shared plots), draw, keep what the figure shows.
+        let mut figures = Figures::default();
+        let mut show = |settings: &FigureSettings| -> Result<(f64, Vec<PartCell>)> {
+            let started = Instant::now();
+            let planned = figures.plan(&revision.id, settings);
+            let (prepared, cells, _, _) =
+                draw_job(planned, &workspace, &revision, &shared, settings, 96.0)?;
+            figures.keep_prepared(prepared, &revision.id, settings);
+            Ok((started.elapsed().as_secs_f64(), cells))
+        };
+        let counts = |shared: &SharedPlots| {
+            let counts = shared.lock().counts();
+            format!("{} prepared, {} reused", counts.prepared, counts.reused)
+        };
+
         // First combine, right after the views' plots were shown in their
         // tabs (so they are shared), and from cold.
         cold();
         prepare_all(&all);
-        let (shown, cells) = prepare_all(&all);
-        let drawn = render(&figure(&all), &cells)?;
-        println!("BENCH first combine after the tabs: prepare {shown:.2} s, draw {drawn:.2} s");
+        let before = counts(&shared);
+        let (shown, cells) = show(&figure(&all))?;
+        println!(
+            "BENCH first combine after the tabs: {shown:.2} s (tabs: {before}; then {})",
+            counts(&shared)
+        );
+        let figures_cold = Figures::default();
         cold();
-        let (seconds, _) = prepare_all(&all);
-        println!("BENCH first combine from cold: prepare {seconds:.2} s");
+        let started = Instant::now();
+        let planned = figures_cold.plan(&revision.id, &figure(&all));
+        draw_job(planned, &workspace, &revision, &shared, &figure(&all), 96.0)?;
+        println!(
+            "BENCH first combine from cold: {:.2} s",
+            started.elapsed().as_secs_f64()
+        );
 
         // A layout-only edit: only drawing.
         let mut settings = figure(&all);
@@ -1784,15 +2136,18 @@ mod tests {
             "BENCH layout-only edit: draw {:.2} s",
             render(&settings, &cells)?
         );
+        let (edit, _) = show(&settings)?;
+        println!("BENCH layout-only edit through the figure tab: {edit:.2} s");
 
-        // Switching to a second figure and back: the first figure's plots
-        // are still shared.
-        let (switch, other) = prepare_all(&[&hourly, &by_hour]);
-        let drawn = render(&figure(&[&hourly, &by_hour]), &other)?;
-        println!("BENCH switch to a second figure: prepare {switch:.2} s, draw {drawn:.2} s");
-        let (again, back) = prepare_all(&all);
-        let drawn = render(&figure(&all), &back)?;
-        println!("BENCH switch back: prepare {again:.2} s, draw {drawn:.2} s");
+        // Switching to a second figure, which drops the raw part from the
+        // figure's own keeping, and back: the shared plots give it back.
+        let (switch, _) = show(&figure(&[&hourly, &by_hour]))?;
+        println!(
+            "BENCH switch to a second figure: {switch:.2} s ({})",
+            counts(&shared)
+        );
+        let (again, _) = show(&figure(&all))?;
+        println!("BENCH switch back: {again:.2} s ({})", counts(&shared));
         let (count, bytes) = {
             let plots = shared.lock();
             (plots.len(), plots.bytes())

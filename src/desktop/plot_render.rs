@@ -245,11 +245,16 @@ fn heatmap_panels(series: &[PreparedSeries]) -> Vec<Panel> {
         .enumerate()
         .map(|(index, line)| Panel {
             title: titled.then(|| line.label.clone()),
+            // The groups, and the measurement the colours show: heatmaps of
+            // one room coloured by PM2.5 and by temperature are two panels.
             values: line
                 .identity
                 .groups()
                 .iter()
                 .map(|(_, value)| panel_value(value))
+                .chain(std::iter::once(serde_json::json!({
+                    "measurement": line.identity.y()
+                })))
                 .collect(),
             series: vec![index],
         })
@@ -4520,6 +4525,28 @@ mod tests {
         let panels = heatmap_panels(&series);
         assert_eq!(panels.len(), 2);
         assert!(panels.iter().all(|panel| panel.title.is_some()));
+        // Each room coloured by two measurements is four panels, each with
+        // its own key, so a design names each one.
+        let measured = PlotSettings {
+            general: PlotGeneral {
+                y: vec![pm.clone(), temperature.clone()],
+                ..grouped.general.clone()
+            },
+            ..grouped.clone()
+        };
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &measured)?,
+            measured.general.clone(),
+            vec![Some("µg/m³".into()), Some("°C".into())],
+        );
+        let keys = panel_keys(&plot, &[]);
+        assert_eq!(keys.len(), 4);
+        for (index, key) in keys.iter().enumerate() {
+            assert!(
+                keys[index + 1..].iter().all(|other| other != key),
+                "{keys:?}"
+            );
+        }
         Ok(())
     }
 

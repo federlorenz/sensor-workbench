@@ -26,8 +26,8 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(in crate::desktop) struct PreparedPart {
     pub plot: Arc<PreparedPlot>,
     pub settings: PlotSettings,
-    /// The unit of the X column, where the schema gives one.
-    pub x_unit: Option<String>,
+    /// The unit of each X column, where the schema gives one.
+    pub x_units: Vec<Option<String>>,
 }
 
 /// What a figure cell shows.
@@ -117,10 +117,14 @@ pub(in crate::desktop) fn part_axes(part: &PreparedPart, title: &str) -> PartAxe
     } else if part.plot.time_x() {
         PartX::Time
     } else {
-        PartX::Numbers {
-            columns: general.x.clone(),
-            unit: part.x_unit.clone(),
-        }
+        PartX::Numbers(
+            general
+                .x
+                .iter()
+                .cloned()
+                .zip(part.x_units.iter().cloned().chain(std::iter::repeat(None)))
+                .collect(),
+        )
     };
     PartAxes {
         title: title.to_owned(),
@@ -307,7 +311,8 @@ fn draw_combined<DB: DrawingBackend>(
     let legend_font = (family, px(visual.legend_size)).into_font();
     let legend_settings = &settings.legend.legend;
     let entries = figure_entries(&ready, &colors, overlay.then_some(titles.as_slice()));
-    if !settings.legend.per_part {
+    // An overlay has one set of axes, so one legend: the figure's.
+    if !settings.legend.per_part || overlay {
         use LegendPosition::*;
         let side = matches!(legend_settings.position, Left | Right);
         let bounds = if side {
@@ -689,7 +694,7 @@ fn draw_overlay<DB: DrawingBackend>(
             let (extent, _) = part_extent(&PreparedPart {
                 plot: Arc::clone(plot),
                 settings: part.settings.clone(),
-                x_unit: part.x_unit.clone(),
+                x_units: part.x_units.clone(),
             })?;
             Ok(extent)
         })
@@ -974,9 +979,10 @@ mod tests {
                     assert!(error.contains("histogram"), "{error}");
                 } else if name == "points-and-line" {
                     // Points against temperature and a line against the hour
-                    // would share one X axis title: refused unless allowed.
+                    // (a column without a unit) are two quantities on X:
+                    // refused, even where different X columns are allowed.
                     let error = outcome.unwrap_err().to_string();
-                    assert!(error.contains("different X columns"), "{error}");
+                    assert!(error.contains("measure different quantities"), "{error}");
                 } else {
                     outcome?;
                     // The right axis has text beyond the plotting box.
@@ -990,6 +996,26 @@ mod tests {
                 }
                 // Overlaid colours differ per part.
                 assert_ne!(colors[0][0], colors[1][0]);
+            }
+            if name == "two-units" {
+                // An overlay has one legend for the figure, whatever the
+                // grid's “a legend for each plot” says.
+                let draw = |per_part: bool, show: bool| {
+                    let mut settings = settings.clone();
+                    settings.legend.per_part = per_part;
+                    settings.legend.legend.show = show;
+                    super::super::render_bitmap(
+                        &CombinedFigure {
+                            settings: &settings,
+                            cells: &cells,
+                            space: None,
+                        },
+                        96.0,
+                    )
+                };
+                let shared = draw(false, true)?;
+                assert_eq!(draw(true, true)?.pixels, shared.pixels);
+                assert_ne!(draw(true, false)?.pixels, shared.pixels);
             }
             if let Some(out) = std::env::var_os("REVIEW_OUT") {
                 let out = PathBuf::from(out);

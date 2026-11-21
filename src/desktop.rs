@@ -3600,9 +3600,9 @@ impl Desktop {
                 "Off: keep only the view on screen",
             );
             ui.add_space(6.0);
-            let (shared, shared_bytes) = {
+            let (shared, shared_bytes, counts) = {
                 let plots = self.shared_plots.lock();
-                (plots.len(), plots.bytes())
+                (plots.len(), plots.bytes(), plots.counts())
             };
             ui.weak(format!(
                 "Kept now: {} {} of background tabs, and {} prepared {} shared by tabs and \
@@ -3619,6 +3619,17 @@ impl Desktop {
                 background::describe(self.background.limit()),
             ));
             ui.weak("This is in addition to the view on screen and the dataset’s shared caches.");
+            ui.weak(format!(
+                "Since the app started: {} {} prepared, and {} taken from the shared plots \
+                 instead of preparing again.",
+                counts.prepared,
+                if counts.prepared == 1 {
+                    "plot"
+                } else {
+                    "plots"
+                },
+                counts.reused,
+            ));
             ui.button("Close").clicked()
         });
         let chosen = match choice {

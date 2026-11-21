@@ -50,6 +50,17 @@ pub(super) struct PreparedPlots {
     /// The memory the shared plots may take: the background cap, less what
     /// is kept for tabs in the background.
     budget: usize,
+    /// Plots prepared, and plots taken from here instead, since the app
+    /// started: what the sharing saves.
+    counts: ShareCounts,
+}
+
+/// How often a plot was prepared, and how often one kept here was taken
+/// instead of preparing it again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ShareCounts {
+    pub prepared: u64,
+    pub reused: u64,
 }
 
 impl PreparedPlots {
@@ -105,6 +116,10 @@ impl PreparedPlots {
         self.entries.len()
     }
 
+    pub fn counts(&self) -> ShareCounts {
+        self.counts
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
     }
@@ -144,8 +159,12 @@ impl SharedPlots {
         data: PlotData,
         prepare: impl FnOnce() -> anyhow::Result<Option<PreparedPlot>>,
     ) -> anyhow::Result<Option<Arc<PreparedPlot>>> {
-        if let Some(plot) = self.lock().get(&data) {
-            return Ok(Some(plot));
+        {
+            let mut plots = self.lock();
+            if let Some(plot) = plots.get(&data) {
+                plots.counts.reused += 1;
+                return Ok(Some(plot));
+            }
         }
         // Prepared without holding the lock, so others can use the kept
         // plots meanwhile.
@@ -153,7 +172,9 @@ impl SharedPlots {
             return Ok(None);
         };
         let plot = Arc::new(plot);
-        self.lock().keep(data, Arc::clone(&plot));
+        let mut plots = self.lock();
+        plots.counts.prepared += 1;
+        plots.keep(data, Arc::clone(&plot));
         Ok(Some(plot))
     }
 }
@@ -189,6 +210,13 @@ mod tests {
             Ok(Some(plot()))
         })?;
         assert_eq!(prepared, 1);
+        assert_eq!(
+            shared.lock().counts(),
+            ShareCounts {
+                prepared: 1,
+                reused: 1
+            }
+        );
         assert!(Arc::ptr_eq(
             first.as_ref().unwrap(),
             again.as_ref().unwrap()
