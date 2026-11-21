@@ -766,7 +766,15 @@ fn draw_overlay<DB: DrawingBackend>(
         .map(|(low, high)| RangedCoordf64::from(low..high).key_points(6))
         .unwrap_or_default();
     let right_labels: Vec<String> = right_ticks.iter().copied().map(format_number).collect();
-    let right_title = right_part.map(|index| prepared[index].y_label());
+    // Titled as that plot titles its Y axis: the title typed for it, or its
+    // own.
+    let right_title = right_part.map(|index| {
+        super::y_axis_title(
+            &prepared[index],
+            &parts[index].settings.components,
+            &parts[index].settings.axes,
+        )
+    });
     let tick_mark = px(5);
     let right_margin = match &right_title {
         Some(title) => {
@@ -1056,6 +1064,41 @@ mod tests {
                 let shared = draw(false, true)?;
                 assert_eq!(draw(true, true)?.pixels, shared.pixels);
                 assert_ne!(draw(true, false)?.pixels, shared.pixels);
+
+                // Each axis keeps the Y title typed for its plot, the
+                // right-hand one included.
+                let typed: Vec<PartCell> = cells
+                    .iter()
+                    .enumerate()
+                    .map(|(index, cell)| match cell {
+                        PartCell::Ready(part) => {
+                            let mut settings = part.settings.clone();
+                            settings.axes.y_title = format!("Typed Y title {index}");
+                            PartCell::Ready(Arc::new(PreparedPart {
+                                plot: Arc::clone(&part.plot),
+                                settings,
+                                x_units: part.x_units.clone(),
+                            }))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect();
+                let path = temp.path().join("typed-titles.svg");
+                super::super::export(
+                    &CombinedFigure {
+                        settings: &settings,
+                        cells: &typed,
+                        space: None,
+                        problems: None,
+                    },
+                    super::super::ExportFormat::Svg,
+                    &path,
+                )?;
+                let svg = std::fs::read_to_string(&path)?;
+                assert!(
+                    svg.contains("Typed Y title 0") && svg.contains("Typed Y title 1"),
+                    "an axis lost its typed title"
+                );
             }
             if let Some(out) = std::env::var_os("REVIEW_OUT") {
                 let out = PathBuf::from(out);
