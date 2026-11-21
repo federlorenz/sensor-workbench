@@ -56,7 +56,7 @@ impl PanelDesigner {
             .filter_map(|(index, entry)| {
                 entry
                     .as_ref()
-                    .filter(|reference| !keys.iter().any(|key| reference.names(key)))
+                    .filter(|reference| !keys.iter().any(|key| reference.names_any(key)))
                     .map(|reference| (index, reference.clone()))
             })
             .collect();

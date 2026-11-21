@@ -101,26 +101,62 @@ struct CachedPart {
 type PartCellResult = std::result::Result<Arc<PreparedPart>, String>;
 
 struct Drawn {
+    /// The dataset revision the figure was drawn from.
+    revision: String,
     settings: FigureSettings,
     dpi: f64,
     texture: egui::TextureHandle,
     cells: Vec<PartCell>,
+    /// The plots drawn as a message instead, which stop an export.
+    problems: Vec<String>,
 }
 
 /// What a drawing job hands back: parts it prepared, the cells, the image,
-/// and the room the grid was laid out in.
+/// the room the grid was laid out in, and the plots drawn as a message.
 type Finished = (
     Vec<CachedPart>,
     Vec<PartCell>,
     egui::ColorImage,
     Option<LayoutSpace>,
+    Vec<String>,
 );
+
+/// A figure that could not be drawn: the revision, settings and resolution
+/// it was tried with, and why.
+struct Failed {
+    revision: String,
+    settings: FigureSettings,
+    dpi: f64,
+    message: String,
+}
+
+/// The drawing to export for the applied figure of this revision, or why
+/// there is none: an export is the figure as drawn, never one still drawing,
+/// drawn before an edit or from other data, or drawn with plots missing.
+fn export_ready<'a>(
+    drawn: Option<&'a Drawn>,
+    revision: Option<&str>,
+    applied: &FigureSettings,
+) -> std::result::Result<&'a Drawn, String> {
+    let drawn = drawn
+        .filter(|drawn| Some(drawn.revision.as_str()) == revision && drawn.settings == *applied)
+        .ok_or_else(|| "Wait for the figure to finish drawing, then export.".to_owned())?;
+    if drawn.problems.is_empty() {
+        Ok(drawn)
+    } else {
+        Err(format!(
+            "Fix the figure to export it. {}",
+            drawn.problems.join(" ")
+        ))
+    }
+}
 
 /// An open view that can join a figure: its name, and its plot's type and
 /// Y columns if it has a plot.
 type PlotView = (u64, String, Option<(PlotType, String)>);
 
 struct Pending {
+    revision: String,
     settings: FigureSettings,
     dpi: f64,
     cancel: Arc<ReadCancellation>,
@@ -143,7 +179,7 @@ pub(super) struct Figures {
     drawn: Option<Drawn>,
     pending: Option<Pending>,
     /// Why the figure could not be drawn, for the settings it was tried with.
-    failed: Option<(FigureSettings, f64, String)>,
+    failed: Option<Failed>,
     export: Option<(PathBuf, mpsc::Receiver<Result<()>>)>,
     export_message: String,
     /// The room the shown figure's grid was laid out in, for the sketch.
@@ -165,12 +201,14 @@ impl Figures {
         self.failed = None;
     }
 
-    /// The finished drawing of these settings, to export: an export is the
-    /// figure as drawn, never one still drawing or drawn before an edit.
-    fn exportable(&self, applied: &FigureSettings) -> Option<&Drawn> {
-        self.drawn
-            .as_ref()
-            .filter(|drawn| drawn.settings == *applied)
+    /// The finished drawing of these settings, to export, as
+    /// [`export_ready`].
+    fn exportable(
+        &self,
+        revision: Option<&str>,
+        applied: &FigureSettings,
+    ) -> std::result::Result<&Drawn, String> {
+        export_ready(self.drawn.as_ref(), revision, applied)
     }
 
     /// The prepared part for these steps, if it is kept.
@@ -262,15 +300,17 @@ fn draw_job(
         })
         .collect::<Result<Vec<_>>>()?;
     let space = std::cell::Cell::new(None);
+    let problems = std::cell::RefCell::new(Vec::new());
     let image = render_bitmap(
         &CombinedFigure {
             settings,
             cells: &cells,
             space: Some(&space),
+            problems: Some(&problems),
         },
         dpi,
     )?;
-    Ok((prepared, cells, image, space.get()))
+    Ok((prepared, cells, image, space.get(), problems.into_inner()))
 }
 
 /// Prepare a part's plot: its table from its steps, then its series, or the
@@ -678,7 +718,7 @@ impl Desktop {
                 Ok(outcome) => {
                     let pending = figures.pending.take().unwrap();
                     match outcome {
-                        Ok((prepared, cells, image, space)) => {
+                        Ok((prepared, cells, image, space, problems)) => {
                             figures.space = space.or(figures.space);
                             figures.keep_prepared(prepared, &revision.id, &pending.settings);
                             let texture = ui.ctx().load_texture(
@@ -687,16 +727,22 @@ impl Desktop {
                                 egui::TextureOptions::LINEAR,
                             );
                             figures.drawn = Some(Drawn {
+                                revision: pending.revision.clone(),
                                 settings: pending.settings.clone(),
                                 dpi: pending.dpi,
                                 texture,
                                 cells,
+                                problems,
                             });
                             figures.failed = None;
                         }
                         Err(error) => {
-                            figures.failed =
-                                Some((pending.settings.clone(), pending.dpi, format!("{error:#}")));
+                            figures.failed = Some(Failed {
+                                revision: pending.revision.clone(),
+                                settings: pending.settings.clone(),
+                                dpi: pending.dpi,
+                                message: format!("{error:#}"),
+                            });
                         }
                     }
                 }
@@ -704,27 +750,28 @@ impl Desktop {
                 Err(mpsc::TryRecvError::Disconnected) => figures.pending = None,
             }
         }
-        // Draw again when the settings or the resolution changed.
-        let current = |drawn_settings: &FigureSettings, drawn_dpi: f64| {
-            *drawn_settings == settings && drawn_dpi == dpi
+        // Draw again when the data, the settings or the resolution changed.
+        let current = |drawn_revision: &str, drawn_settings: &FigureSettings, drawn_dpi: f64| {
+            drawn_revision == revision.id && *drawn_settings == settings && drawn_dpi == dpi
         };
         let up_to_date = figures
             .drawn
             .as_ref()
-            .is_some_and(|drawn| current(&drawn.settings, drawn.dpi))
+            .is_some_and(|drawn| current(&drawn.revision, &drawn.settings, drawn.dpi))
             || figures
                 .failed
                 .as_ref()
-                .is_some_and(|(failed, failed_dpi, _)| current(failed, *failed_dpi));
+                .is_some_and(|failed| current(&failed.revision, &failed.settings, failed.dpi));
         let running = figures
             .pending
             .as_ref()
-            .is_some_and(|pending| current(&pending.settings, pending.dpi));
+            .is_some_and(|pending| current(&pending.revision, &pending.settings, pending.dpi));
         if !up_to_date && !running {
             let planned = figures.plan(&revision.id, &settings);
             let workspace = doc.workspace.clone();
             let shared = self.shared_plots.clone();
             let keep_alive = self.project_workspace.clone();
+            let revision_id = revision.id.clone();
             let revision = Arc::clone(revision);
             let cancel = Arc::new(ReadCancellation::default());
             let token = Arc::clone(&cancel);
@@ -747,6 +794,7 @@ impl Desktop {
                 ctx.request_repaint();
             });
             figures.pending = Some(Pending {
+                revision: revision_id,
                 settings: settings.clone(),
                 dpi,
                 cancel,
@@ -762,8 +810,8 @@ impl Desktop {
                 let min = egui::emath::GuiRounding::round_to_pixels(rect.min, pixels_per_point);
                 egui::Image::new(&drawn.texture).paint_at(ui, egui::Rect::from_min_size(min, size));
             };
-            if let Some((_, _, message)) = &figures.failed {
-                ui.colored_label(ui.visuals().error_fg_color, message);
+            if let Some(failed) = &figures.failed {
+                ui.colored_label(ui.visuals().error_fg_color, &failed.message);
             }
             if visual.resize_preview {
                 paint(ui);
@@ -773,8 +821,8 @@ impl Desktop {
                     .auto_shrink([false, false])
                     .show(ui, paint);
             }
-        } else if let Some((_, _, message)) = &figures.failed {
-            ui.weak(message);
+        } else if let Some(failed) = &figures.failed {
+            ui.weak(&failed.message);
         } else {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -800,6 +848,7 @@ impl Desktop {
         };
         let plot_views = self.plot_views();
         let layout_space = self.figures.space;
+        let revision_id = self.revision.as_ref().map(|revision| revision.id.clone());
         let idle = self.job.is_none();
         let figures = &mut self.figures;
         let controls = figures
@@ -1184,12 +1233,25 @@ impl Desktop {
                     // settings and its plots together.
                     // As `Figures::exportable`, on the field the open
                     // controls do not borrow.
-                    let ready = figures
-                        .drawn
-                        .as_ref()
-                        .is_some_and(|drawn| drawn.settings == controls.applied);
-                    if !ready {
-                        ui.weak("Drawing…");
+                    let readiness = export_ready(
+                        figures.drawn.as_ref(),
+                        revision_id.as_deref(),
+                        &controls.applied,
+                    );
+                    let ready = readiness.is_ok();
+                    match &readiness {
+                        Ok(_) => {}
+                        Err(_)
+                            if figures.drawn.as_ref().is_none_or(|drawn| {
+                                drawn.settings != controls.applied
+                                    || Some(drawn.revision.as_str()) != revision_id.as_deref()
+                            }) =>
+                        {
+                            ui.weak("Drawing…");
+                        }
+                        Err(reason) => {
+                            ui.colored_label(ui.visuals().warn_fg_color, reason);
+                        }
                     }
                     ui.horizontal(|ui| {
                         for format in [ExportFormat::Png, ExportFormat::Svg] {
@@ -1202,7 +1264,8 @@ impl Desktop {
                                     )),
                                 )
                                 .on_disabled_hover_text(
-                                    "Waits for the drawing of the applied figure to finish",
+                                    "Exports the finished drawing of the applied figure, once \
+                                     all its plots are drawn",
                                 )
                                 .clicked()
                             {
@@ -1262,13 +1325,17 @@ impl Desktop {
             .as_ref()
             .and_then(|doc| doc.figure_history(view))
             .map(FigureHistory::settings);
-        let Some(drawn) = applied
-            .as_ref()
-            .and_then(|applied| self.figures.exportable(applied))
-        else {
-            self.figures.export_message =
-                "Wait for the figure to finish drawing, then export.".into();
-            return;
+        let revision = self.revision.as_ref().map(|revision| revision.id.as_str());
+        let ready = match &applied {
+            Some(applied) => self.figures.exportable(revision, applied),
+            None => Err("This figure is unavailable.".to_owned()),
+        };
+        let drawn = match ready {
+            Ok(drawn) => drawn,
+            Err(reason) => {
+                self.figures.export_message = reason;
+                return;
+            }
         };
         let settings = drawn.settings.clone();
         let extension = format.extension();
@@ -1291,11 +1358,15 @@ impl Desktop {
         let target = path.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
+            // Checked again as exported: at the canvas size, a plot that fit
+            // the preview may not, and nothing is written then.
+            let problems = std::cell::RefCell::new(Vec::new());
             let written = export(
                 &CombinedFigure {
                     settings: &settings,
                     cells: &cells,
                     space: None,
+                    problems: Some(&problems),
                 },
                 format,
                 &target,
@@ -1694,6 +1765,7 @@ mod tests {
                 settings: &settings,
                 cells: &cells,
                 space: None,
+                problems: None,
             },
             96.0,
         )?;
@@ -1705,6 +1777,7 @@ mod tests {
                     settings: &settings,
                     cells: &cells,
                     space: None,
+                    problems: None,
                 },
                 ExportFormat::Png,
                 &out.join("figure-first.png"),
@@ -1740,14 +1813,49 @@ mod tests {
         broken.options.labels = PartLabels::Letters;
         let cells = prepare(&broken);
         assert!(matches!(cells[1], PartCell::Problem(ref message) if message.contains("no plot")));
+        let problems = std::cell::RefCell::new(Vec::new());
         let image = render_bitmap(
             &CombinedFigure {
                 settings: &broken,
                 cells: &cells,
                 space: None,
+                problems: Some(&problems),
             },
             96.0,
         )?;
+        // The drawing reports it, and an export is refused without writing,
+        // in a grid and in an overlay, as PNG and as SVG.
+        assert_eq!(problems.borrow().len(), 1);
+        assert!(
+            problems.borrow()[0].starts_with("(b) Empty: "),
+            "{problems:?}"
+        );
+        let mut overlaid = broken.clone();
+        overlaid.options.mode = FigureMode::Overlay;
+        for (settings, format) in [
+            (&broken, ExportFormat::Png),
+            (&overlaid, ExportFormat::Png),
+            (&overlaid, ExportFormat::Svg),
+        ] {
+            let target = temp.path().join(format!("refused.{}", format.extension()));
+            let refused = export(
+                &CombinedFigure {
+                    settings,
+                    cells: &cells,
+                    space: None,
+                    problems: Some(&std::cell::RefCell::new(Vec::new())),
+                },
+                format,
+                &target,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                refused.starts_with("The figure was not exported."),
+                "{refused}"
+            );
+            assert!(!target.exists());
+        }
         if let Some(out) = std::env::var_os("REVIEW_OUT") {
             let out = PathBuf::from(out);
             std::fs::create_dir_all(&out)?;
@@ -1759,6 +1867,7 @@ mod tests {
                         settings,
                         cells: &cells,
                         space: None,
+                        problems: None,
                     },
                     ExportFormat::Png,
                     &out.join(format!("figure-{name}.png")),
@@ -1802,7 +1911,7 @@ mod tests {
         let mut figures = Figures::default();
         let mut show = |settings: &FigureSettings| -> Result<Vec<PartCell>> {
             let planned = figures.plan(&revision.id, settings);
-            let (prepared, cells, _, _) =
+            let (prepared, cells, _, _, _) =
                 draw_job(planned, &workspace, &revision, &shared, settings, 96.0)?;
             figures.keep_prepared(prepared, &revision.id, settings);
             assert!(cells.iter().all(|cell| matches!(cell, PartCell::Ready(_))));
@@ -1834,8 +1943,12 @@ mod tests {
         let mut edited = first.clone();
         edited.parts.columns = Some(3);
         let mut figures = Figures::default();
-        assert!(figures.exportable(&first).is_none());
+        let waits = |outcome: std::result::Result<&Drawn, String>| {
+            outcome.is_err_and(|reason| reason.starts_with("Wait for the figure"))
+        };
+        assert!(waits(figures.exportable(Some("r1"), &first)));
         figures.drawn = Some(Drawn {
+            revision: "r1".into(),
             settings: first.clone(),
             dpi: 96.0,
             texture: ctx.load_texture(
@@ -1844,10 +1957,22 @@ mod tests {
                 egui::TextureOptions::default(),
             ),
             cells: Vec::new(),
+            problems: Vec::new(),
         });
-        assert!(figures.exportable(&first).is_some());
+        assert!(figures.exportable(Some("r1"), &first).is_ok());
         // After an edit, the old drawing is not exported as the new figure.
-        assert!(figures.exportable(&edited).is_none());
+        assert!(waits(figures.exportable(Some("r1"), &edited)));
+        // Nor after the data changed, or with no dataset open.
+        assert!(waits(figures.exportable(Some("r2"), &first)));
+        assert!(waits(figures.exportable(None, &first)));
+        // A drawing with a plot drawn as a message says why it is not
+        // exported.
+        figures.drawn.as_mut().unwrap().problems =
+            vec!["These plots cannot share one set of axes.".into()];
+        let Err(reason) = figures.exportable(Some("r1"), &first) else {
+            panic!("a figure with a problem was ready to export");
+        };
+        assert!(reason.contains("cannot share one set of axes"), "{reason}");
     }
 
     /// The Combine plots dialog checks an overlay from the views' schema,
@@ -2055,6 +2180,7 @@ mod tests {
                     settings,
                     cells,
                     space: None,
+                    problems: None,
                 },
                 96.0,
             )?;
@@ -2097,7 +2223,7 @@ mod tests {
         let mut show = |settings: &FigureSettings| -> Result<(f64, Vec<PartCell>)> {
             let started = Instant::now();
             let planned = figures.plan(&revision.id, settings);
-            let (prepared, cells, _, _) =
+            let (prepared, cells, _, _, _) =
                 draw_job(planned, &workspace, &revision, &shared, settings, 96.0)?;
             figures.keep_prepared(prepared, &revision.id, settings);
             Ok((started.elapsed().as_secs_f64(), cells))

@@ -278,7 +278,11 @@ cargo run --locked
    and gets them back when the filter changes, even if the design was
    edited meanwhile. A heatmap's panels are known by their groups and the
    measurement they colour, so a room's PM2.5 and temperature heatmaps are
-   two panels with titles of their own.
+   two panels with titles of their own; a heatmap design saved when they
+   were known by their groups alone gives each of a group's panels its
+   title, and keeps them together in its place. A panel keeps its title
+   and place when a filter leaves it the only one, and a lone heatmap shows
+   a title typed for it.
    Applying other panel variables clears the order. Fixed columns that leave
    panels too small for the canvas say so; more columns than cells give one
    per cell.
@@ -315,7 +319,10 @@ cargo run --locked
    - **Options**: **Grid** or **Overlay**, **Labels** ((a), (b), (c) in each
      cell's corner, optionally with the plot's title), and **Share X
      range**: in a grid, time series take one time range and show dates only
-     along the bottom of each column, as Matplotlib's `sharex`. Their
+     along the bottom of each column, as Matplotlib's `sharex`: a plot
+     leaves its dates and X title to the time plots below it only where they
+     cover its whole width, so a full-width plot over one half-width plot
+     keeps its own. Their
      plotting boxes line up at both ends, measured with the legends they
      draw, so the same time sits at the same place in each; this holds for
      plots in the same columns with the same span, and plots of several
@@ -328,9 +335,14 @@ cargo run --locked
      background and gridlines, used by every plot. Each plot keeps its own
      axes, components and reference lines.
    - **Export**: PNG or SVG of the figure as applied, from its finished
-     drawing: while an applied change is still drawing, the buttons wait
-     (“Drawing…”), so an export never mixes the new settings with the last
-     drawing's plots.
+     drawing of the open data: while an applied change or changed data is
+     still drawing, the buttons wait (“Drawing…”), so an export never mixes
+     the new settings or data with the last drawing's plots. A figure with
+     a plot drawn as a message instead, such as an overlay of plots that
+     cannot share axes, says why and is not exported; the export checks
+     again at the canvas size and writes nothing if a plot does not fit.
+     The figure is drawn again when its dataset changes, such as after a
+     rescan.
    - **History**: the figure's steps. Click a step to go to just before
      it, × to remove it (the first step, which holds the plots as made,
      stays); **Undo**, **Redo**, **Redo all** and **Break history** work as
@@ -512,7 +524,8 @@ cargo run --locked
    choose a folder and filename for the portable `.swb` file.
    **Dataset → Open dataset** opens only **Sources**. Use **New** to create a
    view or **Load** to open one you saved.
-   Use **Dataset → Close dataset** to release the open dataset and its views.
+   Use **Dataset → Close dataset** to release the open dataset and its views,
+   with its figures' drawings and the shared prepared plots.
    Save first to keep any newly imported sources.
 
 With a dataset open, **Dataset → Export metadata columns…** saves a CSV with one

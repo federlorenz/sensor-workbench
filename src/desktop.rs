@@ -1011,6 +1011,9 @@ impl Desktop {
 
     fn close_dataset(&mut self) {
         sensor_workbench::query::forget_cached_aggregations();
+        // Figures and shared plots are of the closed data.
+        self.figures = combined_view::Figures::default();
+        self.shared_plots.lock().clear();
         self.plot_section = None;
         self.discard_table_display();
         self.table_state = None;
