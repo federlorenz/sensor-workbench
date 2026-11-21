@@ -22,6 +22,10 @@ pub(in crate::desktop) struct PanelDesigner {
     /// The room the plot's panels were last laid out in, so automatic
     /// columns preview as the drawing makes them.
     space: Option<LayoutSpace>,
+    /// Panels the design names that the plot does not show now, such as a
+    /// site a filter hides, with their places in the design: kept, so the
+    /// panel gets its title and place back when it returns.
+    hidden: Vec<(usize, PanelRef)>,
 }
 
 pub(in crate::desktop) enum Outcome {
@@ -45,6 +49,17 @@ impl PanelDesigner {
                 })
             })
             .collect();
+        let hidden = panel
+            .order
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                entry
+                    .as_ref()
+                    .filter(|reference| !keys.iter().any(|key| reference.names(key)))
+                    .map(|reference| (index, reference.clone()))
+            })
+            .collect();
         let automatic = panel.columns.is_none();
         let mut designer = Self {
             automatic,
@@ -52,6 +67,7 @@ impl PanelDesigner {
             cells,
             keys,
             space,
+            hidden,
         };
         designer.columns = panel
             .columns
@@ -83,6 +99,10 @@ impl PanelDesigner {
                 })
             })
             .collect();
+        // Panels not shown now keep their places in the design.
+        for (index, reference) in &self.hidden {
+            order.insert((*index).min(order.len()), Some(reference.clone()));
+        }
         while order.last() == Some(&None) {
             order.pop();
         }
@@ -398,6 +418,48 @@ mod tests {
             cell.title.clear();
         }
         assert!(reopened.settings(&designed).order.is_empty());
+    }
+
+    #[test]
+    fn panels_a_filter_hides_keep_their_titles_and_places() {
+        let keys = [key("A"), key("B"), key("C")];
+        let named = |key: &PanelKey, title: &str| {
+            Some(PanelRef::Values {
+                values: key.values.clone(),
+                title: Some(title.into()),
+            })
+        };
+        let applied = PlotPanel {
+            enabled: true,
+            variables: vec!["site".into()],
+            columns: None,
+            order: vec![
+                named(&keys[2], "Follow-up"),
+                named(&keys[0], "Baseline"),
+                named(&keys[1], "Intervention"),
+            ],
+        };
+        // A filter hides site B; only the columns are changed.
+        let mut designer =
+            PanelDesigner::new(&applied, vec![keys[0].clone(), keys[2].clone()], None);
+        assert_eq!(designer.cells.len(), 2);
+        designer.automatic = false;
+        designer.columns = 3;
+        let designed = designer.settings(&applied);
+        assert_eq!(designed.columns, Some(3));
+        // B keeps its title and its place after A.
+        assert_eq!(designed.order, applied.order);
+        assert_eq!(designed.title_for(&keys[1]), Some("Intervention"));
+        // Moving the shown panels keeps B where it was in the design.
+        designer.move_cell(1, 0);
+        assert_eq!(
+            designer.settings(&applied).order,
+            [
+                named(&keys[0], "Baseline"),
+                named(&keys[2], "Follow-up"),
+                named(&keys[1], "Intervention"),
+            ]
+        );
     }
 
     #[test]

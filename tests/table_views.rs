@@ -2102,7 +2102,7 @@ fn views_can_be_renamed_and_duplicated_with_their_applied_steps() -> anyhow::Res
 #[test]
 fn combined_figures_are_saved_loaded_and_duplicated_as_views() -> anyhow::Result<()> {
     use sensor_workbench::{
-        combined::{FigureEdit, FigureHistory, FigureMode, FigureOptions, FigurePart, PartLabels},
+        combined::{FigureEdit, FigureHistory, FigureOptions, FigurePart, PartLabels},
         plot_view::{PlotEdit, PlotGeneral},
     };
     let temp = tempfile::tempdir()?;
@@ -2120,7 +2120,7 @@ fn combined_figures_are_saved_loaded_and_duplicated_as_views() -> anyhow::Result
     let part = FigurePart::from_history("PM", doc.table_history(full).unwrap());
     let figure = doc.add_figure(FigureHistory::combine(
         vec![part.clone(), part],
-        FigureMode::Grid,
+        FigureOptions::default(),
     )?)?;
     assert_eq!(doc.active_view(), figure);
     let (_, name, pane) = doc

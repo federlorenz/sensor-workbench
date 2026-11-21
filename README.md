@@ -273,7 +273,12 @@ cargo run --locked
    a date keeps its place when the table's time basis changes; orders saved
    by title are still read.
    Panels the order does not name, such as new ones after a filter, follow
-   in sorted order, and named panels the plot no longer has are skipped.
+   in sorted order, and named panels the plot no longer has are skipped
+   but kept in the design: a site a filter hides keeps its title and place,
+   and gets them back when the filter changes, even if the design was
+   edited meanwhile. A heatmap's panels are known by their groups and the
+   measurement they colour, so a room's PM2.5 and temperature heatmaps are
+   two panels with titles of their own.
    Applying other panel variables clears the order. Fixed columns that leave
    panels too small for the canvas say so; more columns than cells give one
    per cell.
@@ -281,7 +286,11 @@ cargo run --locked
    tab and choose **Combine with…**, or choose **New → Combined figure…**.
    **Combine plots** lists the open Full and Simplified Views with their
    plot type and Y columns; tick two or more, choose **Grid** or
-   **Overlay**, and press **Create**. The figure opens as a new tab, such
+   **Overlay**, and press **Create**. For an overlay, the dialog checks the
+   plots from their columns' types and units before anything is read: it
+   shows which columns go on each side, or why they cannot be overlaid
+   (with **Create** unavailable until that is fixed), and offers **Overlay
+   different X columns**. The figure opens as a new tab, such
    as “Combined figure 1”. Each plot in it is a copy of its view's applied
    steps, so the figure stands on its own: it is kept by **Save tab** or
    **Save view as…** (and loaded from **Load view** as a Combined figure),
@@ -312,12 +321,16 @@ cargo run --locked
      plots in the same columns with the same span, and plots of several
      panels keep their own.
    - **Legend**: one legend for the figure (each group once, with the same
-     colour in every plot), or **A legend for each plot** with each plot's
-     own legend settings. Heatmaps keep their colour bars.
+     colour in every plot), or, in a grid, **A legend for each plot** with
+     each plot's own legend settings. An overlay always has one legend for
+     the figure. Heatmaps keep their colour bars.
    - **Visual** and **Canvas**: the figure's size, font, text sizes, DPI,
      background and gridlines, used by every plot. Each plot keeps its own
      axes, components and reference lines.
-   - **Export**: PNG or SVG of the figure as applied.
+   - **Export**: PNG or SVG of the figure as applied, from its finished
+     drawing: while an applied change is still drawing, the buttons wait
+     (“Drawing…”), so an export never mixes the new settings with the last
+     drawing's plots.
    - **History**: the figure's steps. Click a step to go to just before
      it, × to remove it (the first step, which holds the plots as made,
      stays); **Undo**, **Redo**, **Redo all** and **Break history** work as
@@ -327,12 +340,15 @@ cargo run --locked
      new figure.
    **Overlay** draws the plots on one set of axes. It takes line and
    scatter plots over the same kind of X (all times, or all numbers),
-   without panels. Numbers from differently named X columns overlay only
-   when **Overlay different X columns** is ticked and their units agree (or
-   are not known), such as two reference instruments; the X title then
-   names both. Units are checked for every Y column: a plot whose Y columns
-   are in different units cannot be overlaid as one, and a column without a
-   unit counts as a unit of its own (“unit unknown”). At most two units
+   without panels. Every X and Y column is checked for what it measures:
+   its unit, or, when the unit is not known, the column itself, so two
+   columns without units are one quantity only if they are the same column.
+   All X columns must measure one quantity; differently named X columns of
+   the same unit overlay only when **Overlay different X columns** is
+   ticked, such as two reference instruments, and the X title then names
+   both. A plot whose Y columns measure different quantities cannot be
+   overlaid as one, and a column without a unit is shown as “unit
+   unknown”. At most two units
    are shown: the first plot's on the left, the other on a right-hand axis
    with its own range, as Matplotlib's `twinx`. **Options** shows which
    columns go on each side, such as “Left: PM2.5 (µg/m³) · Right:
@@ -352,7 +368,8 @@ cargo run --locked
    limits, components or reference lines share them too. Shared plots count
    against **Settings → Background memory** together with the tabs kept in
    the background, the least recently used going first, and the settings
-   window shows what both keep.
+   window shows what both keep, and how many plots were prepared and how
+   many were taken from the shared plots instead since the app started.
    Plotters draws the legend as part of the figure. The **Legend** section
    controls its position, placement inside or outside the axes, and columns.
    Use **Visual** to set the canvas width and height, the PNG export DPI,
