@@ -640,6 +640,33 @@ pub(super) fn export(
     Ok(())
 }
 
+/// A plot's Y axis title: the one typed for it, or the one its plot type
+/// and Y columns give. An overlay's right-hand axis is titled by this too.
+pub(super) fn y_axis_title(
+    plot: &PreparedPlot,
+    components: &PlotComponents,
+    axes: &PlotAxes,
+) -> String {
+    let typed = axes.y_title.trim();
+    if !typed.is_empty() {
+        return typed.to_owned();
+    }
+    match plot.general.plot_type {
+        PlotType::Histogram => components.scale.label().to_owned(),
+        PlotType::Bar if components.statistic == BarStatistic::Count => "Count".to_owned(),
+        PlotType::Bar => format!("{} {}", components.statistic.label(), plot.y_label()),
+        PlotType::Scatter if components.scatter_view == ScatterView::Agreement => {
+            plot.agreement_labels().1
+        }
+        PlotType::Heatmap => match plot.general.rows.as_slice() {
+            [field] => sensor_workbench::line_plot::calendar_title(field)
+                .map_or_else(|| heading(field).to_owned(), str::to_owned),
+            _ => String::new(),
+        },
+        _ => plot.y_label(),
+    }
+}
+
 /// What a series draws beyond its readings, in data units.
 enum Marks {
     Lines,
@@ -1688,18 +1715,6 @@ fn draw_plot<DB: DrawingBackend>(
         // A histogram's X axis holds the readings.
         PlotType::Histogram => plot.y_label(),
     };
-    let automatic_y = match plot_type {
-        PlotType::Histogram => components.scale.label().to_owned(),
-        PlotType::Bar if components.statistic == BarStatistic::Count => "Count".to_owned(),
-        PlotType::Bar => format!("{} {}", components.statistic.label(), plot.y_label()),
-        PlotType::Scatter if components.scatter_view == ScatterView::Agreement => {
-            plot.agreement_labels().1
-        }
-        PlotType::Heatmap => {
-            calendar(&plot.general.rows).unwrap_or_else(|| single(&plot.general.rows, ""))
-        }
-        _ => plot.y_label(),
-    };
     // A heatmap's colour bar is titled with what the colours show.
     let color_title = if components.cell_statistic == BarStatistic::Count {
         "Count".to_owned()
@@ -1721,7 +1736,7 @@ fn draw_plot<DB: DrawingBackend>(
     } else {
         titled(&axes.x_title, automatic_x)
     };
-    let y_label = titled(&axes.y_title, automatic_y);
+    let y_label = y_axis_title(plot, components, axes);
     let legend_key = match plot_type {
         PlotType::Line => LegendKey::Line,
         PlotType::Scatter => LegendKey::Marker,

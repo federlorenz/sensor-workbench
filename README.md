@@ -362,7 +362,9 @@ cargo run --locked
    overlaid as one, and a column without a unit is shown as “unit
    unknown”. At most two units
    are shown: the first plot's on the left, the other on a right-hand axis
-   with its own range, as Matplotlib's `twinx`. **Options** shows which
+   with its own range, as Matplotlib's `twinx`. Each axis is titled as
+   its plot titles its Y axis: with the Y title typed in that plot's view,
+   or its own. **Options** shows which
    columns go on each side, such as “Left: PM2.5 (µg/m³) · Right:
    Temperature (°C)”, before the overlay is applied. Every plot's series gets its own colour, and legend entries are
    named by plot title. Box plots, histograms and heatmaps have their own
