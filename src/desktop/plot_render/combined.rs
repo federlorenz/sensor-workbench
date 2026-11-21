@@ -949,7 +949,11 @@ mod tests {
             };
             let cells: Vec<PartCell> = parts
                 .iter()
-                .map(|part| PartCell::Ready(prepare_part(&workspace, &revision, part).unwrap()))
+                .map(|part| {
+                    PartCell::Ready(
+                        prepare_part(&workspace, &revision, part, &Default::default()).unwrap(),
+                    )
+                })
                 .collect();
             let ready: Vec<&PreparedPart> = cells
                 .iter()
@@ -1059,7 +1063,11 @@ mod tests {
             };
             let cells: Vec<PartCell> = parts
                 .iter()
-                .map(|part| PartCell::Ready(prepare_part(&workspace, &revision, part).unwrap()))
+                .map(|part| {
+                    PartCell::Ready(
+                        prepare_part(&workspace, &revision, part, &Default::default()).unwrap(),
+                    )
+                })
                 .collect();
             let image = super::super::render_bitmap(
                 &CombinedFigure {

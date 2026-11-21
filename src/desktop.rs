@@ -377,6 +377,7 @@ mod plot_fonts;
 mod plot_legend;
 mod plot_marks;
 mod plot_render;
+mod shared_plots;
 mod source_table;
 mod table_controls;
 mod table_grid;
@@ -518,6 +519,8 @@ struct Desktop {
     /// Combined figure tabs: their sections, drawing and the Combine plots
     /// window.
     figures: combined_view::Figures,
+    /// Prepared plots shared by view tabs and combined figures.
+    shared_plots: shared_plots::SharedPlots,
 }
 
 fn imported_row_count(revision: &Revision) -> usize {
@@ -940,6 +943,7 @@ impl Default for Desktop {
             show_dataset_tools: false,
             show_table_export: false,
             figures: combined_view::Figures::default(),
+            shared_plots: shared_plots::SharedPlots::default(),
         }
     }
 }
@@ -2499,6 +2503,7 @@ impl Desktop {
         self.prepared_table = None;
         // The sources changed or the dataset closed, so nothing kept fits.
         self.background.clear();
+        self.shared_plots.lock().clear();
     }
 
     /// Stop showing the table. A finished preparation is kept, so switching
@@ -3195,6 +3200,12 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, parent: &mut eframe::Frame) {
         self.poll_scan_progress();
         self.poll();
+        // Shared prepared plots take what the background cap leaves.
+        self.shared_plots.lock().set_budget(
+            self.background
+                .limit()
+                .saturating_sub(self.background.bytes()),
+        );
         let modal_open = self.dataset_dialog.is_some()
             || self.show_about
             || self.attention.is_some()
@@ -3589,15 +3600,22 @@ impl Desktop {
                 "Off: keep only the view on screen",
             );
             ui.add_space(6.0);
+            let (shared, shared_bytes) = {
+                let plots = self.shared_plots.lock();
+                (plots.len(), plots.bytes())
+            };
             ui.weak(format!(
-                "Kept now: {} {}, about {} of {}.",
+                "Kept now: {} {} of background tabs, and {} prepared {} shared by tabs and \
+                 figures: about {} of {}.",
                 self.background.len(),
                 if self.background.len() == 1 {
                     "table or plot"
                 } else {
                     "tables and plots"
                 },
-                background::describe(self.background.bytes()),
+                shared,
+                if shared == 1 { "plot" } else { "plots" },
+                background::describe(self.background.bytes() + shared_bytes),
                 background::describe(self.background.limit()),
             ));
             ui.weak("This is in addition to the view on screen and the dataset’s shared caches.");

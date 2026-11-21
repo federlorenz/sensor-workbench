@@ -1,5 +1,6 @@
 //! Combined figure tabs: the Combine plots window that makes them, the
 //! figure on screen, and its sidebar sections and history.
+use super::shared_plots::{PlotData, SharedPlots};
 use super::{
     plot_controls::visual_controls,
     plot_render::{
@@ -176,11 +177,13 @@ impl Figures {
     }
 }
 
-/// Prepare a part's plot: its table from its steps, then its series.
+/// Prepare a part's plot: its table from its steps, then its series, or the
+/// series a view tab or another figure already prepared for the same data.
 pub(in crate::desktop) fn prepare_part(
     workspace: &Path,
     revision: &Revision,
     part: &FigurePart,
+    shared: &SharedPlots,
 ) -> PartCellResult {
     let prepare = || -> Result<Option<Arc<PreparedPart>>> {
         let history = part.history()?;
@@ -190,22 +193,29 @@ pub(in crate::desktop) fn prepare_part(
         if general.x.is_empty() || general.y.is_empty() {
             anyhow::bail!("“{}” has no plot yet.", part.title);
         }
-        let series = prepare_plot(workspace, revision, &table, &settings)?;
-        if series.is_empty() {
+        let data = PlotData::new(&revision.id, &table, &settings);
+        let Some(plot) = shared.get_or_prepare(data, || {
+            let series = prepare_plot(workspace, revision, &table, &settings)?;
+            if series.is_empty() {
+                return Ok(None);
+            }
+            let units = general
+                .y
+                .iter()
+                .map(|field| column_unit(revision, &table, field))
+                .collect();
+            Ok(Some(PreparedPlot::new(series, general.clone(), units)))
+        })?
+        else {
             return Ok(None);
-        }
-        let units = general
-            .y
-            .iter()
-            .map(|field| column_unit(revision, &table, field))
-            .collect();
+        };
         let x_unit = general
             .x
             .first()
             .and_then(|field| column_unit(revision, &table, field));
         Ok(Some(Arc::new(PreparedPart {
             x_unit,
-            plot: Arc::new(PreparedPlot::new(series, general.clone(), units)),
+            plot,
             settings,
         })))
     };
@@ -534,6 +544,7 @@ impl Desktop {
                 })
                 .collect();
             let workspace = doc.workspace.clone();
+            let shared = self.shared_plots.clone();
             let keep_alive = self.project_workspace.clone();
             let revision = Arc::clone(revision);
             let cancel = Arc::new(ReadCancellation::default());
@@ -556,7 +567,7 @@ impl Desktop {
                                         Ok(cached) => cached,
                                         Err(part) => {
                                             let result = Arc::new(prepare_part(
-                                                &workspace, &revision, &part,
+                                                &workspace, &revision, &part, &shared,
                                             ));
                                             prepared.push(CachedPart {
                                                 revision: revision.id.clone(),
@@ -1481,6 +1492,7 @@ mod tests {
             },
             ..FigureSettings::default()
         };
+        let shared = SharedPlots::default();
         let prepare = |settings: &FigureSettings| -> Vec<PartCell> {
             settings
                 .parts
@@ -1488,7 +1500,7 @@ mod tests {
                 .iter()
                 .map(|cell| match cell {
                     None => PartCell::Blank,
-                    Some(part) => match prepare_part(&workspace, &revision, part) {
+                    Some(part) => match prepare_part(&workspace, &revision, part, &shared) {
                         Ok(part) => PartCell::Ready(part),
                         Err(message) => PartCell::Problem(message),
                     },
@@ -1695,9 +1707,15 @@ mod tests {
             false,
         );
         let workspace = doc.workspace.clone();
+        // Prepared plots shared by tabs and figures, as the app keeps them
+        // under the automatic background cap.
+        let shared = SharedPlots::default();
+        shared
+            .lock()
+            .set_budget(super::super::background::automatic_limit());
         let prepare = |part: &FigurePart| -> (f64, PartCell) {
             let started = Instant::now();
-            let cell = match prepare_part(&workspace, &revision, part) {
+            let cell = match prepare_part(&workspace, &revision, part, &shared) {
                 Ok(part) => PartCell::Ready(part),
                 Err(message) => PartCell::Problem(message),
             };
@@ -1724,43 +1742,41 @@ mod tests {
             ..FigureSettings::default()
         };
 
-        // Each view's own plot, as its tab prepares it (cold, then again
-        // with the aggregation results kept).
-        for part in [&raw, &hourly, &by_hour] {
+        let cold = || {
             forget_cached_aggregations();
-            let (cold, cell) = prepare(part);
-            let (warm, _) = prepare(part);
+            shared.lock().clear();
+        };
+        let all = [&raw, &hourly, &by_hour];
+        let prepare_all = |parts: &[&FigurePart]| -> (f64, Vec<PartCell>) {
+            let started = Instant::now();
+            let cells = parts.iter().map(|part| prepare(part).1).collect();
+            (started.elapsed().as_secs_f64(), cells)
+        };
+
+        // Each view's own plot, as its tab prepares it from cold (the first
+        // read of the raw data also warms the disk cache).
+        for part in all {
+            cold();
+            let (seconds, cell) = prepare(part);
             if let PartCell::Problem(message) = &cell {
                 println!("BENCH problem in {}: {message}", part.title);
             }
-            println!(
-                "BENCH plot “{}”: {cold:.2} s cold, {warm:.2} s with aggregations kept",
-                part.title
-            );
+            println!("BENCH tab plot “{}”: {seconds:.2} s", part.title);
         }
 
-        // First combine, right after the views' plots were shown (their
-        // aggregations kept), and cold.
-        for (label, cold) in [("after the views", false), ("cold", true)] {
-            if cold {
-                forget_cached_aggregations();
-            }
-            let started = Instant::now();
-            let cells: Vec<PartCell> = [&raw, &hourly, &by_hour]
-                .into_iter()
-                .map(|part| prepare(part).1)
-                .collect();
-            let prepared = started.elapsed().as_secs_f64();
-            let drawn = render(&figure(&[&raw, &hourly, &by_hour]), &cells)?;
-            println!("BENCH first combine ({label}): prepare {prepared:.2} s, draw {drawn:.2} s");
-        }
+        // First combine, right after the views' plots were shown in their
+        // tabs (so they are shared), and from cold.
+        cold();
+        prepare_all(&all);
+        let (shown, cells) = prepare_all(&all);
+        let drawn = render(&figure(&all), &cells)?;
+        println!("BENCH first combine after the tabs: prepare {shown:.2} s, draw {drawn:.2} s");
+        cold();
+        let (seconds, _) = prepare_all(&all);
+        println!("BENCH first combine from cold: prepare {seconds:.2} s");
 
-        // A layout-only edit: the prepared plots are kept; only drawing.
-        let cells: Vec<PartCell> = [&raw, &hourly, &by_hour]
-            .into_iter()
-            .map(|part| prepare(part).1)
-            .collect();
-        let mut settings = figure(&[&raw, &hourly, &by_hour]);
+        // A layout-only edit: only drawing.
+        let mut settings = figure(&all);
         settings.parts.columns = Some(1);
         settings.parts.row_heights = vec![2.0, 1.0, 1.0];
         settings.options.share_x = true;
@@ -1769,24 +1785,22 @@ mod tests {
             render(&settings, &cells)?
         );
 
-        // Switching between two figures: only the shown figure's plots are
-        // kept, so going back prepares the others again (aggregations kept).
-        let started = Instant::now();
-        let other: Vec<PartCell> = [&hourly, &by_hour]
-            .into_iter()
-            .map(|part| prepare(part).1)
-            .collect();
-        let switch = started.elapsed().as_secs_f64();
+        // Switching to a second figure and back: the first figure's plots
+        // are still shared.
+        let (switch, other) = prepare_all(&[&hourly, &by_hour]);
         let drawn = render(&figure(&[&hourly, &by_hour]), &other)?;
         println!("BENCH switch to a second figure: prepare {switch:.2} s, draw {drawn:.2} s");
-        let started = Instant::now();
-        let back: Vec<PartCell> = [&raw, &hourly, &by_hour]
-            .into_iter()
-            .map(|part| prepare(part).1)
-            .collect();
-        let again = started.elapsed().as_secs_f64();
-        let drawn = render(&figure(&[&raw, &hourly, &by_hour]), &back)?;
+        let (again, back) = prepare_all(&all);
+        let drawn = render(&figure(&all), &back)?;
         println!("BENCH switch back: prepare {again:.2} s, draw {drawn:.2} s");
+        let (count, bytes) = {
+            let plots = shared.lock();
+            (plots.len(), plots.bytes())
+        };
+        println!(
+            "BENCH shared: {count} plots, {:.0} MB",
+            bytes as f64 / 1048576.0
+        );
         Ok(())
     }
 }

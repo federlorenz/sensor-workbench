@@ -4,6 +4,7 @@ use super::{
         export, render_bitmap, series_colors, ExportFormat, Figure, LayoutSpace, PanelLayout,
         PreparedPlot, SeriesColors,
     },
+    shared_plots::PlotData,
     Desktop,
 };
 use anyhow::Result;
@@ -564,24 +565,36 @@ impl Desktop {
         let dpi = self
             .plot_display
             .preview_dpi(available, ctx.pixels_per_point());
+        let shared = self.shared_plots.clone();
         self.plot_display.pending = Some(Pending::start(
             ctx,
             self.plot_display.appearance.clone(),
             dpi,
             move |style| {
                 let _keep_alive = keep_alive;
-                let series = prepare_plot(&workspace, &revision, &table.settings, &settings)?;
-                if series.is_empty() {
-                    return Ok(None);
+                // A figure, or another tab, may have prepared this already.
+                let data = PlotData::new(&revision.id, &table.settings, &settings);
+                let prepared = shared.get_or_prepare(data, || {
+                    let series = prepare_plot(&workspace, &revision, &table.settings, &settings)?;
+                    if series.is_empty() {
+                        return Ok(None);
+                    }
+                    let y_units = settings
+                        .general
+                        .y
+                        .iter()
+                        .map(|field| column_unit(&revision, &table.settings, field))
+                        .collect();
+                    Ok(Some(PreparedPlot::new(
+                        series,
+                        settings.general.clone(),
+                        y_units,
+                    )))
+                })?;
+                match prepared {
+                    Some(data) => style.draw(data, colors, dpi),
+                    None => Ok(None),
                 }
-                let y_units = settings
-                    .general
-                    .y
-                    .iter()
-                    .map(|field| column_unit(&revision, &table.settings, field))
-                    .collect();
-                let data = Arc::new(PreparedPlot::new(series, settings.general, y_units));
-                style.draw(data, colors, dpi)
             },
         ));
         Ok(())

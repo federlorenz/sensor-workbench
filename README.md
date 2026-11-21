@@ -344,6 +344,15 @@ cargo run --locked
    plot that cannot be prepared shows why in its cell, and the rest draw.
    The plots are prepared in the background, and kept while the figure is
    shown, so changing its layout, labels or appearance only redraws it.
+   Prepared plots are also shared between view tabs and figures: a plot is
+   prepared once for the same dataset revision, table steps, plot type,
+   axes and grouping, whichever tab or figure asks first, so combining
+   plots already shown in their tabs, or going back to a figure, does not
+   prepare them again. Plots that differ only in legend, appearance, axis
+   limits, components or reference lines share them too. Shared plots count
+   against **Settings → Background memory** together with the tabs kept in
+   the background, the least recently used going first, and the settings
+   window shows what both keep.
    Plotters draws the legend as part of the figure. The **Legend** section
    controls its position, placement inside or outside the axes, and columns.
    Use **Visual** to set the canvas width and height, the PNG export DPI,
