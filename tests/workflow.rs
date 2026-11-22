@@ -363,18 +363,106 @@ fn import_time_zone_handles_daylight_saving_and_preserves_explicit_offsets() -> 
     );
     assert_ne!(initial.id, repaired.id);
     assert_eq!(ingest::scan(&root, &cache, &config)?.id, repaired.id);
-    for (value, reason) in [
-        ("2026-03-29T01:30:00", "does not exist"),
-        ("2026-10-25T01:30:00", "ambiguous"),
-    ] {
-        fs::write(&path, format!("timestamp,pm25\n{value},1\n"))?;
-        let settings = repaired.scan_settings.as_ref().unwrap();
-        let checks = ingest::check_schemas(settings, &input, None, None, Some(zone))?;
-        assert!(checks[0].result.as_ref().unwrap_err().contains(reason));
-        assert!(ingest::scan(&root, &cache, &config)?.issues[0]
-            .detail
-            .contains(reason));
-    }
+    // A file of only local times the clock skipped has no readings, and
+    // says why.
+    fs::write(&path, "timestamp,pm25\n2026-03-29T01:30:00,1\n")?;
+    let detail = &ingest::scan(&root, &cache, &config)?.issues[0].detail;
+    assert!(detail.contains("do not exist in Europe/London"), "{detail}");
+    Ok(())
+}
+
+/// Local times around the clock changes: a time the clock passed twice is
+/// placed by the order the readings were logged, a time it skipped is left
+/// out and reported, and a NaN reading is missing; none rejects the file.
+#[test]
+fn local_clock_changes_and_nan_readings_do_not_reject_a_file() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    let config = temp.path().join("schemas.toml");
+    fs::write(
+        &config,
+        r#"
+tag_levels = []
+
+[[schemas]]
+id = "logger"
+version = 1
+timestamp = "timestamp"
+time_zone = "Europe/London"
+
+[[schemas.fields]]
+name = "PM2.5"
+source = "pm25"
+kind = "number"
+"#,
+    )?;
+    let config = Config::load(&config)?;
+    fs::write(
+        root.join("autumn.csv"),
+        "timestamp,pm25\n\
+         2026-10-25 00:50:00,1\n\
+         2026-10-25 01:20:00,2\n\
+         2026-10-25 01:50:00,NaN\n\
+         2026-10-25 01:20:00,4\n\
+         2026-10-25 01:50:00,nan\n\
+         2026-10-25 02:10:00,6\n",
+    )?;
+    fs::write(
+        root.join("spring.csv"),
+        "timestamp,pm25\n\
+         2026-03-29 00:30:00,1\n\
+         2026-03-29 01:30:00,2\n\
+         2026-03-29 01:45:00,3\n\
+         2026-03-29 02:30:00,4\n",
+    )?;
+    let cache = temp.path().join("cache");
+    let revision = ingest::scan(&root, &cache, &config)?;
+    assert_eq!(revision.sources.len(), 2);
+    let doc = Document::new(cache.clone(), revision.id.clone());
+    let table = records::TableIndex::new(&revision)?;
+    let rows = table.read(&doc.workspace, &revision, 0..200)?;
+    let utc = |value: &str| parse_time(value, None, 0);
+    let autumn: Vec<_> = rows
+        .iter()
+        .filter(|row| row.source.contains("autumn"))
+        .map(|row| (row.time, row.values.last().cloned().unwrap_or_default()))
+        .collect();
+    assert_eq!(
+        autumn,
+        [
+            (utc("2026-10-24T23:50:00Z")?, "1".to_owned()),
+            (utc("2026-10-25T00:20:00Z")?, "2".to_owned()),
+            (utc("2026-10-25T00:50:00Z")?, String::new()),
+            (utc("2026-10-25T01:20:00Z")?, "4".to_owned()),
+            (utc("2026-10-25T01:50:00Z")?, String::new()),
+            (utc("2026-10-25T02:10:00Z")?, "6".to_owned()),
+        ]
+    );
+    let spring: Vec<_> = rows
+        .iter()
+        .filter(|row| row.source.contains("spring"))
+        .map(|row| row.time)
+        .collect();
+    assert_eq!(
+        spring,
+        [utc("2026-03-29T00:30:00Z")?, utc("2026-03-29T01:30:00Z")?]
+    );
+    assert_eq!(revision.issues.len(), 1, "{:?}", revision.issues);
+    let issue = &revision.issues[0];
+    assert_eq!(issue.path, "spring.csv");
+    assert!(
+        issue.detail.starts_with("2 readings were left out")
+            && issue
+                .detail
+                .contains("\"2026-03-29 01:30:00\" at source record 3"),
+        "{}",
+        issue.detail
+    );
+    // Rescanning reports it again, from the kept import.
+    let again = ingest::scan(&root, &cache, &config)?;
+    assert_eq!(again.issues.len(), 1);
+    assert_eq!(again.issues[0].detail, issue.detail);
     Ok(())
 }
 
@@ -951,5 +1039,36 @@ fn apply_steps_command_writes_the_resulting_table() -> anyhow::Result<()> {
     );
     assert!(message.contains("household"), "{message}");
     assert!(!steps::apply(&steps, &revision).is_complete());
+    Ok(())
+}
+
+/// What tells the app a dataset has unsaved changes: the form a save keeps,
+/// the same when reopened, changed by an edit a save would keep, and not by
+/// the selected tab or an open table.
+#[test]
+fn saved_form_follows_what_a_save_keeps() -> anyhow::Result<()> {
+    use sensor_workbench::table_view::TableLayout;
+    let temp = tempfile::tempdir()?;
+    let cache = temp.path().join("cache");
+    let revision = ingest::scan(
+        Path::new("demo/logs"),
+        &cache,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let mut doc = Document::new(cache.clone(), revision.id.clone());
+    let table = doc.add_table(TableLayout::Full)?;
+    doc.save_table(table, "Kept", false)?;
+    let path = temp.path().join("dataset.swb");
+    project::save(&path, &doc, &revision)?;
+    let saved = project::saved_form(&doc, &revision)?;
+    let (mut opened, reopened, _workspace) = project::open(&path)?;
+    assert_eq!(project::saved_form(&opened, &reopened)?, saved);
+    // An open table and the selected tab are not kept by a save.
+    let other = opened.add_table(TableLayout::Simplified)?;
+    opened.select_view(other);
+    assert_eq!(project::saved_form(&opened, &reopened)?, saved);
+    // A saved table is.
+    opened.save_table(other, "Also kept", false)?;
+    assert_ne!(project::saved_form(&opened, &reopened)?, saved);
     Ok(())
 }

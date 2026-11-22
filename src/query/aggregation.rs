@@ -503,6 +503,38 @@ pub(super) fn execute(
     Ok(rows)
 }
 
+/// A reading's time bin in source local time, as a grouping key: the two
+/// times the clock passes a bin, in the hour it goes back, are two bins, the
+/// second after the first. [`bin_start`] gives the bin's start from its key.
+/// `memo` keeps the last bin's second start, as readings come in bins.
+pub(super) fn local_window_key(
+    bin: &TimeBin,
+    wall: i64,
+    zone: SourceTimeZone,
+    utc: Option<i64>,
+    memo: &mut Option<(i64, Option<i64>)>,
+) -> Result<i64> {
+    let start = bin.start(wall)?;
+    let second = match *memo {
+        Some((known, second)) if known == start => second,
+        _ => {
+            let second = zone.second_pass_start(start, bin.width_ms());
+            *memo = Some((start, second));
+            second
+        }
+    };
+    let pass = second.zip(utc).is_some_and(|(second, utc)| utc >= second);
+    start
+        .checked_mul(2)
+        .and_then(|key| key.checked_add(i64::from(pass)))
+        .context("Timestamp is outside the supported time bin range")
+}
+
+/// The start of the bin a [`local_window_key`] is for.
+fn bin_start(key: i64) -> i64 {
+    key.div_euclid(2)
+}
+
 fn compute(
     workspace: &Path,
     revision: &Revision,
@@ -580,6 +612,23 @@ fn compute(
     } else {
         coverage_time
     };
+    // Source-local time bins keep the two passes of the hour a clock goes
+    // back apart, from the readings' UTC times.
+    let local_bins = revision.has_local_time()
+        && stage.input.time_basis == TimeBasis::SourceLocal
+        && spec
+            .time
+            .as_ref()
+            .is_some_and(|bin| bin.field == "timestamp");
+    let bin_utc = local_bins.then(|| {
+        projection
+            .iter()
+            .position(|name| name == "timestamp_utc")
+            .unwrap_or_else(|| {
+                projection.push("timestamp_utc".into());
+                projection.len() - 1
+            })
+    });
     let mut input = stage.input.clone();
     input.fields = Some(projection);
     // Sorting earlier stages is unnecessary for these order-independent reducers.
@@ -678,6 +727,13 @@ fn compute(
                 len,
                 &keys,
                 time.zip(spec.time.as_ref()),
+                bin_utc.map(|utc| {
+                    let zone = source.map_or(
+                        SourceTimeZone::Fixed(chrono::FixedOffset::east_opt(0).expect("UTC")),
+                        Source::time_zone,
+                    );
+                    (utc, zone)
+                }),
                 calendar.zip(spec.calendar.as_ref()),
                 &values,
                 &spec.statistics,
@@ -697,6 +753,8 @@ fn compute(
         // Traverse shard selections in source order and reuse the projected batches.
         index.for_each_batch(workspace, revision, |source, rows| {
             let zone = source.filter(|_| local_screen).map(Source::time_zone);
+            let bin_zone = source.filter(|_| local_bins).map(Source::time_zone);
+            let mut memo = None;
             for (offset, row) in rows.into_iter().enumerate() {
                 if offset % 1024 == 0 {
                     check_cancelled()?;
@@ -718,7 +776,17 @@ fn compute(
                     let Value::Timestamp(timestamp) = row[column] else {
                         continue;
                     };
-                    Some(Value::Timestamp(bin.start(timestamp)?))
+                    Some(Value::Timestamp(match bin_utc.zip(bin_zone) {
+                        Some((utc, zone)) => {
+                            let utc = match row[utc] {
+                                Value::Timestamp(utc) => Some(utc),
+                                _ => None,
+                            };
+                            local_window_key(bin, timestamp, zone, utc, &mut memo)?
+                        }
+                        None if local_bins => bin.start(timestamp)?.saturating_mul(2),
+                        None => bin.start(timestamp)?,
+                    }))
                 } else {
                     None
                 };
@@ -757,6 +825,11 @@ fn compute(
         }
         // Restore the displayed column order before attaching the statistics.
         key.rotate_right(group_columns_before_calendar);
+        if local_bins {
+            if let Some(Value::Timestamp(window)) = key.get_mut(keys.len()) {
+                *window = bin_start(*window);
+            }
+        }
         for measure in &mut measurements {
             // A measurement screened out of every window in this row is
             // blank, its count too, rather than counting zero readings.

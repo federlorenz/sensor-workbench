@@ -72,6 +72,13 @@ cargo run --locked
    **Datetime (UTC)** column is also available in **Columns** when the dataset has a local zone. Saved
    aggregations retain their original time basis, including UTC for older
    saved aggregations. The line plot uses the same time basis for `timestamp`.
+   Where a source's clock changes, a line over source-local `timestamp`
+   follows the readings in real time: the hour the clock goes back is drawn
+   again over itself, rather than back and forth between the two hours, and
+   the hour it goes forward is no gap. Time bins of source-local time keep
+   the two passes of a repeated bin apart, as two rows of the same
+   **Window start**, the first pass first; a bin longer than the repeat,
+   such as a day, holds both.
    **Length** displays source duration as days, hours, minutes, seconds, and milliseconds
    (for example, `1d 01:02:05.007`). CSV exports use milliseconds.
    The display icon beside **Undo** and **Redo** switches a Full or
@@ -528,7 +535,12 @@ cargo run --locked
    view or **Load** to open one you saved.
    Use **Dataset → Close dataset** to release the open dataset and its views,
    with its figures' drawings and the shared prepared plots.
-   Save first to keep any newly imported sources.
+   Closing it, opening or merging another, or quitting asks to **Save
+   dataset…**, **Don’t save** or **Cancel** when it has changes a save keeps:
+   one never saved (such as a new scan), or one changed since it was opened
+   or saved, such as by added sources, source edits, saved views, figures
+   or Coverages tabs. Open table tabs and the selected tab are not kept by
+   a save, so they do not ask.
 
 With a dataset open, **Dataset → Export metadata columns…** saves a CSV with one
 row per source: `identifier`, `start`, `end` (UTC), then every metadata column,
@@ -623,6 +635,16 @@ backend that supports file selection, with Zenity available as a fallback.
   plots use their time-bin width. The field's cadence (declared or measured)
   also sets how many readings of it an aggregation's completeness screen
   expects. It does not affect source lengths.
+- A number cell holding `NaN` (any case) is read as a missing reading, as
+  a schema's `missing` values are, rather than rejecting the file. Other
+  text in a number column, and infinite numbers, still reject it.
+- With a schema `time_zone` that changes its clock, local timestamps
+  around the change are read in the order the file logs them: a time the
+  clock passes twice, when it goes back, is its first occurrence until the
+  readings have passed it, then its second. A time the clock skipped, when
+  it goes forward, cannot be placed: that reading is left out and
+  **Needs attention** says how many were and where the first is; the rest
+  of the file is imported.
 - Set `metadata_columns` at the top level of a schema (or inside a
   `[[schemas]]` entry). Each entry can be a text column name, `[name, kind]`, or
   `[name, kind, unit]`. For example:

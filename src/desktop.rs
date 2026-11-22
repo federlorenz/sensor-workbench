@@ -300,6 +300,15 @@ enum SourcesSidebar {
     MapColumnValues,
 }
 
+/// What waits for an answer to “Save changes?”: something that would lose
+/// the open dataset's unsaved changes.
+#[derive(Clone, Copy)]
+enum Unsaved {
+    Close,
+    Dialog(DatasetDialog),
+    Quit,
+}
+
 #[derive(Clone, Copy)]
 enum DatasetDialog {
     Scan,
@@ -440,6 +449,18 @@ struct Desktop {
     latest_scan: Option<(PathBuf, Arc<Revision>)>,
     root: String,
     dataset_dialog: Option<DatasetDialog>,
+    /// The open dataset as last opened or saved, to tell whether it has
+    /// unsaved changes; none for one never saved, such as a new scan.
+    saved_form: Option<serde_json::Value>,
+    /// What waits for the answer to “Save changes?”, and what waits for the
+    /// save it chose.
+    unsaved_prompt: Option<Unsaved>,
+    after_save: Option<Unsaved>,
+    /// What a save in progress keeps, and what waits for it once saved.
+    saving_form: Option<serde_json::Value>,
+    resume: Option<Unsaved>,
+    /// Set once the person chose to quit without saving.
+    quit_confirmed: bool,
     merge_paths: Vec<PathBuf>,
     show_about: bool,
     cache: String,
@@ -873,6 +894,12 @@ impl Default for Desktop {
             latest_scan: None,
             root: "demo/logs".into(),
             dataset_dialog: None,
+            saved_form: None,
+            unsaved_prompt: None,
+            after_save: None,
+            saving_form: None,
+            resume: None,
+            quit_confirmed: false,
             merge_paths: Vec::new(),
             show_about: false,
             cache: "sensor-cache".into(),
@@ -1009,8 +1036,95 @@ impl Desktop {
         self.activate_view();
     }
 
+    /// Whether the open dataset has changes a save would keep: none was
+    /// opened or saved, or it differs from that.
+    fn has_unsaved_changes(&self) -> bool {
+        let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
+            return false;
+        };
+        match (&self.saved_form, project::saved_form(doc, revision)) {
+            (Some(saved), Ok(current)) => *saved != current,
+            _ => true,
+        }
+    }
+
+    /// Go on with what would lose unsaved changes, or ask first.
+    fn unless_unsaved(&mut self, ctx: &egui::Context, action: Unsaved) {
+        if self.has_unsaved_changes() {
+            self.unsaved_prompt = Some(action);
+        } else {
+            self.proceed(ctx, action);
+        }
+    }
+
+    fn proceed(&mut self, ctx: &egui::Context, action: Unsaved) {
+        match action {
+            Unsaved::Close => self.close_dataset(),
+            Unsaved::Dialog(dialog) => self.confirm_dataset_dialog(ctx, dialog),
+            Unsaved::Quit => {
+                self.quit_confirmed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn unsaved_popup(&mut self, ctx: &egui::Context, parent: &eframe::Frame) {
+        let Some(action) = self.unsaved_prompt else {
+            return;
+        };
+        let never_saved = self.saved_form.is_none();
+        let response = egui::Modal::new(egui::Id::new("unsaved_changes")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Save changes?");
+            ui.label(if never_saved {
+                "The open dataset has not been saved to a file. Its sources, edits and \
+                 saved views are lost unless you save it."
+            } else {
+                "The open dataset has changes since it was opened or saved, such as \
+                 added sources, edits or saved views. They are lost unless you save it."
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save dataset…").clicked() {
+                    Some(true)
+                } else if ui.button("Don’t save").clicked() {
+                    Some(false)
+                } else {
+                    None
+                }
+                .map(Some)
+                .or_else(|| ui.button("Cancel").clicked().then_some(None))
+            })
+            .inner
+        });
+        let choice = if response.should_close() {
+            Some(None)
+        } else {
+            response.inner
+        };
+        match choice {
+            Some(Some(true)) => {
+                self.unsaved_prompt = None;
+                self.after_save = Some(action);
+                self.save_dataset(ctx, parent);
+                // No save was started, such as when the file dialog was
+                // cancelled: nothing goes on.
+                if self.job.is_none() {
+                    self.after_save = None;
+                }
+            }
+            Some(Some(false)) => {
+                self.unsaved_prompt = None;
+                self.proceed(ctx, action);
+            }
+            Some(None) => self.unsaved_prompt = None,
+            None => {}
+        }
+    }
+
     fn close_dataset(&mut self) {
         sensor_workbench::query::forget_cached_aggregations();
+        self.saved_form = None;
         // Figures and shared plots are of the closed data.
         self.figures = combined_view::Figures::default();
         self.shared_plots.lock().clear();
@@ -1185,6 +1299,7 @@ impl Desktop {
                     self.status =
                         format!("Added {added} sources. Save dataset to keep the changes.");
                 } else if !scan.sources.is_empty() {
+                    self.saved_form = None;
                     let doc = Document::new(workspace, scan.id.clone());
                     self.view_displays.clear();
                     self.plot_controls.clear();
@@ -1209,10 +1324,17 @@ impl Desktop {
             }
             Ok(Finished::Opened(doc, revision, workspace)) => {
                 self.open_document(doc, revision, workspace);
+                // As opened, after the tabs it opens with.
+                self.saved_form = self
+                    .document
+                    .as_ref()
+                    .zip(self.revision.as_ref())
+                    .and_then(|(doc, revision)| project::saved_form(doc, revision).ok());
             }
             Ok(Finished::Merged(dataset)) => {
                 let (doc, revision, workspace) = dataset.into_parts();
                 self.open_document(doc, revision, workspace);
+                self.saved_form = None;
                 self.project_path = "merged-dataset.swb".into();
                 self.status = format!(
                     "Merged {} sources. Save dataset to keep the result.",
@@ -1250,8 +1372,13 @@ impl Desktop {
             Ok(Finished::TableCategories(version, field, result)) => {
                 self.finish_table_categories(version, field, result);
             }
-            Ok(Finished::Saved) => self.status = "Saved.".into(),
+            Ok(Finished::Saved) => {
+                self.saved_form = self.saving_form.take();
+                self.status = "Saved.".into();
+            }
             Ok(Finished::DatasetSaved(path)) => {
+                self.saved_form = self.saving_form.take();
+                self.resume = self.after_save.take();
                 self.project_path = path.to_string_lossy().into_owned();
                 self.status = format!("Dataset saved to {}.", path.display());
             }
@@ -1659,6 +1786,20 @@ impl Desktop {
         if confirm {
             self.dataset_dialog = None;
             match dialog {
+                // These replace the open dataset.
+                DatasetDialog::Merge | DatasetDialog::Open | DatasetDialog::OpenDataset => {
+                    self.unless_unsaved(ctx, Unsaved::Dialog(dialog));
+                }
+                _ => self.confirm_dataset_dialog(ctx, dialog),
+            }
+        } else if cancel || response.should_close() {
+            self.dataset_dialog = None;
+        }
+    }
+
+    fn confirm_dataset_dialog(&mut self, ctx: &egui::Context, dialog: DatasetDialog) {
+        {
+            match dialog {
                 DatasetDialog::Scan => self.start_scan(ctx),
                 DatasetDialog::Merge => {
                     let paths = self.merge_paths.clone();
@@ -1683,6 +1824,10 @@ impl Desktop {
                 DatasetDialog::SaveDataset => unreachable!(),
                 DatasetDialog::Save => {
                     if let Some(doc) = self.document.clone() {
+                        self.saving_form = self
+                            .revision
+                            .as_ref()
+                            .and_then(|revision| project::saved_form(&doc, revision).ok());
                         let path = PathBuf::from(self.document_path.trim());
                         self.run(ctx, "Saving view…", move || {
                             doc.save(&path)?;
@@ -1691,8 +1836,6 @@ impl Desktop {
                     }
                 }
             }
-        } else if cancel || response.should_close() {
-            self.dataset_dialog = None;
         }
     }
 
@@ -1724,6 +1867,7 @@ impl Desktop {
         }
         let doc = doc.clone();
         let revision = Arc::clone(revision);
+        self.saving_form = project::saved_form(&doc, &revision).ok();
         self.run(ctx, "Saving dataset…", move || {
             project::save(&path, &doc, &revision)?;
             Ok(Finished::DatasetSaved(path))
@@ -3203,6 +3347,22 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, parent: &mut eframe::Frame) {
         self.poll_scan_progress();
         self.poll();
+        if self.job.is_none() {
+            // A save that ended otherwise than saved leaves nothing to resume.
+            self.saving_form = None;
+            self.after_save = None;
+        }
+        if let Some(action) = self.resume.take() {
+            self.proceed(ctx, action);
+        }
+        // Quitting asks first when the open dataset has unsaved changes.
+        if ctx.input(|input| input.viewport().close_requested())
+            && !self.quit_confirmed
+            && self.has_unsaved_changes()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.unsaved_prompt = Some(Unsaved::Quit);
+        }
         // Shared prepared plots take what the background cap leaves.
         self.shared_plots.lock().set_budget(
             self.background
@@ -3210,6 +3370,7 @@ impl eframe::App for Desktop {
                 .saturating_sub(self.background.bytes()),
         );
         let modal_open = self.dataset_dialog.is_some()
+            || self.unsaved_prompt.is_some()
             || self.show_about
             || self.attention.is_some()
             || self.show_dataset_tools
@@ -3270,7 +3431,7 @@ impl eframe::App for Desktop {
                             )
                             .clicked()
                         {
-                            self.close_dataset();
+                            self.unless_unsaved(ctx, Unsaved::Close);
                             ui.close_menu();
                         }
                     });
@@ -3521,6 +3682,7 @@ impl eframe::App for Desktop {
         self.combine_dialog(ctx);
         self.source_table_modal(ctx);
         self.dataset_popup(ctx, parent);
+        self.unsaved_popup(ctx, parent);
         self.show_attention_dialog(ctx);
         self.memory_settings(ctx);
         if self.show_about {

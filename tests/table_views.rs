@@ -1954,6 +1954,134 @@ fn local_completeness_counts_both_occurrences_of_a_repeated_hour() -> anyhow::Re
     Ok(())
 }
 
+/// The hour a source's clock goes back is passed twice: source-local time
+/// bins keep the two passes apart, a bin longer than the repeat holds both,
+/// and a line follows the readings in real time, starting the repeated hour
+/// again instead of going back and forth between the two.
+#[test]
+fn source_local_bins_and_lines_follow_the_clock_going_back() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        line_plot::{prepare_plot, SeriesData},
+        model::parse_time,
+        plot_view::{PlotGeneral, PlotSettings, PlotType},
+        table_view::{Aggregation, Statistic, TableHistory, TimeBin, TimeUnit},
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("monitor.csv"),
+        "timestamp,pm25\n\
+         2026-10-25T00:00:00Z,10\n\
+         2026-10-25T00:30:00Z,20\n\
+         2026-10-25T01:00:00Z,30\n\
+         2026-10-25T01:30:00Z,40\n\
+         2026-10-25T02:00:00Z,90\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let mut revision = ingest::scan_with_options(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+        ingest::ScanOptions {
+            source_time_zone: Some(chrono_tz::Europe::London),
+            ..Default::default()
+        },
+        &ingest::ScanCancellation::default(),
+        |_| {},
+    )?;
+    revision.sources[0].schema.sampling_seconds = Some(1800);
+    let pm = "particle-monitor_PM2.5";
+    let wall = |value: &str| parse_time(value, None, 0).map(Value::Timestamp);
+    let binned = |hours: u32| -> anyhow::Result<Vec<Vec<Value>>> {
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(TableEdit::Aggregate {
+            specification: Aggregation {
+                confidence: 95,
+                time_basis: Default::default(),
+                group_by: Vec::new(),
+                values: vec![pm.into()],
+                statistics: vec![Statistic::Count, Statistic::Mean],
+                time: Some(TimeBin {
+                    field: "timestamp".into(),
+                    amount: hours,
+                    unit: TimeUnit::Hour,
+                }),
+                calendar: None,
+                completeness: None,
+            },
+        })?;
+        let table = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+        table.read(&workspace, &revision, 0..10)
+    };
+    // Hourly: 01:00 British Summer Time, 01:00 GMT, then 02:00.
+    assert_eq!(
+        binned(1)?,
+        [
+            vec![
+                wall("2026-10-25T01:00:00Z")?,
+                Value::Record(2),
+                Value::Number(15.0)
+            ],
+            vec![
+                wall("2026-10-25T01:00:00Z")?,
+                Value::Record(2),
+                Value::Number(35.0)
+            ],
+            vec![
+                wall("2026-10-25T02:00:00Z")?,
+                Value::Record(1),
+                Value::Number(90.0)
+            ],
+        ]
+    );
+    // Two-hour bins hold both passes of the hour: 00:00 to 02:00 lasted three.
+    assert_eq!(
+        binned(2)?,
+        [
+            vec![
+                wall("2026-10-25T00:00:00Z")?,
+                Value::Record(4),
+                Value::Number(25.0)
+            ],
+            vec![
+                wall("2026-10-25T02:00:00Z")?,
+                Value::Record(1),
+                Value::Number(90.0)
+            ],
+        ]
+    );
+
+    let plot = PlotSettings {
+        general: PlotGeneral {
+            plot_type: PlotType::Line,
+            x: vec!["timestamp".into()],
+            y: vec![pm.into()],
+            rows: Vec::new(),
+        },
+        ..PlotSettings::default()
+    };
+    let table = TableHistory::new(TableLayout::Full).settings()?;
+    let series = prepare_plot(&workspace, &revision, &table, &plot)?;
+    let SeriesData::Paths(paths) = &series[0].data else {
+        panic!("a line plot draws paths");
+    };
+    let at = |value: &str| -> anyhow::Result<f64> { Ok(parse_time(value, None, 0)? as f64) };
+    assert_eq!(
+        paths[0],
+        [
+            (at("2026-10-25T01:00:00Z")?, Some(10.0)),
+            (at("2026-10-25T01:30:00Z")?, Some(20.0)),
+            (at("2026-10-25T01:00:00Z")?, None),
+            (at("2026-10-25T01:00:00Z")?, Some(30.0)),
+            (at("2026-10-25T01:30:00Z")?, Some(40.0)),
+            (at("2026-10-25T02:00:00Z")?, Some(90.0)),
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn aggregations_give_standard_errors_and_confidence_intervals() -> anyhow::Result<()> {
     use sensor_workbench::{

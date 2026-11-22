@@ -494,6 +494,16 @@ pub fn prepare_plot(
         .iter()
         .any(|name| name == IDENTIFIER)
         .then(|| include(IDENTIFIER));
+    // Readings over source-local time follow the clock of their source, which
+    // goes back an hour once a year and forward once: lines follow them in
+    // real (UTC) time, so the repeated hour is a second trace rather than a
+    // zigzag between two hours, and the skipped hour is no gap.
+    let real_slot = (time_x
+        && !table.is_aggregated()
+        && table.time_basis == crate::table_view::TimeBasis::SourceLocal
+        && revision.has_local_time()
+        && plot.general.x.iter().any(|x| x == "timestamp"))
+    .then(|| include("timestamp_utc"));
     let mut projection = table.clone();
     projection.sort = None;
     projection.fields = Some(fields);
@@ -504,8 +514,12 @@ pub fn prepare_plot(
     let mut source_intervals = BTreeMap::<String, (usize, Vec<Option<i64>>)>::new();
     let window_ms = table.aggregation_time_bin().map(|bin| bin.width_ms());
     type Band = [Option<(f64, f64)>; 4];
-    type Paths =
-        BTreeMap<(Value, Option<usize>, Option<i64>), (Vec<(f64, Option<f64>)>, Vec<Band>)>;
+    /// Each path's points, their bands, and the real times of readings over
+    /// source-local time.
+    type Paths = BTreeMap<
+        (Value, Option<usize>, Option<i64>),
+        (Vec<(f64, Option<f64>)>, Vec<Band>, Vec<f64>),
+    >;
     // Intern grouping values once per row and retain an independent path map
     // for each axis pairing. Rows without valid measurements never form a legend item.
     let mut groups: BTreeMap<Vec<Value>, Vec<Paths>> = BTreeMap::new();
@@ -562,6 +576,13 @@ pub fn prepare_plot(
                 let Some(time) = x_value(&row[x_slot]) else {
                     continue;
                 };
+                let real = match (real_slot, x.as_str()) {
+                    (Some(slot), "timestamp") => match row[slot] {
+                        Value::Timestamp(utc) => utc as f64,
+                        _ => time,
+                    },
+                    _ => time,
+                };
                 for (y_index, (&y_slot, paths)) in y_slots.iter().zip(pairs).enumerate() {
                     let number = match row[y_slot] {
                         Value::Number(n) if n.is_finite() => Some(n),
@@ -595,6 +616,7 @@ pub fn prepare_plot(
                     path.0.push((time, number));
                     path.1
                         .push([spread(sd), spread(se), low.zip(high), q1.zip(q3)]);
+                    path.2.push(real);
                 }
             }
         }
@@ -618,32 +640,50 @@ pub fn prepare_plot(
             };
             let (paths, bands): (Vec<_>, Vec<_>) = paths
                 .into_iter()
-                .filter(|(_, (path, _))| path.iter().any(|point| point.1.is_some()))
-                .map(|((_, _, interval), (mut path, mut band))| {
-                    if !path.is_sorted_by(|a, b| a.0 <= b.0) {
-                        let mut order: Vec<_> = path.into_iter().zip(band).collect();
-                        // Stable, so readings at one X keep their table order.
-                        order.sort_by(|(a, _), (b, _)| a.0.total_cmp(&b.0));
-                        (path, band) = order.into_iter().unzip();
-                    }
-                    if let Some(interval) = interval {
-                        let max_gap = interval.saturating_add((interval / 4).max(1)) as f64;
-                        let mut previous: Option<f64> = None;
-                        let mut with_breaks = Vec::with_capacity(path.len());
-                        let mut band_breaks = Vec::with_capacity(band.len());
-                        for (point, spread) in path.into_iter().zip(band) {
-                            if previous.is_some_and(|time| point.0 - time > max_gap) {
-                                with_breaks.push((point.0, None));
-                                band_breaks.push([None; 4]);
-                            }
-                            previous = Some(point.0);
-                            with_breaks.push(point);
-                            band_breaks.push(spread);
+                .filter(|(_, (path, _, _))| path.iter().any(|point| point.1.is_some()))
+                .map(|((_, _, interval), (mut path, mut band, mut real))| {
+                    // In real time order: the readings' own times, or their X.
+                    let follows_clock = real_slot.is_some() && x == "timestamp";
+                    if !real.is_sorted() {
+                        let mut order: Vec<_> = path
+                            .into_iter()
+                            .zip(band)
+                            .zip(real)
+                            .map(|((point, spread), real)| (point, spread, real))
+                            .collect();
+                        // Stable, so readings at one time keep their table order.
+                        order.sort_by(|(_, _, a), (_, _, b)| a.total_cmp(b));
+                        (path, band, real) = (Vec::new(), Vec::new(), Vec::new());
+                        for (point, spread, time) in order {
+                            path.push(point);
+                            band.push(spread);
+                            real.push(time);
                         }
-                        (with_breaks, band_breaks)
-                    } else {
-                        (path, band)
                     }
+                    let max_gap = interval
+                        .map(|interval| interval.saturating_add((interval / 4).max(1)) as f64);
+                    if max_gap.is_none() && !follows_clock {
+                        return (path, band);
+                    }
+                    let mut previous: Option<(f64, f64)> = None;
+                    let mut with_breaks = Vec::with_capacity(path.len());
+                    let mut band_breaks = Vec::with_capacity(band.len());
+                    for ((point, spread), time) in path.into_iter().zip(band).zip(real) {
+                        // A reading too late breaks the line, and so does the
+                        // clock going back, where the repeated hour starts again.
+                        let broken = previous.is_some_and(|(x, previous)| {
+                            max_gap.is_some_and(|gap| time - previous > gap)
+                                || (follows_clock && point.0 < x)
+                        });
+                        if broken {
+                            with_breaks.push((point.0, None));
+                            band_breaks.push([None; 4]);
+                        }
+                        previous = Some((point.0, time));
+                        with_breaks.push(point);
+                        band_breaks.push(spread);
+                    }
+                    (with_breaks, band_breaks)
                 })
                 .unzip();
             if !paths.is_empty() {

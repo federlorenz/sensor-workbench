@@ -344,6 +344,33 @@ fn include_source(
             clock_unset: true,
         });
     } else {
+        if let Some(skipped) = &source.skipped_times {
+            issues.push(Issue {
+                path: input.sheet.as_ref().map_or_else(
+                    || source.path.clone(),
+                    |sheet| format!("{} [{sheet}]", source.path),
+                ),
+                detail: format!(
+                    "{} {} left out: local times that do not exist in {}, because the clock moved \
+                     forward past them (the first is {:?} at source record {}). The rest of the \
+                     file was imported.",
+                    skipped.rows,
+                    if skipped.rows == 1 {
+                        "reading was"
+                    } else {
+                        "readings were"
+                    },
+                    source.schema.time_zone.map_or_else(
+                        || "the schema's time zone".to_owned(),
+                        |zone| zone.to_string()
+                    ),
+                    skipped.first_value,
+                    skipped.first_record,
+                ),
+                input: None,
+                clock_unset: false,
+            });
+        }
         sources.push(source);
     }
 }
@@ -526,12 +553,13 @@ fn check_records(
         .map(|field| (field, header.get(&field.source).copied()))
         .collect();
     let mut checked = 0;
+    let mut clock = SourceClock::default();
     for _ in 0..SCHEMA_TEST_ROWS {
         let Some((record, row)) = next()? else { break };
         if row.iter().all(|cell| cell.trim().is_empty()) {
             continue;
         }
-        row_timestamp(schema, header[&schema.timestamp], record, &row)?;
+        clock.time(schema, header[&schema.timestamp], record, &row)?;
         for (field, column) in &numbers {
             numeric_value(field, present(&row, *column, schema), record)?;
         }
@@ -630,27 +658,83 @@ fn present<'a>(row: &'a [String], column: Option<usize>, schema: &Schema) -> Opt
         })
 }
 
-fn row_timestamp(schema: &Schema, column: usize, record: u32, row: &[String]) -> Result<i64> {
-    let raw = present(row, Some(column), schema)
-        .with_context(|| format!("Missing timestamp at source record {record}"))?;
-    schema
-        .parse_timestamp(raw)
-        .with_context(|| format!("Invalid timestamp {raw:?} at source record {record}"))
+/// Reads a source's timestamps in file order, placing local times around a
+/// clock change: a time the clock passed twice is the first time until the
+/// readings have passed it, then the second; a time the clock skipped is a
+/// reading left out, counted for the scan to report.
+#[derive(Default)]
+struct SourceClock {
+    last: Option<i64>,
+    skipped: usize,
+    first_skipped: Option<(u32, String)>,
+}
+
+impl SourceClock {
+    /// The reading's time, or `None` for a local time the clock skipped.
+    fn time(
+        &mut self,
+        schema: &Schema,
+        column: usize,
+        record: u32,
+        row: &[String],
+    ) -> Result<Option<i64>> {
+        let raw = present(row, Some(column), schema)
+            .with_context(|| format!("Missing timestamp at source record {record}"))?;
+        let parsed = schema
+            .parse_source_time(raw)
+            .with_context(|| format!("Invalid timestamp {raw:?} at source record {record}"))?;
+        let time = match parsed {
+            SourceTime::At(time) => time,
+            SourceTime::Repeated(first, second) => {
+                if self.last.is_some_and(|last| last > first) {
+                    second
+                } else {
+                    first
+                }
+            }
+            SourceTime::Skipped => {
+                self.skipped += 1;
+                self.first_skipped
+                    .get_or_insert_with(|| (record, raw.to_owned()));
+                return Ok(None);
+            }
+        };
+        self.last = Some(time);
+        Ok(Some(time))
+    }
+
+    fn skipped(&self) -> Option<SkippedTimes> {
+        let (record, value) = self.first_skipped.clone()?;
+        Some(SkippedTimes {
+            rows: self.skipped,
+            first_record: record,
+            first_value: value,
+        })
+    }
 }
 
 fn numeric_value(field: &Field, value: Option<&str>, record: u32) -> Result<Option<f64>> {
-    value.map(finite).transpose().with_context(|| {
-        format!(
-            "Invalid value {value:?} in {} at source record {record}",
-            field.source
-        )
-    })
+    value
+        .map(finite)
+        .transpose()
+        .map(Option::flatten)
+        .with_context(|| {
+            format!(
+                "Invalid value {value:?} in {} at source record {record}",
+                field.source
+            )
+        })
 }
 
-fn finite(value: &str) -> Result<f64> {
+/// A number, or missing for NaN, which loggers write for a reading they
+/// could not take.
+fn finite(value: &str) -> Result<Option<f64>> {
     let number: f64 = value.parse()?;
+    if number.is_nan() {
+        return Ok(None);
+    }
     ensure!(number.is_finite(), "Expected a finite number");
-    Ok(number)
+    Ok(Some(number))
 }
 
 enum Values {
@@ -661,6 +745,7 @@ enum Values {
 struct ImportedRows {
     shards: Vec<Shard>,
     field_cadence_ms: BTreeMap<String, i64>,
+    skipped_times: Option<SkippedTimes>,
 }
 
 fn import_rows(
@@ -685,6 +770,7 @@ fn import_rows(
                 .then(crate::cadence::Spacing::default)
         })
         .collect();
+    let mut clock = SourceClock::default();
     loop {
         let mut records = Vec::new();
         let mut timestamps = Vec::new();
@@ -701,7 +787,9 @@ fn import_rows(
             if row.iter().all(|cell| cell.trim().is_empty()) {
                 continue;
             }
-            let time = row_timestamp(schema, header[&schema.timestamp], record, &row)?;
+            let Some(time) = clock.time(schema, header[&schema.timestamp], record, &row)? else {
+                continue;
+            };
             for (((field, index), values), spacing) in schema
                 .fields
                 .iter()
@@ -756,6 +844,19 @@ fn import_rows(
             columns: None,
         });
     }
+    if let (true, Some(skipped)) = (shards.is_empty(), clock.skipped()) {
+        bail!(
+            "All {} readings have local times that do not exist in {}, because the clock \
+             moved forward past them (the first is {:?} at source record {})",
+            skipped.rows,
+            schema.time_zone.map_or_else(
+                || "the schema's time zone".to_owned(),
+                |zone| zone.to_string()
+            ),
+            skipped.first_value,
+            skipped.first_record,
+        );
+    }
     ensure!(!shards.is_empty(), "The file contains no data records");
     let field_cadence_ms = schema
         .fields
@@ -766,6 +867,7 @@ fn import_rows(
     Ok(ImportedRows {
         shards,
         field_cadence_ms,
+        skipped_times: clock.skipped(),
     })
 }
 
@@ -996,6 +1098,7 @@ impl Input<'_> {
         let ImportedRows {
             mut shards,
             field_cadence_ms,
+            skipped_times,
         } = import_rows(staging.path(), &key, schema, header, || {
             self.cancellation.check()?;
             next()
@@ -1034,6 +1137,7 @@ impl Input<'_> {
             scan_tags: Vec::new(),
             length_ms: None,
             median_gap_ms: None,
+            skipped_times,
         };
         self.db.execute(
             "INSERT OR REPLACE INTO imported_sources (id, payload) VALUES (?1, ?2)",
@@ -1796,6 +1900,7 @@ fn concatenate_sources(sources: Vec<Source>) -> Result<Vec<Source>> {
             scan_tags: Vec::new(),
             length_ms: None,
             median_gap_ms: None,
+            skipped_times: None,
         });
         combined.shards.extend(source.shards);
     }

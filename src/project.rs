@@ -60,6 +60,21 @@ fn payload(document: &Document, revision: &Revision) -> Result<(String, String)>
     ))
 }
 
+/// What a save of this dataset keeps, to tell whether it has changes a save
+/// would keep: the document and the revision as saved, without the tab that
+/// happened to be selected.
+pub fn saved_form(document: &Document, revision: &Revision) -> Result<serde_json::Value> {
+    let (document, revision) = payload(document, revision)?;
+    let mut document: serde_json::Value = serde_json::from_str(&document)?;
+    if let Some(document) = document.as_object_mut() {
+        document.remove("active_view");
+    }
+    Ok(serde_json::json!([
+        document,
+        serde_json::from_str::<serde_json::Value>(&revision)?
+    ]))
+}
+
 fn fingerprint(payload: &(String, String)) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&(payload.0.len() as u64).to_le_bytes());
