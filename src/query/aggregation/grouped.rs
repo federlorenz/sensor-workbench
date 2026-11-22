@@ -34,7 +34,7 @@ fn add(
     included: Option<&[Option<&[bool]>]>,
 ) -> Result<()> {
     let batch = partial(
-        columns, kinds, len, keys, time, calendar, values, statistics, included,
+        columns, kinds, len, keys, time, None, calendar, values, statistics, included,
     )?;
     merge(groups, fresh, batch, statistics)
 }
@@ -77,6 +77,7 @@ pub(super) fn partial(
     len: usize,
     keys: &[usize],
     time: Option<(usize, &TimeBin)>,
+    local_bins: Option<(usize, SourceTimeZone)>,
     calendar: Option<(usize, &CalendarGrouping)>,
     values: &[usize],
     statistics: &[Statistic],
@@ -98,6 +99,15 @@ pub(super) fn partial(
         .as_ref()
         .map(|(column, bin)| Ok::<_, anyhow::Error>((column.i64()?, *bin)))
         .transpose()?;
+    // Source-local bins are keyed by their pass of the clock, from UTC.
+    let local_bins = local_bins
+        .map(|(index, zone)| Ok::<_, anyhow::Error>((columns[index].cast(&DataType::Int64)?, zone)))
+        .transpose()?;
+    let local_bins = local_bins
+        .as_ref()
+        .map(|(column, zone)| Ok::<_, anyhow::Error>((column.i64()?, *zone)))
+        .transpose()?;
+    let mut memo = None;
     let calendar = calendar
         .as_ref()
         .map(|(column, spec)| Ok::<_, anyhow::Error>((column.i64()?, *spec)))
@@ -115,7 +125,12 @@ pub(super) fn partial(
                 let Some(timestamp) = timestamps.get(index) else {
                     continue;
                 };
-                Some(bin.start(timestamp)?)
+                Some(match &local_bins {
+                    Some((utc, zone)) => {
+                        local_window_key(bin, timestamp, *zone, utc.get(index), &mut memo)?
+                    }
+                    None => bin.start(timestamp)?,
+                })
             } else {
                 None
             };

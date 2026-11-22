@@ -140,9 +140,32 @@ pub struct Schema {
     pub csv: CsvLayout,
 }
 
+/// A source timestamp read in the schema's time zone. Around a clock change
+/// a local time can happen twice, when the clock goes back, or not at all,
+/// when it goes forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceTime {
+    At(i64),
+    /// A local time the clock passed twice: the first and the second time.
+    Repeated(i64, i64),
+    /// A local time the clock skipped.
+    Skipped,
+}
+
 impl Schema {
     pub(crate) fn parse_timestamp(&self, value: &str) -> Result<i64> {
-        parse_time_in_zone(
+        match self.parse_source_time(value)? {
+            SourceTime::At(time) | SourceTime::Repeated(time, _) => Ok(time),
+            SourceTime::Skipped => anyhow::bail!(
+                "Local timestamp does not exist in {}: the clock moved forward past it",
+                self.time_zone
+                    .map_or_else(String::new, |zone| zone.to_string())
+            ),
+        }
+    }
+
+    pub(crate) fn parse_source_time(&self, value: &str) -> Result<SourceTime> {
+        parse_source_time(
             value,
             self.timestamp_format.as_deref(),
             self.utc_offset_minutes,
@@ -571,7 +594,10 @@ pub fn is_reserved_metadata_name(name: &str) -> bool {
 }
 
 pub fn parse_time(value: &str, format: Option<&str>, offset: i32) -> Result<i64> {
-    parse_time_in_zone(value, format, offset, None)
+    match parse_source_time(value, format, offset, None)? {
+        SourceTime::At(time) | SourceTime::Repeated(time, _) => Ok(time),
+        SourceTime::Skipped => anyhow::bail!("Invalid local timestamp"),
+    }
 }
 
 pub fn parse_utc_range_bound(input: &str, upper: bool, time_only: bool) -> Result<i64> {
@@ -590,19 +616,19 @@ pub fn parse_utc_range_bound(input: &str, upper: bool, time_only: bool) -> Resul
     Ok(time + if upper && date_only { 86_399_999 } else { 0 })
 }
 
-fn parse_time_in_zone(
+fn parse_source_time(
     value: &str,
     format: Option<&str>,
     offset: i32,
     time_zone: Option<chrono_tz::Tz>,
-) -> Result<i64> {
+) -> Result<SourceTime> {
     if let Ok(time) = DateTime::parse_from_rfc3339(value) {
-        return Ok(time.timestamp_millis());
+        return Ok(SourceTime::At(time.timestamp_millis()));
     }
     let zone = FixedOffset::east_opt(offset * 60).context("Invalid UTC offset")?;
     if let Some(format) = format {
         if let Ok(time) = DateTime::parse_from_str(value, format) {
-            return Ok(time.timestamp_millis());
+            return Ok(SourceTime::At(time.timestamp_millis()));
         }
     }
     let time = match format {
@@ -619,19 +645,20 @@ fn parse_time_in_zone(
             })?,
     };
     if let Some(zone) = time_zone {
-        return match zone.from_local_datetime(&time) {
-            chrono::LocalResult::Single(timestamp) => Ok(timestamp.timestamp_millis()),
-            chrono::LocalResult::Ambiguous(..) => anyhow::bail!(
-                "Local timestamp is ambiguous in {zone}; provide an explicit UTC offset"
-            ),
-            chrono::LocalResult::None => anyhow::bail!("Local timestamp does not exist in {zone}"),
-        };
+        return Ok(match zone.from_local_datetime(&time) {
+            chrono::LocalResult::Single(timestamp) => SourceTime::At(timestamp.timestamp_millis()),
+            chrono::LocalResult::Ambiguous(first, second) => {
+                SourceTime::Repeated(first.timestamp_millis(), second.timestamp_millis())
+            }
+            chrono::LocalResult::None => SourceTime::Skipped,
+        });
     }
-    Ok(zone
-        .from_local_datetime(&time)
-        .single()
-        .context("Invalid local timestamp")?
-        .timestamp_millis())
+    Ok(SourceTime::At(
+        zone.from_local_datetime(&time)
+            .single()
+            .context("Invalid local timestamp")?
+            .timestamp_millis(),
+    ))
 }
 
 pub fn time_label(value: i64) -> String {
@@ -696,6 +723,18 @@ pub struct Source {
     /// Median positive interval between distinct timestamps, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub median_gap_ms: Option<i64>,
+    /// Readings left out at import because their local time does not exist
+    /// in the schema's time zone (the clock moved forward past it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_times: Option<SkippedTimes>,
+}
+
+/// Readings a source's import left out for local times its clock skipped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedTimes {
+    pub rows: usize,
+    pub first_record: u32,
+    pub first_value: String,
 }
 
 impl Source {
@@ -789,6 +828,25 @@ impl SourceTimeZone {
             }
         };
         utc_ms.saturating_add(i64::from(offset.local_minus_utc()) * 1000)
+    }
+
+    /// When the clock passes the whole wall-clock span `[start, start +
+    /// width)` twice, as in the hour a clock goes back, the UTC time it starts
+    /// the second time.
+    pub(crate) fn second_pass_start(self, start: i64, width: i64) -> Option<i64> {
+        let Self::Named(zone) = self else {
+            return None;
+        };
+        let resolve = |wall_ms: i64| {
+            let wall = DateTime::from_timestamp_millis(wall_ms)?.naive_utc();
+            Some(zone.from_local_datetime(&wall))
+        };
+        match (resolve(start)?, resolve(start.checked_add(width - 1)?)?) {
+            (chrono::LocalResult::Ambiguous(_, second), chrono::LocalResult::Ambiguous(..)) => {
+                Some(second.timestamp_millis())
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn wall_interval_width(self, start: i64, width: i64) -> Option<i64> {
