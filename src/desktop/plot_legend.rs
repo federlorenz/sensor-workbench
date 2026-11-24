@@ -1,3 +1,4 @@
+use super::plot_render::styled::{opaque, Stroke};
 use anyhow::{anyhow, Result};
 use plotters::{
     coord::Shift,
@@ -5,6 +6,28 @@ use plotters::{
     style::text_anchor::{HPos, Pos, VPos},
 };
 use sensor_workbench::plot_view::{LegendPosition, PlotLegend};
+
+/// How a legend box and its text look.
+#[derive(Clone, Copy)]
+pub(super) struct LegendLook {
+    pub fill: RGBAColor,
+    pub border: Stroke,
+    pub text: RGBAColor,
+    pub pixel_scale: f64,
+}
+
+impl LegendLook {
+    /// The automatic look: the background behind a faint frame, and text in
+    /// the foreground colour.
+    pub fn automatic(background: RGBColor, foreground: RGBColor, pixel_scale: f64) -> Self {
+        Self {
+            fill: opaque(background),
+            border: Stroke::new(foreground.mix(0.3), 1.0),
+            text: opaque(foreground),
+            pixel_scale,
+        }
+    }
+}
 
 /// How a legend entry shows its series.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +51,6 @@ pub(super) struct LegendLayout {
     spacing: i32,
     line_width: i32,
     stroke: u32,
-    frame: u32,
 }
 
 impl LegendLayout {
@@ -39,6 +61,7 @@ impl LegendLayout {
         (width, height): (i32, i32),
         (pixel_scale, text_size): (f64, u32),
         all_entries: bool,
+        key_length: Option<u32>,
     ) -> Result<Option<Self>> {
         let len = labels.len();
         if !settings.show || len == 0 {
@@ -52,7 +75,7 @@ impl LegendLayout {
         let em = |ems: f64| (f64::from(text_size) * ems * pixel_scale).round() as i32;
         let padding = em(0.4).max(1);
         let row = em(1.4);
-        let line_width = em(1.5);
+        let line_width = key_length.map_or_else(|| em(1.5), px);
         let key = line_width + em(0.5);
         let spacing = em(1.2);
         let max_columns =
@@ -117,7 +140,6 @@ impl LegendLayout {
             spacing,
             line_width,
             stroke: px(2).max(1) as u32,
-            frame: px(1).max(1) as u32,
         }))
     }
 
@@ -135,23 +157,20 @@ impl LegendLayout {
         area: &DrawingArea<DB, Shift>,
         (x, y): (i32, i32),
         font: &FontDesc<'_>,
-        (background, foreground): (RGBColor, RGBColor),
+        look: LegendLook,
         keys: impl Iterator<Item = (RGBColor, LegendKey)>,
     ) -> Result<()> {
         let (w, h) = self.size();
         let error = |error| anyhow!("{error}");
         area.draw(&Rectangle::new(
             [(x, y), (x + w, y + h)],
-            background.filled(),
+            look.fill.filled(),
         ))
         .map_err(error)?;
-        area.draw(&Rectangle::new(
-            [(x, y), (x + w, y + h)],
-            foreground.mix(0.3).stroke_width(self.frame),
-        ))
-        .map_err(error)?;
+        look.border
+            .draw_box(area, ((x, y), (x + w, y + h)), look.pixel_scale)?;
         let text = TextStyle::from(font.clone())
-            .color(&foreground)
+            .color(&look.text)
             .pos(Pos::new(HPos::Left, VPos::Center));
         let columns = self.widths.len();
         let mut offsets = Vec::with_capacity(columns);

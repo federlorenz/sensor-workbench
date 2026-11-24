@@ -903,6 +903,7 @@ pub struct PlotSettings {
     pub components: PlotComponents,
     pub axes: PlotAxes,
     pub references: PlotReferences,
+    pub style: crate::plot_style::PlotStyle,
 }
 
 impl PlotSettings {
@@ -917,15 +918,36 @@ impl PlotSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "section", rename_all = "snake_case")]
 pub enum PlotEdit {
-    General { settings: PlotGeneral },
-    Grouping { columns: BTreeSet<String> },
-    Legend { settings: PlotLegend },
-    Visual { settings: PlotVisual },
-    Canvas { settings: PlotCanvas },
-    Panel { settings: PlotPanel },
-    Components { settings: PlotComponents },
-    Axes { settings: PlotAxes },
-    References { settings: PlotReferences },
+    General {
+        settings: PlotGeneral,
+    },
+    Grouping {
+        columns: BTreeSet<String>,
+    },
+    Legend {
+        settings: PlotLegend,
+    },
+    Visual {
+        settings: PlotVisual,
+    },
+    Canvas {
+        settings: PlotCanvas,
+    },
+    Panel {
+        settings: PlotPanel,
+    },
+    Components {
+        settings: PlotComponents,
+    },
+    Axes {
+        settings: PlotAxes,
+    },
+    References {
+        settings: PlotReferences,
+    },
+    Style {
+        style: Box<crate::plot_style::PlotStyle>,
+    },
 }
 
 impl PlotEdit {
@@ -940,6 +962,7 @@ impl PlotEdit {
             Self::Components { .. } => "Set plot components",
             Self::Axes { .. } => "Set plot axes",
             Self::References { .. } => "Set reference lines",
+            Self::Style { .. } => "Set plot style",
         }
     }
 
@@ -959,6 +982,9 @@ impl PlotEdit {
         }
         if let Self::References { settings } = self {
             settings.validate()?;
+        }
+        if let Self::Style { style } = self {
+            style.validate()?;
         }
         if let Self::Panel { settings } = self {
             anyhow::ensure!(
@@ -988,6 +1014,7 @@ impl PlotEdit {
             Self::Components { settings } => plot.components.clone_from(settings),
             Self::Axes { settings } => plot.axes.clone_from(settings),
             Self::References { settings } => plot.references.clone_from(settings),
+            Self::Style { style } => plot.style.clone_from(style),
         }
     }
 }
