@@ -4,7 +4,7 @@ use crate::desktop::plot_fonts;
 use anyhow::{anyhow, Result};
 use plotters::{coord::Shift, prelude::*};
 use sensor_workbench::{
-    plot_style::{Color as StyleColor, Dash, LineLook, TextLook},
+    plot_style::{Color as StyleColor, Dash, LineLook, Marker, TextLook},
     plot_view::PlotFont,
 };
 
@@ -79,6 +79,87 @@ impl Stroke {
             pixel_scale,
         )
     }
+}
+
+/// How a legend entry shows its series: its colour, its line's width and
+/// dash, its marker, and the outline of a filled patch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::desktop) struct Swatch {
+    pub color: RGBAColor,
+    /// In reference pixels.
+    pub width: f64,
+    pub dash: Dash,
+    pub marker: Marker,
+    pub outline: Option<Stroke>,
+}
+
+/// Draw a marker of `radius` centred on `point`. The shapes other than the
+/// circle are sized to look about as heavy as it.
+pub(in crate::desktop) fn draw_marker<DB: DrawingBackend>(
+    area: &DrawingArea<DB, Shift>,
+    (x, y): (i32, i32),
+    radius: i32,
+    marker: Marker,
+    color: RGBAColor,
+) -> Result<()> {
+    let r = f64::from(radius);
+    let at = |scale: f64| (r * scale).round() as i32;
+    let fill = color.filled();
+    match marker {
+        Marker::Circle => area.draw(&Circle::new((x, y), radius, fill)),
+        Marker::Square => {
+            // The square of the circle's area.
+            let half = at(0.886);
+            area.draw(&Rectangle::new(
+                [(x - half, y - half), (x + half, y + half)],
+                fill,
+            ))
+        }
+        Marker::Triangle => {
+            let corner = |degrees: f64| {
+                let angle = degrees.to_radians();
+                (
+                    x + (1.3 * r * angle.cos()).round() as i32,
+                    y + (1.3 * r * angle.sin()).round() as i32,
+                )
+            };
+            area.draw(&Polygon::new(
+                vec![corner(-90.0), corner(30.0), corner(150.0)],
+                fill,
+            ))
+        }
+        Marker::Diamond => {
+            let reach = at(1.25);
+            area.draw(&Polygon::new(
+                vec![
+                    (x, y - reach),
+                    (x + reach, y),
+                    (x, y + reach),
+                    (x - reach, y),
+                ],
+                fill,
+            ))
+        }
+        Marker::Cross | Marker::Plus => {
+            let stroke = color.stroke_width((r / 2.5).round().max(1.0) as u32);
+            let (a, b) = if marker == Marker::Plus {
+                let reach = at(1.1);
+                (
+                    [(x - reach, y), (x + reach, y)],
+                    [(x, y - reach), (x, y + reach)],
+                )
+            } else {
+                let reach = at(0.8);
+                (
+                    [(x - reach, y - reach), (x + reach, y + reach)],
+                    [(x - reach, y + reach), (x + reach, y - reach)],
+                )
+            };
+            area.draw(&PathElement::new(a, stroke))
+                .and_then(|()| area.draw(&PathElement::new(b, stroke)))
+        }
+    }
+    .map_err(|error| anyhow!("{error}"))
 }
 
 pub(in crate::desktop) fn rgba(color: StyleColor) -> RGBAColor {

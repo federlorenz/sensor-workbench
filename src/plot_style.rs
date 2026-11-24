@@ -140,6 +140,189 @@ choice! {
     Rotation { Horizontal => "Horizontal", Vertical => "Vertical" }
 }
 
+choice! {
+    /// The colours series take in turn.
+    Palette {
+        Default => "Default (Tableau 10)",
+        OkabeIto => "Okabe–Ito (colour-blind safe)",
+        Greyscale => "Greyscale",
+        Viridis => "Viridis",
+    }
+}
+
+/// The default palette: Matplotlib's Tableau 10 colour cycle.
+pub const TABLEAU: [[u8; 3]; 10] = [
+    [31, 119, 180],
+    [255, 127, 14],
+    [44, 160, 44],
+    [214, 39, 40],
+    [148, 103, 189],
+    [140, 86, 75],
+    [227, 119, 194],
+    [127, 127, 127],
+    [188, 189, 34],
+    [23, 190, 207],
+];
+
+/// Okabe and Ito's palette, told apart with any common colour vision
+/// deficiency; black comes last as it reads like the axes.
+pub const OKABE_ITO: [[u8; 3]; 8] = [
+    [230, 159, 0],
+    [86, 180, 233],
+    [0, 158, 115],
+    [240, 228, 66],
+    [0, 114, 178],
+    [213, 94, 0],
+    [204, 121, 167],
+    [0, 0, 0],
+];
+
+impl Palette {
+    /// Whether colours run in order along a scale, spread over however many
+    /// series there are, rather than taking turns.
+    pub fn sequential(self) -> bool {
+        matches!(self, Self::Greyscale | Self::Viridis)
+    }
+
+    /// The colours taken in turn, for a palette that takes turns.
+    pub fn cycle(self) -> &'static [[u8; 3]] {
+        match self {
+            Self::OkabeIto => &OKABE_ITO,
+            _ => &TABLEAU,
+        }
+    }
+
+    /// The colour of series `rank` of `count` along a sequential palette:
+    /// from near-black, which keeps black medians and error bars visible on
+    /// it, to a light grey; or along Viridis short of its palest yellow,
+    /// which is hard to see on white.
+    pub fn along(self, rank: usize, count: usize) -> [u8; 3] {
+        let t = if count < 2 {
+            0.0
+        } else {
+            rank as f64 / (count - 1) as f64
+        };
+        match self {
+            Self::Greyscale => {
+                let level = (40.0 + t * 145.0).round() as u8;
+                [level; 3]
+            }
+            _ => crate::colormap::Colormap::Viridis.color(t * 0.85),
+        }
+    }
+}
+
+choice! {
+    /// A scatter marker's shape.
+    Marker {
+        Circle => "Circle",
+        Square => "Square",
+        Triangle => "Triangle",
+        Diamond => "Diamond",
+        Cross => "Cross (×)",
+        Plus => "Plus (+)",
+    }
+}
+
+/// How a series' marks look: its line, markers or filled shapes, and its
+/// legend entry. Unset, each takes the setting for all series, then the
+/// plot type's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeriesLook {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<Width>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dash: Option<Dash>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker: Option<Marker>,
+    /// Marker radius, in pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker_size: Option<u32>,
+    /// Opacity in percent: of markers, filled bars, boxes and bins, or
+    /// lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<u32>,
+    /// The legend's wording for the series; empty for the automatic name.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+impl SeriesLook {
+    pub const MARKER_SIZE: std::ops::RangeInclusive<u32> = 1..=30;
+    pub const OPACITY: std::ops::RangeInclusive<u32> = 0..=100;
+
+    /// Each setting from this look, or else from `fallback`.
+    pub fn or(&self, fallback: &Self) -> Self {
+        Self {
+            color: self.color.or(fallback.color),
+            width: self.width.or(fallback.width),
+            dash: self.dash.or(fallback.dash),
+            marker: self.marker.or(fallback.marker),
+            marker_size: self.marker_size.or(fallback.marker_size),
+            opacity: self.opacity.or(fallback.opacity),
+            label: if self.label.trim().is_empty() {
+                fallback.label.clone()
+            } else {
+                self.label.clone()
+            },
+        }
+    }
+}
+
+/// How the series look: a palette and settings for all of them, and each
+/// series' own, by its automatic legend name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeriesStyle {
+    #[serde(skip_serializing_if = "is_default")]
+    pub palette: Palette,
+    /// Settings for every series; its label is not used.
+    #[serde(skip_serializing_if = "is_default")]
+    pub all: SeriesLook,
+    /// Each series' own settings, by its automatic legend name. A series
+    /// the plot no longer draws keeps its settings until removed.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub each: std::collections::BTreeMap<String, SeriesLook>,
+    /// Legend entries in this order, by automatic name; others follow in
+    /// their automatic order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    /// The opacity of bands around lines, in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band_opacity: Option<u32>,
+    /// The edges of bars, histogram bins and boxes.
+    #[serde(skip_serializing_if = "is_default")]
+    pub outline: LineLook,
+}
+
+impl SeriesStyle {
+    /// The settings of the series named `key`, filled in from those for all
+    /// series.
+    pub fn look(&self, key: &str) -> SeriesLook {
+        let all = SeriesLook {
+            label: String::new(),
+            ..self.all.clone()
+        };
+        self.each.get(key).map_or(all.clone(), |own| own.or(&all))
+    }
+
+    /// `keys` in legend order: those placed first in the order they were
+    /// placed, then the rest as they come.
+    pub fn ordered<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut keys: Vec<&str> = keys.into_iter().collect();
+        keys.sort_by_key(|key| {
+            self.order
+                .iter()
+                .position(|placed| placed == key)
+                .unwrap_or(usize::MAX)
+        });
+        keys
+    }
+}
+
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
@@ -363,6 +546,8 @@ pub struct PlotStyle {
     pub legend: LegendStyle,
     #[serde(skip_serializing_if = "is_default")]
     pub panel_titles: TextLook,
+    #[serde(skip_serializing_if = "is_default")]
+    pub series: SeriesStyle,
 }
 
 impl PlotStyle {
@@ -405,6 +590,33 @@ impl PlotStyle {
             }
             check_date_format(&axis.date_format)
                 .map_err(|error| anyhow::anyhow!("{name}: {error}"))?;
+        }
+        let series = &self.series;
+        for (name, look) in std::iter::once(("All series", &series.all))
+            .chain(series.each.iter().map(|(key, look)| (key.as_str(), look)))
+        {
+            if let Some(size) = look.marker_size {
+                anyhow::ensure!(
+                    SeriesLook::MARKER_SIZE.contains(&size),
+                    "{name}: enter a marker size from {} to {}",
+                    SeriesLook::MARKER_SIZE.start(),
+                    SeriesLook::MARKER_SIZE.end()
+                );
+            }
+            for opacity in [
+                look.opacity,
+                (name == "All series")
+                    .then_some(series.band_opacity)
+                    .flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                anyhow::ensure!(
+                    SeriesLook::OPACITY.contains(&opacity),
+                    "{name}: enter an opacity from 0 to 100"
+                );
+            }
         }
         if let Some(length) = self.legend.key_length {
             anyhow::ensure!(
@@ -507,5 +719,54 @@ mod tests {
         assert!(check_date_format("%d %b %H:%M").is_ok());
         assert!(check_date_format("").is_ok());
         assert!(check_date_format("%Q").is_err());
+    }
+
+    #[test]
+    fn a_series_takes_its_own_settings_then_those_for_all() -> anyhow::Result<()> {
+        let mut series = SeriesStyle::default();
+        series.all.width = Some(Width::from_pixels(3.0));
+        series.all.marker = Some(Marker::Square);
+        series.all.label = "not a legend name".into();
+        series.each.insert(
+            "Kitchen".into(),
+            SeriesLook {
+                width: Some(Width::from_pixels(1.0)),
+                label: "Kitchen (north)".into(),
+                ..SeriesLook::default()
+            },
+        );
+        let kitchen = series.look("Kitchen");
+        assert_eq!(kitchen.width, Some(Width::from_pixels(1.0)));
+        assert_eq!(kitchen.marker, Some(Marker::Square));
+        assert_eq!(kitchen.label, "Kitchen (north)");
+        let bedroom = series.look("Bedroom");
+        assert_eq!(bedroom.width, Some(Width::from_pixels(3.0)));
+        assert_eq!(bedroom.label, "", "the label for all series names none");
+        series.order = vec!["Kitchen".into(), "Gone".into()];
+        assert_eq!(
+            series.ordered(["Bedroom", "Hall", "Kitchen"]),
+            ["Kitchen", "Bedroom", "Hall"]
+        );
+        let style = PlotStyle {
+            series,
+            ..PlotStyle::default()
+        };
+        let text = serde_json::to_string(&style)?;
+        assert_eq!(serde_json::from_str::<PlotStyle>(&text)?, style);
+        let mut wrong = style.clone();
+        wrong.series.each.get_mut("Kitchen").unwrap().opacity = Some(150);
+        assert!(wrong.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sequential_palettes_spread_over_the_series() {
+        assert_eq!(Palette::Greyscale.along(0, 3), [40; 3]);
+        assert_eq!(Palette::Greyscale.along(2, 3), [185; 3]);
+        assert_eq!(Palette::Greyscale.along(0, 1), [40; 3]);
+        let viridis_start = crate::colormap::Colormap::Viridis.color(0.0);
+        assert_eq!(Palette::Viridis.along(0, 4), viridis_start);
+        assert!(Palette::Viridis.sequential() && !Palette::OkabeIto.sequential());
+        assert_eq!(Palette::OkabeIto.cycle().len(), 8);
     }
 }

@@ -317,6 +317,31 @@ impl PlotDisplay {
         }
     }
 
+    /// The legend's series of `view`'s shown plot, in their automatic order,
+    /// with the colour each takes from `palette`; empty while it is not
+    /// shown.
+    pub(super) fn legend_series(
+        &self,
+        view: u64,
+        palette: sensor_workbench::plot_style::Palette,
+    ) -> Vec<(String, [u8; 3])> {
+        let (Some(key), Some(data)) = (&self.key, &self.data) else {
+            return Vec::new();
+        };
+        if key.view != view {
+            return Vec::new();
+        }
+        let panel_variables = &self.appearance.panel_variables;
+        series_colors(data, panel_variables, &mut self.view_colors())
+            .map(|colors| {
+                super::plot_render::legend_series(data, &colors, panel_variables, palette)
+                    .into_iter()
+                    .map(|(key, color)| (key, [color.0, color.1, color.2]))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The colours already given to the shown view's groups.
     fn view_colors(&self) -> SeriesColors {
         self.key

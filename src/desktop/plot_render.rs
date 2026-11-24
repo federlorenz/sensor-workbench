@@ -26,7 +26,7 @@ use plotters::{
 use sensor_workbench::{
     dataset::Value,
     line_plot::{LineIdentity, PlotSeries as PreparedSeries, SeriesData},
-    plot_style::{PlotStyle, Rotation},
+    plot_style::{Dash, Marker, Palette, PlotStyle, Rotation, SeriesStyle},
     plot_view::{
         arrange_panels, typed_title, BarStatistic, HistogramLayout, LegendPosition, LineStyle,
         PanelKey, PanelRef, PlotAxes, PlotCanvas, PlotComponents, PlotGeneral, PlotLegend,
@@ -38,20 +38,9 @@ use sensor_workbench::{
     scatter_fit::{agreement_point, significant_figures, Agreement, LinearFit},
 };
 use std::collections::{BTreeMap, BTreeSet};
-use styled::{faded, opaque, Stroke, TextStyles};
+use styled::{draw_marker, faded, opaque, Stroke, Swatch, TextStyles};
 
-const PALETTE: [[u8; 3]; 10] = [
-    [31, 119, 180],
-    [255, 127, 14],
-    [44, 160, 44],
-    [214, 39, 40],
-    [148, 103, 189],
-    [140, 86, 75],
-    [227, 119, 194],
-    [127, 127, 127],
-    [188, 189, 34],
-    [23, 190, 207],
-];
+const PALETTE: [[u8; 3]; 10] = sensor_workbench::plot_style::TABLEAU;
 
 /// Colours that stay with their group within a view. Each plot type and set
 /// of colour columns has its own palette, so colouring by site starts from the
@@ -209,21 +198,192 @@ pub(super) fn series_colors(
         .collect()
 }
 
-/// One legend entry per colour among the given series, in group order.
-fn legend_entries(
+/// How a series is drawn: its colour, from the palette or its own, the rest
+/// of its style, and its legend entry.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SeriesMark {
+    /// The automatic legend name, which names the series in the style.
+    pub key: String,
+    /// The legend's wording.
+    pub label: String,
+    pub color: RGBColor,
+    /// The opacity the style sets; unset, each plot type has its own.
+    pub opacity: Option<f64>,
+    /// Line width, in reference pixels.
+    pub width: f64,
+    pub dash: Dash,
+    pub marker: Marker,
+    /// Marker radius in reference pixels, where the style sets one.
+    pub marker_size: Option<u32>,
+}
+
+impl SeriesMark {
+    /// The colour at the style's opacity, or at `automatic`.
+    fn faded(&self, automatic: f64) -> RGBAColor {
+        faded(opaque(self.color), self.opacity.unwrap_or(automatic))
+    }
+
+    /// The legend's key for the series, opaque unless the style sets an
+    /// opacity, with the outline of a filled patch.
+    fn swatch(&self, outline: Option<Stroke>) -> Swatch {
+        Swatch {
+            color: self.faded(1.0),
+            width: self.width,
+            dash: self.dash,
+            marker: self.marker,
+            outline,
+        }
+    }
+}
+
+/// A palette's colour for one of the default colours, which the series were
+/// given in turn: the same place in the palette's own turns. Colours past
+/// the palette's end, and those made up beyond the default ten, are kept.
+fn recolor(color: RGBColor, palette: Palette) -> RGBColor {
+    if palette == Palette::Default {
+        return color;
+    }
+    let cycle = palette.cycle();
+    match PALETTE
+        .iter()
+        .position(|known| *known == [color.0, color.1, color.2])
+    {
+        Some(index) if index < cycle.len() => {
+            let [r, g, b] = cycle[index];
+            RGBColor(r, g, b)
+        }
+        _ => color,
+    }
+}
+
+/// How each series is drawn, from the colours it was given and the style.
+pub(super) fn series_marks(
     plot: &PreparedPlot,
     colors: &[RGBColor],
     panel_variables: &[String],
+    style: &SeriesStyle,
+) -> Vec<SeriesMark> {
+    let keys: Vec<String> = plot
+        .series
+        .iter()
+        .map(|line| line.identity.without(panel_variables).label(&plot.general))
+        .collect();
+    // A sequential palette spreads its colours over the legend's entries.
+    let ranks: BTreeMap<&str, usize> = if style.palette.sequential() {
+        let entries = legend_order(plot, &keys, panel_variables, 0..keys.len(), style);
+        let mut names: Vec<&str> = entries.iter().map(|&index| keys[index].as_str()).collect();
+        names.dedup();
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(rank, name)| (name, rank))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let count = ranks.len();
+    keys.iter()
+        .zip(colors)
+        .map(|(key, &color)| {
+            let look = style.look(key);
+            let given = match ranks.get(key.as_str()) {
+                Some(&rank) => {
+                    let [r, g, b] = style.palette.along(rank, count);
+                    RGBColor(r, g, b)
+                }
+                None => recolor(color, style.palette),
+            };
+            let (color, alpha) = look.color.map_or((given, 1.0), |color| {
+                let [r, g, b] = color.rgb;
+                (RGBColor(r, g, b), color.opacity())
+            });
+            let opacity = look.opacity.map(|percent| f64::from(percent) / 100.0);
+            SeriesMark {
+                key: key.clone(),
+                label: if look.label.trim().is_empty() {
+                    key.clone()
+                } else {
+                    look.label.trim().to_owned()
+                },
+                color,
+                opacity: match (opacity, alpha < 1.0) {
+                    (Some(opacity), _) => Some(opacity * alpha),
+                    (None, true) => Some(alpha),
+                    (None, false) => None,
+                },
+                width: look.width.map_or(2.0, |width| width.pixels()),
+                dash: look.dash.unwrap_or_default(),
+                marker: look.marker.unwrap_or_default(),
+                marker_size: look.marker_size,
+            }
+        })
+        .collect()
+}
+
+/// One series for each legend entry among the given series: each group
+/// once, in group order, then in the order the style gives.
+fn legend_order(
+    plot: &PreparedPlot,
+    keys: &[String],
+    panel_variables: &[String],
     series: impl Iterator<Item = usize>,
-) -> Vec<(String, RGBColor)> {
+    style: &SeriesStyle,
+) -> Vec<usize> {
     let mut entries = BTreeMap::new();
     for index in series {
-        let identity = plot.series[index].identity.without(panel_variables);
         entries
-            .entry(identity)
-            .or_insert_with_key(|identity| (identity.label(&plot.general), colors[index]));
+            .entry(plot.series[index].identity.without(panel_variables))
+            .or_insert(index);
     }
-    entries.into_values().collect()
+    let mut entries: Vec<usize> = entries.into_values().collect();
+    entries.sort_by_key(|&index| {
+        style
+            .order
+            .iter()
+            .position(|placed| *placed == keys[index])
+            .unwrap_or(usize::MAX)
+    });
+    entries
+}
+
+/// The legend's entries among the given series.
+fn legend_entries<'a>(
+    plot: &PreparedPlot,
+    marks: &'a [SeriesMark],
+    panel_variables: &[String],
+    series: impl Iterator<Item = usize>,
+    style: &SeriesStyle,
+) -> Vec<&'a SeriesMark> {
+    let keys: Vec<String> = marks.iter().map(|mark| mark.key.clone()).collect();
+    legend_order(plot, &keys, panel_variables, series, style)
+        .into_iter()
+        .map(|index| &marks[index])
+        .collect()
+}
+
+/// The legend's series in their automatic order, each with the colour the
+/// palette gives it, for styling each series.
+pub(super) fn legend_series(
+    plot: &PreparedPlot,
+    colors: &[RGBColor],
+    panel_variables: &[String],
+    palette: Palette,
+) -> Vec<(String, RGBColor)> {
+    if plot.general.plot_type == PlotType::Heatmap {
+        return Vec::new();
+    }
+    let style = SeriesStyle {
+        palette,
+        ..SeriesStyle::default()
+    };
+    let marks = series_marks(plot, colors, panel_variables, &style);
+    let mut entries: Vec<(String, RGBColor)> =
+        legend_entries(plot, &marks, panel_variables, 0..marks.len(), &style)
+            .into_iter()
+            .map(|mark| (mark.key.clone(), mark.color))
+            .collect();
+    entries.dedup_by(|a, b| a.0 == b.0);
+    entries
 }
 
 struct Panel {
@@ -336,7 +496,7 @@ fn panels(series: &[PreparedSeries], variables: &[String]) -> Vec<Panel> {
 fn draw_line_chunk<DB: DrawingBackend>(
     area: &DrawingArea<DB, Shift>,
     points: &[(i32, i32)],
-    color: RGBColor,
+    color: RGBAColor,
     stroke: u32,
 ) -> Result<()> {
     let draw_error = |error| anyhow!("{error}");
@@ -1622,6 +1782,7 @@ fn draw_plot<DB: DrawingBackend>(
         *references,
     );
     let panel_variables: &[String] = panel_variables;
+    let marks = series_marks(plot, colors, panel_variables, &style.series);
     let mut plot_box = None;
     let [r, g, b] = style
         .canvas
@@ -1874,9 +2035,21 @@ fn draw_plot<DB: DrawingBackend>(
     let y_area = panel_layout
         .y_label_area
         .unwrap_or(label_distance + widest_y_label + title_gap + y_title_height + px(2));
-    let all_entries = legend_entries(plot, colors, panel_variables, 0..series.len());
+    let all_entries = legend_entries(
+        plot,
+        &marks,
+        panel_variables,
+        0..series.len(),
+        &style.series,
+    );
     let (font, legend_text) = text_styles.resolve(&style.legend.entries, visual.legend_size)?;
     let legend_size = TextStyles::size(&style.legend.entries, visual.legend_size);
+    // The edges of bars, bins and boxes, and of their legend keys, where the
+    // style draws them.
+    let outline = Stroke::new(opaque(foreground), 1.0).styled(&[&style.series.outline]);
+    let patch_outline = (legend_key == LegendKey::Patch
+        && style.series.outline != Default::default())
+    .then_some(outline);
     let legend_look = plot_legend::LegendLook {
         fill: style.legend.fill.map_or(opaque(background), styled::rgba),
         border: Stroke::new(faded(opaque(foreground), 0.3), 1.0).styled(&[&style.legend.border]),
@@ -1895,7 +2068,7 @@ fn draw_plot<DB: DrawingBackend>(
             (width - 2 * gap, height / 3)
         };
         LegendLayout::new(
-            all_entries.iter().map(|(label, _)| label.clone()),
+            all_entries.iter().map(|mark| mark.label.clone()),
             settings,
             &font,
             bounds,
@@ -2516,12 +2689,15 @@ fn draw_plot<DB: DrawingBackend>(
                 |x: f64, y: f64| local(chart.plotting_area().map_coordinate(&(x, y / scale)));
             for &index in &panel.series {
                 let line = &series[index];
-                let color = colors[index];
+                let mark = &marks[index];
+                let color = mark.color;
                 records::check_cancelled()?;
                 let (offset, slot) = geometry.slots[index];
                 match &geometry.marks[index] {
                     Marks::Lines => {
                         let clip = !window.covers(geometry.extents[index]);
+                        let line_color = mark.faded(1.0);
+                        let line_stroke = (mark.width * pixel_scale).round().max(1.0) as u32;
                         // Draw contiguous chunks with one shared endpoint so
                         // cancellation can interrupt large paths without
                         // introducing visible breaks.
@@ -2534,14 +2710,24 @@ fn draw_plot<DB: DrawingBackend>(
                                     .map(|&(x, y)| to_pixel(x, y))
                                     .collect();
                                 points.dedup();
-                                draw_line_chunk(area, &thin_to_columns(&points), color, stroke)?;
+                                let points = thin_to_columns(&points);
+                                if mark.dash == Dash::Solid {
+                                    draw_line_chunk(area, &points, line_color, line_stroke)?;
+                                } else {
+                                    styled::draw_polyline(
+                                        area,
+                                        &points,
+                                        line_color.stroke_width(line_stroke),
+                                        mark.dash,
+                                    )?;
+                                }
                             }
                             Ok(())
                         };
                         if let Some(band) = line.bands.get(components.band) {
-                            let fill = color
-                                .mix(f64::from(components.band_opacity) / 100.0)
-                                .filled();
+                            let opacity =
+                                style.series.band_opacity.unwrap_or(components.band_opacity);
+                            let fill = color.mix(f64::from(opacity) / 100.0).filled();
                             for (path, spreads) in line.paths().iter().zip(band) {
                                 records::check_cancelled()?;
                                 for polygon in band_polygons(path, spreads, &window) {
@@ -2574,7 +2760,7 @@ fn draw_plot<DB: DrawingBackend>(
                                         area.draw(&Circle::new(
                                             to_pixel(point.0, point.1),
                                             px(3),
-                                            color.filled(),
+                                            line_color.filled(),
                                         ))
                                         .map_err(draw_error)?;
                                     }
@@ -2594,8 +2780,10 @@ fn draw_plot<DB: DrawingBackend>(
                         // but translucent ones darken as they pile up: the
                         // marker is drawn once, as opaque as all of them would
                         // be together.
-                        let radius = px(components.marker_size).max(1);
-                        let opacity = f64::from(components.marker_opacity) / 100.0;
+                        let radius = px(mark.marker_size.unwrap_or(components.marker_size)).max(1);
+                        let opacity = mark
+                            .opacity
+                            .unwrap_or(f64::from(components.marker_opacity) / 100.0);
                         let clip = !window.covers(geometry.extents[index]);
                         let mut order = Vec::new();
                         let mut counts = std::collections::HashMap::new();
@@ -2629,17 +2817,20 @@ fn draw_plot<DB: DrawingBackend>(
                             } else {
                                 stacked_opacity(opacity, counts[&point])
                             };
-                            area.draw(&Circle::new(point, radius, color.mix(alpha).filled()))
-                                .map_err(draw_error)?;
+                            draw_marker(area, point, radius, mark.marker, color.mix(alpha))?;
                         }
                     }
                     Marks::Bins { bottoms, tops } => {
                         let layout = components.histogram;
                         // Overlaid histograms show through each other.
-                        let fill = if layout == HistogramLayout::Overlay && panel.series.len() > 1 {
-                            color.mix(0.5).filled()
-                        } else {
-                            color.filled()
+                        let fill = match mark.opacity {
+                            Some(opacity) => color.mix(opacity).filled(),
+                            None if layout == HistogramLayout::Overlay
+                                && panel.series.len() > 1 =>
+                            {
+                                color.mix(0.5).filled()
+                            }
+                            None => color.filled(),
                         };
                         let mut outline = Vec::new();
                         for ((edge, bottom), top) in
@@ -2652,11 +2843,12 @@ fn draw_plot<DB: DrawingBackend>(
                                 if let Some([a, b]) =
                                     window.rectangle((edge[0], *top), (edge[1], *bottom))
                                 {
-                                    area.draw(&Rectangle::new(
-                                        [to_pixel(a.0, a.1), to_pixel(b.0, b.1)],
-                                        fill,
-                                    ))
-                                    .map_err(draw_error)?;
+                                    let corners = (to_pixel(a.0, a.1), to_pixel(b.0, b.1));
+                                    area.draw(&Rectangle::new([corners.0, corners.1], fill))
+                                        .map_err(draw_error)?;
+                                    if let Some(outline) = patch_outline {
+                                        outline.draw_box(area, corners, pixel_scale)?;
+                                    }
                                 }
                             }
                         }
@@ -2668,8 +2860,12 @@ fn draw_plot<DB: DrawingBackend>(
                             for piece in window.polyline(&outline) {
                                 let piece: Vec<_> =
                                     piece.into_iter().map(|(x, y)| to_pixel(x, y)).collect();
-                                area.draw(&PathElement::new(piece, color.stroke_width(stroke)))
-                                    .map_err(draw_error)?;
+                                Stroke {
+                                    color: mark.faded(1.0),
+                                    width: mark.width,
+                                    dash: mark.dash,
+                                }
+                                .draw(area, &piece, pixel_scale)?;
                             }
                         }
                     }
@@ -2680,11 +2876,16 @@ fn draw_plot<DB: DrawingBackend>(
                             if let Some([a, b]) = window
                                 .rectangle((centre - half, bar.top), (centre + half, bar.bottom))
                             {
-                                area.draw(&Rectangle::new(
-                                    [to_pixel(a.0, a.1), to_pixel(b.0, b.1)],
-                                    color.filled(),
-                                ))
-                                .map_err(draw_error)?;
+                                let corners = (to_pixel(a.0, a.1), to_pixel(b.0, b.1));
+                                let fill = match mark.opacity {
+                                    Some(opacity) => color.mix(opacity).filled(),
+                                    None => color.filled(),
+                                };
+                                area.draw(&Rectangle::new([corners.0, corners.1], fill))
+                                    .map_err(draw_error)?;
+                                if let Some(outline) = patch_outline {
+                                    outline.draw_box(area, corners, pixel_scale)?;
+                                }
                             }
                             if let Some(error) = bar.error {
                                 let ends = [(centre, bar.top - error), (centre, bar.top + error)];
@@ -2765,10 +2966,12 @@ fn draw_plot<DB: DrawingBackend>(
                                 .rectangle((centre - half, stats.q3), (centre + half, stats.q1))
                             {
                                 let corners = [to_pixel(a.0, a.1), to_pixel(b.0, b.1)];
-                                area.draw(&Rectangle::new(corners, color.mix(0.8).filled()))
-                                    .map_err(draw_error)?;
-                                area.draw(&Rectangle::new(corners, edge))
-                                    .map_err(draw_error)?;
+                                area.draw(&Rectangle::new(
+                                    corners,
+                                    color.mix(mark.opacity.unwrap_or(0.8)).filled(),
+                                ))
+                                .map_err(draw_error)?;
+                                outline.draw_box(area, (corners[0], corners[1]), pixel_scale)?;
                             }
                             let cap = (to_pixel(centre + half / 2.0, 0.0).0
                                 - to_pixel(centre, 0.0).0)
@@ -2852,7 +3055,7 @@ fn draw_plot<DB: DrawingBackend>(
                     let Marks::Points(scatter) = &geometry.marks[index] else {
                         continue;
                     };
-                    let color = colors[index];
+                    let color = marks[index].color;
                     if let Some(agreement) = scatter.agreement {
                         let (low, high) = agreement.limits();
                         for (value, style) in [
@@ -3046,10 +3249,15 @@ fn draw_plot<DB: DrawingBackend>(
                     x_pixels.end - x_pixels.start - 2 * inset,
                     y_pixels.end - y_pixels.start - 2 * inset,
                 );
-                let entries =
-                    legend_entries(plot, colors, panel_variables, panel.series.iter().copied());
+                let entries = legend_entries(
+                    plot,
+                    &marks,
+                    panel_variables,
+                    panel.series.iter().copied(),
+                    &style.series,
+                );
                 if let Some(legend) = LegendLayout::new(
-                    entries.iter().map(|(label, _)| label.clone()),
+                    entries.iter().map(|mark| mark.label.clone()),
                     settings,
                     &font,
                     (rectangle.2, rectangle.3),
@@ -3063,7 +3271,9 @@ fn draw_plot<DB: DrawingBackend>(
                         position,
                         &font,
                         legend_look,
-                        entries.iter().map(|(_, color)| (*color, legend_key)),
+                        entries
+                            .iter()
+                            .map(|mark| (mark.swatch(patch_outline), legend_key)),
                     )?;
                 }
             }
@@ -3126,7 +3336,9 @@ fn draw_plot<DB: DrawingBackend>(
                 position,
                 &font,
                 legend_look,
-                all_entries.iter().map(|(_, color)| (*color, legend_key)),
+                all_entries
+                    .iter()
+                    .map(|mark| (mark.swatch(patch_outline), legend_key)),
             )?;
         }
     }
@@ -3151,7 +3363,12 @@ mod tests {
         let mut pixels = vec![255; 80 * 100 * 3];
         {
             let area = BitMapBackend::with_buffer(&mut pixels, (80, 100)).into_drawing_area();
-            draw_line_chunk(&area, &[(40, 75), (40, 25), (41, 75), (43, 26)], RED, 2)?;
+            draw_line_chunk(
+                &area,
+                &[(40, 75), (40, 25), (41, 75), (43, 26)],
+                RED.into(),
+                2,
+            )?;
         }
         assert!(pixels
             .chunks_exact(3)
@@ -3246,10 +3463,16 @@ mod tests {
         let by_room = ["room".into()];
         let faceted_colors = series_colors(&faceted, &by_room, &mut SeriesColors::default())?;
         assert_eq!(
-            legend_entries(&faceted, &faceted_colors, &by_room, 0..2)
-                .into_iter()
-                .map(|(label, _)| label)
-                .collect::<Vec<_>>(),
+            legend_entries(
+                &faceted,
+                &series_marks(&faceted, &faceted_colors, &by_room, &SeriesStyle::default()),
+                &by_room,
+                0..2,
+                &SeriesStyle::default(),
+            )
+            .into_iter()
+            .map(|mark| mark.label.clone())
+            .collect::<Vec<_>>(),
             ["Site A", "Site B"]
         );
         let outside_image = render_line(
@@ -3496,7 +3719,7 @@ mod tests {
                     let area =
                         BitMapBackend::with_buffer(&mut pixels, (width as u32, height as u32))
                             .into_drawing_area();
-                    draw_line_chunk(&area, points, BLUE, stroke)?;
+                    draw_line_chunk(&area, points, BLUE.into(), stroke)?;
                 }
                 Ok(pixels)
             };
@@ -3590,9 +3813,14 @@ mod tests {
             [RGBColor(31, 119, 180); 2],
             "a fresh palette for the site alone"
         );
+        let marks = series_marks(&faceted, &paneled, &by_room, &SeriesStyle::default());
+        let entries = legend_entries(&faceted, &marks, &by_room, 0..2, &SeriesStyle::default());
         assert_eq!(
-            legend_entries(&faceted, &paneled, &by_room, 0..2),
-            [("House".to_owned(), paneled[0])]
+            entries
+                .iter()
+                .map(|mark| (mark.label.as_str(), mark.color))
+                .collect::<Vec<_>>(),
+            [("House", paneled[0])]
         );
 
         let figure = Figure {
@@ -3890,6 +4118,182 @@ mod tests {
         // Styled labels are written as asked.
         let formatted: String = style.y_axis.numbers.format(1234.4, format_number);
         assert_eq!(formatted, "1,234");
+        Ok(())
+    }
+
+    /// Series styles reach the marks of every plot type with series, and
+    /// their legend keys: palettes, a series' own colour, widths, markers,
+    /// outlines, legend wording and order.
+    #[test]
+    fn series_styles_reach_every_plot_type() -> Result<()> {
+        use sensor_workbench::plot_style::{Color, LineLook, SeriesLook, Width, OKABE_ITO};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        for (room, offset) in [("Kitchen", 0.0), ("Bedroom", 5.0), ("Hall", 9.0)] {
+            let folder = root.join("House").join(room);
+            std::fs::create_dir_all(&folder)?;
+            let mut body = String::from("timestamp,pm25,temperature_c\n");
+            for minute in 0..300 {
+                let value = offset + 10.0 + f64::from(minute % 10);
+                body.push_str(&format!(
+                    "2026-10-01T{:02}:{:02}:00Z,{value:.2},{:.1}\n",
+                    minute / 60,
+                    minute % 60,
+                    18.0 + f64::from((minute * 7 + room.len() as u32) % 13) / 2.0
+                ));
+            }
+            std::fs::write(folder.join("measure.csv"), body)?;
+        }
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            &root,
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let pm = "particle-monitor_PM2.5".to_owned();
+        let temperature = "particle-monitor_Temperature".to_owned();
+        let settings = |plot_type, x: Vec<String>| PlotSettings {
+            general: PlotGeneral {
+                plot_type,
+                x,
+                y: vec![pm.clone()],
+                rows: Vec::new(),
+            },
+            groups: ["room".to_owned()].into(),
+            ..PlotSettings::default()
+        };
+        let cases = [
+            ("line", settings(PlotType::Line, vec!["timestamp".into()])),
+            (
+                "scatter",
+                settings(PlotType::Scatter, vec![temperature.clone()]),
+            ),
+            ("bar", settings(PlotType::Bar, vec!["site".into()])),
+            ("histogram", settings(PlotType::Histogram, Vec::new())),
+            ("box", settings(PlotType::Box, Vec::new())),
+        ];
+        let magenta = [200, 0, 200];
+        let count = |image: &egui::ColorImage, [r, g, b]: [u8; 3]| {
+            image
+                .pixels
+                .iter()
+                .filter(|pixel| **pixel == egui::Color32::from_rgb(r, g, b))
+                .count()
+        };
+        let colourful = |image: &egui::ColorImage| {
+            image
+                .pixels
+                .iter()
+                .filter(|pixel| {
+                    let [r, g, b, _] = pixel.to_array();
+                    r.max(g).max(b) - r.min(g).min(b) > 40
+                })
+                .count()
+        };
+        for (name, settings) in cases {
+            let series = prepare_plot(&workspace, &revision, &table, &settings)?;
+            let plot = PreparedPlot::new(series, settings.general.clone(), vec![None]);
+            let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+            let draw = |style: &PlotStyle| {
+                render_bitmap(
+                    &Figure {
+                        plot: &plot,
+                        legend: &settings.legend,
+                        visual: &settings.visual,
+                        canvas: &settings.canvas,
+                        panel_variables: &[],
+                        panel_layout: PanelLayout::default(),
+                        colors: &colors,
+                        components: &settings.components,
+                        axes: &settings.axes,
+                        references: &settings.references,
+                        style,
+                    },
+                    96.0,
+                )
+            };
+            let save = |label: &str, image: &egui::ColorImage| -> Result<()> {
+                if let Some(out) = std::env::var_os("REVIEW_OUT") {
+                    let [width, height] = image.size;
+                    let bytes: Vec<u8> = image
+                        .pixels
+                        .iter()
+                        .flat_map(|p| [p.r(), p.g(), p.b()])
+                        .collect();
+                    let file = std::fs::File::create(
+                        std::path::PathBuf::from(out).join(format!("series-{name}-{label}.png")),
+                    )?;
+                    let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+                    encoder.set_color(png::ColorType::Rgb);
+                    encoder.set_depth(png::BitDepth::Eight);
+                    encoder.write_header()?.write_image_data(&bytes)?;
+                }
+                Ok(())
+            };
+            let plain = draw(&PlotStyle::default())?;
+            save("default", &plain)?;
+
+            // Okabe–Ito takes the default colours' places; Kitchen has its own
+            // colour, and comes first in the legend under its own name.
+            let mut style = PlotStyle::default();
+            style.series.palette = Palette::OkabeIto;
+            style.series.each.insert(
+                "Kitchen".into(),
+                SeriesLook {
+                    color: Some(Color::opaque(magenta)),
+                    label: "Kitchen (north)".into(),
+                    ..SeriesLook::default()
+                },
+            );
+            style.series.order = vec!["Kitchen".into()];
+            style.series.all.width = Some(Width::from_pixels(4.0));
+            style.series.all.marker_size = Some(6);
+            style.series.all.marker = Some(Marker::Square);
+            style.series.outline = LineLook {
+                color: Some(Color::opaque([200, 0, 0])),
+                width: Some(Width::from_pixels(2.0)),
+                dash: None,
+            };
+            let styled = draw(&style)?;
+            save("styled", &styled)?;
+            let marks = series_marks(&plot, &colors, &[], &style.series);
+            let entries = legend_entries(&plot, &marks, &[], 0..marks.len(), &style.series);
+            let labels: Vec<&str> = entries.iter().map(|mark| mark.label.as_str()).collect();
+            assert_eq!(labels, ["Kitchen (north)", "Bedroom", "Hall"], "{name}");
+            let automatic: Vec<String> = legend_series(&plot, &colors, &[], Palette::Default)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            assert_eq!(automatic, ["Bedroom", "Hall", "Kitchen"]);
+            // Bedroom came first, so takes Okabe–Ito's first colour.
+            let bedroom = entries[1].color;
+            assert_eq!([bedroom.0, bedroom.1, bedroom.2], OKABE_ITO[0], "{name}");
+            for color in [magenta, OKABE_ITO[0]] {
+                assert!(
+                    count(&styled, color) > 20,
+                    "{name}: {color:?} in the plot or legend"
+                );
+            }
+            assert_eq!(count(&plain, OKABE_ITO[0]), 0, "{name}");
+            if matches!(name, "bar" | "histogram" | "box") {
+                assert!(count(&styled, [200, 0, 0]) > 50, "{name}: the red outlines");
+            } else {
+                assert_eq!(count(&styled, [200, 0, 0]), 0, "{name}: no outlines");
+                // Wider lines and larger markers cover more of the plot.
+                assert!(
+                    count(&styled, magenta) > 2 * count(&plain, [31, 119, 180]) / 3,
+                    "{name}"
+                );
+            }
+
+            // A greyscale palette leaves no colour in the figure.
+            let mut grey = PlotStyle::default();
+            grey.series.palette = Palette::Greyscale;
+            let grey = draw(&grey)?;
+            save("greyscale", &grey)?;
+            assert!(colourful(&plain) > 200 && colourful(&grey) == 0, "{name}");
+        }
         Ok(())
     }
 

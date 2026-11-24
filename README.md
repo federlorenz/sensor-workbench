@@ -164,7 +164,8 @@ cargo run --locked
    the `_std`, `_se`, or `_ci95_low` and `_ci95_high` columns the aggregation
    adds next to it, or the **Interquartile range** (first to third quartile)
    around each line of an aggregated `_median` column, from its `_q1` and
-   `_q3` columns, at **Band opacity** (20% by default). The spread and
+   `_q3` columns, at the band opacity set under **Style → All series** (20%
+   by default). The spread and
    interval describe the mean, so a median line never takes them. Bands widen the Y range, stop where the line breaks, and are cut
    at typed axis limits. A line without the band's columns has none, and
    **Components** says which statistic to add to the aggregation. Choosing a
@@ -172,7 +173,8 @@ cargo run --locked
    The other plot types follow Matplotlib's defaults, with settings under
    **Components**, which redraw without reading the table again:
    - **Scatter** pairs numeric X and Y columns, one marker per reading.
-     Components set the marker size and opacity. Translucent markers darken
+     **Style → All series** or **Each series** sets the markers' shape, size
+     and opacity. Translucent markers darken
      where readings coincide, as overlapping Matplotlib markers do: readings
      that land on one screen position are drawn as one marker as opaque as
      all of them together, so 100 coincident readings look darker than one.
@@ -422,9 +424,11 @@ cargo run --locked
    what is shown or where. Pick a component from the list, grouped as
    **Canvas** (figure background, plot area, plot frame, major and minor
    gridlines), **Text and axes** (all text, plot title, X axis, Y axis, and
-   the shared date when it is shown), **Legend** (box and entries, when a
-   legend is shown) and **Panels** (panel titles, when the plot is split
-   into panels). The list shows only what the plot draws.
+   the shared date when it is shown), **Series** (all series, each series,
+   and the legend order), **Legend** (box and entries, when a legend is
+   shown) and **Panels** (panel titles, when the plot is split into
+   panels). The list shows only what the plot draws; a heatmap's cells take
+   its colour map under **Components** instead of series styles.
    - Colours take an opacity. Lines take a colour, a width in pixels
      (0.1–20) and a dash: solid, dashed, dotted, dash-dot or long dash.
    - Text takes a font, a size (6–72), a colour, bold and italic. **All
@@ -442,6 +446,32 @@ cargo run --locked
    - The plot title is shown above the plot when its text is set.
    - The legend has its fill, its border, its entries' text, and the length
      of each entry's line.
+   - **All series** sets the palette and what every series starts from.
+     The palettes are **Default** (Matplotlib's Tableau 10 colour cycle),
+     **Okabe–Ito** (eight colours told apart with any common colour vision
+     deficiency), and **Greyscale** and **Viridis**, which spread their
+     colours along the scale in legend order however many series there are.
+     A group keeps its place in the palette: switching palettes recolours
+     each group with the colour in the same place (with eight colours,
+     Okabe–Ito leaves a ninth and tenth group their default colours). Then,
+     by plot type: line
+     width and dash (lines, and histograms drawn as steps), marker shape
+     (circle, square, triangle, diamond, cross or plus) and size (scatter),
+     and opacity (lines, markers, bars, bins and boxes, with their own
+     automatic values such as 80% for boxes and half for overlaid
+     histograms). Line plots add the band opacity; bars, histograms and
+     boxes add an outline, which bars and bins have none of until set.
+   - **Each series** picks a series by its automatic legend name and sets
+     its own colour, the settings above, and the legend's wording for it.
+     Settings left automatic follow **All series**. A series' style stays
+     with its name: a series the plot no longer draws, such as after a
+     filter, keeps its style for when it returns, and **All series** offers
+     to remove such styles.
+   - **Legend order** moves entries earlier or later; entries never moved
+     follow in their automatic order. Marks and panels keep their places.
+   The marker size and opacity, and the band opacity, moved here from
+   **Components**; a view saved with them there opens with them as the
+   automatic values.
    A changed component is marked “changed” in the list, with **Reset** beside
    its name; **↺** beside a setting returns that setting to automatic.
    **Reset all styles** clears every component, and **Apply style** redraws

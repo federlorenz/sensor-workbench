@@ -6,8 +6,8 @@ use crate::desktop::plot_fonts;
 use eframe::egui;
 use sensor_workbench::{
     plot_style::{
-        check_date_format, AxisStyle, Color, Dash, LegendStyle, LineLook, NumberFormat, PlotStyle,
-        Rotation, TextLook, Width,
+        check_date_format, AxisStyle, Color, Dash, LegendStyle, LineLook, Marker, NumberFormat,
+        Palette, PlotStyle, Rotation, SeriesLook, SeriesStyle, TextLook, Width,
     },
     plot_view::{PlotFont, PlotType},
 };
@@ -29,6 +29,10 @@ pub(in crate::desktop) enum StyleItem {
     LegendBox,
     LegendEntries,
     PanelTitles,
+    AllSeries,
+    /// The series at this place in the legend's automatic order.
+    EachSeries(usize),
+    LegendOrder,
 }
 
 impl StyleItem {
@@ -47,6 +51,17 @@ impl StyleItem {
             Self::LegendBox => "Legend box",
             Self::LegendEntries => "Legend entries",
             Self::PanelTitles => "Panel titles",
+            Self::AllSeries => "All series",
+            Self::EachSeries(_) => "Each series",
+            Self::LegendOrder => "Legend order",
+        }
+    }
+
+    /// The item, whichever series it picks.
+    fn kind(self) -> Self {
+        match self {
+            Self::EachSeries(_) => Self::EachSeries(0),
+            item => item,
         }
     }
 
@@ -70,6 +85,21 @@ impl StyleItem {
                 style.legend.entries != TextLook::default() || style.legend.key_length.is_some()
             }
             Self::PanelTitles => style.panel_titles != TextLook::default(),
+            Self::AllSeries => {
+                let SeriesStyle {
+                    palette,
+                    all,
+                    band_opacity,
+                    outline,
+                    ..
+                } = &style.series;
+                *palette != Palette::default()
+                    || *all != SeriesLook::default()
+                    || band_opacity.is_some()
+                    || *outline != LineLook::default()
+            }
+            Self::EachSeries(_) => !style.series.each.is_empty(),
+            Self::LegendOrder => !style.series.order.is_empty(),
         }
     }
 
@@ -95,6 +125,15 @@ impl StyleItem {
                 style.legend.key_length = None;
             }
             Self::PanelTitles => style.panel_titles = TextLook::default(),
+            Self::AllSeries => {
+                style.series = SeriesStyle {
+                    each: std::mem::take(&mut style.series.each),
+                    order: std::mem::take(&mut style.series.order),
+                    ..SeriesStyle::default()
+                };
+            }
+            Self::EachSeries(_) => style.series.each.clear(),
+            Self::LegendOrder => style.series.order.clear(),
         }
     }
 }
@@ -115,6 +154,19 @@ pub(in crate::desktop) struct StyleContext<'a> {
     /// The axis titles typed under Axes in older views.
     pub x_title: &'a str,
     pub y_title: &'a str,
+    /// The legend's series in their automatic order, with the colour each
+    /// takes from the palette.
+    pub series: Vec<(String, [u8; 3])>,
+    /// Marker size and opacity, and band opacity, as set under Components
+    /// in older views.
+    pub marker_size: u32,
+    pub marker_opacity: u32,
+    pub band_opacity: u32,
+    /// Whether lines have bands around them.
+    pub band: bool,
+    /// Whether histograms are drawn as step outlines, or overlaid.
+    pub step: bool,
+    pub overlaid: bool,
 }
 
 impl StyleContext<'_> {
@@ -131,6 +183,13 @@ impl StyleContext<'_> {
             text.push(DateOffset);
         }
         let mut groups = vec![("Canvas", canvas), ("Text and axes", text)];
+        if !heatmap && !self.series.is_empty() {
+            let mut series = vec![AllSeries, EachSeries(0)];
+            if self.legend && self.series.len() > 1 {
+                series.push(LegendOrder);
+            }
+            groups.push(("Series", series));
+        }
         if self.legend && !heatmap {
             groups.push(("Legend", vec![LegendBox, LegendEntries]));
         }
@@ -161,9 +220,18 @@ pub(in crate::desktop) fn style_controls(
     context: &StyleContext<'_>,
 ) {
     let groups = context.groups();
-    if !groups.iter().any(|(_, items)| items.contains(selected)) {
-        *selected = StyleItem::AllText;
+    // A component the plot does not draw, such as the series while the plot
+    // redraws, stays selected for when it returns; meanwhile all text shows.
+    let mut shown = *selected;
+    if !groups
+        .iter()
+        .any(|(_, items)| items.contains(&shown.kind()))
+    {
+        shown = StyleItem::AllText;
     }
+    let initial = shown;
+    let selected_item = selected;
+    let selected = &mut shown;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         for (group, items) in &groups {
@@ -171,7 +239,13 @@ pub(in crate::desktop) fn style_controls(
             for item in items {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
-                    ui.selectable_value(selected, *item, item.label());
+                    if ui
+                        .selectable_label(selected.kind() == *item, item.label())
+                        .clicked()
+                        && selected.kind() != *item
+                    {
+                        *selected = *item;
+                    }
                     if item.changed(style) {
                         ui.label(
                             egui::RichText::new("changed")
@@ -194,7 +268,7 @@ pub(in crate::desktop) fn style_controls(
     let foreground = context.foreground(style);
     let text_color = style.text.color.unwrap_or(Color::opaque(foreground));
     let font = style.text.font.unwrap_or(context.font);
-    let id = format!("{selected:?}");
+    let id = format!("{:?}", selected.kind());
     let frame_line = AutoLine::new(Color::opaque(foreground), 1.0);
     match *selected {
         StyleItem::AllText => {
@@ -362,6 +436,286 @@ pub(in crate::desktop) fn style_controls(
             &mut style.panel_titles,
             (font, context.axis_label_size, text_color),
         ),
+        StyleItem::AllSeries => all_series_editor(ui, &mut style.series, context, foreground),
+        StyleItem::EachSeries(index) => {
+            let index = index.min(context.series.len().saturating_sub(1));
+            *selected =
+                StyleItem::EachSeries(each_series_editor(ui, &mut style.series, context, index));
+        }
+        StyleItem::LegendOrder => legend_order_editor(ui, &mut style.series, context),
+    }
+    if *selected != initial {
+        *selected_item = *selected;
+    }
+}
+
+/// What a series' settings start from, for its plot type.
+struct AutoSeries {
+    color: Option<Color>,
+    opacity: u32,
+    marker_size: u32,
+    /// Whether the series draws lines, or markers.
+    lines: bool,
+    markers: bool,
+}
+
+impl AutoSeries {
+    fn new(context: &StyleContext<'_>, color: Option<Color>) -> Self {
+        let plot_type = context.plot_type;
+        Self {
+            color,
+            opacity: match plot_type {
+                PlotType::Scatter => context.marker_opacity,
+                PlotType::Box => 80,
+                PlotType::Histogram if context.overlaid => 50,
+                _ => 100,
+            },
+            marker_size: context.marker_size,
+            lines: plot_type == PlotType::Line || plot_type == PlotType::Histogram && context.step,
+            markers: plot_type == PlotType::Scatter,
+        }
+    }
+}
+
+fn series_rows(ui: &mut egui::Ui, id: &str, look: &mut SeriesLook, automatic: &AutoSeries) {
+    if let Some(color) = automatic.color {
+        color_row(ui, "Colour", &mut look.color, color, true);
+    }
+    if automatic.lines {
+        width_row(ui, &mut look.width, 2.0);
+        dash_row(ui, id, &mut look.dash, Dash::Solid);
+    }
+    if automatic.markers {
+        ui.label("Marker");
+        ui.horizontal(|ui| {
+            let mut marker = look.marker.unwrap_or_default();
+            egui::ComboBox::from_id_salt(("style_marker", id))
+                .selected_text(marker.label())
+                .show_ui(ui, |ui| {
+                    for option in Marker::ALL {
+                        if ui
+                            .selectable_value(&mut marker, *option, option.label())
+                            .changed()
+                        {
+                            look.marker = Some(marker);
+                        }
+                    }
+                });
+            reset_button(ui, &mut look.marker);
+        });
+        ui.end_row();
+        number_row(
+            ui,
+            "Marker size",
+            &mut look.marker_size,
+            automatic.marker_size,
+            SeriesLook::MARKER_SIZE,
+        );
+    }
+    percent_row(ui, "Opacity", &mut look.opacity, automatic.opacity);
+}
+
+fn palette_swatches(ui: &mut egui::Ui, palette: Palette) {
+    let colors: Vec<[u8; 3]> = if palette.sequential() {
+        (0..6).map(|rank| palette.along(rank, 6)).collect()
+    } else {
+        palette.cycle().iter().take(8).copied().collect()
+    };
+    let size = egui::vec2(10.0, 10.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for [r, g, b] in colors {
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 1.0, egui::Color32::from_rgb(r, g, b));
+        }
+    });
+}
+
+fn all_series_editor(
+    ui: &mut egui::Ui,
+    series: &mut SeriesStyle,
+    context: &StyleContext<'_>,
+    foreground: [u8; 3],
+) {
+    egui::Grid::new("style_all_series")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Palette");
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("style_palette")
+                    .selected_text(series.palette.label())
+                    .show_ui(ui, |ui| {
+                        for option in Palette::ALL {
+                            ui.selectable_value(&mut series.palette, *option, option.label());
+                        }
+                    });
+            });
+            ui.end_row();
+            ui.label("");
+            palette_swatches(ui, series.palette);
+            ui.end_row();
+            series_rows(
+                ui,
+                "all_series",
+                &mut series.all,
+                &AutoSeries::new(context, None),
+            );
+            if context.plot_type == PlotType::Line {
+                ui.add_enabled_ui(context.band, |ui| ui.label("Band opacity"));
+                ui.add_enabled_ui(context.band, |ui| {
+                    ui.horizontal(|ui| {
+                        percent_value(ui, &mut series.band_opacity, context.band_opacity);
+                    });
+                });
+                ui.end_row();
+            }
+        });
+    if series.palette.sequential() {
+        ui.weak("Colours run along the scale in legend order, however many series there are.");
+    }
+    if matches!(
+        context.plot_type,
+        PlotType::Bar | PlotType::Histogram | PlotType::Box
+    ) {
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Outline").small().strong());
+        line_editor(
+            ui,
+            "series_outline",
+            &mut series.outline,
+            AutoLine::new(Color::opaque(foreground), 1.0),
+        );
+        ui.weak(if context.plot_type == PlotType::Box {
+            "The edge of each box."
+        } else {
+            "Left automatic, bars and bins have no edge."
+        });
+    }
+    let gone = series
+        .each
+        .keys()
+        .filter(|key| !context.series.iter().any(|(shown, _)| shown == *key))
+        .count();
+    if gone > 0 {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(format!(
+                "Styles are kept for {gone} series this plot does not draw."
+            ));
+            if ui.small_button("Remove them").clicked() {
+                series
+                    .each
+                    .retain(|key, _| context.series.iter().any(|(shown, _)| shown == key));
+                series
+                    .order
+                    .retain(|key| context.series.iter().any(|(shown, _)| shown == key));
+            }
+        });
+    }
+}
+
+/// Pick a series and set how it looks; returns the series picked.
+fn each_series_editor(
+    ui: &mut egui::Ui,
+    series: &mut SeriesStyle,
+    context: &StyleContext<'_>,
+    mut index: usize,
+) -> usize {
+    let Some((key, _)) = context.series.get(index) else {
+        ui.weak("The plot draws no series.");
+        return index;
+    };
+    let name = |key: &str| {
+        let own = series.each.get(key).map_or("", |look| look.label.trim());
+        let changed = series
+            .each
+            .get(key)
+            .is_some_and(|look| *look != SeriesLook::default());
+        let mut text = if own.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{own} ({key})")
+        };
+        if changed {
+            text.push_str(" •");
+        }
+        text
+    };
+    egui::Grid::new("style_series_pick")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Series");
+            egui::ComboBox::from_id_salt("style_series")
+                .selected_text(name(key))
+                .width(field_width(ui) - 16.0)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for (place, (other, _)) in context.series.iter().enumerate() {
+                        ui.selectable_value(&mut index, place, name(other));
+                    }
+                });
+            ui.end_row();
+        });
+    let (key, palette_color) = &context.series[index];
+    let mut look = series.each.get(key).cloned().unwrap_or_default();
+    let inherited = series.look(key);
+    let mut automatic = AutoSeries::new(context, Some(Color::opaque(*palette_color)));
+    automatic.opacity = inherited.opacity.unwrap_or(automatic.opacity);
+    automatic.marker_size = inherited.marker_size.unwrap_or(automatic.marker_size);
+    egui::Grid::new(("style_each_series", key))
+        .num_columns(2)
+        .show(ui, |ui| {
+            series_rows(ui, key, &mut look, &automatic);
+            ui.label("Legend name");
+            ui.add(
+                egui::TextEdit::singleline(&mut look.label)
+                    .hint_text(key.as_str())
+                    .desired_width(field_width(ui)),
+            );
+            ui.end_row();
+        });
+    ui.weak("Settings left automatic follow All series.");
+    if look == SeriesLook::default() {
+        series.each.remove(key);
+    } else if series.each.get(key) != Some(&look) {
+        series.each.insert(key.clone(), look);
+    }
+    index
+}
+
+fn legend_order_editor(ui: &mut egui::Ui, series: &mut SeriesStyle, context: &StyleContext<'_>) {
+    let names = series.ordered(context.series.iter().map(|(key, _)| key.as_str()));
+    let mut moved = None;
+    let last = names.len().saturating_sub(1);
+    egui::Grid::new("style_legend_order")
+        .num_columns(2)
+        .show(ui, |ui| {
+            for (place, key) in names.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(place > 0, egui::Button::new("⏶").small())
+                        .on_hover_text("Earlier")
+                        .clicked()
+                    {
+                        moved = Some((place, place - 1));
+                    }
+                    if ui
+                        .add_enabled(place < last, egui::Button::new("⏷").small())
+                        .on_hover_text("Later")
+                        .clicked()
+                    {
+                        moved = Some((place, place + 1));
+                    }
+                });
+                let own = series.each.get(*key).map_or("", |look| look.label.trim());
+                ui.add(egui::Label::new(if own.is_empty() { *key } else { own }).truncate());
+                ui.end_row();
+            }
+        });
+    if let Some((from, to)) = moved {
+        let mut order: Vec<String> = names.iter().map(|key| (*key).to_owned()).collect();
+        order.swap(from, to);
+        series.order = order;
     }
 }
 
@@ -406,9 +760,14 @@ fn line_editor(ui: &mut egui::Ui, id: &str, look: &mut LineLook, automatic: Auto
 
 fn line_rows(ui: &mut egui::Ui, id: &str, look: &mut LineLook, automatic: AutoLine) {
     color_row(ui, "Colour", &mut look.color, automatic.color, true);
+    width_row(ui, &mut look.width, automatic.width);
+    dash_row(ui, id, &mut look.dash, automatic.dash);
+}
+
+fn width_row(ui: &mut egui::Ui, value: &mut Option<Width>, automatic: f64) {
     ui.label("Width");
     ui.horizontal(|ui| {
-        let mut pixels = look.width.map_or(automatic.width, Width::pixels);
+        let mut pixels = value.map_or(automatic, Width::pixels);
         let changed = ui
             .add(
                 egui::DragValue::new(&mut pixels)
@@ -419,14 +778,17 @@ fn line_rows(ui: &mut egui::Ui, id: &str, look: &mut LineLook, automatic: AutoLi
             )
             .changed();
         if changed {
-            look.width = Some(Width::from_pixels(pixels));
+            *value = Some(Width::from_pixels(pixels));
         }
-        reset_button(ui, &mut look.width);
+        reset_button(ui, value);
     });
     ui.end_row();
+}
+
+fn dash_row(ui: &mut egui::Ui, id: &str, value: &mut Option<Dash>, automatic: Dash) {
     ui.label("Dash");
     ui.horizontal(|ui| {
-        let mut dash = look.dash.unwrap_or(automatic.dash);
+        let mut dash = value.unwrap_or(automatic);
         egui::ComboBox::from_id_salt(("style_dash", id))
             .selected_text(dash.label())
             .show_ui(ui, |ui| {
@@ -435,13 +797,34 @@ fn line_rows(ui: &mut egui::Ui, id: &str, look: &mut LineLook, automatic: AutoLi
                         .selectable_value(&mut dash, *option, option.label())
                         .changed()
                     {
-                        look.dash = Some(dash);
+                        *value = Some(dash);
                     }
                 }
             });
-        reset_button(ui, &mut look.dash);
+        reset_button(ui, value);
     });
     ui.end_row();
+}
+
+fn percent_row(ui: &mut egui::Ui, label: &str, value: &mut Option<u32>, automatic: u32) {
+    ui.label(label);
+    ui.horizontal(|ui| percent_value(ui, value, automatic));
+    ui.end_row();
+}
+
+fn percent_value(ui: &mut egui::Ui, value: &mut Option<u32>, automatic: u32) {
+    let mut percent = value.unwrap_or(automatic);
+    if ui
+        .add(
+            egui::DragValue::new(&mut percent)
+                .range(SeriesLook::OPACITY)
+                .suffix(" %"),
+        )
+        .changed()
+    {
+        *value = Some(percent);
+    }
+    reset_button(ui, value);
 }
 
 /// Text's automatic font, size and colour.
@@ -716,6 +1099,16 @@ mod tests {
             legend_size: 13,
             x_title: "",
             y_title: "",
+            series: vec![
+                ("Kitchen".into(), [31, 119, 180]),
+                ("Hall".into(), [255, 127, 14]),
+            ],
+            marker_size: 3,
+            marker_opacity: 80,
+            band_opacity: 20,
+            band: false,
+            step: false,
+            overlaid: false,
         };
         let items = |context: StyleContext<'_>| -> Vec<StyleItem> {
             context
@@ -732,5 +1125,38 @@ mod tests {
         assert!(!heatmap.contains(&StyleItem::MajorGrid));
         assert!(!heatmap.contains(&StyleItem::LegendBox));
         assert!(heatmap.contains(&StyleItem::PanelTitles));
+        // Series are styled in plots that have them; a heatmap's cells take
+        // its colour map instead.
+        for item in [
+            StyleItem::AllSeries,
+            StyleItem::EachSeries(0),
+            StyleItem::LegendOrder,
+        ] {
+            assert!(line.contains(&item) && !heatmap.contains(&item));
+        }
+        // The order is only for a legend with several entries.
+        let unlabelled = items(context(PlotType::Line, false, false));
+        assert!(!unlabelled.contains(&StyleItem::LegendOrder));
+    }
+
+    #[test]
+    fn resetting_series_styles_keeps_the_others() {
+        let mut style = PlotStyle::default();
+        style.series.palette = Palette::OkabeIto;
+        style.series.each.insert(
+            "Kitchen".into(),
+            SeriesLook {
+                label: "North".into(),
+                ..SeriesLook::default()
+            },
+        );
+        style.series.order = vec!["Kitchen".into()];
+        assert!(StyleItem::EachSeries(3).changed(&style));
+        StyleItem::AllSeries.reset(&mut style);
+        assert_eq!(style.series.palette, Palette::Default);
+        assert!(StyleItem::EachSeries(0).changed(&style) && StyleItem::LegendOrder.changed(&style));
+        StyleItem::EachSeries(0).reset(&mut style);
+        StyleItem::LegendOrder.reset(&mut style);
+        assert_eq!(style, PlotStyle::default());
     }
 }

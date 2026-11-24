@@ -2,6 +2,8 @@
 //! with the figure's size, font, background and legend.
 use super::{
     draw_plot, format_number, legend_entries, panel_ranges, plot_fonts, plot_legend, plot_panels,
+    series_marks,
+    styled::{opaque, Stroke, Swatch},
     Drawable, Figure, LayoutSpace, LegendKey, LegendLayout, PanelLayout, PlotBox, PreparedPlot,
     XAxis, PALETTE,
 };
@@ -259,8 +261,9 @@ fn figure_entries(
     parts: &[&PreparedPart],
     colors: &[Vec<RGBColor>],
     titles: Option<&[String]>,
-) -> Vec<(String, RGBColor, LegendKey)> {
-    let mut entries: Vec<(String, RGBColor, LegendKey)> = Vec::new();
+    foreground: RGBColor,
+) -> Vec<(String, Swatch, LegendKey)> {
+    let mut entries: Vec<(String, Swatch, LegendKey)> = Vec::new();
     for (index, (part, colors)) in parts.iter().zip(colors).enumerate() {
         // A heatmap shows its colour bar, not legend entries.
         if part.settings.general.plot_type == PlotType::Heatmap {
@@ -268,24 +271,30 @@ fn figure_entries(
         }
         let panel_variables: Vec<String> = part.settings.panel_variables().cloned().collect();
         let key = legend_key(part.settings.general.plot_type);
+        let series = &part.settings.style.series;
+        let marks = series_marks(&part.plot, colors, &panel_variables, series);
         let own = legend_entries(
             &part.plot,
-            colors,
+            &marks,
             &panel_variables,
             0..part.plot.series.len(),
+            series,
         );
+        let outline = (key == LegendKey::Patch && series.outline != Default::default())
+            .then(|| Stroke::new(opaque(foreground), 1.0).styled(&[&series.outline]));
         let single = own.len() == 1;
-        for (label, color) in own {
+        for mark in own {
             let label = match titles.and_then(|titles| titles.get(index)) {
                 Some(title) if single && !title.is_empty() => title.clone(),
-                Some(title) if !title.is_empty() => format!("{title} · {label}"),
-                _ => label,
+                Some(title) if !title.is_empty() => format!("{title} · {}", mark.label),
+                _ => mark.label.clone(),
             };
+            let swatch = mark.swatch(outline);
             if !entries
                 .iter()
-                .any(|(known, known_color, _)| *known == label && *known_color == color)
+                .any(|(known, known_swatch, _)| *known == label && *known_swatch == swatch)
             {
-                entries.push((label, color, key));
+                entries.push((label, swatch, key));
             }
         }
     }
@@ -334,7 +343,12 @@ fn draw_combined<DB: DrawingBackend>(
     let mut chart = (0, 0, width, height);
     let legend_font = (family, px(visual.legend_size)).into_font();
     let legend_settings = &settings.legend.legend;
-    let entries = figure_entries(&ready, &colors, overlay.then_some(titles.as_slice()));
+    let entries = figure_entries(
+        &ready,
+        &colors,
+        overlay.then_some(titles.as_slice()),
+        foreground,
+    );
     // An overlay has one set of axes, so one legend: the figure's.
     if !settings.legend.per_part || overlay {
         use LegendPosition::*;
@@ -383,7 +397,7 @@ fn draw_combined<DB: DrawingBackend>(
                 position,
                 &legend_font,
                 plot_legend::LegendLook::automatic(background, foreground, pixel_scale),
-                entries.iter().map(|(_, color, key)| (*color, *key)),
+                entries.iter().map(|(_, swatch, key)| (*swatch, *key)),
             )?;
         }
     }
