@@ -1,4 +1,4 @@
-use super::plot_render::styled::{opaque, Stroke};
+use super::plot_render::styled::{draw_marker, opaque, Stroke, Swatch};
 use anyhow::{anyhow, Result};
 use plotters::{
     coord::Shift,
@@ -50,7 +50,6 @@ pub(super) struct LegendLayout {
     key: i32,
     spacing: i32,
     line_width: i32,
-    stroke: u32,
 }
 
 impl LegendLayout {
@@ -139,7 +138,6 @@ impl LegendLayout {
             key,
             spacing,
             line_width,
-            stroke: px(2).max(1) as u32,
         }))
     }
 
@@ -158,7 +156,7 @@ impl LegendLayout {
         (x, y): (i32, i32),
         font: &FontDesc<'_>,
         look: LegendLook,
-        keys: impl Iterator<Item = (RGBColor, LegendKey)>,
+        keys: impl Iterator<Item = (Swatch, LegendKey)>,
     ) -> Result<()> {
         let (w, h) = self.size();
         let error = |error| anyhow!("{error}");
@@ -185,25 +183,39 @@ impl LegendLayout {
                 y + self.padding + self.row / 2 + self.row * (index / columns) as i32,
             )
         };
-        for (index, (label, (color, key))) in self.labels.iter().zip(keys).enumerate() {
+        for (index, (label, (swatch, key))) in self.labels.iter().zip(keys).enumerate() {
             let (x, y) = position(index);
             let half_height = (self.row / 3).max(1);
             match key {
-                LegendKey::Line => area.draw(&PathElement::new(
-                    vec![(x, y), (x + self.line_width, y)],
-                    color.stroke_width(self.stroke),
-                )),
-                LegendKey::Marker => area.draw(&Circle::new(
+                LegendKey::Line => Stroke {
+                    color: swatch.color,
+                    width: swatch.width,
+                    dash: swatch.dash,
+                }
+                .draw(
+                    area,
+                    &[(x, y), (x + self.line_width, y)],
+                    look.pixel_scale,
+                )?,
+                LegendKey::Marker => draw_marker(
+                    area,
                     (x + self.line_width / 2, y),
                     half_height.min(self.line_width / 2),
-                    color.filled(),
-                )),
-                LegendKey::Patch => area.draw(&Rectangle::new(
-                    [(x, y - half_height), (x + self.line_width, y + half_height)],
-                    color.filled(),
-                )),
+                    swatch.marker,
+                    swatch.color,
+                )?,
+                LegendKey::Patch => {
+                    let corners = ((x, y - half_height), (x + self.line_width, y + half_height));
+                    area.draw(&Rectangle::new(
+                        [corners.0, corners.1],
+                        swatch.color.filled(),
+                    ))
+                    .map_err(error)?;
+                    if let Some(outline) = swatch.outline {
+                        outline.draw_box(area, corners, look.pixel_scale)?;
+                    }
+                }
             }
-            .map_err(error)?;
             area.draw_text(label, &text, (x + self.key, y))
                 .map_err(error)?;
         }

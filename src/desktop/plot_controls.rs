@@ -495,15 +495,7 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                  to it. The interquartile range goes around lines of an aggregated median, \
                  from its q1 and q3 columns.",
             );
-            ui.add_enabled_ui(components.band != ErrorBand::None, |ui| {
-                number(
-                    ui,
-                    "Band opacity",
-                    &mut components.band_opacity,
-                    PlotComponents::OPACITY,
-                    " %",
-                );
-            });
+            ui.weak("Band opacity is set under Style, for all series.");
             ui.checkbox(&mut components.hide_isolated, "Hide isolated values")
                 .on_hover_text(
                     "A value with no neighbour within the expected interval (such as an hour \
@@ -513,20 +505,7 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                 );
         }
         PlotType::Scatter => {
-            number(
-                ui,
-                "Marker size",
-                &mut components.marker_size,
-                PlotComponents::MARKER_SIZE,
-                " px",
-            );
-            number(
-                ui,
-                "Marker opacity",
-                &mut components.marker_opacity,
-                PlotComponents::OPACITY,
-                "%",
-            );
+            ui.weak("Markers' shape, size and opacity are set under Style.");
             ui.separator();
             choose(
                 ui,
@@ -824,6 +803,7 @@ impl Desktop {
         let display = &mut self.plot_display;
         let panel_titles = display.panel_keys(view);
         let panel_space = display.panel_space(view);
+        let legend_series = display.legend_series(view, controls.draft.style.series.palette);
         let plot_issues = state
             .selected_columns(revision)
             .ok()
@@ -1087,6 +1067,14 @@ impl Desktop {
                             legend_size: applied.visual.legend_size,
                             x_title: &applied.axes.x_title,
                             y_title: &applied.axes.y_title,
+                            overlaid: applied.components.histogram == HistogramLayout::Overlay
+                                && legend_series.len() > 1,
+                            series: legend_series.clone(),
+                            marker_size: applied.components.marker_size,
+                            marker_opacity: applied.components.marker_opacity,
+                            band_opacity: applied.components.band_opacity,
+                            band: applied.components.band != ErrorBand::None,
+                            step: applied.components.histogram == HistogramLayout::Step,
                         };
                         style_editor::style_controls(
                             ui,
