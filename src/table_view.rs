@@ -636,6 +636,7 @@ pub enum StepSection {
     PlotCanvas,
     PlotComponents,
     PlotPanel,
+    PlotStyle,
 }
 
 impl StepSection {
@@ -667,6 +668,7 @@ impl StepSection {
                 PlotEdit::Canvas { .. } => Self::PlotCanvas,
                 PlotEdit::Components { .. } => Self::PlotComponents,
                 PlotEdit::Panel { .. } => Self::PlotPanel,
+                PlotEdit::Style { .. } => Self::PlotStyle,
             },
         }
     }

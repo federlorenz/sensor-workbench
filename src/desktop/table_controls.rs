@@ -1864,6 +1864,7 @@ impl Desktop {
             self.table_controls.drafts = Drafts::from_history(&history);
         }
         let mut controls = super::plot_controls::Controls::new(history.plot_settings());
+        controls.keep_selection(self.plot_controls.get(&view));
         match &step {
             TableEdit::Plot { edit } => {
                 if before {

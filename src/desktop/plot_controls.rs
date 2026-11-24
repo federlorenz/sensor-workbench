@@ -1,6 +1,5 @@
 use super::{
     plot_display::PlotDisplay,
-    plot_fonts,
     plot_render::ExportFormat,
     sidebar_sections,
     table_controls::{heading, history_buttons, show_history, steps_buttons, Action},
@@ -14,13 +13,15 @@ use sensor_workbench::{
     plot_view::{
         heatmap_axis, numerical, BarStatistic, Colormap, ErrorBand, ErrorBars, HistogramBasis,
         HistogramLayout, HistogramScale, LegendPosition, LineStyle, PlotAxes, PlotComponents,
-        PlotEdit, PlotFont, PlotLegend, PlotReferences, PlotSettings, PlotType, PlotVisual,
-        ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
+        PlotEdit, PlotLegend, PlotReferences, PlotSettings, PlotType, PlotVisual, ReferenceAxis,
+        ReferenceLine, ScatterFit, ScatterView,
     },
     table_view::TableEdit,
 };
 
 mod panel_designer;
+mod style_editor;
+pub(super) use style_editor::StyleItem;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(super) enum Section {
@@ -33,6 +34,7 @@ pub(super) enum Section {
     Canvas,
     Components,
     Panel,
+    Style,
     History,
 }
 
@@ -80,35 +82,7 @@ pub(super) fn visual_controls(ui: &mut egui::Ui, visual: &mut PlotVisual) {
             ui.add(egui::DragValue::new(value).range(range));
         });
     }
-    ui.label("Font");
-    if !plot_fonts::available(visual.font) {
-        ui.weak("Font unavailable on this system. The plot uses DejaVu Sans.");
-    }
-    egui::ComboBox::from_id_salt("plot_font")
-        .selected_text(visual.font.label())
-        .show_ui(ui, |ui| {
-            for font in PlotFont::ALL {
-                let available = plot_fonts::available(font);
-                ui.add_enabled_ui(available, |ui| {
-                    let label = if available {
-                        font.label().to_owned()
-                    } else {
-                        format!("{} (unavailable)", font.label())
-                    };
-                    ui.selectable_value(&mut visual.font, font, label);
-                });
-            }
-        });
-    for (label, value) in [
-        ("Axis labels", &mut visual.axis_label_size),
-        ("Tick labels", &mut visual.tick_label_size),
-        ("Legend text", &mut visual.legend_size),
-    ] {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(label);
-            ui.add(egui::DragValue::new(value).range(PlotVisual::TEXT_SIZE));
-        });
-    }
+    ui.weak("Fonts, text sizes and colours are set under Style.");
 }
 
 /// Export buttons for the plot as it is shown, with the last export's outcome.
@@ -150,6 +124,8 @@ pub(super) struct Controls {
     applied: PlotSettings,
     /// The open Design panels window, if any.
     designer: Option<PanelDesigner>,
+    /// The component selected under Style.
+    style_item: StyleItem,
 }
 
 impl Section {
@@ -165,6 +141,7 @@ impl Section {
             PlotEdit::Components { .. } => Self::Components,
             PlotEdit::Axes { .. } => Self::Axes,
             PlotEdit::References { .. } => Self::References,
+            PlotEdit::Style { .. } => Self::Style,
         }
     }
 }
@@ -175,6 +152,14 @@ impl Controls {
             draft: settings.clone(),
             applied: settings,
             designer: None,
+            style_item: StyleItem::default(),
+        }
+    }
+
+    /// Keep the component selected under Style in the controls these replace.
+    pub(super) fn keep_selection(&mut self, previous: Option<&Self>) {
+        if let Some(previous) = previous {
+            self.style_item = previous.style_item;
         }
     }
 
@@ -197,6 +182,7 @@ impl Controls {
             PlotEdit::References { .. } => {
                 self.draft.references.clone_from(&settings.references);
             }
+            PlotEdit::Style { .. } => self.draft.style.clone_from(&settings.style),
         }
         self.applied = settings;
     }
@@ -387,14 +373,7 @@ fn axes_controls(ui: &mut egui::Ui, plot_type: PlotType, time_x: bool, axes: &mu
         .on_disabled_hover_text("Categories always show in full.");
         ui.end_row();
     };
-    ui.label("Titles");
-    egui::Grid::new("axis_titles")
-        .num_columns(2)
-        .show(ui, |ui| {
-            field(ui, true, "X", &mut axes.x_title, "automatic");
-            field(ui, true, "Y", &mut axes.y_title, "automatic");
-        });
-    ui.separator();
+    ui.weak("Axis titles are set under Style.");
     ui.label("Limits");
     egui::Grid::new("axis_limits")
         .num_columns(2)
@@ -907,6 +886,7 @@ impl Desktop {
                 (Canvas, "Canvas", Blue),
                 (Components, "Components", Blue),
                 (Panel, "Panel", Teal),
+                (Style, "Style", Purple),
                 (History, "History", Amber),
             ],
             |ui, section| {
@@ -1027,10 +1007,7 @@ impl Desktop {
                         })
                     } else if section == Canvas {
                         let canvas = &mut controls.draft.canvas;
-                        ui.horizontal(|ui| {
-                            ui.label("Background colour");
-                            ui.color_edit_button_srgb(&mut canvas.background);
-                        });
+                        ui.weak("Colours, line widths and dashes are set under Style.");
                         ui.checkbox(&mut canvas.major_grid, "Show major gridlines");
                         ui.checkbox(&mut canvas.minor_grid, "Show minor gridlines");
                         ui.add_enabled(
@@ -1095,6 +1072,53 @@ impl Desktop {
                         .then(|| PlotEdit::Components {
                             settings: components.clone(),
                         })
+                    } else if section == Style {
+                        let applied = &controls.applied;
+                        let context = style_editor::StyleContext {
+                            plot_type: applied.general.plot_type,
+                            time_x: time_x && applied.general.plot_type == PlotType::Line,
+                            shared_date: applied.visual.concise_dates && applied.visual.date_offset,
+                            legend: applied.legend.show,
+                            panels: applied.panel_variables().next().is_some(),
+                            background: applied.canvas.background,
+                            font: applied.visual.font,
+                            axis_label_size: applied.visual.axis_label_size,
+                            tick_label_size: applied.visual.tick_label_size,
+                            legend_size: applied.visual.legend_size,
+                            x_title: &applied.axes.x_title,
+                            y_title: &applied.axes.y_title,
+                        };
+                        style_editor::style_controls(
+                            ui,
+                            &mut controls.draft.style,
+                            &mut controls.style_item,
+                            &context,
+                        );
+                        let valid = controls.draft.style.validate();
+                        if let Err(error) = &valid {
+                            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    controls.draft.style != Default::default(),
+                                    egui::Button::new("Reset all styles"),
+                                )
+                                .clicked()
+                            {
+                                controls.draft.style = Default::default();
+                            }
+                            ui.add_enabled(
+                                valid.is_ok() && controls.draft.style != controls.applied.style,
+                                egui::Button::new("Apply style"),
+                            )
+                            .clicked()
+                            .then(|| PlotEdit::Style {
+                                style: Box::new(controls.draft.style.clone()),
+                            })
+                        })
+                        .inner
                     } else if section == Visual {
                         visual_controls(ui, &mut controls.draft.visual);
                         let valid = controls.draft.visual.validate();
@@ -1156,6 +1180,7 @@ impl Desktop {
                 draft,
                 applied,
                 designer,
+                ..
             } = controls;
             if let Some(open) = designer {
                 match open.show(ui.ctx(), &applied.panel) {
@@ -1343,7 +1368,7 @@ mod tests {
             dpi: 144,
             resize_preview: false,
             width: 800,
-            font: PlotFont::Arial,
+            font: sensor_workbench::plot_view::PlotFont::Arial,
             ..PlotVisual::default()
         };
         let plot_generation = desktop.plot_generation;

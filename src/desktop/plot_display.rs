@@ -49,6 +49,7 @@ struct Appearance {
     components: PlotComponents,
     axes: PlotAxes,
     references: PlotReferences,
+    style: sensor_workbench::plot_style::PlotStyle,
 }
 
 impl Appearance {
@@ -74,6 +75,7 @@ impl Appearance {
             components: &self.components,
             axes: &self.axes,
             references: &self.references,
+            style: &self.style,
         }
     }
 
@@ -359,6 +361,7 @@ impl PlotDisplay {
             components: settings.components.clone(),
             axes: settings.axes.clone(),
             references: settings.references.clone(),
+            style: settings.style.clone(),
             visual: PlotVisual {
                 resize_preview: true,
                 ..settings.visual.clone()

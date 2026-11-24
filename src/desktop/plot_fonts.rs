@@ -39,6 +39,90 @@ fn family(font: PlotFont) -> Option<&'static str> {
         .then_some(name)
 }
 
+/// The family and style to draw text of a font, bold or italic: DejaVu Sans
+/// has its bold and oblique faces built in; another family uses them where
+/// the system has them, and its regular face otherwise.
+pub(super) fn render_face(
+    font: PlotFont,
+    bold: bool,
+    italic: bool,
+) -> Result<(&'static str, FontStyle)> {
+    let family = render_family(font)?;
+    // Plotters has no bold italic style: that face takes the oblique slot,
+    // which an SVG shows as slanted but not bold.
+    let style = match (bold, italic) {
+        (false, false) => return Ok((family, FontStyle::Normal)),
+        (true, false) => FontStyle::Bold,
+        (false, true) => FontStyle::Italic,
+        (true, true) => FontStyle::Oblique,
+    };
+    static LOADED: std::sync::Mutex<Vec<(&'static str, bool, bool, bool)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut loaded = LOADED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let known = loaded
+        .iter()
+        .find(|(name, b, i, _)| *name == family && *b == bold && *i == italic)
+        .map(|entry| entry.3);
+    let available = known.unwrap_or_else(|| {
+        let bundled: Option<&'static [u8]> =
+            (family == "DejaVu Sans").then(|| match (bold, italic) {
+                (true, false) => &include_bytes!("../../assets/fonts/DejaVuSans-Bold.ttf")[..],
+                (false, true) => &include_bytes!("../../assets/fonts/DejaVuSans-Oblique.ttf")[..],
+                _ => &include_bytes!("../../assets/fonts/DejaVuSans-BoldOblique.ttf")[..],
+            });
+        let available = match bundled {
+            Some(bytes) => register_font(family, style, bytes).is_ok(),
+            None => load_system_face(family, style, bold, italic),
+        };
+        loaded.push((family, bold, italic, available));
+        available
+    });
+    Ok((family, if available { style } else { FontStyle::Normal }))
+}
+
+/// Register a system font's bold or italic face for its family.
+fn load_system_face(name: &str, style: FontStyle, bold: bool, italic: bool) -> bool {
+    system_paths(name).into_iter().any(|path| {
+        let Ok(mut bytes) = fs::read(path) else {
+            return false;
+        };
+        let Some(index) =
+            (0..ttf_parser::fonts_in_collection(&bytes).unwrap_or(1)).find(|&index| {
+                Face::parse(&bytes, index).is_ok_and(|face| {
+                    face.is_bold() == bold
+                        && (face.is_italic() || face.is_oblique()) == italic
+                        && face.width() == ttf_parser::Width::Normal
+                        && family_named(&face, name)
+                })
+            })
+        else {
+            return false;
+        };
+        if index != 0 {
+            let start = 12 + index as usize * 4;
+            if start + 4 > bytes.len() {
+                return false;
+            }
+            for offset in 0..4 {
+                bytes.swap(12 + offset, start + offset);
+            }
+        }
+        register_font(name, style, Box::leak(bytes.into_boxed_slice())).is_ok()
+    })
+}
+
+fn family_named(face: &Face<'_>, name: &str) -> bool {
+    face.names().into_iter().any(|entry| {
+        matches!(entry.name_id, name_id::FAMILY | name_id::TYPOGRAPHIC_FAMILY)
+            && (entry
+                .to_string()
+                .is_some_and(|value| value.eq_ignore_ascii_case(name))
+                || (!entry.is_unicode() && entry.name.eq_ignore_ascii_case(name.as_bytes())))
+    })
+}
+
 fn load_system_font(name: &str) -> bool {
     system_paths(name).into_iter().any(|path| {
         let Ok(mut bytes) = fs::read(path) else {
@@ -147,6 +231,28 @@ mod tests {
     use plotters::style::IntoFont;
 
     #[test]
+    fn dejavu_sans_draws_bold_and_italic_from_its_own_faces() -> Result<()> {
+        for (bold, italic, style) in [
+            (true, false, FontStyle::Bold),
+            (false, true, FontStyle::Italic),
+            (true, true, FontStyle::Oblique),
+        ] {
+            let (family, drawn) = render_face(PlotFont::DejaVuSans, bold, italic)?;
+            assert_eq!(family, "DejaVu Sans");
+            assert_eq!(drawn.as_str(), style.as_str());
+            let regular = (family, 20).into_font().box_size("Sensor Workbench")?;
+            let styled = (family, 20, style)
+                .into_font()
+                .box_size("Sensor Workbench")?;
+            // Bold is wider; italic is its own face, not the regular one.
+            if bold {
+                assert!(styled.0 > regular.0, "{styled:?} {regular:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn refuses_substitute_families_and_falls_back_for_missing_fonts() -> Result<()> {
         let hack = epaint_default_fonts::HACK_REGULAR;
         assert_eq!(regular_face(hack, "Hack"), Some(0));
@@ -162,6 +268,9 @@ mod tests {
             assert_eq!(resolved, expected);
             let face = (resolved, 20).into_font();
             assert!(face.box_size("Sensor Workbench").is_ok());
+            // Bold and italic faces resolve, falling back to the regular one.
+            let (family, _) = render_face(font, true, true)?;
+            assert_eq!(family, resolved);
             println!("{} resolved to {resolved}", font.label());
         }
         Ok(())

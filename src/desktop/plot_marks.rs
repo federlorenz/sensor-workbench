@@ -184,13 +184,14 @@ pub(super) fn format_number(value: f64) -> String {
 pub(super) fn numeric_ticks(
     low: f64,
     high: f64,
+    format: impl Fn(f64) -> String,
     fits: impl Fn(&[f64], &[String]) -> bool,
 ) -> (Vec<f64>, Vec<f64>, Vec<String>) {
     let axis = RangedCoordf64::from(low..high);
     let mut chosen = (Vec::new(), Vec::new());
     for count in (2..=10).rev() {
         let ticks = axis.key_points(count);
-        let labels: Vec<_> = ticks.iter().copied().map(format_number).collect();
+        let labels: Vec<_> = ticks.iter().copied().map(&format).collect();
         let fitted = fits(&ticks, &labels);
         chosen = (ticks, labels);
         if fitted {
@@ -315,7 +316,8 @@ mod tests {
 
     #[test]
     fn ticks_fit_their_labels() {
-        let (ticks, minor, labels) = numeric_ticks(0.0, 10.0, |ticks, _| ticks.len() <= 6);
+        let (ticks, minor, labels) =
+            numeric_ticks(0.0, 10.0, format_number, |ticks, _| ticks.len() <= 6);
         assert_eq!(labels, ["0", "2", "4", "6", "8", "10"]);
         assert_eq!(ticks.len(), 6);
         // Steps of two divide in four, as AutoMinorLocator divides them.

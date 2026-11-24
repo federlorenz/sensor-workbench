@@ -106,7 +106,7 @@ cargo run --locked
    Linux, `~/Library/Application Support/Sensor Workbench` on macOS,
    `%APPDATA%\Sensor Workbench` on Windows, or the file named by
    `SENSOR_WORKBENCH_SETTINGS`). **Plot** mode shows the
-   **General**, **Grouping**, **Axes**, **Reference lines**, **Legend**, **Visual**, **Canvas**, **Components**, **Panel**, and **History**
+   **General**, **Grouping**, **Axes**, **Reference lines**, **Legend**, **Visual**, **Canvas**, **Components**, **Panel**, **Style**, and **History**
    sections in the right sidebar. Use **General** to choose a plot type and
    axes from the active view's columns. Use **Grouping** to select any of
    those columns. Use **Apply** in each plot section to commit its settings.
@@ -244,7 +244,7 @@ cargo run --locked
    automatic axis range to stay in view, ranges lie beneath the gridlines,
    and lines are drawn over the data. Reference lines are a plot step, so
    they are undone, saved and exported with the other steps.
-   Use **Axes** to replace the automatic axis titles, and to set axis limits.
+   Use **Axes** to set axis limits (axis titles are set under **Style**).
    Leave a field empty to keep it automatic. Y limits are numbers; X limits
    are numbers for scatter plots and histograms, and dates such as
    `2026-03-01` or `2026-03-01 06:30` for line plots. Box and bar plots
@@ -340,7 +340,9 @@ cargo run --locked
      the figure. Heatmaps keep their colour bars.
    - **Visual** and **Canvas**: the figure's size, font, text sizes, DPI,
      background and gridlines, used by every plot. Each plot keeps its own
-     axes, components and reference lines.
+     axes, components and reference lines, and its own **Style** except its
+     figure background and plot title: a plot that sets a font or text size
+     under **Style** keeps it in the figure.
    - **Export**: PNG or SVG of the figure as applied, from its finished
      drawing of the open data: while an applied change or changed data is
      still drawing, the buttons wait (“Drawing…”), so an export never mixes
@@ -393,8 +395,8 @@ cargo run --locked
    many were taken from the shared plots instead since the app started.
    Plotters draws the legend as part of the figure. The **Legend** section
    controls its position, placement inside or outside the axes, and columns.
-   Use **Visual** to set the canvas width and height, the PNG export DPI,
-   font, and sizes for axis labels, tick labels, and legend text. Canvas and
+   Use **Visual** to set the canvas width and height and the PNG export DPI
+   (the font, text sizes and colours are set under **Style**). Canvas and
    text sizes use reference pixels at 96 DPI, so a higher DPI exports a larger
    PNG with the same proportions and relative text sizes. An outside legend
    is placed within the canvas, beside the axes. The defaults export a
@@ -407,8 +409,8 @@ cargo run --locked
    **PNG…** at the export DPI (recorded in the file), or **SVG…** at the
    canvas size, with text set in the chosen font, which the viewer needs
    installed to match.
-   Use **Canvas** to set the background colour and toggle major or minor
-   gridlines. The default is white with major gridlines enabled.
+   Use **Canvas** to toggle major or minor gridlines (their colours are set
+   under **Style**). The default is a white background with major gridlines.
    Click **Apply visual settings** to redraw the plot
    with the current series. Clear **Resize preview** to show the canvas at
    its full size and scroll when it is larger than the pane. Save the
@@ -416,6 +418,36 @@ cargo run --locked
    corresponding regular system font is installed. A saved view using an
    unavailable font draws with DejaVu Sans and keeps its original selection.
    Restart the app after installing a font.
+   Use **Style** to set how each part of the plot looks, without changing
+   what is shown or where. Pick a component from the list, grouped as
+   **Canvas** (figure background, plot area, plot frame, major and minor
+   gridlines), **Text and axes** (all text, plot title, X axis, Y axis, and
+   the shared date when it is shown), **Legend** (box and entries, when a
+   legend is shown) and **Panels** (panel titles, when the plot is split
+   into panels). The list shows only what the plot draws.
+   - Colours take an opacity. Lines take a colour, a width in pixels
+     (0.1–20) and a dash: solid, dashed, dotted, dash-dot or long dash.
+   - Text takes a font, a size (6–72), a colour, bold and italic. **All
+     text** sets the font and colour every other piece of text starts from.
+     DejaVu Sans has its own bold and italic faces; other fonts use the
+     system's bold and italic faces when they are installed. In SVG, bold
+     italic is written as italic.
+   - Each axis has its line, ticks (with their length), tick labels (with
+     their direction, horizontal or vertical), a number format (decimals,
+     thousands separators or scientific notation), the date format of a
+     time axis (`strftime` codes such as `%H:%M` or `%d %b`; a custom format
+     labels each tick in full, without the shared date), and its title text
+     and look. Leave the title text empty for the automatic title. An axis
+     line or tick left unset is drawn like the plot frame.
+   - The plot title is shown above the plot when its text is set.
+   - The legend has its fill, its border, its entries' text, and the length
+     of each entry's line.
+   A changed component is marked “changed” in the list, with **Reset** beside
+   its name; **↺** beside a setting returns that setting to automatic.
+   **Reset all styles** clears every component, and **Apply style** redraws
+   the plot. Anything left automatic draws as before, so a view saved
+   before **Style** existed opens unchanged: its font, text sizes,
+   background and axis titles show here as the automatic values.
    Only visible rows are rendered, using 18-point rows.
    Use **Columns**, **Filters**, and **Sort** in the table's left sidebar to configure
    the view. The column selector in a Simplified Table lists only columns in

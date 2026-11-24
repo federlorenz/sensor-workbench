@@ -18,6 +18,7 @@ use sensor_workbench::{
         MAX_COLUMNS,
     },
     dataset::Value,
+    plot_style::PlotStyle,
     plot_view::{LegendPosition, PlotLegend, PlotSettings, PlotType, PlotVisual},
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -354,6 +355,7 @@ fn draw_combined<DB: DrawingBackend>(
             bounds,
             (pixel_scale, visual.legend_size),
             false,
+            None,
         )? {
             let (w, h) = legend.size();
             let edge = px(6);
@@ -380,7 +382,7 @@ fn draw_combined<DB: DrawingBackend>(
                 area,
                 position,
                 &legend_font,
-                (background, foreground),
+                plot_legend::LegendLook::automatic(background, foreground, pixel_scale),
                 entries.iter().map(|(_, color, key)| (*color, *key)),
             )?;
         }
@@ -520,6 +522,7 @@ fn draw_combined<DB: DrawingBackend>(
         } else {
             &hidden
         };
+        let style = part_style(&part.settings.style);
         draw_plot(
             &inner_area(row, column, span),
             &Figure {
@@ -527,6 +530,7 @@ fn draw_combined<DB: DrawingBackend>(
                 legend,
                 visual,
                 canvas: &settings.canvas,
+                style: &style,
                 panel_variables: &panel_variables[cell_index],
                 panel_layout: PanelLayout {
                     columns: part.settings.panel.columns,
@@ -667,6 +671,15 @@ fn covered_below(places: &[(u32, u32, u32)], timed: &[bool], index: usize) -> bo
     })
 }
 
+/// A part's style in a figure: the figure's background shows behind every
+/// part, and a part is titled by its label rather than its plot's title.
+fn part_style(style: &PlotStyle) -> PlotStyle {
+    let mut style = style.clone();
+    style.canvas.figure = None;
+    style.title.text.clear();
+    style
+}
+
 /// The top of each row, from 0, and the bottom of the last, at `height`:
 /// rows share the height in proportion to `heights`, missing or invalid
 /// ones counting as 1.
@@ -773,6 +786,7 @@ fn draw_overlay<DB: DrawingBackend>(
             &prepared[index],
             &parts[index].settings.components,
             &parts[index].settings.axes,
+            &parts[index].settings.style,
         )
     });
     let tick_mark = px(5);
@@ -816,6 +830,7 @@ fn draw_overlay<DB: DrawingBackend>(
             x_label_area: plot_box.as_ref().map(|drawn| drawn.label_areas.1),
             ..PanelLayout::default()
         };
+        let style = part_style(&part.settings.style);
         let drawn = draw_plot(
             area,
             &Figure {
@@ -823,6 +838,7 @@ fn draw_overlay<DB: DrawingBackend>(
                 legend: &hidden,
                 visual,
                 canvas: &settings.canvas,
+                style: &style,
                 panel_variables: &[],
                 panel_layout: layout,
                 colors: &colors[index],
