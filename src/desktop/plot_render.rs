@@ -8,6 +8,7 @@ use super::{
         bar_value, bin_edges, block_ticks, category_ticks, error_bar, format_number, histogram,
         log_ticks, log_value, normalise, numeric_ticks, BoxStats,
     },
+    plot_text,
     table_controls::heading,
     time_ticks::TimeAxis,
 };
@@ -26,7 +27,9 @@ use plotters::{
 use sensor_workbench::{
     dataset::Value,
     line_plot::{LineIdentity, PlotSeries as PreparedSeries, SeriesData},
-    plot_style::{Dash, LineLook, Marker, Over, Palette, PlotStyle, Rotation, SeriesStyle},
+    plot_style::{
+        unescape, Dash, LineLook, Marker, Over, Palette, PlotStyle, Rotation, SeriesStyle,
+    },
     plot_view::{
         arrange_panels, typed_title, BarOrder, BarStatistic, BarStyle, EventSource,
         HistogramLayout, HistogramView, LegendPosition, LineStyle, PairSummary, PanelKey, PanelRef,
@@ -431,7 +434,7 @@ pub(super) fn series_marks(
                 label: if look.label.trim().is_empty() {
                     key.clone()
                 } else {
-                    look.label.trim().to_owned()
+                    unescape(look.label.trim())
                 },
                 color,
                 opacity: match (opacity, alpha < 1.0) {
@@ -725,6 +728,25 @@ pub(super) struct PanelLayout<'a> {
     /// Where to report the room the panels were laid out in, so a preview
     /// can lay them out as the drawing does.
     pub space: Option<&'a std::cell::Cell<Option<LayoutSpace>>>,
+    /// Where to report the tick labels drawn, so they can be reworded.
+    pub ticks: Option<&'a std::cell::RefCell<DrawnTicks>>,
+}
+
+/// The tick labels a drawing showed, as automatic text before any wording of
+/// their own, in the order first drawn: what the Style editor offers to
+/// reword.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct DrawnTicks {
+    pub x: Vec<String>,
+    pub y: Vec<String>,
+}
+
+impl DrawnTicks {
+    fn add(labels: &mut Vec<String>, label: &str) {
+        if !label.is_empty() && !labels.iter().any(|known| known == label) {
+            labels.push(label.to_owned());
+        }
+    }
 }
 
 /// The room a grid of cells was laid out in, and the smallest a cell may
@@ -948,7 +970,7 @@ pub(super) fn y_axis_title(
         .unwrap_or(&axes.y_title)
         .trim();
     if !typed.is_empty() {
-        return typed.to_owned();
+        return unescape(typed);
     }
     match plot.general.plot_type {
         PlotType::Histogram if components.histogram_view == HistogramView::Exceedance => {
@@ -2429,13 +2451,11 @@ fn draw_label<DB: DrawingBackend>(
     padding: i32,
 ) -> Result<()> {
     let draw_error = |error| anyhow!("{error}");
-    let (width, height) = font
-        .box_size(text)
-        .map_err(|error| anyhow!("Could not measure a label. {error:?}"))?;
+    let (width, height) = plot_text::measure(font, text)?;
     let (width, height) = if rotated {
-        (height as i32, width as i32)
+        (height, width)
     } else {
-        (width as i32, height as i32)
+        (width, height)
     };
     let (x, y) = top_left;
     area.draw(&Rectangle::new(
@@ -2454,8 +2474,7 @@ fn draw_label<DB: DrawingBackend>(
     let style = TextStyle::from(font)
         .color(&color)
         .pos(Pos::new(HPos::Center, VPos::Center));
-    area.draw_text(text, &style, (x + width / 2, y + height / 2))
-        .map_err(draw_error)
+    plot_text::draw(area, text, &style, (x + width / 2, y + height / 2)).map_err(draw_error)
 }
 
 /// Draw the figure on any Plotters backend, with `pixel_scale` backend pixels
@@ -2566,14 +2585,13 @@ fn draw_plot<DB: DrawingBackend>(
     };
     // The plot's title takes a row above the rest.
     let titled_area;
-    let area = match style.title.text.trim() {
+    let title = unescape(style.title.text.trim());
+    let area = match title.as_str() {
         "" => area,
         title => {
             let (font, color) =
                 text_styles.resolve(&style.title.look, visual.axis_label_size + 3)?;
-            let (_, height) = font
-                .box_size(title)
-                .map_err(|error| anyhow!("Could not measure the plot title. {error:?}"))?;
+            let (_, height) = plot_text::measure(&font, title)?;
             let pad = (8.0 * pixel_scale).round() as i32;
             if !panel_layout.marks_only && !panel_layout.measure_only {
                 let draw_error = |error| anyhow!("{error}");
@@ -2582,10 +2600,9 @@ fn draw_plot<DB: DrawingBackend>(
                 let text = TextStyle::from(font)
                     .color(&color)
                     .pos(Pos::new(HPos::Center, VPos::Top));
-                area.draw_text(title, &text, (width as i32 / 2, pad))
-                    .map_err(draw_error)?;
+                plot_text::draw(area, title, &text, (width as i32 / 2, pad)).map_err(draw_error)?;
             }
-            titled_area = area.clone().margin(pad + height as i32 + pad / 2, 0, 0, 0);
+            titled_area = area.clone().margin(pad + height + pad / 2, 0, 0, 0);
             &titled_area
         }
     };
@@ -2618,7 +2635,7 @@ fn draw_plot<DB: DrawingBackend>(
         if !panels.is_empty() && keys.len() == panels.len() {
             for (panel, key) in panels.iter_mut().zip(&keys) {
                 if let Some(title) = typed_title(panel_layout.order, key) {
-                    panel.title = Some(title.to_owned());
+                    panel.title = Some(unescape(title));
                 }
             }
             arrange_panels(&keys, panel_layout.order)
@@ -2724,7 +2741,7 @@ fn draw_plot<DB: DrawingBackend>(
         if typed.trim().is_empty() {
             automatic
         } else {
-            typed.trim().to_owned()
+            unescape(typed.trim())
         }
     };
     let x_label = if panel_layout.hide_x_labels {
@@ -2789,11 +2806,7 @@ fn draw_plot<DB: DrawingBackend>(
     let (offset_font, offset_color) =
         text_styles.resolve(&style.date_offset, visual.tick_label_size)?;
     let vertical_x = style.x_axis.rotation == Rotation::Vertical;
-    let text_size = |font: &FontDesc, text: &str| {
-        font.box_size(text)
-            .map(|(width, height)| (width as i32, height as i32))
-            .map_err(|error| anyhow!("Could not measure axis text. {error:?}"))
-    };
+    let text_size = |font: &FontDesc, text: &str| plot_text::measure(font, text);
     let tick_mark = px(5);
     let x_tick_mark = style.x_axis.tick_length.map_or(tick_mark, px);
     let y_tick_mark = style.y_axis.tick_length.map_or(tick_mark, px);
@@ -2802,7 +2815,17 @@ fn draw_plot<DB: DrawingBackend>(
     let label_distance = y_tick_mark + tick_mark;
     let title_gap = px(6);
     let row_gap = px(3);
-    let tick_height = text_size(&x_tick_font, "0123456789:-")?.1;
+    // Reworded X tick labels of several lines make their row taller.
+    let tick_height = style
+        .x_axis
+        .tick_labels
+        .values()
+        .filter(|text| text.contains("\\n"))
+        .map(|text| text_size(&x_tick_font, &unescape(text.trim())).map(|size| size.1))
+        .try_fold(
+            text_size(&x_tick_font, "0123456789:-")?.1,
+            |tallest, height| height.map(|height| tallest.max(height)),
+        )?;
     let offset_height = text_size(&offset_font, "0123456789:-")?.1;
     let format_y = |value: f64| {
         let value = if axes.y_log {
@@ -2835,7 +2858,7 @@ fn draw_plot<DB: DrawingBackend>(
     };
     let widest_y_label = y_labels
         .iter()
-        .map(|label| text_size(&tick_font, label).map(|(width, _)| width))
+        .map(|label| text_size(&tick_font, &style.y_axis.tick_label(label)).map(|(width, _)| width))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .max()
@@ -3061,20 +3084,18 @@ fn draw_plot<DB: DrawingBackend>(
                 let size = px(panel_title_size);
                 let (title_font, _) =
                     text_styles.resolve(&style.panel_titles, visual.axis_label_size)?;
-                let (title_width, _) = title_font
-                    .box_size(title)
-                    .map_err(|error| anyhow!("Could not measure panel title. {error:?}"))?;
+                let (title_width, _) = plot_text::measure(&title_font, title)?;
                 let available = (cell_width - 2 * gap).max(1);
                 let scale = (f64::from(available) / f64::from(title_width.max(1))).min(1.0);
                 let font = title_font.resize(f64::from(size) * scale);
-                let (width, height) = font
-                    .box_size(title)
-                    .map_err(|error| anyhow!("Could not measure panel title. {error:?}"))?;
-                let padding = (height as i32 / 2).min(px(5));
+                let (width, height) = plot_text::measure(&font, title)?;
+                // The padding stays a single line's, however many lines.
+                let line_height = plot_text::measure(&font, title.lines().next().unwrap_or(""))?.1;
+                let padding = (line_height / 2).min(px(5));
                 // Leave a gap above the title, as below it.
                 let top = px(8) + padding;
-                chart_area = chart_area.margin(top + height as i32 + padding, 0, 0, 0);
-                title_row = Some((title, font, width as i32, offset.1 + top));
+                chart_area = chart_area.margin(top + height + padding, 0, 0, 0);
+                title_row = Some((title, font, width, offset.1 + top));
             }
             let chart_builder = |x_axis, y_axis, x_area| {
                 ChartBuilder::on(&chart_area)
@@ -3130,13 +3151,19 @@ fn draw_plot<DB: DrawingBackend>(
             };
             let axis_width = x_pixels.end - x_pixels.start;
             // Upright labels take their height along the axis.
+            // Labels are measured as drawn, in their own wording.
             let label_width = |label: &String| {
-                if vertical_x {
+                let label = style.x_axis.tick_label(label);
+                if vertical_x && !label.contains('\n') {
                     return tick_height;
                 }
-                x_tick_font
-                    .box_size(label)
-                    .map_or(i32::MAX / 64, |(width, _)| width as i32)
+                plot_text::measure(&x_tick_font, &label).map_or(i32::MAX / 64, |(width, height)| {
+                    if vertical_x {
+                        height
+                    } else {
+                        width
+                    }
+                })
             };
             // Neighbouring labels, centred on their ticks, must not overlap,
             // with a small gap between them.
@@ -3261,6 +3288,20 @@ fn draw_plot<DB: DrawingBackend>(
                     (ticks, Vec::new(), labels, None)
                 }
             };
+            // Each label in its own wording, if it has one; the automatic
+            // text is reported, for rewording.
+            if let Some(drawn) = panel_layout.ticks.filter(|_| !panel_layout.hide_x_labels) {
+                let mut drawn = drawn.borrow_mut();
+                for (tick, label) in x_ticks_at.iter().zip(&x_tick_labels) {
+                    if (x_min..=x_max).contains(tick) {
+                        DrawnTicks::add(&mut drawn.x, label);
+                    }
+                }
+            }
+            let x_tick_labels: Vec<String> = x_tick_labels
+                .iter()
+                .map(|label| style.x_axis.tick_label(label))
+                .collect();
             let categorical = matches!(geometry.x_axis, XAxis::Categories(_));
             let x_ticks = x_ticks_at.len().max(1);
             // The X label area holds a row for the shared date only when
@@ -3279,7 +3320,13 @@ fn draw_plot<DB: DrawingBackend>(
                     .max()
                     .unwrap_or(0)
             } else {
-                tick_height
+                x_tick_labels
+                    .iter()
+                    .filter(|label| label.contains('\n'))
+                    .map(|label| text_size(&x_tick_font, label).map(|(_, height)| height))
+                    .try_fold(tick_height, |tallest, height| {
+                        height.map(|h| tallest.max(h))
+                    })?
             };
             let used_x_area = panel_layout
                 .x_label_area
@@ -3324,8 +3371,7 @@ fn draw_plot<DB: DrawingBackend>(
                 let text = TextStyle::from(font)
                     .color(&title_color)
                     .pos(Pos::new(HPos::Center, VPos::Top));
-                area.draw_text(title, &text, (centre, top))
-                    .map_err(draw_error)?;
+                plot_text::draw(area, title, &text, (centre, top)).map_err(draw_error)?;
             }
             if let Some(fill) = style.canvas.plot_area.filter(|_| !panel_layout.marks_only) {
                 area.draw(&Rectangle::new(
@@ -3398,7 +3444,6 @@ fn draw_plot<DB: DrawingBackend>(
                     LightPoints::new(x_ticks, x_ticks * 4),
                     |line| {
                         let (key, start, end) = endpoints(line);
-                        let (start, end) = (local(start), local(end));
                         let (start, end) = (local(start), local(end));
                         if !major_positions.contains(&key) {
                             minor_grid.draw(area, &[start, end], pixel_scale)?;
@@ -3474,11 +3519,11 @@ fn draw_plot<DB: DrawingBackend>(
                     if vertical_x {
                         // Reading upwards, its end just below the tick.
                         let (width, _) = text_size(&x_tick_font, label)?;
-                        area.draw_text(label, &upright, (x, bottom + x_label_distance + width / 2))
-                            .map_err(draw_error)?;
+                        let at = (x, bottom + x_label_distance + width / 2);
+                        plot_text::draw(area, label, &upright, at).map_err(draw_error)?;
                     } else {
-                        area.draw_text(label, &x_text, (x, bottom + x_label_distance))
-                            .map_err(draw_error)?;
+                        let at = (x, bottom + x_label_distance);
+                        plot_text::draw(area, label, &x_text, at).map_err(draw_error)?;
                     }
                 }
                 let y_text = TextStyle::from(tick_font.clone())
@@ -3501,8 +3546,12 @@ fn draw_plot<DB: DrawingBackend>(
                     } else {
                         format_y(*value)
                     };
-                    area.draw_text(&label, &y_text, (x_pixels.start - label_distance, y))
-                        .map_err(draw_error)?;
+                    if let Some(drawn) = panel_layout.ticks {
+                        DrawnTicks::add(&mut drawn.borrow_mut().y, &label);
+                    }
+                    let label = style.y_axis.tick_label(&label);
+                    let at = (x_pixels.start - label_distance, y);
+                    plot_text::draw(area, &label, &y_text, at).map_err(draw_error)?;
                 }
                 if let Some(shared_date) = shared_date {
                     // The shared date, under the right end of the tick labels.
@@ -3518,7 +3567,8 @@ fn draw_plot<DB: DrawingBackend>(
                     .color(&x_title_color)
                     .pos(Pos::new(HPos::Center, VPos::Top));
                 if !x_label.is_empty() {
-                    area.draw_text(
+                    plot_text::draw(
+                        area,
                         &x_label,
                         &x_title,
                         (
@@ -3532,7 +3582,8 @@ fn draw_plot<DB: DrawingBackend>(
                     TextStyle::from(title_font.clone().transform(FontTransform::Rotate270))
                         .color(&title_color)
                         .pos(Pos::new(HPos::Center, VPos::Center));
-                area.draw_text(
+                plot_text::draw(
+                    area,
                     &y_label,
                     &y_title,
                     (
@@ -3808,8 +3859,11 @@ fn draw_plot<DB: DrawingBackend>(
                                 });
                             let (left, _) = to_pixel(low - 0.9, window.y.1);
                             let (right, _) = to_pixel(high + 0.9, window.y.1);
-                            let title =
-                                plot_legend::fit_text(&font, mark.label.clone(), right - left)?;
+                            let title = plot_legend::fit_text(
+                                &font,
+                                plot_text::one_line(&mark.label),
+                                right - left,
+                            )?;
                             let (x, _) = to_pixel(*centre, window.y.1);
                             let text = TextStyle::from(font.clone())
                                 .color(&color)
@@ -4275,7 +4329,7 @@ fn draw_plot<DB: DrawingBackend>(
             // the background so that lines and points do not run through it.
             // Labels of vertical lines and ranges run up beside them, which
             // keeps neighbours from overlapping.
-            let mut labels: Vec<(&str, RGBColor, (i32, i32), bool)> = Vec::new();
+            let mut labels: Vec<(String, RGBColor, (i32, i32), bool)> = Vec::new();
             let nudge = px(4);
             let reference_stroke = style.references.width.map_or(stroke, |width| {
                 (width.pixels() * pixel_scale).round().max(1.0) as u32
@@ -4288,12 +4342,12 @@ fn draw_plot<DB: DrawingBackend>(
                     .labels
                     .color
                     .map_or(color, |own| RGBColor(own.rgb[0], own.rgb[1], own.rgb[2]));
-                let label = line.label.trim();
+                let label = unescape(line.label.trim());
                 let (low, high) = reference.span();
                 let size = if label.is_empty() {
                     (0, 0)
                 } else {
-                    text_size(&reference_font, label)?
+                    text_size(&reference_font, &label)?
                 };
                 let upright = (size.1, size.0);
                 match (line.axis, *reference) {
@@ -4370,7 +4424,7 @@ fn draw_plot<DB: DrawingBackend>(
                 if !label.is_empty() {
                     draw_label(
                         area,
-                        label,
+                        &label,
                         &reference_font,
                         (color, background),
                         top_left,
@@ -4405,11 +4459,13 @@ fn draw_plot<DB: DrawingBackend>(
                         Marks::Curve(curve) => curve.as_slice(),
                         _ => &[],
                     };
-                    let label = &marks[index].label;
+                    // A label of several lines takes one in the summary.
+                    let label = plot_text::one_line(&marks[index].label);
                     levels
                         .iter()
                         .filter(move |_| !curve.is_empty())
                         .map(move |(text, level)| {
+                            let label = &label;
                             (
                                 format!(
                                     "{label}: {}% above {text}",
@@ -4420,7 +4476,7 @@ fn draw_plot<DB: DrawingBackend>(
                         })
                 });
                 // How many events each group's summary is of, after its name.
-                let counts: Vec<(&str, String, RGBColor)> = panel
+                let counts: Vec<(String, String, RGBColor)> = panel
                     .series
                     .iter()
                     .filter_map(|&index| {
@@ -4430,7 +4486,7 @@ fn draw_plot<DB: DrawingBackend>(
                         let count = traces.len();
                         let events = if count == 1 { "event" } else { "events" };
                         Some((
-                            marks[index].label.as_str(),
+                            plot_text::one_line(&marks[index].label),
                             format!(": {count} {events}"),
                             color_of(index),
                         ))
@@ -4477,8 +4533,7 @@ fn draw_plot<DB: DrawingBackend>(
                             .iter()
                             .map(|(label, count, color)| {
                                 let room = limit - text_size(&font, count)?.0;
-                                let label =
-                                    plot_legend::fit_text(&font, (*label).to_owned(), room)?;
+                                let label = plot_legend::fit_text(&font, label.clone(), room)?;
                                 Ok((format!("{label}{count}"), *color))
                             })
                             .collect::<Result<Vec<_>>>()?
@@ -6341,6 +6396,296 @@ mod tests {
         let longer = format!("{}{next}…", cut.trim_end_matches('…'));
         assert!(width(&longer)? > 80);
         assert_eq!(plot_legend::fit_text(&font, name, 2)?, "");
+        Ok(())
+    }
+
+    /// A small line plot of one source, for tests of how text and lines are
+    /// placed: readings at 0, 1.5 and 3 hours.
+    fn three_readings(temp: &std::path::Path) -> Result<PreparedPlot> {
+        let folder = temp.join("logs").join("Home").join("Kitchen");
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(
+            folder.join("measure.csv"),
+            "timestamp,pm25\n2026-10-01T08:00:00Z,10\n2026-10-01T09:30:00Z,20\n\
+             2026-10-01T11:00:00Z,15\n",
+        )?;
+        let workspace = temp.join("cache");
+        let config = Config::load(std::path::Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(&temp.join("logs"), &workspace, &config)?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let general = PlotGeneral {
+            plot_type: PlotType::Line,
+            x: vec!["elapsed".into()],
+            y: vec!["particle-monitor_PM2.5".into()],
+            ..PlotGeneral::default()
+        };
+        let settings = PlotSettings {
+            general: general.clone(),
+            ..PlotSettings::default()
+        };
+        Ok(PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &settings)?,
+            general,
+            vec![Some("µg/m³".into())],
+        ))
+    }
+
+    /// The plot drawn as SVG with `style`, and the rest of its settings
+    /// `settings`'.
+    fn svg_of(plot: &PreparedPlot, settings: &PlotSettings, style: &PlotStyle) -> Result<String> {
+        let temp = tempfile::tempdir()?;
+        let colors = series_colors(plot, &[], &mut SeriesColors::default())?;
+        let figure = Figure {
+            plot,
+            legend: &settings.legend,
+            visual: &settings.visual,
+            canvas: &settings.canvas,
+            panel_variables: &[],
+            panel_layout: PanelLayout::default(),
+            colors: &colors,
+            components: &settings.components,
+            axes: &settings.axes,
+            references: &settings.references,
+            style,
+        };
+        let path = temp.path().join("plot.svg");
+        export(&figure, ExportFormat::Svg, &path)?;
+        Ok(std::fs::read_to_string(&path)?)
+    }
+
+    /// Each piece of text in an SVG drawing, with where it is drawn.
+    fn svg_texts(svg: &str) -> Vec<(String, i32, i32)> {
+        let mut texts = Vec::new();
+        let mut rest = svg;
+        while let Some(start) = rest.find("<text ") {
+            rest = &rest[start..];
+            let Some(close) = rest.find('>') else { break };
+            let tag = &rest[..close];
+            let attribute = |name: &str| -> Option<i32> {
+                let start = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+                tag[start..start + tag[start..].find('"')?].parse().ok()
+            };
+            let Some(end) = rest.find("</text>") else {
+                break;
+            };
+            let text = rest[close + 1..end].trim().to_owned();
+            if let (Some(x), Some(y)) = (attribute("x"), attribute("y")) {
+                texts.push((text, x, y));
+            }
+            rest = &rest[end..];
+        }
+        texts
+    }
+
+    #[test]
+    fn typed_text_takes_escapes_and_runs_over_lines() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let plot = three_readings(temp.path())?;
+        let settings = PlotSettings::default();
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+        // The tick labels a drawing reports are the automatic ones.
+        let drawn = |style: &PlotStyle| -> Result<DrawnTicks> {
+            let ticks = std::cell::RefCell::new(DrawnTicks::default());
+            let figure = Figure {
+                plot: &plot,
+                legend: &settings.legend,
+                visual: &settings.visual,
+                canvas: &settings.canvas,
+                panel_variables: &[],
+                panel_layout: PanelLayout {
+                    ticks: Some(&ticks),
+                    ..PanelLayout::default()
+                },
+                colors: &colors,
+                components: &settings.components,
+                axes: &settings.axes,
+                references: &settings.references,
+                style,
+            };
+            render_bitmap(&figure, 96.0)?;
+            Ok(ticks.into_inner())
+        };
+        let automatic = drawn(&PlotStyle::default())?;
+        assert_eq!(automatic.x, ["0", "0.5", "1", "1.5", "2", "2.5", "3"]);
+        assert!(automatic.y.contains(&"10".to_owned()), "{:?}", automatic.y);
+        let plain = svg_texts(&svg_of(&plot, &settings, &PlotStyle::default())?);
+        let find = |texts: &[(String, i32, i32)], text: &str| {
+            texts
+                .iter()
+                .find(|(own, _, _)| own == text)
+                .map(|(_, x, y)| (*x, *y))
+                .unwrap_or_else(|| panic!("no {text:?} in {texts:?}"))
+        };
+
+        let mut style = PlotStyle::default();
+        style.title.text = r"Kitchen\nOctober".into();
+        style.x_axis.title_text = Some(r"Time since\nstart (h)".into());
+        style.y_axis.title_text = Some(r"PM\u2082.\u2085\n(µg/m³)".into());
+        style
+            .x_axis
+            .tick_labels
+            .insert("1".into(), r"one\nhour".into());
+        style.x_axis.tick_labels.insert("2".into(), "  ".into());
+        style.y_axis.tick_labels.insert("10".into(), "ten".into());
+        let key = legend_series(&plot, &colors, &[], Palette::Default)[0]
+            .0
+            .clone();
+        style.series.each.insert(
+            key.clone(),
+            sensor_workbench::plot_style::SeriesLook {
+                label: r"Kitchen\nwest wall".into(),
+                ..sensor_workbench::plot_style::SeriesLook::default()
+            },
+        );
+        let svg = svg_of(&plot, &settings, &style)?;
+        let texts = svg_texts(&svg);
+        // Each line on its own, the second a line below the first.
+        let step = |first: &str, second: &str| {
+            let (a, b) = (find(&texts, first), find(&texts, second));
+            assert_eq!(a.0, b.0, "{first} and {second} share their centre");
+            b.1 - a.1
+        };
+        let title_step = step("Kitchen", "October");
+        assert!(title_step > 40, "{title_step}");
+        assert!(step("Time since", "start (h)") > 30);
+        assert!(step("one", "hour") > 30);
+        // Read upwards, the Y title's lines stack across, the second nearer
+        // the axis.
+        let (pm, unit) = (find(&texts, "PM₂.₅"), find(&texts, "(µg/m³)"));
+        assert_eq!(pm.1, unit.1);
+        assert!(unit.0 - pm.0 > 30, "{pm:?} {unit:?}");
+        find(&texts, "ten");
+        // The legend's label, its lines starting where each other does, a
+        // line apart.
+        let wall = find(&texts, "west wall");
+        let west = texts
+            .iter()
+            .find(|(text, x, _)| text == "Kitchen" && *x == wall.0)
+            .map(|(_, x, y)| (*x, *y))
+            .expect("the legend's first line");
+        assert!(wall.1 - west.1 > 30, "{west:?} {wall:?}");
+        assert!(!texts
+            .iter()
+            .any(|(text, _, _)| text.contains('\\') || text == "10"));
+        // A blank wording keeps the automatic label.
+        find(&texts, "2");
+        // The tick labels of two lines push the X title down, below where
+        // it would be.
+        let (_, plain_tick) = find(&plain, "0");
+        let (_, tick) = find(&texts, "0");
+        let x_title = find(&texts, "Time since").1;
+        assert!(
+            x_title - tick > find(&texts, "hour").1 - tick,
+            "title below the ticks"
+        );
+        assert!(x_title - tick > find(&plain, "Elapsed (h)").1 - plain_tick);
+        // Still reported as drawn automatically, for rewording.
+        assert_eq!(drawn(&style)?.x, automatic.x);
+        if let Some(out) = std::env::var_os("REVIEW_OUT") {
+            let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+            let figure = Figure {
+                plot: &plot,
+                legend: &settings.legend,
+                visual: &settings.visual,
+                canvas: &settings.canvas,
+                panel_variables: &[],
+                panel_layout: PanelLayout::default(),
+                colors: &colors,
+                components: &settings.components,
+                axes: &settings.axes,
+                references: &settings.references,
+                style: &style,
+            };
+            let image = render_bitmap(&figure, 96.0)?;
+            let [width, height] = image.size;
+            let bytes: Vec<u8> = image
+                .pixels
+                .iter()
+                .flat_map(|p| [p.r(), p.g(), p.b()])
+                .collect();
+            let file = std::fs::File::create(std::path::PathBuf::from(out).join("typed-text.png"))?;
+            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header()?.write_image_data(&bytes)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn minor_gridlines_move_down_with_a_title() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let plot = three_readings(temp.path())?;
+        let mut settings = PlotSettings::default();
+        settings.canvas.minor_grid = true;
+        // Each horizontal gridline's height, by its colour.
+        let rows = |svg: &str| {
+            let mut rows: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+            for line in svg.lines().filter(|line| line.contains("<polyline")) {
+                let attribute = |name: &str| {
+                    let start = line.find(&format!("{name}=\""))? + name.len() + 2;
+                    Some(&line[start..start + line[start..].find('"')?])
+                };
+                let (Some(points), Some(stroke)) = (attribute("points"), attribute("stroke"))
+                else {
+                    continue;
+                };
+                let stroke = format!("{stroke} {}", attribute("opacity").unwrap_or("1"));
+                let points: Vec<(f64, f64)> = points
+                    .split_whitespace()
+                    .filter_map(|point| {
+                        let (x, y) = point.split_once(',')?;
+                        Some((x.parse().ok()?, y.parse().ok()?))
+                    })
+                    .collect();
+                if let [(x0, y0), (x1, y1)] = points[..] {
+                    if y0 == y1 && (x1 - x0).abs() > 100.0 {
+                        rows.entry(stroke).or_default().push(y0 as i64);
+                    }
+                }
+            }
+            rows
+        };
+        let plain = rows(&svg_of(&plot, &settings, &PlotStyle::default())?);
+        let mut style = PlotStyle::default();
+        style.title.text = "A title".into();
+        let titled = rows(&svg_of(&plot, &settings, &style)?);
+        // Major and minor gridlines, each in its own colour.
+        assert!(plain.len() >= 2, "{plain:?}");
+        assert_eq!(
+            plain.keys().collect::<Vec<_>>(),
+            titled.keys().collect::<Vec<_>>()
+        );
+        // The title moves the plotting area down and makes it shorter. The
+        // minor gridlines keep their places between the major ones.
+        // Major gridlines at 20% opacity, minor ones at 10%, as Matplotlib's
+        // defaults draw them.
+        let (major, minor) = ("#000000 0.2".to_owned(), "#000000 0.1".to_owned());
+        assert!(
+            plain.contains_key(&major) && plain.contains_key(&minor),
+            "{plain:?}"
+        );
+        let places = |rows: &BTreeMap<String, Vec<i64>>| {
+            let (low, high) = (
+                *rows[&major].iter().min().unwrap() as f64,
+                *rows[&major].iter().max().unwrap() as f64,
+            );
+            let mut places: Vec<f64> = rows[&minor]
+                .iter()
+                .map(|row| (*row as f64 - low) / (high - low))
+                .collect();
+            places.sort_by(f64::total_cmp);
+            places
+        };
+        let (before, after) = (places(&plain), places(&titled));
+        assert_eq!(before.len(), after.len());
+        for (a, b) in before.iter().zip(&after) {
+            assert!((a - b).abs() < 0.01, "{before:?} → {after:?}");
+            assert!((0.0..=1.0).contains(b), "{after:?}");
+        }
+        // The title takes room at the top.
+        let top = |rows: &BTreeMap<String, Vec<i64>>| *rows[&major].iter().min().unwrap();
+        assert!(top(&titled) > top(&plain));
         Ok(())
     }
 

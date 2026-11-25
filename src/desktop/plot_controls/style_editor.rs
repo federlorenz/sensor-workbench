@@ -26,10 +26,13 @@ pub(in crate::desktop) enum StyleItem {
     MinorGrid,
     Title,
     XAxis,
+    XTickLabels,
     YAxis,
+    YTickLabels,
     DateOffset,
     LegendBox,
     LegendEntries,
+    LegendLabels,
     PanelTitles,
     AllSeries,
     /// The series at this place in the legend's automatic order.
@@ -54,10 +57,13 @@ impl StyleItem {
             Self::MinorGrid => "Minor grid",
             Self::Title => "Plot title",
             Self::XAxis => "X axis",
+            Self::XTickLabels => "X tick labels",
             Self::YAxis => "Y axis",
+            Self::YTickLabels => "Y tick labels",
             Self::DateOffset => "Shared date",
             Self::LegendBox => "Legend box",
             Self::LegendEntries => "Legend entries",
+            Self::LegendLabels => "Legend labels",
             Self::PanelTitles => "Panel titles",
             Self::AllSeries => "All series",
             Self::EachSeries(_) => "Each series",
@@ -89,8 +95,11 @@ impl StyleItem {
             Self::MajorGrid => style.canvas.major_grid != LineLook::default(),
             Self::MinorGrid => style.canvas.minor_grid != LineLook::default(),
             Self::Title => style.title != Default::default(),
-            Self::XAxis => style.x_axis != AxisStyle::default(),
-            Self::YAxis => style.y_axis != AxisStyle::default(),
+            // An axis's tick labels' wordings are an item of their own.
+            Self::XAxis => !without_tick_labels(&style.x_axis).eq(&AxisStyle::default()),
+            Self::XTickLabels => !style.x_axis.tick_labels.is_empty(),
+            Self::YAxis => !without_tick_labels(&style.y_axis).eq(&AxisStyle::default()),
+            Self::YTickLabels => !style.y_axis.tick_labels.is_empty(),
             Self::DateOffset => style.date_offset != TextLook::default(),
             Self::LegendBox => {
                 style.legend.fill.is_some() || style.legend.border != LineLook::default()
@@ -98,6 +107,11 @@ impl StyleItem {
             Self::LegendEntries => {
                 style.legend.entries != TextLook::default() || style.legend.key_length.is_some()
             }
+            Self::LegendLabels => style
+                .series
+                .each
+                .values()
+                .any(|look| !look.label.trim().is_empty()),
             Self::PanelTitles => style.panel_titles != TextLook::default(),
             Self::AllSeries => {
                 let SeriesStyle {
@@ -143,8 +157,10 @@ impl StyleItem {
             Self::MajorGrid => style.canvas.major_grid = LineLook::default(),
             Self::MinorGrid => style.canvas.minor_grid = LineLook::default(),
             Self::Title => style.title = Default::default(),
-            Self::XAxis => style.x_axis = AxisStyle::default(),
-            Self::YAxis => style.y_axis = AxisStyle::default(),
+            Self::XAxis => style.x_axis = keep_tick_labels(&style.x_axis),
+            Self::XTickLabels => style.x_axis.tick_labels.clear(),
+            Self::YAxis => style.y_axis = keep_tick_labels(&style.y_axis),
+            Self::YTickLabels => style.y_axis.tick_labels.clear(),
             Self::DateOffset => style.date_offset = TextLook::default(),
             Self::LegendBox => {
                 style.legend.fill = None;
@@ -153,6 +169,15 @@ impl StyleItem {
             Self::LegendEntries => {
                 style.legend.entries = TextLook::default();
                 style.legend.key_length = None;
+            }
+            Self::LegendLabels => {
+                for look in style.series.each.values_mut() {
+                    look.label.clear();
+                }
+                style
+                    .series
+                    .each
+                    .retain(|_, look| *look != SeriesLook::default());
             }
             Self::PanelTitles => style.panel_titles = TextLook::default(),
             Self::AllSeries => {
@@ -178,6 +203,27 @@ impl StyleItem {
         }
     }
 }
+
+/// The axis's settings apart from its tick labels' wordings.
+fn without_tick_labels(axis: &AxisStyle) -> AxisStyle {
+    AxisStyle {
+        tick_labels: Default::default(),
+        ..axis.clone()
+    }
+}
+
+/// The axis's automatic look, keeping its tick labels' wordings.
+fn keep_tick_labels(axis: &AxisStyle) -> AxisStyle {
+    AxisStyle {
+        tick_labels: axis.tick_labels.clone(),
+        ..AxisStyle::default()
+    }
+}
+
+/// How typed text writes what a keyboard does not: shown beside text that
+/// takes escapes.
+pub(in crate::desktop) const ESCAPES: &str =
+    "Escapes: \\n a new line, \\t a tab, \\\\ a backslash, \\u00B2 or \\u{B2} a character by its code (²).";
 
 /// What the plot draws, and its automatic look, to list its components and
 /// show the settings they start from.
@@ -222,6 +268,10 @@ pub(in crate::desktop) struct StyleContext<'a> {
     pub horizontal: bool,
     /// A bar plot of points, which take the series' markers.
     pub bar_points: bool,
+    /// The tick labels the plot last drew along X and Y, before any wording
+    /// of their own, for rewording; empty until it is drawn.
+    pub x_ticks: &'a [String],
+    pub y_ticks: &'a [String],
 }
 
 impl StyleContext<'_> {
@@ -242,7 +292,7 @@ impl StyleContext<'_> {
         if self.figure && self.part_labels {
             text.push(PartLabels);
         }
-        text.extend([XAxis, YAxis]);
+        text.extend([XAxis, XTickLabels, YAxis, YTickLabels]);
         if self.time_x && self.shared_date {
             text.push(DateOffset);
         }
@@ -255,7 +305,7 @@ impl StyleContext<'_> {
             groups.push(("Series", series));
         }
         if self.legend && !heatmap {
-            groups.push(("Legend", vec![LegendBox, LegendEntries]));
+            groups.push(("Legend", vec![LegendBox, LegendEntries, LegendLabels]));
         }
         let mut parts = Vec::new();
         if has(PlotType::Box) {
@@ -440,9 +490,11 @@ pub(in crate::desktop) fn style_controls(
                         egui::TextEdit::singleline(&mut style.title.text)
                             .hint_text("none")
                             .desired_width(field_width(ui)),
-                    );
+                    )
+                    .on_hover_text(ESCAPES);
                     ui.end_row();
                 });
+            ui.weak(ESCAPES);
             text_editor(
                 ui,
                 &id,
@@ -478,6 +530,13 @@ pub(in crate::desktop) fn style_controls(
                 },
             );
         }
+        StyleItem::XTickLabels => {
+            tick_labels_editor(ui, "x", &mut style.x_axis.tick_labels, context.x_ticks)
+        }
+        StyleItem::YTickLabels => {
+            tick_labels_editor(ui, "y", &mut style.y_axis.tick_labels, context.y_ticks)
+        }
+        StyleItem::LegendLabels => legend_labels_editor(ui, &mut style.series, context),
         StyleItem::DateOffset => text_editor(
             ui,
             &id,
@@ -1024,6 +1083,118 @@ fn legend_order_editor(ui: &mut egui::Ui, series: &mut SeriesStyle, context: &St
     }
 }
 
+/// Each series' legend label: the same wording as its own "Legend name"
+/// under Each series, all in one list.
+fn legend_labels_editor(ui: &mut egui::Ui, series: &mut SeriesStyle, context: &StyleContext<'_>) {
+    if context.series.is_empty() {
+        ui.weak("Show the plot to reword its legend.");
+        return;
+    }
+    egui::Grid::new("style_legend_labels")
+        .num_columns(2)
+        .show(ui, |ui| {
+            for (key, [r, g, b]) in &context.series {
+                // The series' colour, named in full on hover; the field's
+                // hint names it too, where long names are cut.
+                ui.label(egui::RichText::new("■").color(egui::Color32::from_rgb(*r, *g, *b)))
+                    .on_hover_text(key.as_str());
+                let mut look = series.each.get(key).cloned().unwrap_or_default();
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut look.label)
+                        .hint_text(key.as_str())
+                        .desired_width((ui.available_width() - 8.0).max(80.0)),
+                );
+                if response.on_hover_text(ESCAPES).changed() {
+                    if look == SeriesLook::default() {
+                        series.each.remove(key);
+                    } else {
+                        series.each.insert(key.clone(), look);
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    ui.weak("Left empty, a series keeps its automatic name.");
+    ui.weak(ESCAPES);
+}
+
+/// Each tick label's own wording, by the label as drawn: those the plot last
+/// drew, then any worded label it does not draw now, and a row to word a
+/// label not drawn.
+fn tick_labels_editor(
+    ui: &mut egui::Ui,
+    axis: &str,
+    labels: &mut std::collections::BTreeMap<String, String>,
+    drawn: &[String],
+) {
+    let mut listed: Vec<String> = drawn.to_vec();
+    listed.extend(
+        labels
+            .keys()
+            .filter(|label| !drawn.contains(label))
+            .cloned(),
+    );
+    if listed.is_empty() {
+        ui.weak("Show the plot to list its tick labels, or add one below.");
+    }
+    egui::Grid::new(("style_tick_labels", axis))
+        .num_columns(2)
+        .show(ui, |ui| {
+            for label in &listed {
+                let shown = drawn.contains(label);
+                let name = egui::RichText::new(label.as_str());
+                ui.add(egui::Label::new(if shown { name } else { name.weak() }).truncate())
+                    .on_hover_text(if shown {
+                        "As drawn now"
+                    } else {
+                        "Not drawn now: worded for when it is"
+                    });
+                let mut text = labels.get(label).cloned().unwrap_or_default();
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .hint_text(label.as_str())
+                        .desired_width(field_width(ui)),
+                );
+                if response.on_hover_text(ESCAPES).changed() {
+                    if text.is_empty() {
+                        labels.remove(label);
+                    } else {
+                        labels.insert(label.clone(), text);
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    // A label not listed, such as one a combined figure's plots draw.
+    let id = ui.make_persistent_id(("new_tick_label", axis));
+    let (mut label, mut text): (String, String) =
+        ui.data_mut(|data| data.get_temp(id).unwrap_or_default());
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut label)
+                .hint_text("label as drawn")
+                .desired_width(80.0),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text("its wording")
+                .desired_width(80.0),
+        )
+        .on_hover_text(ESCAPES);
+        let ready = !label.trim().is_empty() && !text.is_empty();
+        if ui.add_enabled(ready, egui::Button::new("Add")).clicked() {
+            labels.insert(label.trim().to_owned(), std::mem::take(&mut text));
+            label.clear();
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(id, (label, text)));
+    ui.weak(
+        "Left empty, a label keeps its automatic text. A label is matched as drawn, so a \
+         wording returns wherever that label does.",
+    );
+    ui.weak(ESCAPES);
+}
+
 fn field_width(ui: &egui::Ui) -> f32 {
     (ui.available_width() - 90.0).max(80.0)
 }
@@ -1288,6 +1459,7 @@ fn axis_editor(ui: &mut egui::Ui, id: &str, axis: &mut AxisStyle, defaults: Axis
                             .hint_text("automatic")
                             .desired_width(field_width(ui) - 24.0),
                     )
+                    .on_hover_text(ESCAPES)
                     .changed()
                 {
                     axis.title_text = Some(text);
@@ -1473,6 +1645,8 @@ mod tests {
             colormap: Colormap::default(),
             horizontal: false,
             bar_points: false,
+            x_ticks: &[],
+            y_ticks: &[],
         };
         let items = |context: StyleContext<'_>| -> Vec<StyleItem> {
             context

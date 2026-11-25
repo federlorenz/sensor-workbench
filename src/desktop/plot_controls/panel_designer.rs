@@ -249,7 +249,8 @@ impl PanelDesigner {
                                                 )
                                                 .on_hover_text(
                                                     "A title for this panel, in place of its own; \
-                                                     leave empty to keep its own",
+                                                     leave empty to keep its own. \\n starts a \
+                                                     new line.",
                                                 );
                                             }
                                             ui.horizontal(|ui| {

@@ -29,7 +29,8 @@ pub(super) enum LegendKey {
 
 pub(super) struct LegendLayout {
     widths: Vec<i32>,
-    rows: i32,
+    /// Each row's height: a label of several lines makes its row taller.
+    heights: Vec<i32>,
     labels: Vec<String>,
     overflow: Option<String>,
     padding: i32,
@@ -82,12 +83,15 @@ impl LegendLayout {
             (width - 2 * padding - spacing * (columns as i32 - 1)) / columns as i32 - key;
         let mut widths = vec![0; columns];
         let mut visible = Vec::new();
-        let width_of = |label: &str| {
-            font.box_size(label)
-                .map(|(width, _)| width as i32)
-                .map_err(|error| anyhow!("Could not measure legend text. {error:?}"))
+        let width_of = |label: &str| super::plot_text::measure(font, label).map(|size| size.0);
+        // Each line of a label is cut to fit on its own.
+        let fit_label = |label: String, limit: i32| -> Result<String> {
+            Ok(label
+                .split('\n')
+                .map(|line| fit_text(font, line.to_owned(), limit))
+                .collect::<Result<Vec<_>>>()?
+                .join("\n"))
         };
-        let fit_label = |label: String, limit: i32| fit_text(font, label, limit);
         for (index, label) in labels.take(len - omitted).enumerate() {
             let label = fit_label(label, text_width)?;
             let col = index % columns;
@@ -102,9 +106,23 @@ impl LegendLayout {
         } else {
             None
         };
+        let rows = (visible.len() + usize::from(overflow.is_some())).div_ceil(columns);
+        let step = super::plot_text::line_step(font);
+        let heights = (0..rows)
+            .map(|row_index| {
+                let lines = visible
+                    .iter()
+                    .skip(row_index * columns)
+                    .take(columns)
+                    .map(|label| label.split('\n').count() as i32)
+                    .max()
+                    .unwrap_or(1);
+                row + (lines - 1) * step
+            })
+            .collect();
         Ok(Some(Self {
             widths,
-            rows: (visible.len() + usize::from(overflow.is_some())).div_ceil(columns) as i32,
+            heights,
             labels: visible,
             overflow,
             padding,
@@ -120,7 +138,7 @@ impl LegendLayout {
             self.widths.iter().sum::<i32>()
                 + self.spacing * (self.widths.len() as i32 - 1)
                 + 2 * self.padding,
-            self.rows * self.row + 2 * self.padding,
+            self.heights.iter().sum::<i32>() + 2 * self.padding,
         )
     }
 
@@ -151,10 +169,14 @@ impl LegendLayout {
             offsets.push(left);
             left += width + self.spacing;
         }
+        // Each entry is centred in its row, its key on the middle of its text.
         let position = |index: usize| {
+            let row = index / columns;
+            let above: i32 = self.heights[..row].iter().sum();
+            let height = self.heights.get(row).copied().unwrap_or(self.row);
             (
                 offsets[index % columns],
-                y + self.padding + self.row / 2 + self.row * (index / columns) as i32,
+                y + self.padding + above + height / 2,
             )
         };
         for (index, (label, (swatch, key))) in self.labels.iter().zip(keys).enumerate() {
@@ -190,8 +212,7 @@ impl LegendLayout {
                     }
                 }
             }
-            area.draw_text(label, &text, (x + self.key, y))
-                .map_err(error)?;
+            super::plot_text::draw(area, label, &text, (x + self.key, y)).map_err(error)?;
         }
         if let Some(overflow) = &self.overflow {
             area.draw_text(overflow, &text, position(self.labels.len()))

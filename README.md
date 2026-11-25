@@ -546,10 +546,10 @@ cargo run --locked
    Use **Style** to set how each part of the plot looks, without changing
    what is shown or where. Pick a component from the list, grouped as
    **Canvas** (figure background, plot area, plot frame, major and minor
-   gridlines), **Text and axes** (all text, plot title, X axis, Y axis, and
-   the shared date when it is shown), **Series** (all series, each series,
-   and the legend order), **Legend** (box and entries, when a legend is
-   shown), **Plot parts** (the parts of the plot's type, below) and
+   gridlines), **Text and axes** (all text, plot title, X axis, X tick
+   labels, Y axis, Y tick labels, and the shared date when it is shown),
+   **Series** (all series, each series, and the legend order), **Legend**
+   (box, entries and labels, when a legend is shown), **Plot parts** (the parts of the plot's type, below) and
    **Panels** (panel titles, when the plot is split into panels). The list
    shows only what the plot draws; a heatmap has no series, and its cells
    take a colour map instead.
@@ -568,8 +568,33 @@ cargo run --locked
      and look. Leave the title text empty for the automatic title. An axis
      line or tick left unset is drawn like the plot frame.
    - The plot title is shown above the plot when its text is set.
+   - **X tick labels** and **Y tick labels** list the labels the plot last
+     drew along that axis, each with a field for its own wording; left
+     empty, a label keeps its automatic text. A wording goes with the label
+     as drawn, such as "Kitchen", "10" or "Mar", so it returns wherever that
+     label does, and a worded label the plot does not draw now stays listed,
+     greyed, until cleared. A label not listed, such as one a combined
+     figure's plots draw, can be added by typing it as drawn. Ticks are
+     still placed and thinned automatically, by the width of the wording.
+     The labels drawn are reported for rewording as their automatic text.
    - The legend has its fill, its border, its entries' text, and the length
-     of each entry's line.
+     of each entry's line. **Legend labels** lists every series with a
+     field for its legend wording: the same wording as **Legend name**
+     under **Each series**, all in one list.
+   - Typed text takes escapes for what a keyboard does not type: `\n`
+     starts a new line, `\t` is a tab (four spaces), `\\` a backslash, and
+     `\u00B2` or `\u{B2}` the character with that Unicode code, such as ²
+     (`PM\u2082.\u2085` gives PM₂.₅). Any other backslash stays as typed.
+     They work in the plot and figure titles, the axis titles, legend
+     labels, tick labels, panel titles typed in the panel designer and
+     reference line labels. Text of several lines takes the room it needs:
+     the plot moves down below a title, an axis title or a row of tick
+     labels of two lines, the legend's row grows, with the key centred on
+     the lines, and the Y axis title's lines stack across, read upwards.
+     Lines are spaced 1.2 times the text size, as in Matplotlib. Where a
+     line break does not fit, as in a fit or event summary, a Paired
+     block's title or a combined figure's part labels, the lines are
+     joined with spaces.
    - **All series** sets the palette and what every series starts from.
      The palettes are **Default** (Matplotlib's Tableau 10 colour cycle),
      **Okabe–Ito** (eight colours told apart with any common colour vision
