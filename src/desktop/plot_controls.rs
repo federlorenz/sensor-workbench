@@ -12,9 +12,9 @@ use sensor_workbench::{
     line_plot::{band_issue, validate_plot},
     plot_view::{
         heatmap_axis, numerical, BarStatistic, ErrorBand, ErrorBars, HistogramBasis,
-        HistogramLayout, HistogramScale, LegendPosition, LineStyle, PlotAxes, PlotComponents,
-        PlotEdit, PlotLegend, PlotReferences, PlotSettings, PlotType, PlotVisual, ReferenceAxis,
-        ReferenceLine, ScatterFit, ScatterView,
+        HistogramLayout, HistogramScale, HistogramView, LegendPosition, LineStyle, PlotAxes,
+        PlotComponents, PlotEdit, PlotLegend, PlotReferences, PlotSettings, PlotType, PlotVisual,
+        ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
     },
     table_view::TableEdit,
 };
@@ -354,7 +354,13 @@ fn choose<T: Copy + PartialEq>(
 }
 
 /// Axis titles, limits and whether panels share their ranges.
-fn axes_controls(ui: &mut egui::Ui, plot_type: PlotType, time_x: bool, axes: &mut PlotAxes) {
+fn axes_controls(
+    ui: &mut egui::Ui,
+    plot_type: PlotType,
+    time_x: bool,
+    agreement: bool,
+    axes: &mut PlotAxes,
+) {
     let numeric_x = !plot_type.categorical_x();
     let numeric_y = plot_type != PlotType::Heatmap;
     let x_hint = match plot_type {
@@ -385,6 +391,28 @@ fn axes_controls(ui: &mut egui::Ui, plot_type: PlotType, time_x: bool, axes: &mu
         });
     if plot_type == PlotType::Line && time_x {
         ui.weak("Times are dates such as 2026-03-01, optionally with a time.");
+    }
+    ui.separator();
+    ui.label("Scale");
+    let why = if agreement {
+        "An agreement plot's differences can be negative, so its axes stay linear."
+    } else {
+        "Times, categories and heatmap rows have no log scale."
+    };
+    ui.horizontal(|ui| {
+        ui.add_enabled(
+            PlotAxes::x_log_applies(plot_type, time_x) && !agreement,
+            egui::Checkbox::new(&mut axes.x_log, "Log X"),
+        )
+        .on_disabled_hover_text(why);
+        ui.add_enabled(
+            PlotAxes::y_log_applies(plot_type) && !agreement,
+            egui::Checkbox::new(&mut axes.y_log, "Log Y"),
+        )
+        .on_disabled_hover_text(why);
+    });
+    if axes.x_log || axes.y_log {
+        ui.weak("Values at or below zero are left out on a log axis.");
     }
     ui.separator();
     ui.label("Panels");
@@ -556,6 +584,21 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
             ui.checkbox(&mut components.means, "Show means");
         }
         PlotType::Histogram => {
+            choose(
+                ui,
+                "View",
+                &mut components.histogram_view,
+                HistogramView::ALL,
+                HistogramView::label,
+            );
+            if components.histogram_view == HistogramView::Exceedance {
+                ui.weak(
+                    "Each group's share of readings above each value, as the complement of \
+                     its cumulative distribution. A vertical reference line adds each \
+                     group's share above it.",
+                );
+                return;
+            }
             number(ui, "Bins", &mut components.bins, PlotComponents::BINS, "");
             choose(
                 ui,
@@ -994,8 +1037,10 @@ impl Desktop {
                         })
                     } else if section == Axes {
                         let plot_type = controls.applied.general.plot_type;
+                        let agreement = plot_type == PlotType::Scatter
+                            && controls.applied.components.scatter_view == ScatterView::Agreement;
                         let axes = &mut controls.draft.axes;
-                        axes_controls(ui, plot_type, time_x, axes);
+                        axes_controls(ui, plot_type, time_x, agreement, axes);
                         let valid = axes
                             .x_limits(plot_type, time_x)
                             .and(axes.y_limits_for(plot_type));
@@ -1068,7 +1113,8 @@ impl Desktop {
                             marker_opacity: applied.components.marker_opacity,
                             band_opacity: applied.components.band_opacity,
                             band: applied.components.band != ErrorBand::None,
-                            step: applied.components.histogram == HistogramLayout::Step,
+                            step: applied.components.histogram == HistogramLayout::Step
+                                || applied.components.histogram_view == HistogramView::Exceedance,
                             figure: false,
                             part_labels: false,
                             part_types: vec![applied.general.plot_type],

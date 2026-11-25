@@ -1,8 +1,8 @@
 //! Drawing a combined figure: each part's plot in its own cell of a grid,
 //! with the figure's size, font, background and legend.
 use super::{
-    draw_plot, format_number, legend_entries, legend_series, panel_ranges, plot_legend,
-    plot_panels, series_marks,
+    draw_plot, format_number, legend_entries, legend_series, on_scales, panel_ranges, plot_legend,
+    plot_panels, scaled_references, series_marks,
     styled::{self, faded, opaque, Stroke, Swatch, TextStyles},
     Drawable, Figure, LayoutSpace, LegendKey, LegendLayout, PanelLayout, PlotBox, PreparedPlot,
     XAxis, PALETTE,
@@ -179,15 +179,16 @@ fn part_extent(part: &PreparedPart) -> Result<(Extent, XAxis)> {
     let settings = &part.settings;
     let panel_variables: Vec<String> = settings.panel_variables().cloned().collect();
     let panels = plot_panels(&part.plot, &panel_variables);
-    let geometry = part
-        .plot
-        .geometry(&settings.components, &panels, &panel_variables)?;
+    let (logged, axes) = on_scales(&part.plot, &settings.axes, &settings.components)?;
+    let plot = logged.as_deref().unwrap_or(&part.plot);
+    let geometry = plot.geometry(&settings.components, &panels, &panel_variables, axes.y_log)?;
     let plot_type = settings.general.plot_type;
     let references = settings
         .references
         .resolve(plot_type, matches!(geometry.x_axis, XAxis::Time))
+        .and_then(|references| scaled_references(references, &axes))
         .map_err(|error| anyhow!("{error}"))?;
-    let ranges = panel_ranges(plot_type, &geometry, &panels, &settings.axes, &references)?;
+    let ranges = panel_ranges(plot_type, &geometry, &panels, &axes, &references)?;
     let union = |pick: fn(&Extent) -> (f64, f64)| {
         ranges
             .iter()
@@ -246,9 +247,15 @@ pub(in crate::desktop) fn figure_colors(
         .collect()
 }
 
-fn legend_key(plot_type: PlotType) -> LegendKey {
-    match plot_type {
+fn legend_key(settings: &PlotSettings) -> LegendKey {
+    match settings.general.plot_type {
         PlotType::Line => LegendKey::Line,
+        PlotType::Histogram
+            if settings.components.histogram_view
+                == sensor_workbench::plot_view::HistogramView::Exceedance =>
+        {
+            LegendKey::Line
+        }
         PlotType::Scatter => LegendKey::Marker,
         _ => LegendKey::Patch,
     }
@@ -271,7 +278,7 @@ fn figure_entries(
             continue;
         }
         let panel_variables: Vec<String> = part.settings.panel_variables().cloned().collect();
-        let key = legend_key(part.settings.general.plot_type);
+        let key = legend_key(&part.settings);
         let series = &figure_series.over(&part.settings.style.series);
         let marks = series_marks(&part.plot, colors, &panel_variables, series);
         let own = legend_entries(
@@ -830,6 +837,24 @@ fn draw_overlay<DB: DrawingBackend>(
         );
     }
     let right = plan.right;
+    // One set of axes has one scale along each: every part's X, and the Y of
+    // the parts on each side, alike.
+    let scales: Vec<(bool, bool)> = parts
+        .iter()
+        .map(|part| super::log_scales(&part.plot, &part.settings.axes, &part.settings.components))
+        .collect();
+    let alike = |pick: &dyn Fn(usize) -> bool, of: fn(&(bool, bool)) -> bool| {
+        let mut chosen = scales.iter().enumerate().filter(|(index, _)| pick(*index));
+        let first = chosen.next().map(|(_, scale)| of(scale));
+        chosen.all(|(_, scale)| Some(of(scale)) == first)
+    };
+    anyhow::ensure!(
+        alike(&|_| true, |scale| scale.0)
+            && alike(&|index| !right[index], |scale| scale.1)
+            && alike(&|index| right[index], |scale| scale.1),
+        "These plots cannot share one set of axes: one has a log scale where another has a \
+         linear one. Match their scales under Axes, or choose Grid under Options."
+    );
     // Differently named X columns share the axis title, unless one is typed.
     let x_title = plan.x_columns.map(|columns| columns.join(" / "));
     let prepared: Vec<Arc<PreparedPlot>> =
@@ -883,12 +908,26 @@ fn draw_overlay<DB: DrawingBackend>(
             .map(|(width, height)| (width as i32, height as i32))
             .map_err(|error| anyhow!("Could not measure axis text. {error:?}"))
     };
+    let right_log = right_part.is_some_and(|index| scales[index].1);
     let right_ticks: Vec<f64> = right_y
-        .map(|(low, high)| RangedCoordf64::from(low..high).key_points(6))
+        .map(|(low, high)| {
+            if right_log {
+                super::log_ticks(low, high, |ticks| ticks.len() <= 8).0
+            } else {
+                RangedCoordf64::from(low..high).key_points(6)
+            }
+        })
         .unwrap_or_default();
     let right_labels: Vec<String> = right_ticks
         .iter()
-        .map(|&tick| right_style.y_axis.numbers.format(tick, format_number))
+        .map(|&tick| {
+            let value = if right_log {
+                super::log_value(tick)
+            } else {
+                tick
+            };
+            right_style.y_axis.numbers.format(value, format_number)
+        })
         .collect();
     // Titled as that plot titles its Y axis: the title typed for it, or its
     // own.

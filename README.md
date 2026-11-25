@@ -208,7 +208,13 @@ cargo run --locked
      readings. The default follows Matplotlib: stacked bars divide by the
      panel, so the stack reaches 100% (or a density of unit area), and
      overlaid and step histograms divide by each group, to compare their
-     shapes.
+     shapes. **View** → **Exceedance curve** draws instead, for each group,
+     the share of its readings above each value: a line stepping down from
+     100% at the lowest reading to 0% at the highest (the complement of the
+     cumulative distribution). A vertical reference line, such as a
+     guideline, adds each group's share above it in a corner of the plot,
+     as in “Kitchen: 92% above 15”. The curves take the series' line width
+     and dash under **Style**.
    - **Heatmap** colours a grid of cells: **Columns (X axis)** and **Rows
      (Y axis)** each take a text, number or datetime column, and each cell
      shows a statistic (**Cell statistic**: mean by default, or median, sum,
@@ -253,6 +259,28 @@ cargo run --locked
    `2026-03-01` or `2026-03-01 06:30` for line plots. Box and bar plots
    always show every category. Marks beyond the limits are clipped to the
    plotting box.
+   **Log X** and **Log Y** put a numeric axis on a logarithmic scale, with
+   ticks at powers of ten (every few powers over a wide range), or at 1, 2
+   and 5 times each power over a narrow one, and minor ticks between. They
+   apply to the Y axis of every plot type but heatmaps, and to numeric X
+   axes: lines over numbers (not times or named calendar parts), scatter
+   plots and histograms. Values at or below zero are left out, as
+   Matplotlib masks them, and a line breaks where one was. Limits and
+   reference lines on a log axis must be above zero. Details by plot type:
+   - Histograms on a log X axis bin in log space, so the bins are equally
+     wide on the axis; a density is then per power of ten.
+   - Boxes and bars are worked out from the readings and then drawn on the
+     log scale, so a mean is the mean of the readings, not of their logs.
+     Error bars reach unequally above and below. Bars and histogram bins
+     rise from the power of ten below the lowest.
+   - Scatter fits on log axes fit the logs of the values, which is a power
+     law on two log axes; the summary reads, for example,
+     `log₁₀ y = 1.25 log₁₀ x − 0.38`. With one log axis, the Y = X line is
+     drawn as the curve it becomes. Agreement plots keep linear axes, as
+     their differences can be negative.
+   - Overlaid plots in a combined figure share a scale on each axis, so
+     plots with a log scale and plots without one on the same axis cannot
+     be overlaid.
    To split a plot into panels, apply grouping, open **Panel**, enable
    **Panel mode**, and select one or more applied grouping variables. Each
    observed combination gets a titled panel, with the remaining groups drawn as separate

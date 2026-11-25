@@ -223,6 +223,96 @@ pub(super) fn numeric_ticks(
     (ticks, minor, labels)
 }
 
+/// Ticks along a log axis from `low` to `high`, in log10 units: at each
+/// power of ten, or every few powers where the labels of all would not
+/// `fit`, with minor ticks between; or, where fewer than three powers show,
+/// at 1, 2 and 5 times each power, which Matplotlib labels there too.
+pub(super) fn log_ticks(
+    low: f64,
+    high: f64,
+    fits: impl Fn(&[f64]) -> bool,
+) -> (Vec<f64>, Vec<f64>) {
+    let within = |tick: &f64| (low - 1e-9..=high + 1e-9).contains(tick);
+    let at = |power: i64, multiple: u32| power as f64 + f64::from(multiple).log10();
+    let (first, last) = (low.floor() as i64, high.ceil() as i64);
+    let powers: Vec<i64> = (first..=last)
+        .filter(|power| within(&(*power as f64)))
+        .collect();
+    if powers.len() >= 3 {
+        let mut chosen = (powers.clone(), 1);
+        for step in [1, 2, 3, 5, 10, 20, 50, 100] {
+            let picked: Vec<i64> = powers
+                .iter()
+                .copied()
+                .filter(|power| power.rem_euclid(step) == 0)
+                .collect();
+            if picked.len() < 2 && step > 1 {
+                break;
+            }
+            let ticks: Vec<f64> = picked.iter().map(|power| *power as f64).collect();
+            chosen = (picked, step);
+            if fits(&ticks) {
+                break;
+            }
+        }
+        let (picked, step) = chosen;
+        let major: Vec<f64> = picked.iter().map(|power| *power as f64).collect();
+        let minor: Vec<f64> = if step == 1 {
+            (first..=last)
+                .flat_map(|power| (2..=9).map(move |multiple| at(power, multiple)))
+                .filter(within)
+                .collect()
+        } else {
+            powers
+                .iter()
+                .filter(|power| !picked.contains(power))
+                .map(|power| *power as f64)
+                .collect()
+        };
+        return (major, minor);
+    }
+    let multiples = |set: &[u32]| -> Vec<f64> {
+        (first..=last)
+            .flat_map(|power| set.iter().map(move |multiple| at(power, *multiple)))
+            .filter(within)
+            .collect()
+    };
+    let mut major = multiples(&[1, 2, 5]);
+    if major.len() < 2 || !fits(&major) {
+        let every = multiples(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        if major.len() < 2 {
+            major = every;
+        } else {
+            let ones = multiples(&[1]);
+            if ones.len() >= 2 {
+                major = ones;
+            }
+        }
+    }
+    let minor = multiples(&[1, 2, 3, 4, 5, 6, 7, 8, 9])
+        .into_iter()
+        .filter(|tick| !major.iter().any(|major| (major - tick).abs() < 1e-9))
+        .collect();
+    (major, minor)
+}
+
+/// The value at a position along a log axis: exactly a whole multiple of a
+/// power of ten where the position is one, so labels read 0.2 or 5000.
+pub(super) fn log_value(position: f64) -> f64 {
+    let power = position.floor();
+    let multiple = 10f64.powf(position - power);
+    let whole = multiple.round();
+    if (multiple - whole).abs() < 1e-6 && (1.0..=10.0).contains(&whole) {
+        if power >= 0.0 {
+            whole * 10f64.powi(power as i32)
+        } else {
+            whole / 10f64.powi(-power as i32)
+        }
+    } else {
+        10f64.powf(position)
+    }
+}
+
 /// Ticks at each category, labelled every n-th category where the labels of
 /// all would not `fit`.
 pub(super) fn category_ticks(
@@ -326,5 +416,23 @@ mod tests {
         let (ticks, labels) = category_ticks(&names, |ticks, _| ticks.len() <= 3);
         assert_eq!(ticks, [0.0, 1.0, 2.0, 3.0, 4.0]);
         assert_eq!(labels, ["a", "", "c", "", "e"]);
+    }
+
+    #[test]
+    fn log_ticks_follow_powers_of_ten() {
+        // Several decades: each power, with minor ticks at 2 to 9 times.
+        let (major, minor) = log_ticks(0.0, 3.0, |_| true);
+        assert_eq!(major, [0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(minor.len(), 3 * 8);
+        // Too many labels: every second power, the others as minor ticks.
+        let (major, minor) = log_ticks(-4.0, 4.0, |ticks| ticks.len() <= 5);
+        assert_eq!(major, [-4.0, -2.0, 0.0, 2.0, 4.0]);
+        assert_eq!(minor, [-3.0, -1.0, 1.0, 3.0]);
+        // Within a decade: 1, 2 and 5 times each power.
+        let (major, _) = log_ticks(1.0_f64.log10(), 60.0_f64.log10(), |_| true);
+        let values: Vec<f64> = major.iter().map(|tick| log_value(*tick)).collect();
+        assert_eq!(values, [1.0, 2.0, 5.0, 10.0, 20.0, 50.0]);
+        assert_eq!(log_value(-1.0), 0.1);
+        assert_eq!(log_value(3.0f64.log10() + 2.0), 300.0);
     }
 }
