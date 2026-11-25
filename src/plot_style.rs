@@ -438,6 +438,63 @@ fn group_thousands(text: &str) -> String {
     format!("{sign}{grouped}{fraction}")
 }
 
+/// Typed text with its escapes turned into what they stand for: `\n` a new
+/// line, `\t` a tab (four spaces), `\\` a backslash, and `\u00B2` or
+/// `\u{B2}` the character with that Unicode code, such as ². Any other
+/// backslash, or an escape that names no character, stays as typed.
+pub fn unescape(text: &str) -> String {
+    if !text.contains('\\') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let (replacement, used) = match after.chars().next() {
+            Some('n') => (Some("\n".to_owned()), 1),
+            Some('t') => (Some("    ".to_owned()), 1),
+            Some('\\') => (Some("\\".to_owned()), 1),
+            Some('u') => {
+                let code = &after[1..];
+                let (digits, used) = if let Some(braced) = code.strip_prefix('{') {
+                    match braced.find('}') {
+                        Some(end) => (&braced[..end], end + 3),
+                        None => ("", 0),
+                    }
+                } else {
+                    let end = code
+                        .char_indices()
+                        .take(4)
+                        .take_while(|(_, c)| c.is_ascii_hexdigit())
+                        .count();
+                    (if end == 4 { &code[..4] } else { "" }, 5)
+                };
+                match u32::from_str_radix(digits, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    Some(character) if !digits.is_empty() => (Some(character.to_string()), used),
+                    _ => (None, 0),
+                }
+            }
+            _ => (None, 0),
+        };
+        match replacement {
+            Some(replacement) => {
+                out.push_str(&replacement);
+                rest = &after[used..];
+            }
+            None => {
+                out.push('\\');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// An axis: its line, tick marks, tick labels and title.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -464,6 +521,21 @@ pub struct AxisStyle {
     pub title_text: Option<String>,
     #[serde(skip_serializing_if = "is_default")]
     pub title: TextLook,
+    /// Tick labels' own wording, by the label as drawn, such as "Kitchen" or
+    /// "10"; a label without one keeps the automatic text.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tick_labels: std::collections::BTreeMap<String, String>,
+}
+
+impl AxisStyle {
+    /// The wording drawn for a tick labelled `label`: its own, with escapes
+    /// such as `\n` turned into what they stand for, or the label itself.
+    pub fn tick_label(&self, label: &str) -> String {
+        match self.tick_labels.get(label).map(|text| text.trim()) {
+            Some(text) if !label.is_empty() && !text.is_empty() => unescape(text),
+            _ => label.to_owned(),
+        }
+    }
 }
 
 impl AxisStyle {
@@ -699,6 +771,20 @@ impl<T: Clone + PartialEq> Over for Vec<T> {
     }
 }
 
+/// Tick labels' wordings: a figure's, laid over a plot's, win for the labels
+/// they name; the plot's own name the rest.
+impl Over for std::collections::BTreeMap<String, String> {
+    fn over(&self, under: &Self) -> Self {
+        let mut merged = under.clone();
+        for (label, text) in self {
+            if !text.trim().is_empty() {
+                merged.insert(label.clone(), text.clone());
+            }
+        }
+        merged
+    }
+}
+
 impl Over for std::collections::BTreeMap<String, SeriesLook> {
     fn over(&self, under: &Self) -> Self {
         let mut merged = under.clone();
@@ -736,7 +822,8 @@ over_fields! {
     TextLook { font, size, color, bold, italic }
     NumberFormat { decimals, thousands, scientific }
     AxisStyle {
-        line, ticks, tick_length, labels, numbers, date_format, rotation, title_text, title
+        line, ticks, tick_length, labels, numbers, date_format, rotation, title_text, title,
+        tick_labels
     }
     CanvasStyle { figure, plot_area, frame, major_grid, minor_grid }
     BaseText { font, color }
@@ -874,6 +961,20 @@ pub fn check_date_format(format: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escapes_stand_for_what_they_name() {
+        assert_eq!(unescape("Kitchen"), "Kitchen");
+        assert_eq!(unescape(r"PM\n(µg/m\u00B3)"), "PM\n(µg/m³)");
+        assert_eq!(unescape(r"CO\u{2082} \tppm"), "CO₂     ppm");
+        assert_eq!(unescape(r"C:\\logs"), r"C:\logs");
+        // Not an escape: kept as typed.
+        assert_eq!(
+            unescape(r"a\b \u12 \u{zz} \u{110000} end\"),
+            r"a\b \u12 \u{zz} \u{110000} end\"
+        );
+        assert_eq!(unescape(r"\\n"), r"\n");
+    }
 
     #[test]
     fn styles_round_trip_and_leave_unset_settings_out() -> anyhow::Result<()> {

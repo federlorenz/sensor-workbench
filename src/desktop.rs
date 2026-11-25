@@ -386,6 +386,7 @@ mod plot_fonts;
 mod plot_legend;
 mod plot_marks;
 mod plot_render;
+mod plot_text;
 mod shared_plots;
 mod source_table;
 mod table_controls;

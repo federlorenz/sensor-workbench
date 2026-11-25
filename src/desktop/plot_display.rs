@@ -1,8 +1,8 @@
 use super::{
     background::{Kept, Part, Prepared},
     plot_render::{
-        export, render_bitmap, series_colors, ExportFormat, Figure, LayoutSpace, PanelLayout,
-        PreparedPlot, SeriesColors,
+        export, render_bitmap, series_colors, DrawnTicks, ExportFormat, Figure, LayoutSpace,
+        PanelLayout, PreparedPlot, SeriesColors,
     },
     shared_plots::PlotData,
     Desktop,
@@ -36,6 +36,8 @@ struct PlotFrame {
     colors: Option<SeriesColors>,
     /// The room the panels were laid out in.
     space: Option<LayoutSpace>,
+    /// The tick labels drawn.
+    ticks: DrawnTicks,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -58,6 +60,7 @@ impl Appearance {
         plot: &'a PreparedPlot,
         colors: &'a [plotters::style::RGBColor],
         space: Option<&'a std::cell::Cell<Option<LayoutSpace>>>,
+        ticks: Option<&'a std::cell::RefCell<DrawnTicks>>,
     ) -> Figure<'a> {
         Figure {
             plot,
@@ -69,6 +72,7 @@ impl Appearance {
                 columns: self.panel_columns,
                 order: &self.panel_order,
                 space,
+                ticks,
                 ..PanelLayout::default()
             },
             colors,
@@ -88,12 +92,17 @@ impl Appearance {
     ) -> Result<Option<PlotFrame>> {
         let assigned = series_colors(&data, &self.panel_variables, &mut colors)?;
         let space = std::cell::Cell::new(None);
-        let image = render_bitmap(&self.figure(&data, &assigned, Some(&space)), dpi);
+        let ticks = std::cell::RefCell::new(DrawnTicks::default());
+        let image = render_bitmap(
+            &self.figure(&data, &assigned, Some(&space), Some(&ticks)),
+            dpi,
+        );
         Ok(Some(PlotFrame {
             data,
             image,
             colors: Some(colors),
             space: space.get(),
+            ticks: ticks.into_inner(),
         }))
     }
 }
@@ -162,6 +171,8 @@ pub(super) struct PlotDisplay {
     /// The room the shown plot's panels were laid out in, so the panel
     /// designer previews them as drawn.
     panel_space: Option<LayoutSpace>,
+    /// The tick labels the shown plot drew, for rewording under Style.
+    ticks: DrawnTicks,
 }
 
 /// A plot kept for a view in the background, with its drawn preview.
@@ -171,6 +182,7 @@ pub(super) struct KeptPlot {
     chart_dpi: f64,
     appearance: Appearance,
     panel_space: Option<LayoutSpace>,
+    ticks: DrawnTicks,
 }
 
 impl PlotDisplay {
@@ -194,6 +206,7 @@ impl PlotDisplay {
                         chart_dpi: self.chart_dpi,
                         appearance: self.appearance.clone(),
                         panel_space: self.panel_space.take(),
+                        ticks: std::mem::take(&mut self.ticks),
                     },
                     bytes,
                 ))
@@ -212,6 +225,7 @@ impl PlotDisplay {
         self.chart_dpi = kept.chart_dpi;
         self.appearance = kept.appearance;
         self.panel_space = kept.panel_space;
+        self.ticks = kept.ticks;
         self.message.clear();
         self.prepared = Some(prepared);
     }
@@ -244,6 +258,7 @@ impl PlotDisplay {
         self.chart = None;
         self.prepared = None;
         self.panel_space = None;
+        self.ticks = DrawnTicks::default();
         self.message.clear();
     }
 
@@ -290,7 +305,13 @@ impl PlotDisplay {
         let target = path.clone();
         thread::spawn(move || {
             let written = series_colors(&data, &appearance.panel_variables, &mut colors).and_then(
-                |assigned| export(&appearance.figure(&data, &assigned, None), format, &target),
+                |assigned| {
+                    export(
+                        &appearance.figure(&data, &assigned, None, None),
+                        format,
+                        &target,
+                    )
+                },
             );
             let _ = send.send(written);
             ctx.request_repaint();
@@ -306,6 +327,16 @@ impl PlotDisplay {
     pub(super) fn panel_space(&self, view: u64) -> Option<LayoutSpace> {
         self.panel_space
             .filter(|_| self.key.is_some_and(|key| key.view == view))
+    }
+
+    /// The tick labels `view`'s shown plot drew, before any wording of their
+    /// own; empty while it is not shown.
+    pub(super) fn drawn_ticks(&self, view: u64) -> DrawnTicks {
+        if self.key.is_some_and(|key| key.view == view) {
+            self.ticks.clone()
+        } else {
+            DrawnTicks::default()
+        }
     }
 
     pub(super) fn panel_keys(&self, view: u64) -> Vec<sensor_workbench::plot_view::PanelKey> {
@@ -422,6 +453,7 @@ impl PlotDisplay {
                 }
                 if current {
                     self.panel_space = frame.space.or(self.panel_space);
+                    self.ticks = frame.ticks;
                 }
                 self.data = Some(frame.data);
                 if current {

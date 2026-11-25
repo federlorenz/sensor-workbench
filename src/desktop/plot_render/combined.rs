@@ -2,7 +2,7 @@
 //! with the figure's size, font, background and legend.
 use super::{
     draw_plot, format_number, legend_entries, legend_series, on_scales, panel_ranges, plot_legend,
-    plot_panels, scaled_references, series_marks,
+    plot_panels, plot_text, scaled_references, series_marks,
     styled::{self, faded, opaque, Stroke, Swatch, TextStyles},
     Drawable, Figure, LayoutSpace, LegendKey, LegendLayout, PanelLayout, PlotBox, PreparedPlot,
     XAxis, PALETTE,
@@ -20,7 +20,7 @@ use sensor_workbench::{
         MAX_COLUMNS,
     },
     dataset::Value,
-    plot_style::{Over, Palette, PlotStyle, SeriesStyle},
+    plot_style::{unescape, Over, Palette, PlotStyle, SeriesStyle},
     plot_view::{LegendPosition, PlotLegend, PlotSettings, PlotType, PlotVisual},
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -329,22 +329,20 @@ fn draw_combined<DB: DrawingBackend>(
         text_styles.resolve(&Default::default(), visual.tick_label_size)?;
     // The figure's title takes a row above the rest.
     let titled_area;
-    let area = match style.title.text.trim() {
+    let title = unescape(style.title.text.trim());
+    let area = match title.as_str() {
         "" => area,
         title => {
             let (font, color) =
                 text_styles.resolve(&style.title.look, visual.axis_label_size + 3)?;
-            let (_, height) = font
-                .box_size(title)
-                .map_err(|error| anyhow!("Could not measure the figure's title. {error:?}"))?;
+            let (_, height) = plot_text::measure(&font, title)?;
             let pad = px(8);
             let (width, _) = area.dim_in_pixel();
             let text = TextStyle::from(font)
                 .color(&color)
                 .pos(Pos::new(HPos::Center, VPos::Top));
-            area.draw_text(title, &text, (width as i32 / 2, pad))
-                .map_err(draw_error)?;
-            titled_area = area.clone().margin(pad + height as i32 + pad / 2, 0, 0, 0);
+            plot_text::draw(area, title, &text, (width as i32 / 2, pad)).map_err(draw_error)?;
+            titled_area = area.clone().margin(pad + height + pad / 2, 0, 0, 0);
             &titled_area
         }
     };
@@ -366,7 +364,10 @@ fn draw_combined<DB: DrawingBackend>(
         .iter()
         .zip(&settings.parts.cells)
         .filter_map(|(cell, part)| match (cell, part) {
-            (PartCell::Ready(_), Some(part)) => Some(part.title.clone()),
+            // A part's title names its legend entries on one line.
+            (PartCell::Ready(_), Some(part)) => {
+                Some(plot_text::one_line(&unescape(part.title.trim())))
+            }
             _ => None,
         })
         .collect();
@@ -666,7 +667,9 @@ fn draw_combined<DB: DrawingBackend>(
                 .parts
                 .parts()
                 .nth(letter_index)
-                .map_or("", |part| part.title.as_str());
+                .map_or(String::new(), |part| {
+                    plot_text::one_line(&unescape(part.title.trim()))
+                });
             let text = match settings.options.labels {
                 PartLabels::LettersAndTitles if !title.is_empty() => {
                     format!("({}) {title}", part_letter(letter_index))
@@ -915,11 +918,7 @@ fn draw_overlay<DB: DrawingBackend>(
         right_text.resolve(&right_style.y_axis.labels, visual.tick_label_size)?;
     let (title_font, title_color) =
         right_text.resolve(&right_style.y_axis.title, visual.axis_label_size)?;
-    let measure = |font: &FontDesc, text: &str| {
-        font.box_size(text)
-            .map(|(width, height)| (width as i32, height as i32))
-            .map_err(|error| anyhow!("Could not measure axis text. {error:?}"))
-    };
+    let measure = |font: &FontDesc, text: &str| plot_text::measure(font, text);
     let right_log = right_part.is_some_and(|index| scales[index].1);
     let right_ticks: Vec<f64> = right_y
         .map(|(low, high)| {
@@ -1036,15 +1035,17 @@ fn draw_overlay<DB: DrawingBackend>(
         for (tick, label) in right_ticks.iter().zip(&right_labels) {
             let y = to_y(*tick);
             ticks.draw(area, &[(x, y), (x + tick_mark, y)], pixel_scale)?;
-            area.draw_text(label, &label_style, (x + 2 * tick_mark, y))
+            let label = right_style.y_axis.tick_label(label);
+            plot_text::draw(area, &label, &label_style, (x + 2 * tick_mark, y))
                 .map_err(draw_error)?;
-            widest = widest.max(measure(&tick_font, label)?.0);
+            widest = widest.max(measure(&tick_font, &label)?.0);
         }
         let title_style = TextStyle::from(title_font.clone().transform(FontTransform::Rotate90))
             .color(&title_color)
             .pos(Pos::new(HPos::Center, VPos::Center));
         let title_height = measure(&title_font, &title)?.1;
-        area.draw_text(
+        plot_text::draw(
+            area,
             &title,
             &title_style,
             (

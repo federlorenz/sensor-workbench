@@ -967,6 +967,10 @@ impl Desktop {
                                         ui.add(
                                             egui::TextEdit::singleline(&mut part.title)
                                                 .desired_width(ui.available_width()),
+                                        )
+                                        .on_hover_text(
+                                            "Escapes such as \\u00B2 (²) are written out; \
+                                             a title stays on one line.",
                                         );
                                     });
                                     letter += 1;
@@ -1303,6 +1307,9 @@ impl Desktop {
                                 && part.settings.components.bar_style
                                     == sensor_workbench::plot_view::BarStyle::Points
                         }),
+                        // A figure's tick labels are worded by typing them.
+                        x_ticks: &[],
+                        y_ticks: &[],
                     };
                     ui.weak(
                         "Settings made here apply to every plot in the figure, over the plot's \

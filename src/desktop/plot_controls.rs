@@ -546,11 +546,14 @@ fn references_controls(
                         ("Label", &mut line.label, "none"),
                     ] {
                         ui.label(label);
-                        ui.add(
+                        let field = ui.add(
                             egui::TextEdit::singleline(value)
                                 .hint_text(hint)
                                 .desired_width(width),
                         );
+                        if label == "Label" {
+                            field.on_hover_text(style_editor::ESCAPES);
+                        }
                         ui.end_row();
                     }
                 });
@@ -1058,6 +1061,7 @@ impl Desktop {
         let panel_titles = display.panel_keys(view);
         let panel_space = display.panel_space(view);
         let legend_series = display.legend_series(view, controls.draft.style.series.palette);
+        let drawn_ticks = display.drawn_ticks(view);
         let plot_issues = state
             .selected_columns(revision)
             .ok()
@@ -1344,6 +1348,8 @@ impl Desktop {
                                 .lies_horizontal(applied.general.plot_type),
                             bar_points: applied.general.plot_type == PlotType::Bar
                                 && applied.components.bar_style == BarStyle::Points,
+                            x_ticks: &drawn_ticks.x,
+                            y_ticks: &drawn_ticks.y,
                         };
                         style_editor::style_controls(
                             ui,
