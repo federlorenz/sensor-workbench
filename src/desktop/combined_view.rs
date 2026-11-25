@@ -1297,6 +1297,12 @@ impl Desktop {
                             .iter()
                             .find(|part| part.settings.general.plot_type == PlotType::Heatmap)
                             .map_or(automatic.colormap, |part| part.settings.components.colormap),
+                        horizontal: false,
+                        bar_points: components(&|part| {
+                            part.settings.general.plot_type == PlotType::Bar
+                                && part.settings.components.bar_style
+                                    == sensor_workbench::plot_view::BarStyle::Points
+                        }),
                     };
                     ui.weak(
                         "Settings made here apply to every plot in the figure, over the plot's \

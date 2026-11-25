@@ -218,6 +218,10 @@ pub(in crate::desktop) struct StyleContext<'a> {
     pub references: bool,
     /// The colour map set under Components in older views.
     pub colormap: Colormap,
+    /// A bar plot on its side, with values along X.
+    pub horizontal: bool,
+    /// A bar plot of points, which take the series' markers.
+    pub bar_points: bool,
 }
 
 impl StyleContext<'_> {
@@ -462,8 +466,10 @@ pub(in crate::desktop) fn style_controls(
                     x,
                     time: x && context.time_x,
                     numbers: context.figure
-                        || x && !context.plot_type.categorical_x() && !context.time_x
-                        || !x && context.plot_type != PlotType::Heatmap,
+                        || context.horizontal && x
+                        || !context.horizontal
+                            && (x && !context.plot_type.categorical_x() && !context.time_x
+                                || !x && context.plot_type != PlotType::Heatmap),
                     title_text: !context.figure,
                     line: axis_line,
                     labels: (font, context.tick_label_size, text_color),
@@ -742,7 +748,7 @@ impl AutoSeries {
                 opacity: 100,
                 marker_size: context.marker_size,
                 lines: has(PlotType::Line) || has(PlotType::Histogram),
-                markers: has(PlotType::Scatter),
+                markers: has(PlotType::Scatter) || context.bar_points,
             };
         }
         Self {
@@ -753,9 +759,13 @@ impl AutoSeries {
                 PlotType::Histogram if context.overlaid => 50,
                 _ => 100,
             },
-            marker_size: context.marker_size,
+            marker_size: if context.bar_points {
+                4
+            } else {
+                context.marker_size
+            },
             lines: plot_type == PlotType::Line || plot_type == PlotType::Histogram && context.step,
-            markers: plot_type == PlotType::Scatter,
+            markers: plot_type == PlotType::Scatter || context.bar_points,
         }
     }
 }
@@ -1451,6 +1461,8 @@ mod tests {
             part_types: vec![plot_type],
             references: false,
             colormap: Colormap::default(),
+            horizontal: false,
+            bar_points: false,
         };
         let items = |context: StyleContext<'_>| -> Vec<StyleItem> {
             context

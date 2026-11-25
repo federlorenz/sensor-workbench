@@ -824,6 +824,15 @@ fn draw_overlay<DB: DrawingBackend>(
         .zip(titles)
         .map(|(part, title)| part_axes(part, title))
         .collect();
+    anyhow::ensure!(
+        !parts.iter().any(|part| {
+            part.settings
+                .components
+                .lies_horizontal(part.settings.general.plot_type)
+        }),
+        "Horizontal bars cannot share one set of axes with other plots. Clear Horizontal in \
+         their views, or choose Grid under Options."
+    );
     let plan = overlay_plan(&axes, settings.options.different_x).map_err(|issue| {
         anyhow!("These plots cannot share one set of axes. {issue} Or choose Grid under Options.")
     })?;

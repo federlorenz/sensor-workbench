@@ -147,6 +147,23 @@ choice! {
 }
 
 choice! {
+    /// How a bar plot shows each category's statistic.
+    BarStyle {
+        Bars => "Bars",
+        Points => "Points",
+    }
+}
+
+choice! {
+    /// The order of a bar plot's categories.
+    BarOrder {
+        Categories => "Category order",
+        Rising => "By value, rising",
+        Falling => "By value, falling",
+    }
+}
+
+choice! {
     /// Error bars on bars that show means.
     ErrorBars {
         None => "None",
@@ -186,6 +203,10 @@ choice! {
     }
 }
 
+fn is_default_choice<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 fn is_bins(view: &HistogramView) -> bool {
     *view == HistogramView::Bins
 }
@@ -208,6 +229,16 @@ pub struct PlotComponents {
     pub statistic: BarStatistic,
     pub error_bars: ErrorBars,
     pub stacked_bars: bool,
+    /// Bars, or a point with its error bar for each category.
+    #[serde(skip_serializing_if = "is_default_choice")]
+    pub bar_style: BarStyle,
+    /// Categories down the Y axis, with values along X: the bar plot on its
+    /// side. Value limits, the value axis's log scale and reference lines
+    /// at values turn with it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub horizontal: bool,
+    #[serde(skip_serializing_if = "is_default_choice")]
+    pub bar_order: BarOrder,
     /// Draw readings beyond the whiskers, which reach 1.5 times the
     /// interquartile range past the box.
     pub outliers: bool,
@@ -251,6 +282,9 @@ impl Default for PlotComponents {
             statistic: BarStatistic::default(),
             error_bars: ErrorBars::default(),
             stacked_bars: false,
+            bar_style: BarStyle::default(),
+            horizontal: false,
+            bar_order: BarOrder::default(),
             outliers: true,
             means: false,
             band: ErrorBand::default(),
@@ -304,7 +338,17 @@ impl PlotComponents {
     pub fn shows_error_bars(&self) -> bool {
         self.error_bars != ErrorBars::None
             && self.statistic == BarStatistic::Mean
-            && !self.stacked_bars
+            && !self.stacks_bars()
+    }
+
+    /// Whether groups' bars stack: points never do.
+    pub fn stacks_bars(&self) -> bool {
+        self.stacked_bars && self.bar_style == BarStyle::Bars
+    }
+
+    /// Whether a plot type lies on its side: bar plots set horizontal.
+    pub fn lies_horizontal(&self, plot_type: PlotType) -> bool {
+        plot_type == PlotType::Bar && self.horizontal
     }
 }
 
