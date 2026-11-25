@@ -559,10 +559,13 @@ pub fn overlay_plan(parts: &[PartAxes], different_x: bool) -> Result<OverlayPlan
              categories, which lines and points cannot run over."
                 .into()
         } else {
-            format!(
-                "Overlay needs line or scatter plots; a {} plot has its own kind of axes.",
-                part.plot_type.label().to_lowercase()
-            )
+            let kind = part.plot_type.label().to_lowercase();
+            let article = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                "an"
+            } else {
+                "a"
+            };
+            format!("Overlay needs line or scatter plots; {article} {kind} plot has its own kind of axes.")
         });
     }
     let time = parts.iter().filter(|part| part.x == PartX::Time).count();
@@ -798,7 +801,16 @@ mod tests {
         let histogram = axes("H", PlotType::Histogram, PartX::Time, &[("pm25", "")]);
         assert!(overlay_plan(&[pm.clone(), histogram], false)
             .unwrap_err()
-            .contains("histogram"));
+            .contains("a histogram plot"));
+        let events = axes(
+            "E",
+            PlotType::Events,
+            PartX::Numbers(columns(&[("Minutes from event start", "")])),
+            &[("pm25", "µg/m³")],
+        );
+        assert!(overlay_plan(&[pm.clone(), events], false)
+            .unwrap_err()
+            .contains("an events plot"));
         assert!(overlay_plan(std::slice::from_ref(&pm), false).is_err());
         let bars = axes(
             "B",

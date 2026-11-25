@@ -20,6 +20,7 @@ use std::time::Instant;
 
 mod aggregation;
 pub use aggregation::forget_cached as forget_cached_aggregations;
+pub use aggregation::student_t;
 mod columnar;
 mod edited;
 mod expression;

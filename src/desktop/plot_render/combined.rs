@@ -140,6 +140,9 @@ pub(in crate::desktop) fn part_axes(part: &PreparedPart, title: &str) -> PartAxe
     let general = &part.settings.general;
     let x = if general.plot_type == PlotType::Bar {
         PartX::Categories(general.x.first().cloned().unwrap_or_default())
+    } else if general.plot_type == PlotType::Events {
+        // Events run over the minutes from their start, not over time.
+        PartX::Numbers(vec![("Minutes from event start".to_owned(), None)])
     } else if part.plot.time_x() {
         PartX::Time
     } else {
@@ -249,7 +252,7 @@ pub(in crate::desktop) fn figure_colors(
 
 fn legend_key(settings: &PlotSettings) -> LegendKey {
     match settings.general.plot_type {
-        PlotType::Line | PlotType::Paired => LegendKey::Line,
+        PlotType::Line | PlotType::Paired | PlotType::Events => LegendKey::Line,
         PlotType::Histogram
             if settings.components.histogram_view
                 == sensor_workbench::plot_view::HistogramView::Exceedance =>

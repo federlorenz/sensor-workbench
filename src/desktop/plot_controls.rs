@@ -12,9 +12,10 @@ use sensor_workbench::{
     line_plot::{band_issue, validate_plot},
     plot_view::{
         heatmap_axis, numerical, BarOrder, BarStatistic, BarStyle, ErrorBand, ErrorBars,
-        HistogramBasis, HistogramLayout, HistogramScale, HistogramView, LegendPosition, LineStyle,
-        PairSummary, PlotAxes, PlotComponents, PlotEdit, PlotLegend, PlotReferences, PlotSettings,
-        PlotType, PlotVisual, ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
+        EventSettings, EventSource, HistogramBasis, HistogramLayout, HistogramScale, HistogramView,
+        LegendPosition, LineStyle, PairSummary, PlotAxes, PlotComponents, PlotEdit, PlotLegend,
+        PlotReferences, PlotSettings, PlotType, PlotVisual, ReferenceAxis, ReferenceLine,
+        ScatterFit, ScatterView,
     },
     table_view::TableEdit,
 };
@@ -277,8 +278,35 @@ impl Controls {
             );
             return;
         }
+        if plot_type == PlotType::Events {
+            required_picker(
+                ui,
+                "Time (X axis)",
+                columns.matching(move |kind| plot_type.allows_x(kind)),
+                &mut self.draft.general.x,
+            );
+            multi_picker(
+                ui,
+                "Y axis",
+                columns.matching(numerical),
+                &mut self.draft.general.y,
+            );
+            optional_picker(
+                ui,
+                "Marker column",
+                "None",
+                columns.fields.iter(),
+                &mut self.draft.general.marker,
+            );
+            ui.weak(
+                "Events start where readings rise above a level, or where the marker column \
+                 changes, as chosen under Components. Each event's readings are drawn over \
+                 the minutes from its start, with their mean.",
+            );
+            return;
+        }
         match plot_type {
-            PlotType::Histogram | PlotType::Heatmap | PlotType::Paired => {}
+            PlotType::Histogram | PlotType::Heatmap | PlotType::Paired | PlotType::Events => {}
             PlotType::Box | PlotType::Bar => single_picker(
                 ui,
                 "Categories (X axis)",
@@ -318,10 +346,19 @@ fn single_picker<'a>(
     choices: impl Iterator<Item = &'a String>,
     selected: &mut Vec<String>,
 ) {
+    optional_picker(ui, label, "None: one per Y column", choices, selected);
+}
+
+/// One optional column, captioned `none` while there is none.
+fn optional_picker<'a>(
+    ui: &mut egui::Ui,
+    label: &str,
+    none: &str,
+    choices: impl Iterator<Item = &'a String>,
+    selected: &mut Vec<String>,
+) {
     ui.label(label);
-    let caption = selected
-        .first()
-        .map_or("None: one per Y column", |field| heading(field));
+    let caption = selected.first().map_or(none, |field| heading(field));
     egui::ComboBox::from_id_salt(label)
         .selected_text(caption)
         .show_ui(ui, |ui| {
@@ -555,6 +592,93 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
         });
     };
     match plot_type {
+        PlotType::Events => {
+            let events = &mut components.events;
+            choose(
+                ui,
+                "Events from",
+                &mut events.source,
+                EventSource::ALL,
+                EventSource::label,
+            );
+            match events.source {
+                EventSource::Level => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Level");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut events.level)
+                                .hint_text("required")
+                                .desired_width(80.0),
+                        );
+                    });
+                    number(
+                        ui,
+                        "Quiet gap",
+                        &mut events.gap_minutes,
+                        EventSettings::MINUTES,
+                        " min",
+                    );
+                    ui.weak(
+                        "An event starts where a reading rises above the level after none \
+                         was above it for the quiet gap.",
+                    );
+                }
+                EventSource::Marker => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Marker value");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut events.marker_value)
+                                .hint_text("any set value")
+                                .desired_width(80.0),
+                        );
+                    });
+                    ui.weak(
+                        "An event starts where the marker column, chosen under General, \
+                         changes to this value; left empty, where it changes to any value \
+                         that is set (not missing, empty, zero or false).",
+                    );
+                }
+            }
+            ui.separator();
+            number(
+                ui,
+                "Window before",
+                &mut events.before_minutes,
+                EventSettings::MINUTES,
+                " min",
+            );
+            number(
+                ui,
+                "Window after",
+                &mut events.after_minutes,
+                EventSettings::MINUTES,
+                " min",
+            );
+            ui.checkbox(&mut events.traces, "Each event's trace");
+            choose(
+                ui,
+                "Summary line",
+                &mut events.summary,
+                PairSummary::ALL,
+                PairSummary::label,
+            );
+            let bands: &[ErrorBand] = match events.summary {
+                PairSummary::Mean => {
+                    &[ErrorBand::None, ErrorBand::Sd, ErrorBand::Se, ErrorBand::Ci]
+                }
+                PairSummary::Median => &[ErrorBand::None, ErrorBand::Iqr],
+                PairSummary::None => &[],
+            };
+            if !bands.is_empty() {
+                choose(ui, "Band", &mut events.band, bands, ErrorBand::label);
+                ui.weak(
+                    "Across the events at each moment: around a mean, their standard \
+                     deviation, standard error or 95% confidence interval (Student's t); \
+                     around a median, their interquartile range.",
+                );
+            }
+            ui.weak("The traces' opacity and the band's are set under Style.");
+        }
         PlotType::Paired => {
             choose(
                 ui,

@@ -16,10 +16,13 @@ pub enum PlotType {
     /// One line for each pair, such as a household, across the values of a
     /// condition column, such as baseline and follow-up.
     Paired,
+    /// Readings around events, such as cooking starting: each event's trace
+    /// over time from its start, and their mean.
+    Events,
 }
 
 impl PlotType {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Line,
         Self::Box,
         Self::Scatter,
@@ -27,6 +30,7 @@ impl PlotType {
         Self::Bar,
         Self::Heatmap,
         Self::Paired,
+        Self::Events,
     ];
 
     pub fn label(self) -> &'static str {
@@ -38,6 +42,7 @@ impl PlotType {
             Self::Bar => "Bar",
             Self::Heatmap => "Heatmap",
             Self::Paired => "Paired",
+            Self::Events => "Events",
         }
     }
 
@@ -49,6 +54,8 @@ impl PlotType {
             Self::Box | Self::Bar => kind == FieldKind::Text,
             Self::Histogram => false,
             Self::Heatmap | Self::Paired => heatmap_axis(kind),
+            // Events are found along time.
+            Self::Events => kind == FieldKind::Timestamp,
         }
     }
 
@@ -62,7 +69,7 @@ impl PlotType {
     pub fn x_columns(self) -> std::ops::RangeInclusive<usize> {
         match self {
             Self::Line | Self::Scatter => 1..=usize::MAX,
-            Self::Heatmap | Self::Paired => 1..=1,
+            Self::Heatmap | Self::Paired | Self::Events => 1..=1,
             Self::Box | Self::Bar => 0..=1,
             Self::Histogram => 0..=0,
         }
@@ -111,6 +118,96 @@ choice! {
         Bins => "Histogram",
         Exceedance => "Exceedance curve",
     }
+}
+
+choice! {
+    /// What starts an event in an events plot.
+    EventSource {
+        Level => "Rise above a level",
+        Marker => "Marker column changes",
+    }
+}
+
+/// How an events plot finds its events and draws the readings around them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EventSettings {
+    pub source: EventSource,
+    /// The level a reading rises above to start an event; empty until set.
+    pub level: String,
+    /// How long readings stay at or below the level before a rise counts
+    /// as a new event, in minutes.
+    pub gap_minutes: u32,
+    /// The marker value that starts an event; empty for any change to a
+    /// value that is set (not missing, empty, zero or false).
+    pub marker_value: String,
+    /// The window drawn around each event's start, in minutes.
+    pub before_minutes: u32,
+    pub after_minutes: u32,
+    /// Draw each event's own trace, faint, under the summary.
+    pub traces: bool,
+    /// The line through the events at each moment: mean, median or none.
+    pub summary: PairSummary,
+    /// The band around a mean line: standard deviation, standard error or
+    /// 95% confidence interval; a median line takes the interquartile range.
+    pub band: ErrorBand,
+}
+
+impl Default for EventSettings {
+    fn default() -> Self {
+        Self {
+            source: EventSource::default(),
+            level: String::new(),
+            gap_minutes: 60,
+            marker_value: String::new(),
+            before_minutes: 30,
+            after_minutes: 120,
+            traces: true,
+            summary: PairSummary::default(),
+            band: ErrorBand::Ci,
+        }
+    }
+}
+
+impl EventSettings {
+    /// The longest window or gap, a week, in minutes.
+    pub const MINUTES: std::ops::RangeInclusive<u32> = 0..=10_080;
+
+    /// The typed level, or None while it is empty.
+    pub fn level(&self) -> anyhow::Result<Option<f64>> {
+        let text = self.level.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let level: f64 = text
+            .parse()
+            .map_err(|_| anyhow::anyhow!("The event level '{text}' is not a number"))?;
+        anyhow::ensure!(level.is_finite(), "The event level must be a finite number");
+        Ok(Some(level))
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (name, minutes) in [
+            ("gap", self.gap_minutes),
+            ("window before", self.before_minutes),
+            ("window after", self.after_minutes),
+        ] {
+            anyhow::ensure!(
+                Self::MINUTES.contains(&minutes),
+                "The event {name} must be at most a week (10080 minutes)"
+            );
+        }
+        anyhow::ensure!(
+            self.before_minutes + self.after_minutes > 0,
+            "The event window must span some time before or after each start"
+        );
+        self.level()?;
+        Ok(())
+    }
+}
+
+fn is_default_events(events: &EventSettings) -> bool {
+    *events == EventSettings::default()
 }
 
 choice! {
@@ -257,6 +354,9 @@ pub struct PlotComponents {
     /// A paired plot's summary line across its pairs.
     #[serde(skip_serializing_if = "is_default_choice")]
     pub pair_summary: PairSummary,
+    /// How an events plot finds its events and draws them.
+    #[serde(skip_serializing_if = "is_default_events")]
+    pub events: EventSettings,
     /// Draw readings beyond the whiskers, which reach 1.5 times the
     /// interquartile range past the box.
     pub outliers: bool,
@@ -304,6 +404,7 @@ impl Default for PlotComponents {
             horizontal: false,
             bar_order: BarOrder::default(),
             pair_summary: PairSummary::default(),
+            events: EventSettings::default(),
             outliers: true,
             means: false,
             band: ErrorBand::default(),
@@ -345,6 +446,7 @@ impl PlotComponents {
             "Band opacity must be between 5 and 100 percent"
         );
         self.color_limits()?;
+        self.events.validate()?;
         Ok(())
     }
 
@@ -448,6 +550,13 @@ pub struct PlotGeneral {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub rows: Vec<String>,
+    /// An events plot's marker column, whose changes start events.
+    #[serde(
+        default,
+        deserialize_with = "axis_columns",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub marker: Vec<String>,
 }
 
 fn axis_columns<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -679,7 +788,11 @@ impl PlotAxes {
         match plot_type {
             PlotType::Line => !time_x,
             PlotType::Scatter | PlotType::Histogram => true,
-            PlotType::Box | PlotType::Bar | PlotType::Heatmap | PlotType::Paired => false,
+            PlotType::Box
+            | PlotType::Bar
+            | PlotType::Heatmap
+            | PlotType::Paired
+            | PlotType::Events => false,
         }
     }
 
@@ -693,7 +806,8 @@ impl PlotAxes {
     pub fn x_limits(&self, plot_type: PlotType, time_x: bool) -> anyhow::Result<Limits> {
         let time = match plot_type {
             PlotType::Line => time_x,
-            PlotType::Scatter | PlotType::Histogram => false,
+            // Events run over minutes from their start.
+            PlotType::Scatter | PlotType::Histogram | PlotType::Events => false,
             PlotType::Box | PlotType::Bar | PlotType::Heatmap | PlotType::Paired => {
                 return Ok((None, None))
             }
@@ -820,7 +934,7 @@ impl ReferenceLine {
                     return Ok(None)
                 }
                 PlotType::Line => ("X", time_x),
-                PlotType::Scatter | PlotType::Histogram => ("X", false),
+                PlotType::Scatter | PlotType::Histogram | PlotType::Events => ("X", false),
             },
         };
         let parse = |text: &str| {

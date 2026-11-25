@@ -250,6 +250,40 @@ cargo run --locked
      and thin, and the summary line bold, from the series' style under
      **Style**: its opacity and width set the pairs' lines, which the
      summary line keeps its colour over at 1.75 times the width.
+   - **Events** draws the readings around events, such as cooking starting,
+     over the minutes from each event's start. **Time (X axis)** takes a
+     datetime column and **Y axis** numeric ones; **Marker column** is
+     optional. Under **Components**, **Events from** finds them in one of
+     two ways. **Rise above a level**: an event starts at a reading above
+     **Level** that follows one at or below it, when no reading was above
+     it for the **Quiet gap** (60 minutes by default) before; the gap must
+     lie within the readings, so a rise sooner after the first reading is
+     left out, as what came before it is unknown. **Marker column
+     changes**: an event starts where the marker column changes to
+     **Marker value** (matched as written, ignoring case, or as a number),
+     or, left empty, to any value that is set (not missing, empty, zero or
+     false), so a status column that reads "cooking" while it lasts starts
+     an event each time cooking begins. Events are found in each source's
+     readings separately, and each group and Y column gets its own line.
+     **Window before** and **Window after** (30 and 120 minutes by default)
+     set the span drawn around each start; the time before is shaded and
+     the start marked with a dashed line. **Each event's trace** draws every
+     event faint and thin (30% opacity by default), and **Summary line** a
+     bold line through their mean (default) or median at evenly spaced
+     moments, as often as the readings come (each event's readings near a
+     moment are averaged first, so each counts once there). **Band** goes
+     around the summary across the events at each moment: ± the standard
+     deviation, ± the standard error or the 95% confidence interval
+     (Student's t, the default) around a mean, or the interquartile range
+     around a median; it needs two events. A box in the plot gives each
+     group's number of events, its name cut short with "…" where it would
+     take more than two fifths of the plot's width; when no group has any,
+     the plot says why instead. Changing any of these only redraws the
+     plot.
+     X limits and vertical reference lines are in minutes from the start,
+     and Log Y applies, with events found in the readings as they are. In
+     a combined figure, an events plot takes a grid cell; overlays take
+     line and scatter plots only.
    - **Heatmap** colours a grid of cells: **Columns (X axis)** and **Rows
      (Y axis)** each take a text, number or datetime column, and each cell
      shows a statistic (**Cell statistic**: mean by default, or median, sum,
