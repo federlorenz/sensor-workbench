@@ -4,8 +4,8 @@ pub(super) mod styled;
 use super::{
     plot_legend::{self, LegendKey, LegendLayout},
     plot_marks::{
-        bar_value, bin_edges, category_ticks, error_bar, format_number, histogram, log_ticks,
-        log_value, normalise, numeric_ticks, BoxStats,
+        bar_value, bin_edges, block_ticks, category_ticks, error_bar, format_number, histogram,
+        log_ticks, log_value, normalise, numeric_ticks, BoxStats,
     },
     table_controls::heading,
     time_ticks::TimeAxis,
@@ -28,9 +28,9 @@ use sensor_workbench::{
     plot_style::{Dash, LineLook, Marker, Over, Palette, PlotStyle, Rotation, SeriesStyle},
     plot_view::{
         arrange_panels, typed_title, BarOrder, BarStatistic, BarStyle, HistogramLayout,
-        HistogramView, LegendPosition, LineStyle, PanelKey, PanelRef, PlotAxes, PlotCanvas,
-        PlotComponents, PlotGeneral, PlotLegend, PlotReferences, PlotType, PlotVisual, Reference,
-        ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
+        HistogramView, LegendPosition, LineStyle, PairSummary, PanelKey, PanelRef, PlotAxes,
+        PlotCanvas, PlotComponents, PlotGeneral, PlotLegend, PlotReferences, PlotType, PlotVisual,
+        Reference, ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
     },
     query::display_view_cell,
     records,
@@ -942,8 +942,12 @@ pub(super) fn y_axis_title(
             "Readings above (%)".to_owned()
         }
         PlotType::Histogram => components.scale.label().to_owned(),
-        PlotType::Bar if components.statistic == BarStatistic::Count => "Count".to_owned(),
-        PlotType::Bar => format!("{} {}", components.statistic.label(), plot.y_label()),
+        PlotType::Bar | PlotType::Paired if components.statistic == BarStatistic::Count => {
+            "Count".to_owned()
+        }
+        PlotType::Bar | PlotType::Paired => {
+            format!("{} {}", components.statistic.label(), plot.y_label())
+        }
         PlotType::Scatter if components.scatter_view == ScatterView::Agreement => {
             plot.agreement_labels().1
         }
@@ -967,6 +971,15 @@ enum Marks {
     Bars(Vec<Bar>),
     /// A line through these points, such as an exceedance curve.
     Curve(Vec<(f64, f64)>),
+    /// A paired plot's block: each pair's line through its statistic at
+    /// each condition, broken where a condition is missing, and the summary
+    /// line across the pairs.
+    Pairs {
+        /// The block's centre along X, under which its group is named.
+        centre: f64,
+        lines: Vec<Vec<(f64, f64)>>,
+        summary: Vec<(f64, f64)>,
+    },
     /// Histogram bars over the shared bin edges, from their bottoms (non-zero
     /// when stacked) to their tops.
     Bins {
@@ -1186,6 +1199,17 @@ fn log_marks(marks: &mut [Marks], extents: &mut [Extent]) {
                 // Bars rise from the power of ten below the lowest.
                 extent.1 .0 = extent.1 .0.floor();
             }
+            Marks::Pairs { lines, summary, .. } => {
+                for point in lines.iter_mut().flatten().chain(summary.iter_mut()) {
+                    point.1 = log_or_floor(point.1);
+                }
+                let mut values = lines
+                    .iter()
+                    .flatten()
+                    .chain(summary.iter())
+                    .map(|point| point.1);
+                extent.1 = shown(&mut values);
+            }
             Marks::Curve(points) => {
                 points
                     .iter_mut()
@@ -1317,7 +1341,11 @@ fn panel_ranges(
                 // Lines span their readings; a single time gets two seconds.
                 PlotType::Line if x.0 == x.1 && time_x => (x.0 - 1000.0, x.1 + 1000.0),
                 PlotType::Line if x.0 == x.1 => (x.0 - 0.5, x.1 + 0.5),
-                PlotType::Line | PlotType::Box | PlotType::Bar | PlotType::Heatmap => x,
+                PlotType::Line
+                | PlotType::Box
+                | PlotType::Bar
+                | PlotType::Heatmap
+                | PlotType::Paired => x,
                 PlotType::Scatter | PlotType::Histogram => padded(x),
             };
             let padded_y = padded(y);
@@ -1454,6 +1482,105 @@ fn geometry(
     let mut marks: Vec<Marks> = Vec::with_capacity(series.len());
     let mut extents = Vec::with_capacity(series.len());
     let (x_axis, zero_based) = match plot.general.plot_type {
+        PlotType::Paired => {
+            fn cells(line: &PreparedSeries) -> &[((Value, Value), Vec<f64>)] {
+                match &line.data {
+                    SeriesData::Cells(cells) => cells,
+                    _ => &[],
+                }
+            }
+            // The conditions in order, across every series.
+            let conditions: Vec<&Value> = series
+                .iter()
+                .flat_map(|line| cells(line).iter().map(|(key, _)| &key.0))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let condition_at: BTreeMap<&Value, usize> = conditions
+                .iter()
+                .enumerate()
+                .map(|(index, value)| (*value, index))
+                .collect();
+            let names = heatmap_names(plot.general.x.first(), &conditions);
+            // Each series in its panel gets a block of the conditions, with
+            // a gap between blocks.
+            let mut block = vec![0; series.len()];
+            for panel in panels {
+                for (position, &index) in panel.series.iter().enumerate() {
+                    block[index] = position;
+                }
+            }
+            let blocks = block.iter().max().map_or(1, |last| last + 1);
+            let width = conditions.len() + 1;
+            let mut category_names = Vec::new();
+            for index in 0..blocks {
+                if index > 0 {
+                    category_names.push(String::new());
+                }
+                category_names.extend(names.iter().cloned());
+            }
+            let x_extent = (-0.5, category_names.len() as f64 - 0.5);
+            for (index, line) in series.iter().enumerate() {
+                records::check_cancelled()?;
+                let start = (block[index] * width) as f64;
+                // Each pair's statistic at each condition it has.
+                let mut pairs: BTreeMap<&Value, Vec<Option<f64>>> = BTreeMap::new();
+                for ((condition, pair), readings) in cells(line) {
+                    if let Some(value) = bar_value(readings, components.statistic) {
+                        if value.is_finite() {
+                            pairs
+                                .entry(pair)
+                                .or_insert_with(|| vec![None; conditions.len()])
+                                [condition_at[condition]] = Some(value);
+                        }
+                    }
+                }
+                // Each pair's line, broken where it lacks a condition.
+                let mut lines: Vec<Vec<(f64, f64)>> = Vec::new();
+                for values in pairs.values() {
+                    let mut piece = Vec::new();
+                    for (condition, value) in values.iter().enumerate() {
+                        match value {
+                            Some(value) => piece.push((start + condition as f64, *value)),
+                            None if !piece.is_empty() => lines.push(std::mem::take(&mut piece)),
+                            None => {}
+                        }
+                    }
+                    if !piece.is_empty() {
+                        lines.push(piece);
+                    }
+                }
+                let summary: Vec<(f64, f64)> = (0..conditions.len())
+                    .filter_map(|condition| {
+                        let mut values: Vec<f64> = pairs
+                            .values()
+                            .filter_map(|values| values[condition])
+                            .collect();
+                        let statistic = match components.pair_summary {
+                            PairSummary::None => return None,
+                            PairSummary::Mean => BarStatistic::Mean,
+                            PairSummary::Median => BarStatistic::Median,
+                        };
+                        values.sort_by(f64::total_cmp);
+                        bar_value(&values, statistic).map(|value| (start + condition as f64, value))
+                    })
+                    .collect();
+                let y = union(
+                    lines
+                        .iter()
+                        .flatten()
+                        .chain(&summary)
+                        .map(|(_, value)| (*value, *value)),
+                );
+                extents.push((x_extent, y));
+                marks.push(Marks::Pairs {
+                    centre: start + (conditions.len() as f64 - 1.0) / 2.0,
+                    lines,
+                    summary,
+                });
+            }
+            (XAxis::Categories(category_names), false)
+        }
         PlotType::Line => {
             for line in series {
                 records::check_cancelled()?;
@@ -2432,7 +2559,7 @@ fn draw_plot<DB: DrawingBackend>(
             calendar(&plot.general.x).unwrap_or_else(|| single(&plot.general.x, "Value"))
         }
         PlotType::Box | PlotType::Bar => single(&plot.general.x, ""),
-        PlotType::Heatmap => {
+        PlotType::Heatmap | PlotType::Paired => {
             calendar(&plot.general.x).unwrap_or_else(|| single(&plot.general.x, ""))
         }
         // A histogram's X axis holds the readings.
@@ -2477,6 +2604,7 @@ fn draw_plot<DB: DrawingBackend>(
             LegendKey::Line
         }
         PlotType::Scatter => LegendKey::Marker,
+        PlotType::Paired => LegendKey::Line,
         PlotType::Box | PlotType::Bar | PlotType::Histogram | PlotType::Heatmap => LegendKey::Patch,
     };
 
@@ -2968,6 +3096,10 @@ fn draw_plot<DB: DrawingBackend>(
                         .unwrap_or_else(|| pick(shown.len().max(1)));
                     (ticks, Vec::new(), labels, None)
                 }
+                XAxis::Categories(names) if plot_type == PlotType::Paired => {
+                    let (ticks, labels) = block_ticks(names, fits);
+                    (ticks, Vec::new(), labels, None)
+                }
                 XAxis::Categories(names) => {
                     let (mut ticks, mut labels) = category_ticks(names, fits);
                     if heatmap {
@@ -3401,6 +3533,82 @@ fn draw_plot<DB: DrawingBackend>(
                                 stacked_opacity(opacity, counts[&point])
                             };
                             draw_marker(area, point, radius, mark.marker, color.mix(alpha))?;
+                        }
+                    }
+                    Marks::Pairs {
+                        centre,
+                        lines,
+                        summary,
+                    } => {
+                        // Each pair faint and thin, the summary bold over them.
+                        let faint = mark.faded(0.35);
+                        let pair_line = Stroke {
+                            color: faint,
+                            width: mark.width * 0.6,
+                            dash: mark.dash,
+                        };
+                        let radius = px(mark.marker_size.unwrap_or(2)).max(1);
+                        for line in lines {
+                            records::check_cancelled()?;
+                            for piece in window.polyline(line) {
+                                let piece: Vec<_> =
+                                    piece.iter().map(|&(x, y)| to_pixel(x, y)).collect();
+                                pair_line.draw(area, &piece, pixel_scale)?;
+                            }
+                            for &point in line {
+                                if window.contains(point) {
+                                    draw_marker(
+                                        area,
+                                        to_pixel(point.0, point.1),
+                                        radius,
+                                        mark.marker,
+                                        faint,
+                                    )?;
+                                }
+                            }
+                        }
+                        let bold = Stroke {
+                            color: opaque(color),
+                            width: mark.width * 1.75,
+                            dash: mark.dash,
+                        };
+                        for piece in window.polyline(summary) {
+                            let piece: Vec<_> =
+                                piece.iter().map(|&(x, y)| to_pixel(x, y)).collect();
+                            bold.draw(area, &piece, pixel_scale)?;
+                        }
+                        for &point in summary {
+                            if window.contains(point) {
+                                draw_marker(
+                                    area,
+                                    to_pixel(point.0, point.1),
+                                    (radius * 5 / 2).max(2),
+                                    mark.marker,
+                                    opaque(color),
+                                )?;
+                            }
+                        }
+                        // Blocks side by side are named over their middles.
+                        // Each title is cut to its own block's width, so long
+                        // names do not run into the next block's.
+                        if panel.series.len() > 1 && (window.x.0..=window.x.1).contains(centre) {
+                            let (low, high) = lines
+                                .iter()
+                                .flatten()
+                                .chain(summary)
+                                .fold((*centre, *centre), |(low, high), &(x, _)| {
+                                    (low.min(x), high.max(x))
+                                });
+                            let (left, _) = to_pixel(low - 0.9, window.y.1);
+                            let (right, _) = to_pixel(high + 0.9, window.y.1);
+                            let title =
+                                plot_legend::fit_text(&font, mark.label.clone(), right - left)?;
+                            let (x, _) = to_pixel(*centre, window.y.1);
+                            let text = TextStyle::from(font.clone())
+                                .color(&color)
+                                .pos(Pos::new(HPos::Center, VPos::Top));
+                            area.draw_text(&title, &text, (x, y_pixels.start + px(4)))
+                                .map_err(draw_error)?;
                         }
                     }
                     Marks::Curve(points) => {
@@ -5839,6 +6047,181 @@ mod tests {
         upright.components.horizontal = false;
         upright.components.bar_order = BarOrder::Categories;
         render(&upright, "points-upright")?;
+        Ok(())
+    }
+
+    /// A paired plot draws one line per household from baseline to
+    /// follow-up, through the mean of its readings at each, with each arm's
+    /// block side by side and a bold line through the arm's mean.
+    #[test]
+    fn long_titles_are_cut_to_fit() -> Result<()> {
+        use plotters::style::IntoFont;
+        let family = super::super::plot_fonts::render_family(PlotFont::DejaVuSans)?;
+        let font = (family, 14).into_font();
+        let width = |text: &str| font.box_size(text).map(|(w, _)| w as i32);
+        let name = "2dfceda1-33cd-8647-93fd-7c1e0f5b2a90".to_owned();
+        assert_eq!(plot_legend::fit_text(&font, name.clone(), 1000)?, name);
+        let cut = plot_legend::fit_text(&font, name.clone(), 80)?;
+        assert!(cut.starts_with("2dfc") && cut.ends_with('…'), "{cut}");
+        assert!(width(&cut)? <= 80);
+        // Longer by one character no longer fits.
+        let next = name.chars().nth(cut.chars().count() - 1).unwrap();
+        let longer = format!("{}{next}…", cut.trim_end_matches('…'));
+        assert!(width(&longer)? > 80);
+        assert_eq!(plot_legend::fit_text(&font, name, 2)?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn paired_plots_draw_a_line_for_each_pair() -> Result<()> {
+        use sensor_workbench::plot_view::PairSummary;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        // Arms, then periods, then households, as folder levels.
+        let schemas = std::fs::read_to_string("demo/schemas.toml")?.replacen(
+            r#"tag_levels = ["site", "room"]"#,
+            r#"tag_levels = ["arm", "period", "household"]"#,
+            1,
+        );
+        let schema_path = temp.path().join("schemas.toml");
+        std::fs::write(&schema_path, schemas)?;
+        let households = [
+            ("Control", "HH-01", 120.0, 115.0),
+            ("Control", "HH-02", 80.0, 95.0),
+            ("Control", "HH-03", 150.0, 160.0),
+            ("Intervention", "HH-04", 110.0, 50.0),
+            ("Intervention", "HH-05", 90.0, 40.0),
+            ("Intervention", "HH-06", 200.0, 70.0),
+        ];
+        for (arm, household, baseline, follow_up) in households {
+            for (period, level) in [("Baseline", baseline), ("Follow-up", follow_up)] {
+                let folder = root.join(arm).join(period).join(household);
+                std::fs::create_dir_all(&folder)?;
+                let mut body = String::from("timestamp,pm25\n");
+                for minute in 0..60u32 {
+                    // Readings around the level, averaging to it.
+                    let value = level + f64::from(minute % 5) - 2.0;
+                    body.push_str(&format!("2026-10-01T00:{minute:02}:00Z,{value:.2}\n"));
+                }
+                std::fs::write(folder.join("measure.csv"), body)?;
+            }
+        }
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(&root, &workspace, &Config::load(&schema_path)?)?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let mut settings = PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Paired,
+                x: vec!["period".into()],
+                y: vec!["particle-monitor_PM2.5".into()],
+                rows: vec!["household".into()],
+            },
+            groups: ["arm".to_owned()].into(),
+            ..PlotSettings::default()
+        };
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &settings)?,
+            settings.general.clone(),
+            vec![None],
+        );
+        let panels = plot_panels(&plot, &[]);
+        let shape = plot.geometry(&settings.components, &panels, &[], false)?;
+        let XAxis::Categories(names) = &shape.x_axis else {
+            panic!("conditions")
+        };
+        // Two blocks of conditions with a gap between.
+        assert_eq!(
+            names,
+            &["Baseline", "Follow-up", "", "Baseline", "Follow-up"]
+        );
+        let blocks: Vec<_> = shape
+            .marks
+            .iter()
+            .map(|marks| match marks {
+                Marks::Pairs {
+                    centre,
+                    lines,
+                    summary,
+                } => (*centre, lines.clone(), summary.clone()),
+                _ => panic!("pairs"),
+            })
+            .collect();
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let (centre, lines, summary) = &blocks[0];
+        assert!(near(*centre, 0.5));
+        assert_eq!(lines.len(), 3, "a line for each control household");
+        assert!(near(lines[0][0].1, 120.0) && near(lines[0][1].1, 115.0));
+        // The control arm's mean at each period.
+        assert!(near(summary[0].1, 350.0 / 3.0) && near(summary[1].1, 370.0 / 3.0));
+        let (centre, lines, summary) = &blocks[1];
+        assert!(near(*centre, 3.5) && near(lines[0][0].0, 3.0));
+        assert!(near(summary[1].1, 160.0 / 3.0));
+        // Medians, or no summary line.
+        let mut median = settings.components.clone();
+        median.pair_summary = PairSummary::Median;
+        let shape = plot.geometry(&median, &panels, &[], false)?;
+        let Marks::Pairs { summary, .. } = &shape.marks[1] else {
+            panic!("pairs")
+        };
+        assert!(near(summary[0].1, 110.0) && near(summary[1].1, 50.0));
+        median.pair_summary = PairSummary::None;
+        let shape = plot.geometry(&median, &panels, &[], false)?;
+        assert!(matches!(&shape.marks[0], Marks::Pairs { summary, .. } if summary.is_empty()));
+
+        settings.axes.y_log = true;
+        for (name, axes) in [
+            ("linear", PlotAxes::default()),
+            ("log", settings.axes.clone()),
+        ] {
+            let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+            let figure = Figure {
+                plot: &plot,
+                legend: &settings.legend,
+                visual: &settings.visual,
+                canvas: &settings.canvas,
+                panel_variables: &[],
+                panel_layout: PanelLayout::default(),
+                colors: &colors,
+                components: &settings.components,
+                axes: &axes,
+                references: &settings.references,
+                style: &PlotStyle::default(),
+            };
+            let path = temp.path().join(format!("paired-{name}.svg"));
+            export(&figure, ExportFormat::Svg, &path)?;
+            let svg = std::fs::read_to_string(&path)?;
+            // Each arm named over its block, and the statistic in the title.
+            assert!(svg.contains("Mean particle-monitor_PM2.5"));
+            assert!(
+                svg.matches(">\nControl\n</text>").count() >= 2,
+                "block title and legend"
+            );
+            let image = render_bitmap(&figure, 96.0)?;
+            // The bold summary lines, opaque in each arm's colour.
+            for RGBColor(r, g, b) in &colors {
+                let count = image
+                    .pixels
+                    .iter()
+                    .filter(|pixel| **pixel == egui::Color32::from_rgb(*r, *g, *b))
+                    .count();
+                assert!(count > 100, "{name}: summary in {r},{g},{b}");
+            }
+            if let Some(out) = std::env::var_os("REVIEW_OUT") {
+                let [width, height] = image.size;
+                let bytes: Vec<u8> = image
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [p.r(), p.g(), p.b()])
+                    .collect();
+                let file = std::fs::File::create(
+                    std::path::PathBuf::from(out).join(format!("paired-{name}.png")),
+                )?;
+                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.write_header()?.write_image_data(&bytes)?;
+            }
+        }
         Ok(())
     }
 

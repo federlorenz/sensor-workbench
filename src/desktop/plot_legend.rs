@@ -87,20 +87,7 @@ impl LegendLayout {
                 .map(|(width, _)| width as i32)
                 .map_err(|error| anyhow!("Could not measure legend text. {error:?}"))
         };
-        let fit_label = |label: String, limit: i32| -> Result<String> {
-            if width_of(&label)? <= limit {
-                return Ok(label);
-            }
-            if width_of("…")? > limit {
-                return Ok(String::new());
-            }
-            let mut boundaries: Vec<_> = label.char_indices().map(|(index, _)| index).collect();
-            boundaries.push(label.len());
-            let keep = boundaries.partition_point(|&end| {
-                width_of(&format!("{}…", &label[..end])).is_ok_and(|w| w <= limit)
-            });
-            Ok(format!("{}…", &label[..boundaries[keep.saturating_sub(1)]]))
-        };
+        let fit_label = |label: String, limit: i32| fit_text(font, label, limit);
         for (index, label) in labels.take(len - omitted).enumerate() {
             let label = fit_label(label, text_width)?;
             let col = index % columns;
@@ -232,4 +219,25 @@ pub(super) fn align(
         Left | Right => (h - height) / 2,
     };
     (x, y)
+}
+
+/// The label as it is, or cut short with "…" to fit `limit` pixels, or
+/// empty when even "…" does not fit.
+pub(super) fn fit_text(font: &FontDesc<'_>, label: String, limit: i32) -> Result<String> {
+    let width_of = |label: &str| {
+        font.box_size(label)
+            .map(|(width, _)| width as i32)
+            .map_err(|error| anyhow!("Could not measure text. {error:?}"))
+    };
+    if width_of(&label)? <= limit {
+        return Ok(label);
+    }
+    if width_of("…")? > limit {
+        return Ok(String::new());
+    }
+    let mut boundaries: Vec<_> = label.char_indices().map(|(index, _)| index).collect();
+    boundaries.push(label.len());
+    let keep = boundaries
+        .partition_point(|&end| width_of(&format!("{}…", &label[..end])).is_ok_and(|w| w <= limit));
+    Ok(format!("{}…", &label[..boundaries[keep.saturating_sub(1)]]))
 }

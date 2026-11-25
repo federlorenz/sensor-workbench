@@ -348,6 +348,31 @@ pub(super) fn category_ticks(
     (ticks, labels)
 }
 
+/// Ticks for blocks of the same categories separated by blank spacers, as
+/// in a paired plot: when not every name fits, every block keeps the same
+/// names (every second within a block, and so on), and spacers get none.
+pub(super) fn block_ticks(
+    names: &[String],
+    fits: impl Fn(&[f64], &[String]) -> bool,
+) -> (Vec<f64>, Vec<String>) {
+    let size = names
+        .iter()
+        .position(String::is_empty)
+        .unwrap_or(names.len());
+    let pick = |every: usize| -> (Vec<f64>, Vec<String>) {
+        names
+            .iter()
+            .enumerate()
+            .filter(|(index, name)| !name.is_empty() && (index % (size + 1)).is_multiple_of(every))
+            .map(|(index, name)| (index as f64, name.clone()))
+            .unzip()
+    };
+    (1..=size.max(1))
+        .map(pick)
+        .find(|(ticks, labels)| fits(ticks, labels))
+        .unwrap_or_else(|| pick(size.max(1)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +441,23 @@ mod tests {
         let (ticks, labels) = category_ticks(&names, |ticks, _| ticks.len() <= 3);
         assert_eq!(ticks, [0.0, 1.0, 2.0, 3.0, 4.0]);
         assert_eq!(labels, ["a", "", "c", "", "e"]);
+        // Blocks of the same names keep the same ones in each block.
+        let blocks: Vec<String> = ["a", "b", "c", "", "a", "b", "c", "", "a", "b", "c"]
+            .map(String::from)
+            .into();
+        let (ticks, labels) = block_ticks(&blocks, |ticks, _| ticks.len() <= 6);
+        assert_eq!(ticks, [0.0, 2.0, 4.0, 6.0, 8.0, 10.0]);
+        assert_eq!(labels, ["a", "c", "a", "c", "a", "c"]);
+        let (ticks, labels) = block_ticks(&blocks, |_, _| false);
+        assert_eq!(
+            (ticks, labels),
+            (
+                vec![0.0, 4.0, 8.0],
+                vec!["a".into(), "a".into(), "a".into()]
+            )
+        );
+        let (_, labels) = block_ticks(&blocks, |_, _| true);
+        assert_eq!(labels.len(), 9);
     }
 
     #[test]
