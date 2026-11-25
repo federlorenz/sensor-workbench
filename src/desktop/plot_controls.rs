@@ -11,7 +11,7 @@ use sensor_workbench::{
     dataset::FieldKind,
     line_plot::{band_issue, validate_plot},
     plot_view::{
-        heatmap_axis, numerical, BarStatistic, Colormap, ErrorBand, ErrorBars, HistogramBasis,
+        heatmap_axis, numerical, BarStatistic, ErrorBand, ErrorBars, HistogramBasis,
         HistogramLayout, HistogramScale, LegendPosition, LineStyle, PlotAxes, PlotComponents,
         PlotEdit, PlotLegend, PlotReferences, PlotSettings, PlotType, PlotVisual, ReferenceAxis,
         ReferenceLine, ScatterFit, ScatterView,
@@ -20,7 +20,7 @@ use sensor_workbench::{
 };
 
 mod panel_designer;
-mod style_editor;
+pub(super) mod style_editor;
 pub(super) use style_editor::StyleItem;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -595,13 +595,7 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                 BarStatistic::ALL,
                 BarStatistic::label,
             );
-            choose(
-                ui,
-                "Colour map",
-                &mut components.colormap,
-                Colormap::ALL,
-                Colormap::label,
-            );
+            ui.weak("The colour map is set under Style → Heatmap cells.");
             let width = (ui.available_width() - 70.0).max(80.0);
             egui::Grid::new("color_limits")
                 .num_columns(2)
@@ -1075,6 +1069,11 @@ impl Desktop {
                             band_opacity: applied.components.band_opacity,
                             band: applied.components.band != ErrorBand::None,
                             step: applied.components.histogram == HistogramLayout::Step,
+                            figure: false,
+                            part_labels: false,
+                            part_types: vec![applied.general.plot_type],
+                            references: !applied.references.lines.is_empty(),
+                            colormap: applied.components.colormap,
                         };
                         style_editor::style_controls(
                             ui,

@@ -222,8 +222,9 @@ cargo run --locked
      bar at the right (shown while **Show legend** is ticked) replaces the
      legend, and its scale spans every panel's cells, or the typed **Colour
      from** and **Colour to**, beyond which cells take the end colours. The
-     colour maps are Matplotlib's Viridis (the default), Magma, Cividis,
-     Greys and the diverging Coolwarm, sampled from its lookup tables.
+     colour maps, chosen under **Style → Heatmap cells**, are Matplotlib's
+     Viridis (the default), Magma, Cividis, Greys and the diverging
+     Coolwarm, sampled from its lookup tables.
      **Write values in cells** writes each cell's value to three
      significant figures, in dark or light text to suit the cell, when every
      value fits its cell. Each group and each colour column gets its own
@@ -340,11 +341,22 @@ cargo run --locked
      colour in every plot), or, in a grid, **A legend for each plot** with
      each plot's own legend settings. An overlay always has one legend for
      the figure. Heatmaps keep their colour bars.
-   - **Visual** and **Canvas**: the figure's size, font, text sizes, DPI,
-     background and gridlines, used by every plot. Each plot keeps its own
-     axes, components and reference lines, and its own **Style** except its
-     figure background and plot title: a plot that sets a font or text size
-     under **Style** keeps it in the figure.
+   - **Visual** and **Canvas**: the figure's size, DPI, text sizes and
+     gridlines, used by every plot. Each plot keeps its own axes, components
+     and reference lines.
+   - **Style**: the figure's own look, and settings laid over every plot's
+     own **Style**. It has the plot's components, and also the **Figure
+     title** above the grid, the **Part labels** (when parts are labelled)
+     and the figure legend. Each setting made here applies to every plot
+     in the figure and replaces the plot's own; each left automatic keeps
+     each plot's. So a plot that sets a font keeps it until the figure sets
+     one, and a figure palette or **Each series** setting applies to that
+     series in every plot. Axis title text stays each plot's. A plot's own
+     background and title are not drawn in the figure: the figure's
+     background shows behind every plot, and each plot is labelled by its
+     part label. The figure's background moved here from **Canvas**, and
+     its font from **Visual**; a figure saved with them there opens with
+     them as the automatic values.
    - **Export**: PNG or SVG of the figure as applied, from its finished
      drawing of the open data: while an applied change or changed data is
      still drawing, the buttons wait (“Drawing…”), so an export never mixes
@@ -426,9 +438,10 @@ cargo run --locked
    gridlines), **Text and axes** (all text, plot title, X axis, Y axis, and
    the shared date when it is shown), **Series** (all series, each series,
    and the legend order), **Legend** (box and entries, when a legend is
-   shown) and **Panels** (panel titles, when the plot is split into
-   panels). The list shows only what the plot draws; a heatmap's cells take
-   its colour map under **Components** instead of series styles.
+   shown), **Plot parts** (the parts of the plot's type, below) and
+   **Panels** (panel titles, when the plot is split into panels). The list
+   shows only what the plot draws; a heatmap has no series, and its cells
+   take a colour map instead.
    - Colours take an opacity. Lines take a colour, a width in pixels
      (0.1–20) and a dash: solid, dashed, dotted, dash-dot or long dash.
    - Text takes a font, a size (6–72), a colour, bold and italic. **All
@@ -469,9 +482,29 @@ cargo run --locked
      to remove such styles.
    - **Legend order** moves entries earlier or later; entries never moved
      follow in their automatic order. Marks and panels keep their places.
-   The marker size and opacity, and the band opacity, moved here from
-   **Components**; a view saved with them there opens with them as the
-   automatic values.
+   - **Plot parts**, by plot type:
+     - **Box parts**: the whiskers and their caps, and the median, as
+       lines; outliers and means as markers with an edge, fill, shape and
+       size (a transparent fill leaves a marker hollow). Outliers and means
+       show when ticked under **Components**.
+     - **Fit and agreement lines** (scatter): the fit line, the Y = X line
+       (no difference in an agreement plot), the mean difference and the
+       limits of agreement, and the fit summary's text. A line or summary
+       row left without a colour takes its series' colour.
+     - **Heatmap cells**: the colour map, edges between cells (none until
+       set), and the values written in cells (dark on light cells and light
+       on dark, unless given a colour).
+     - **Colour bar**: its frame and ticks, labels with their number
+       format, and title. Its labels follow the Y tick labels, and its title
+       the Y axis title, until styled themselves.
+     - **Reference lines**: the width of every line, the shading of ranges
+       (20% by default), and the labels' text, in each line's colour unless
+       given one. Each line keeps its own colour and dash, set with its
+       value under **References**.
+   The marker size and opacity, the band opacity and the heatmap colour map
+   moved here from **Components**; a view saved with them there opens with
+   them as the automatic values. The legend's text, left automatic, reads
+   on the legend's fill: dark on a light fill, light on a dark one.
    A changed component is marked “changed” in the list, with **Reset** beside
    its name; **↺** beside a setting returns that setting to automatic.
    **Reset all styles** clears every component, and **Apply style** redraws

@@ -188,6 +188,14 @@ pub struct FigureSettings {
     pub legend: FigureLegend,
     pub visual: PlotVisual,
     pub canvas: PlotCanvas,
+    /// How the figure looks: its background, title, part labels and legend,
+    /// and settings laid over every plot's own style.
+    #[serde(skip_serializing_if = "style_is_default")]
+    pub style: crate::plot_style::PlotStyle,
+}
+
+fn style_is_default(style: &crate::plot_style::PlotStyle) -> bool {
+    *style == crate::plot_style::PlotStyle::default()
 }
 
 impl Default for FigureSettings {
@@ -203,6 +211,7 @@ impl Default for FigureSettings {
                 ..PlotVisual::default()
             },
             canvas: PlotCanvas::default(),
+            style: crate::plot_style::PlotStyle::default(),
         }
     }
 }
@@ -211,11 +220,24 @@ impl Default for FigureSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "section", rename_all = "snake_case")]
 pub enum FigureEdit {
-    Parts { parts: FigureParts },
-    Options { options: FigureOptions },
-    Legend { legend: FigureLegend },
-    Visual { visual: PlotVisual },
-    Canvas { canvas: PlotCanvas },
+    Parts {
+        parts: FigureParts,
+    },
+    Options {
+        options: FigureOptions,
+    },
+    Legend {
+        legend: FigureLegend,
+    },
+    Visual {
+        visual: PlotVisual,
+    },
+    Canvas {
+        canvas: PlotCanvas,
+    },
+    Style {
+        style: Box<crate::plot_style::PlotStyle>,
+    },
 }
 
 impl FigureEdit {
@@ -226,6 +248,7 @@ impl FigureEdit {
             Self::Legend { .. } => "Set figure legend",
             Self::Visual { .. } => "Set figure appearance",
             Self::Canvas { .. } => "Set figure canvas",
+            Self::Style { .. } => "Set figure style",
         }
     }
 
@@ -263,6 +286,7 @@ impl FigureEdit {
                 Ok(())
             }
             Self::Visual { visual } => visual.validate(),
+            Self::Style { style } => style.validate(),
             Self::Options { .. } | Self::Canvas { .. } => Ok(()),
         }
     }
@@ -274,6 +298,7 @@ impl FigureEdit {
             Self::Legend { legend } => settings.legend.clone_from(legend),
             Self::Visual { visual } => settings.visual.clone_from(visual),
             Self::Canvas { canvas } => settings.canvas.clone_from(canvas),
+            Self::Style { style } => settings.style.clone_from(style),
         }
     }
 }

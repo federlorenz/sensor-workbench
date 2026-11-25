@@ -5,9 +5,11 @@
 use crate::desktop::plot_fonts;
 use eframe::egui;
 use sensor_workbench::{
+    colormap::Colormap,
     plot_style::{
-        check_date_format, AxisStyle, Color, Dash, LegendStyle, LineLook, Marker, NumberFormat,
-        Palette, PlotStyle, Rotation, SeriesLook, SeriesStyle, TextLook, Width,
+        check_date_format, AxisStyle, BoxStyle, Color, ColorBarStyle, Dash, HeatmapStyle,
+        LegendStyle, LineLook, Marker, NumberFormat, Palette, PlotStyle, PointLook, ReferenceStyle,
+        Rotation, ScatterStyle, SeriesLook, SeriesStyle, TextLook, Width,
     },
     plot_view::{PlotFont, PlotType},
 };
@@ -33,6 +35,12 @@ pub(in crate::desktop) enum StyleItem {
     /// The series at this place in the legend's automatic order.
     EachSeries(usize),
     LegendOrder,
+    PartLabels,
+    BoxParts,
+    ScatterLines,
+    HeatmapCells,
+    ColorBar,
+    ReferenceLines,
 }
 
 impl StyleItem {
@@ -54,6 +62,12 @@ impl StyleItem {
             Self::AllSeries => "All series",
             Self::EachSeries(_) => "Each series",
             Self::LegendOrder => "Legend order",
+            Self::PartLabels => "Part labels",
+            Self::BoxParts => "Box parts",
+            Self::ScatterLines => "Fit and agreement lines",
+            Self::HeatmapCells => "Heatmap cells",
+            Self::ColorBar => "Colour bar",
+            Self::ReferenceLines => "Reference lines",
         }
     }
 
@@ -100,6 +114,22 @@ impl StyleItem {
             }
             Self::EachSeries(_) => !style.series.each.is_empty(),
             Self::LegendOrder => !style.series.order.is_empty(),
+            Self::PartLabels => style.part_labels != TextLook::default(),
+            Self::BoxParts => style.boxes != BoxStyle::default(),
+            Self::ScatterLines => style.scatter != ScatterStyle::default(),
+            Self::HeatmapCells => {
+                let HeatmapStyle {
+                    colormap,
+                    edges,
+                    values,
+                    ..
+                } = &style.heatmap;
+                colormap.is_some()
+                    || *edges != LineLook::default()
+                    || *values != TextLook::default()
+            }
+            Self::ColorBar => style.heatmap.color_bar != ColorBarStyle::default(),
+            Self::ReferenceLines => style.references != ReferenceStyle::default(),
         }
     }
 
@@ -134,6 +164,17 @@ impl StyleItem {
             }
             Self::EachSeries(_) => style.series.each.clear(),
             Self::LegendOrder => style.series.order.clear(),
+            Self::PartLabels => style.part_labels = TextLook::default(),
+            Self::BoxParts => style.boxes = BoxStyle::default(),
+            Self::ScatterLines => style.scatter = ScatterStyle::default(),
+            Self::HeatmapCells => {
+                style.heatmap = HeatmapStyle {
+                    color_bar: std::mem::take(&mut style.heatmap.color_bar),
+                    ..HeatmapStyle::default()
+                };
+            }
+            Self::ColorBar => style.heatmap.color_bar = ColorBarStyle::default(),
+            Self::ReferenceLines => style.references = ReferenceStyle::default(),
         }
     }
 }
@@ -167,18 +208,37 @@ pub(in crate::desktop) struct StyleContext<'a> {
     /// Whether histograms are drawn as step outlines, or overlaid.
     pub step: bool,
     pub overlaid: bool,
+    /// Whether this is a combined figure's style, laid over its plots'.
+    pub figure: bool,
+    /// Whether the figure labels its parts (a), (b).
+    pub part_labels: bool,
+    /// The plot's type, or each of the figure's plots' types.
+    pub part_types: Vec<PlotType>,
+    /// Whether the plot, or any of the figure's, has reference lines.
+    pub references: bool,
+    /// The colour map set under Components in older views.
+    pub colormap: Colormap,
 }
 
 impl StyleContext<'_> {
     /// The groups of components this plot draws.
     fn groups(&self) -> Vec<(&'static str, Vec<StyleItem>)> {
         use StyleItem::*;
-        let heatmap = self.plot_type == PlotType::Heatmap;
+        let has = |plot_type: PlotType| self.part_types.contains(&plot_type);
+        // Only heatmaps: no gridlines, series or legend.
+        let heatmap = self
+            .part_types
+            .iter()
+            .all(|plot_type| *plot_type == PlotType::Heatmap);
         let mut canvas = vec![FigureBackground, PlotArea, Frame];
         if !heatmap {
             canvas.extend([MajorGrid, MinorGrid]);
         }
-        let mut text = vec![AllText, Title, XAxis, YAxis];
+        let mut text = vec![AllText, Title];
+        if self.figure && self.part_labels {
+            text.push(PartLabels);
+        }
+        text.extend([XAxis, YAxis]);
         if self.time_x && self.shared_date {
             text.push(DateOffset);
         }
@@ -192,6 +252,22 @@ impl StyleContext<'_> {
         }
         if self.legend && !heatmap {
             groups.push(("Legend", vec![LegendBox, LegendEntries]));
+        }
+        let mut parts = Vec::new();
+        if has(PlotType::Box) {
+            parts.push(BoxParts);
+        }
+        if has(PlotType::Scatter) {
+            parts.push(ScatterLines);
+        }
+        if has(PlotType::Heatmap) {
+            parts.extend([HeatmapCells, ColorBar]);
+        }
+        if self.references {
+            parts.push(ReferenceLines);
+        }
+        if !parts.is_empty() {
+            groups.push(("Plot parts", parts));
         }
         if self.panels {
             groups.push(("Panels", vec![PanelTitles]));
@@ -240,7 +316,13 @@ pub(in crate::desktop) fn style_controls(
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     if ui
-                        .selectable_label(selected.kind() == *item, item.label())
+                        .selectable_label(
+                            selected.kind() == *item,
+                            match item {
+                                StyleItem::Title if context.figure => "Figure title",
+                                item => item.label(),
+                            },
+                        )
                         .clicked()
                         && selected.kind() != *item
                     {
@@ -260,12 +342,19 @@ pub(in crate::desktop) fn style_controls(
     });
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.strong(selected.label());
+        ui.strong(match *selected {
+            StyleItem::Title if context.figure => "Figure title",
+            item => item.label(),
+        });
         if selected.changed(style) && ui.small_button("Reset").clicked() {
             selected.reset(style);
         }
     });
     let foreground = context.foreground(style);
+    let background = style
+        .canvas
+        .figure
+        .map_or(context.background, |color| color.rgb);
     let text_color = style.text.color.unwrap_or(Color::opaque(foreground));
     let font = style.text.font.unwrap_or(context.font);
     let id = format!("{:?}", selected.kind());
@@ -372,8 +461,10 @@ pub(in crate::desktop) fn style_controls(
                 AxisDefaults {
                     x,
                     time: x && context.time_x,
-                    numbers: x && !context.plot_type.categorical_x() && !context.time_x
+                    numbers: context.figure
+                        || x && !context.plot_type.categorical_x() && !context.time_x
                         || !x && context.plot_type != PlotType::Heatmap,
+                    title_text: !context.figure,
                     line: axis_line,
                     labels: (font, context.tick_label_size, text_color),
                     title: (font, context.axis_label_size, text_color),
@@ -443,6 +534,187 @@ pub(in crate::desktop) fn style_controls(
                 StyleItem::EachSeries(each_series_editor(ui, &mut style.series, context, index));
         }
         StyleItem::LegendOrder => legend_order_editor(ui, &mut style.series, context),
+        StyleItem::PartLabels => text_editor(
+            ui,
+            &id,
+            &mut style.part_labels,
+            (font, context.axis_label_size, text_color),
+        ),
+        StyleItem::BoxParts => {
+            let parts = &mut style.boxes;
+            let edge = Color::opaque(foreground);
+            heading(ui, "Whiskers and caps");
+            line_editor(
+                ui,
+                "box_whiskers",
+                &mut parts.whiskers,
+                AutoLine::new(edge, 1.0),
+            );
+            heading(ui, "Median");
+            line_editor(
+                ui,
+                "box_median",
+                &mut parts.median,
+                AutoLine::new(edge, 2.0),
+            );
+            heading(ui, "Outliers");
+            point_editor(ui, "box_outliers", &mut parts.outliers, (edge, None));
+            heading(ui, "Means");
+            point_editor(
+                ui,
+                "box_means",
+                &mut parts.means,
+                (edge, Some(Color::opaque(background))),
+            );
+            ui.weak("Outliers and means show when ticked under Components.");
+        }
+        StyleItem::ScatterLines => {
+            let lines = &mut style.scatter;
+            let series_color = Color::opaque(
+                context
+                    .series
+                    .first()
+                    .map_or(foreground, |(_, color)| *color),
+            );
+            heading(ui, "Fit line");
+            line_editor(
+                ui,
+                "scatter_fit",
+                &mut lines.fit,
+                AutoLine::new(series_color, 2.0),
+            );
+            heading(ui, "Y = X, or no difference");
+            let identity = Color {
+                rgb: foreground,
+                alpha: 178,
+            };
+            line_editor(
+                ui,
+                "scatter_identity",
+                &mut lines.identity,
+                AutoLine {
+                    dash: Dash::Dashed,
+                    ..AutoLine::new(identity, 2.0)
+                },
+            );
+            heading(ui, "Mean difference");
+            line_editor(
+                ui,
+                "scatter_bias",
+                &mut lines.bias,
+                AutoLine::new(series_color, 2.0),
+            );
+            heading(ui, "Limits of agreement");
+            line_editor(
+                ui,
+                "scatter_limits",
+                &mut lines.limits,
+                AutoLine {
+                    dash: Dash::Dashed,
+                    ..AutoLine::new(series_color, 2.0)
+                },
+            );
+            heading(ui, "Fit summary");
+            text_editor(
+                ui,
+                "scatter_summary",
+                &mut lines.summary,
+                (font, context.legend_size, series_color),
+            );
+            ui.weak(
+                "Lines and summary rows left without a colour take their series' colour. \
+                 Each shows when chosen under Components.",
+            );
+        }
+        StyleItem::HeatmapCells => {
+            let heatmap = &mut style.heatmap;
+            egui::Grid::new("style_heatmap_cells")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Colour map");
+                    ui.horizontal(|ui| {
+                        let mut colormap = heatmap.colormap.unwrap_or(context.colormap);
+                        egui::ComboBox::from_id_salt("style_colormap")
+                            .selected_text(colormap.label())
+                            .show_ui(ui, |ui| {
+                                for option in Colormap::ALL {
+                                    if ui
+                                        .selectable_value(&mut colormap, *option, option.label())
+                                        .changed()
+                                    {
+                                        heatmap.colormap = Some(colormap);
+                                    }
+                                }
+                            });
+                        reset_button(ui, &mut heatmap.colormap);
+                    });
+                    ui.end_row();
+                });
+            heading(ui, "Edges");
+            line_editor(
+                ui,
+                "heatmap_edges",
+                &mut heatmap.edges,
+                AutoLine::new(Color::opaque(foreground), 1.0),
+            );
+            ui.weak("Left automatic, cells have no edges.");
+            heading(ui, "Values");
+            text_editor(
+                ui,
+                "heatmap_values",
+                &mut heatmap.values,
+                (font, context.tick_label_size, Color::opaque([0; 3])),
+            );
+            ui.weak("Left without a colour, values are dark on light cells and light on dark.");
+        }
+        StyleItem::ColorBar => {
+            let bar = &mut style.heatmap.color_bar;
+            heading(ui, "Frame and ticks");
+            line_editor(
+                ui,
+                "color_bar_frame",
+                &mut bar.frame,
+                AutoLine::new(Color::opaque(foreground), 1.0),
+            );
+            heading(ui, "Labels");
+            egui::Grid::new("style_color_bar_labels")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    text_rows(
+                        ui,
+                        &mut bar.labels,
+                        (font, context.tick_label_size, text_color),
+                    );
+                    number_format_rows(ui, &mut bar.numbers);
+                });
+            heading(ui, "Title");
+            text_editor(
+                ui,
+                "color_bar_title",
+                &mut bar.title,
+                (font, context.axis_label_size, text_color),
+            );
+        }
+        StyleItem::ReferenceLines => {
+            let references = &mut style.references;
+            egui::Grid::new("style_references")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    width_row(ui, &mut references.width, 2.0);
+                    percent_row(ui, "Range shading", &mut references.range_opacity, 20);
+                });
+            heading(ui, "Labels");
+            text_editor(
+                ui,
+                "reference_labels",
+                &mut references.labels,
+                (font, context.tick_label_size, Color::opaque([214, 39, 40])),
+            );
+            ui.weak(
+                "Each line's colour and dash are set with its value under References; labels \
+                 left without a colour take their line's.",
+            );
+        }
     }
     if *selected != initial {
         *selected_item = *selected;
@@ -462,6 +734,17 @@ struct AutoSeries {
 impl AutoSeries {
     fn new(context: &StyleContext<'_>, color: Option<Color>) -> Self {
         let plot_type = context.plot_type;
+        if context.figure {
+            // Each plot keeps its own type's automatic opacity.
+            let has = |plot_type| context.part_types.contains(&plot_type);
+            return Self {
+                color,
+                opacity: 100,
+                marker_size: context.marker_size,
+                lines: has(PlotType::Line) || has(PlotType::Histogram),
+                markers: has(PlotType::Scatter),
+            };
+        }
         Self {
             color,
             opacity: match plot_type {
@@ -561,7 +844,7 @@ fn all_series_editor(
                 &mut series.all,
                 &AutoSeries::new(context, None),
             );
-            if context.plot_type == PlotType::Line {
+            if context.part_types.contains(&PlotType::Line) {
                 ui.add_enabled_ui(context.band, |ui| ui.label("Band opacity"));
                 ui.add_enabled_ui(context.band, |ui| {
                     ui.horizontal(|ui| {
@@ -574,10 +857,12 @@ fn all_series_editor(
     if series.palette.sequential() {
         ui.weak("Colours run along the scale in legend order, however many series there are.");
     }
-    if matches!(
-        context.plot_type,
-        PlotType::Bar | PlotType::Histogram | PlotType::Box
-    ) {
+    if context.part_types.iter().any(|plot_type| {
+        matches!(
+            plot_type,
+            PlotType::Bar | PlotType::Histogram | PlotType::Box
+        )
+    }) {
         ui.add_space(4.0);
         ui.label(egui::RichText::new("Outline").small().strong());
         line_editor(
@@ -586,7 +871,7 @@ fn all_series_editor(
             &mut series.outline,
             AutoLine::new(Color::opaque(foreground), 1.0),
         );
-        ui.weak(if context.plot_type == PlotType::Box {
+        ui.weak(if context.part_types == [PlotType::Box] {
             "The edge of each box."
         } else {
             "Left automatic, bars and bins have no edge."
@@ -854,17 +1139,65 @@ struct AxisDefaults<'a> {
     x: bool,
     time: bool,
     numbers: bool,
+    /// Whether the title's text can be set: a figure's would title every
+    /// plot alike.
+    title_text: bool,
     line: AutoLine,
     labels: AutoText,
     title: AutoText,
     legacy_title: &'a str,
 }
 
+fn heading(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(text).small().strong());
+}
+
+/// A marker's edge, fill, shape and size; `automatic` is its edge colour and
+/// fill, if any.
+fn point_editor(
+    ui: &mut egui::Ui,
+    id: &str,
+    look: &mut PointLook,
+    automatic: (Color, Option<Color>),
+) {
+    egui::Grid::new(("style_point", id))
+        .num_columns(2)
+        .show(ui, |ui| {
+            color_row(ui, "Edge", &mut look.color, automatic.0, true);
+            color_row(
+                ui,
+                "Fill",
+                &mut look.fill,
+                automatic.1.unwrap_or(Color {
+                    rgb: [255; 3],
+                    alpha: 0,
+                }),
+                true,
+            );
+            ui.label("Marker");
+            ui.horizontal(|ui| {
+                let mut marker = look.marker.unwrap_or_default();
+                egui::ComboBox::from_id_salt(("style_point_marker", id))
+                    .selected_text(marker.label())
+                    .show_ui(ui, |ui| {
+                        for option in Marker::ALL {
+                            if ui
+                                .selectable_value(&mut marker, *option, option.label())
+                                .changed()
+                            {
+                                look.marker = Some(marker);
+                            }
+                        }
+                    });
+                reset_button(ui, &mut look.marker);
+            });
+            ui.end_row();
+            number_row(ui, "Size", &mut look.size, 3, SeriesLook::MARKER_SIZE);
+        });
+}
+
 fn axis_editor(ui: &mut egui::Ui, id: &str, axis: &mut AxisStyle, defaults: AxisDefaults<'_>) {
-    let heading = |ui: &mut egui::Ui, text: &str| {
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(text).small().strong());
-    };
     heading(ui, "Axis line");
     line_editor(ui, &format!("{id}_line"), &mut axis.line, defaults.line);
     heading(ui, "Tick marks");
@@ -919,6 +1252,10 @@ fn axis_editor(ui: &mut egui::Ui, id: &str, axis: &mut AxisStyle, defaults: Axis
     egui::Grid::new(("style_axis_title", id))
         .num_columns(2)
         .show(ui, |ui| {
+            if !defaults.title_text {
+                text_rows(ui, &mut axis.title, defaults.title);
+                return;
+            }
             ui.label("Text");
             ui.horizontal(|ui| {
                 let mut text = axis
@@ -1109,6 +1446,11 @@ mod tests {
             band: false,
             step: false,
             overlaid: false,
+            figure: false,
+            part_labels: false,
+            part_types: vec![plot_type],
+            references: false,
+            colormap: Colormap::default(),
         };
         let items = |context: StyleContext<'_>| -> Vec<StyleItem> {
             context
@@ -1137,6 +1479,43 @@ mod tests {
         // The order is only for a legend with several entries.
         let unlabelled = items(context(PlotType::Line, false, false));
         assert!(!unlabelled.contains(&StyleItem::LegendOrder));
+        // Each plot type lists its own parts.
+        for (plot_type, own) in [
+            (PlotType::Box, vec![StyleItem::BoxParts]),
+            (PlotType::Scatter, vec![StyleItem::ScatterLines]),
+            (
+                PlotType::Heatmap,
+                vec![StyleItem::HeatmapCells, StyleItem::ColorBar],
+            ),
+            (PlotType::Line, vec![]),
+        ] {
+            let listed = items(context(plot_type, true, false));
+            for item in [
+                StyleItem::BoxParts,
+                StyleItem::ScatterLines,
+                StyleItem::HeatmapCells,
+                StyleItem::ColorBar,
+                StyleItem::ReferenceLines,
+                StyleItem::PartLabels,
+            ] {
+                assert_eq!(
+                    listed.contains(&item),
+                    own.contains(&item),
+                    "{plot_type:?} {item:?}"
+                );
+            }
+        }
+        let mut with_lines = context(PlotType::Line, true, false);
+        with_lines.references = true;
+        assert!(items(with_lines).contains(&StyleItem::ReferenceLines));
+        // A figure lists the parts of each of its plots' types, and its part
+        // labels when it has them.
+        let mut figure = context(PlotType::Line, true, false);
+        figure.figure = true;
+        figure.part_labels = true;
+        figure.part_types = vec![PlotType::Line, PlotType::Box];
+        let listed = items(figure);
+        assert!(listed.contains(&StyleItem::PartLabels) && listed.contains(&StyleItem::BoxParts));
     }
 
     #[test]
