@@ -358,6 +358,7 @@ fn validate_tag_name(columns: &DatasetColumns, name: &str, previous: Option<&str
         "source_record",
         "start",
         "end",
+        ELAPSED,
         "group",
         "statistics",
         "weekday",
@@ -743,6 +744,9 @@ pub(crate) enum ShardField<'a> {
     Constant(Value),
     Column(&'a str),
     LocalTimestamp(SourceTimeZone),
+    /// Hours since the source's first reading, at this UTC time in
+    /// milliseconds, from each reading's time.
+    Elapsed(i64),
     /// A per-reading calculated column, computed from other fields of the
     /// same source and shard.
     Calculated(Box<CalculatedField<'a>>),
@@ -777,6 +781,11 @@ impl ShardField<'_> {
                 .map_or(BoundShardField::Missing, |column| {
                     BoundShardField::Column(name, column)
                 }),
+            Self::Elapsed(first) => frame
+                .column(TIME)
+                .ok()
+                .and_then(|column| elapsed_hours(column, *first).ok())
+                .map_or(BoundShardField::Missing, BoundShardField::Computed),
             Self::Calculated(field) => crate::query::compute_calculated(field, frame)
                 .map_or(BoundShardField::Missing, BoundShardField::Computed),
         }
@@ -785,6 +794,16 @@ impl ShardField<'_> {
     pub(crate) fn value(&self, frame: &DataFrame, row: usize) -> Result<Value> {
         self.bind(frame).value(row)
     }
+}
+
+/// Hours from `first` (UTC milliseconds) to each reading's time.
+fn elapsed_hours(times: &Column, first: i64) -> Result<Column> {
+    let hours: polars::prelude::Float64Chunked = times
+        .i64()?
+        .into_iter()
+        .map(|time| Some(time?.saturating_sub(first) as f64 / 3_600_000.0))
+        .collect();
+    Ok(polars::prelude::IntoColumn::into_column(hours))
 }
 
 impl BoundShardField<'_> {
@@ -817,6 +836,7 @@ pub(crate) fn field_kind(columns: &DatasetColumns, field: &str) -> Result<FieldK
     match field {
         "timestamp" | "timestamp_utc" => Ok(FieldKind::Timestamp),
         "source_record" | "length" => Ok(FieldKind::Record),
+        ELAPSED => Ok(FieldKind::Number),
         "source" | IDENTIFIER => Ok(FieldKind::Text),
         _ => columns
             .schema
@@ -858,6 +878,13 @@ pub(crate) fn resolve_field<'a>(
     match field {
         "timestamp" | "timestamp_utc" => return ShardField::Column(TIME),
         "source_record" => return ShardField::Column(ROW),
+        ELAPSED => {
+            return source
+                .bounds()
+                .map_or(ShardField::Constant(Value::Missing), |(first, _)| {
+                    ShardField::Elapsed(first)
+                })
+        }
         "length" => {
             return ShardField::Constant(source.length().map_or(Value::Missing, Value::Record))
         }

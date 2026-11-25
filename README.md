@@ -61,7 +61,7 @@ cargo run --locked
    and sources and issues are published in discovery order.
 2. Select **Main view** to browse the imported records. Choose **New → Full View**
    to start with all measurements and metadata, or **New → Simplified View**
-   to start with identifier, timestamp, start, end, length, scan tags, user-added
+   to start with identifier, timestamp, elapsed, start, end, length, scan tags, user-added
    metadata, and schema fields marked `simplified_view`. Metadata from
    `[csv.header_metadata]` and `metadata_columns` is available in Full Table.
    Both start with identifier and omit the source path. **Table time** defaults
@@ -81,6 +81,20 @@ cargo run --locked
    such as a day, holds both.
    **Length** displays source duration as days, hours, minutes, seconds, and milliseconds
    (for example, `1d 01:02:05.007`). CSV exports use milliseconds.
+   **Elapsed** (`elapsed`, unit h) gives each reading's time since its
+   source's first reading, in hours: `0` for the earliest reading of each
+   source, across all its files or sheets, even when rows come out of
+   order. It is shown by default after the datetime. Filters, sorting and
+   the table time setting do not move its zero, and it counts real time,
+   so a clock change makes no jump. It is a number like any other: filter
+   it by a range of hours, sort it, calculate with it (`elapsed * 60` for
+   minutes), aggregate it, or plot over it, such as on a line plot's X
+   axis, titled "Elapsed (h)". The table shows it to six decimals (3.6 ms),
+   without trailing zeros; CSV exports and plots use the exact value. It
+   is worked out from each reading's time and the first reading recorded
+   at scan time, so datasets scanned before it existed have it too.
+   `elapsed` is a reserved name: folder tags, scan tags and added columns
+   cannot use it.
    The display icon beside **Undo** and **Redo** switches a Full or
    Simplified view between **Table**, which a view shows first, and
    **Plot**. Each tab keeps its own choice. Table preparation and viewport

@@ -292,8 +292,15 @@ optional = true
         let index = ViewIndex::new(&doc.workspace, revision, &settings)?;
         let fields = index.fields();
         assert_eq!(
-            &fields[..5],
-            ["identifier", "timestamp", "start", "end", "length"]
+            &fields[..6],
+            [
+                "identifier",
+                "timestamp",
+                "elapsed",
+                "start",
+                "end",
+                "length"
+            ]
         );
         for name in ["site", "campaign", "participant", "particles_pm"] {
             assert!(fields.iter().any(|field| field == name), "{fields:?}");
@@ -315,7 +322,10 @@ optional = true
         assert_eq!(available, fields);
         let rows = index.read(&doc.workspace, revision, 0..2)?;
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|row| row[4] == Value::Record(60_000)));
+        assert!(rows.iter().all(|row| row[5] == Value::Record(60_000)));
+        // Hours since the first reading: a minute apart.
+        assert_eq!(rows[0][2], Value::Number(0.0));
+        assert_eq!(rows[1][2], Value::Number(1.0 / 60.0));
         Ok(())
     };
     check(&doc, &revision, full, true)?;
@@ -359,8 +369,15 @@ optional = true
     legacy_selection.fields = Some(vec!["operator".into(), "log_Serial".into()]);
     let view = ViewIndex::new(&doc.workspace, &revision, &legacy_selection)?;
     assert_eq!(
-        &view.fields()[..5],
-        ["identifier", "timestamp", "start", "end", "length"]
+        &view.fields()[..6],
+        [
+            "identifier",
+            "timestamp",
+            "elapsed",
+            "start",
+            "end",
+            "length"
+        ]
     );
 
     let renamed = edit_sources(
@@ -2292,5 +2309,197 @@ fn combined_figures_are_saved_loaded_and_duplicated_as_views() -> anyhow::Result
     assert_eq!(settings.options.labels, PartLabels::Letters);
     restored.delete_saved_view("PM figure")?;
     assert!(!restored.is_saved_figure("PM figure"));
+    Ok(())
+}
+
+#[test]
+fn elapsed_hours_count_from_each_sources_first_reading() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        dataset::FieldKind,
+        line_plot::{column_unit, prepare_plot},
+        plot_view::{PlotGeneral, PlotSettings, PlotType},
+        query::{display_view_cell, table_range_condition},
+        table_view::{Aggregation, ColumnEdit, ColumnKind, Statistic, TimeBasis},
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir_all(root.join("home/kitchen"))?;
+    fs::create_dir_all(root.join("home/bedroom"))?;
+    // Out of order: the first reading is not the first row.
+    fs::write(
+        root.join("home/kitchen/monitor.csv"),
+        "timestamp,pm25\n2026-01-05T09:30:00Z,20\n2026-01-05T09:00:00Z,10\n\
+         2026-01-05T10:00:00Z,30\n2026-01-05T09:15:00Z,15\n",
+    )?;
+    // Ten seconds, then an hour, in a source on Kathmandu time.
+    fs::write(
+        root.join("home/bedroom/monitor.csv"),
+        "timestamp,pm25\n2026-01-06T08:00:00Z,10\n2026-01-06T08:00:10Z,20\n\
+         2026-01-06T09:00:00Z,30\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let config = Config::load(Path::new("demo/schemas.toml"))?;
+    let mut revision = ingest::scan(&root, &workspace, &config)?;
+    for source in &mut revision.sources {
+        if source.tags["room"] == "bedroom" {
+            source.source_time_zone = Some(chrono_tz::Asia::Kathmandu);
+        }
+    }
+    let pm = "particle-monitor_PM2.5";
+    let mut doc = Document::new(workspace.canonicalize()?, revision.id.clone());
+    let view = doc.add_table(TableLayout::Full)?;
+    let history = doc.table_history_mut(view)?;
+    // Shown by default, after the readings' time.
+    let defaults = view_columns(&revision, &history.settings()?).selected;
+    assert_eq!(&defaults[..3], ["identifier", "timestamp", "elapsed"]);
+    history.push(TableEdit::Columns {
+        fields: Some(vec!["room".into(), "elapsed".into(), pm.into()]),
+    })?;
+    history.push(TableEdit::Sort {
+        by: Some(Sort {
+            field: "timestamp".into(),
+            descending: false,
+        }),
+    })?;
+    let hours = |history: &sensor_workbench::table_view::TableHistory| -> anyhow::Result<_> {
+        let index = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+        Ok(index
+            .read(&workspace, &revision, 0..10)?
+            .into_iter()
+            .map(|row| row[1].clone())
+            .collect::<Vec<_>>())
+    };
+    let number = |values: &[f64]| {
+        values
+            .iter()
+            .copied()
+            .map(Value::Number)
+            .collect::<Vec<_>>()
+    };
+    let all = number(&[0.0, 0.25, 0.5, 1.0, 0.0, 10.0 / 3600.0, 1.0]);
+    assert_eq!(hours(history)?, all);
+    let index = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+    assert!(index.field_kinds()[1] == FieldKind::Number);
+    // The same in UTC: elapsed time does not depend on the clock shown.
+    let mut utc = history.clone();
+    utc.push(TableEdit::TimeBasis {
+        basis: TimeBasis::Utc,
+    })?;
+    assert_eq!(hours(&utc)?, all);
+    // Filters leave the first reading where it was.
+    let mut filtered = history.clone();
+    filtered.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: pm.into(),
+            condition: Condition::Ge(Value::Number(20.0)),
+        },
+    })?;
+    assert_eq!(hours(&filtered)?, number(&[0.5, 1.0, 10.0 / 3600.0, 1.0]));
+    // A range of hours, as numbers.
+    let range = table_range_condition(
+        &revision,
+        &history.settings()?,
+        "elapsed",
+        "0.2",
+        "0.6",
+        false,
+        false,
+    )?;
+    filtered.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: "elapsed".into(),
+            condition: range,
+        },
+    })?;
+    assert_eq!(hours(&filtered)?, number(&[0.5]));
+    // Calculations take it like any number.
+    let mut minutes = history.clone();
+    minutes.push(TableEdit::ColumnValues {
+        edit: ColumnEdit::Calculate {
+            target: "Minutes".into(),
+            expression: "elapsed * 60".into(),
+            kind: ColumnKind::Number,
+        },
+    })?;
+    minutes.push(TableEdit::Columns {
+        fields: Some(vec!["room".into(), "Minutes".into()]),
+    })?;
+    assert_eq!(
+        hours(&minutes)?,
+        number(&[0.0, 15.0, 30.0, 60.0, 0.0, 10.0 / 3600.0 * 60.0, 60.0])
+    );
+    // Shown to the nearest 3.6 ms, without trailing zeros.
+    let shown: Vec<_> = all
+        .iter()
+        .map(|value| display_view_cell("elapsed", value.clone()))
+        .collect();
+    assert_eq!(shown, ["0", "0.25", "0.5", "1", "0", "0.002778", "1"]);
+    // Aggregated like any number.
+    let mut summary = history.clone();
+    summary.push(TableEdit::Aggregate {
+        specification: Aggregation {
+            confidence: 95,
+            time_basis: TimeBasis::default(),
+            group_by: vec!["room".into()],
+            values: vec!["elapsed".into()],
+            statistics: vec![Statistic::Max],
+            time: None,
+            calendar: None,
+            completeness: None,
+        },
+    })?;
+    let settings = summary.settings()?;
+    let rows =
+        ViewIndex::new(&workspace, &revision, &settings)?.read(&workspace, &revision, 0..5)?;
+    assert_eq!(
+        rows,
+        [
+            vec![Value::Text("bedroom".into()), Value::Number(1.0)],
+            vec![Value::Text("kitchen".into()), Value::Number(1.0)],
+        ]
+    );
+    assert_eq!(
+        column_unit(&revision, &settings, "elapsed_max").as_deref(),
+        Some("h")
+    );
+    // A line over elapsed hours has a numeric X axis in hours.
+    let table = history.settings()?;
+    assert_eq!(
+        column_unit(&revision, &table, "elapsed").as_deref(),
+        Some("h")
+    );
+    let plot = PlotSettings {
+        general: PlotGeneral {
+            plot_type: PlotType::Line,
+            x: vec!["elapsed".into()],
+            y: vec![pm.into()],
+            ..PlotGeneral::default()
+        },
+        ..PlotSettings::default()
+    };
+    let series = prepare_plot(&workspace, &revision, &table, &plot)?;
+    assert!(series.iter().all(|line| !line.time_x));
+    let mut xs: Vec<f64> = series
+        .iter()
+        .flat_map(|line| line.paths().iter().flatten().map(|point| point.0))
+        .collect();
+    xs.sort_by(f64::total_cmp);
+    assert_eq!(xs, [0.0, 0.0, 10.0 / 3600.0, 0.25, 0.5, 1.0, 1.0]);
+    // The name is reserved for it.
+    let reserved = edit_sources(
+        &workspace,
+        &revision,
+        SourceEdit::AddTag { name: "elapsed" },
+    );
+    assert!(reserved.is_err());
+    let scan_tag = ingest::scan_with_metadata(
+        &root,
+        &temp.path().join("other"),
+        &config,
+        &[("Elapsed".into(), "x".into())],
+        &ingest::ScanCancellation::default(),
+        |_| {},
+    );
+    assert!(scan_tag.is_err());
     Ok(())
 }
