@@ -101,6 +101,14 @@ choice! {
 }
 
 choice! {
+    /// What a histogram shows of each group's readings.
+    HistogramView {
+        Bins => "Histogram",
+        Exceedance => "Exceedance curve",
+    }
+}
+
+choice! {
     /// What histogram bar heights measure.
     HistogramScale { Count => "Count", Percent => "Percent", Density => "Density" }
 }
@@ -178,6 +186,10 @@ choice! {
     }
 }
 
+fn is_bins(view: &HistogramView) -> bool {
+    *view == HistogramView::Bins
+}
+
 /// Settings for the marks of each plot type.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -187,6 +199,9 @@ pub struct PlotComponents {
     /// Scatter marker opacity, in percent.
     pub marker_opacity: u32,
     pub bins: u32,
+    /// Bins, or for each group the share of readings above each value.
+    #[serde(skip_serializing_if = "is_bins")]
+    pub histogram_view: HistogramView,
     pub histogram: HistogramLayout,
     pub scale: HistogramScale,
     pub basis: HistogramBasis,
@@ -229,6 +244,7 @@ impl Default for PlotComponents {
             marker_size: 3,
             marker_opacity: 80,
             bins: 20,
+            histogram_view: HistogramView::default(),
             histogram: HistogramLayout::default(),
             scale: HistogramScale::default(),
             basis: HistogramBasis::default(),
@@ -527,6 +543,12 @@ pub struct PlotAxes {
     /// Panels share the X (or Y) range of all their data, or each fits its own.
     pub share_x: bool,
     pub share_y: bool,
+    /// A logarithmic scale on a numeric axis: values at or below zero are
+    /// left out, as Matplotlib masks them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub x_log: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub y_log: bool,
 }
 
 impl Default for PlotAxes {
@@ -540,6 +562,8 @@ impl Default for PlotAxes {
             y_max: String::new(),
             share_x: true,
             share_y: true,
+            x_log: false,
+            y_log: false,
         }
     }
 }
@@ -586,13 +610,31 @@ impl PlotAxes {
     /// The X limits for a plot type: times for line plots over datetimes
     /// (`time_x`), numbers for other line plots, scatter plots and
     /// histograms, and none for categories.
+    /// Whether a plot type's X axis can take a log scale: numbers, not times
+    /// or categories.
+    pub fn x_log_applies(plot_type: PlotType, time_x: bool) -> bool {
+        match plot_type {
+            PlotType::Line => !time_x,
+            PlotType::Scatter | PlotType::Histogram => true,
+            PlotType::Box | PlotType::Bar | PlotType::Heatmap => false,
+        }
+    }
+
+    /// Whether a plot type's Y axis can take a log scale: all but a
+    /// heatmap's rows.
+    pub fn y_log_applies(plot_type: PlotType) -> bool {
+        plot_type != PlotType::Heatmap
+    }
+
+    /// The X limits, as log10 of the typed values on a log scale.
     pub fn x_limits(&self, plot_type: PlotType, time_x: bool) -> anyhow::Result<Limits> {
         let time = match plot_type {
             PlotType::Line => time_x,
             PlotType::Scatter | PlotType::Histogram => false,
             PlotType::Box | PlotType::Bar | PlotType::Heatmap => return Ok((None, None)),
         };
-        Self::limits("X", &self.x_min, &self.x_max, time)
+        let log = self.x_log && Self::x_log_applies(plot_type, time_x);
+        Self::logged("X", Self::limits("X", &self.x_min, &self.x_max, time)?, log)
     }
 
     pub fn y_limits(&self) -> anyhow::Result<Limits> {
@@ -600,12 +642,31 @@ impl PlotAxes {
     }
 
     /// The Y limits for a plot type: none for a heatmap's rows, which show
-    /// in full.
+    /// in full; log10 of the typed values on a log scale.
     pub fn y_limits_for(&self, plot_type: PlotType) -> anyhow::Result<Limits> {
         if plot_type == PlotType::Heatmap {
             return Ok((None, None));
         }
-        self.y_limits()
+        let log = self.y_log && Self::y_log_applies(plot_type);
+        Self::logged("Y", self.y_limits()?, log)
+    }
+
+    fn logged(axis: &str, limits: Limits, log: bool) -> anyhow::Result<Limits> {
+        if !log {
+            return Ok(limits);
+        }
+        let log10 = |limit: Option<f64>| {
+            limit
+                .map(|value| {
+                    anyhow::ensure!(
+                        value > 0.0,
+                        "{axis} limits on a log scale must be above zero"
+                    );
+                    Ok(value.log10())
+                })
+                .transpose()
+        };
+        Ok((log10(limits.0)?, log10(limits.1)?))
     }
 
     fn limits(axis: &str, min: &str, max: &str, time: bool) -> anyhow::Result<Limits> {

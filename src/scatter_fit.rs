@@ -83,19 +83,42 @@ impl LinearFit {
 
     /// Such as `y = 1.023x + 0.4127`, to four significant figures.
     pub fn equation(&self) -> String {
+        self.equation_of("x", "y")
+    }
+
+    /// The equation with X and Y named, such as `log₁₀ y` for a fit made
+    /// on a log axis.
+    fn equation_of(&self, x: &str, y: &str) -> String {
         let slope = significant(self.slope);
+        let gap = if x.contains(' ') { " " } else { "" };
         if self.intercept == 0.0 {
-            return format!("y = {slope}x");
+            return format!("{y} = {slope}{gap}{x}");
         }
         let sign = if self.intercept < 0.0 { '−' } else { '+' };
-        format!("y = {slope}x {sign} {}", significant(self.intercept.abs()))
+        format!(
+            "{y} = {slope}{gap}{x} {sign} {}",
+            significant(self.intercept.abs())
+        )
     }
 
     /// The equation, R² and count, for the plot.
     pub fn summary(&self) -> String {
+        self.summary_on(false, false)
+    }
+
+    /// The summary of a fit made on log axes, where it fits log10 of the
+    /// values: a power law on two log axes.
+    pub fn summary_on(&self, log_x: bool, log_y: bool) -> String {
+        let name = |log: bool, axis: &'static str| {
+            if log {
+                format!("log₁₀ {axis}")
+            } else {
+                axis.to_owned()
+            }
+        };
         format!(
             "{}, R² = {:.3}, n = {}",
-            self.equation(),
+            self.equation_of(&name(log_x, "x"), &name(log_y, "y")),
             self.r_squared,
             self.count
         )

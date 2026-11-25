@@ -4,8 +4,8 @@ pub(super) mod styled;
 use super::{
     plot_legend::{self, LegendKey, LegendLayout},
     plot_marks::{
-        bar_value, bin_edges, category_ticks, error_bar, format_number, histogram, normalise,
-        numeric_ticks, BoxStats,
+        bar_value, bin_edges, category_ticks, error_bar, format_number, histogram, log_ticks,
+        log_value, normalise, numeric_ticks, BoxStats,
     },
     table_controls::heading,
     time_ticks::TimeAxis,
@@ -27,10 +27,10 @@ use sensor_workbench::{
     line_plot::{LineIdentity, PlotSeries as PreparedSeries, SeriesData},
     plot_style::{Dash, LineLook, Marker, Over, Palette, PlotStyle, Rotation, SeriesStyle},
     plot_view::{
-        arrange_panels, typed_title, BarStatistic, HistogramLayout, LegendPosition, LineStyle,
-        PanelKey, PanelRef, PlotAxes, PlotCanvas, PlotComponents, PlotGeneral, PlotLegend,
-        PlotReferences, PlotType, PlotVisual, Reference, ReferenceAxis, ReferenceLine, ScatterFit,
-        ScatterView,
+        arrange_panels, typed_title, BarStatistic, HistogramLayout, HistogramView, LegendPosition,
+        LineStyle, PanelKey, PanelRef, PlotAxes, PlotCanvas, PlotComponents, PlotGeneral,
+        PlotLegend, PlotReferences, PlotType, PlotVisual, Reference, ReferenceAxis, ReferenceLine,
+        ScatterFit, ScatterView,
     },
     query::display_view_cell,
     records,
@@ -92,12 +92,19 @@ impl SeriesColors {
     }
 }
 
+/// A plot with its values on log axes as log10, and the axes, X then Y,
+/// it was made for.
+type LoggedPlot = ((bool, bool), std::sync::Arc<PreparedPlot>);
+
 pub(super) struct PreparedPlot {
     general: PlotGeneral,
     series: Vec<PreparedSeries>,
     /// The unit of each Y column, where the schema gives one.
     y_units: Vec<Option<String>>,
     geometry: std::sync::Mutex<Option<(GeometryKey, std::sync::Arc<Geometry>)>>,
+    /// The plot with its values on log axes as log10, for the axes it was
+    /// made for.
+    logged: std::sync::Mutex<Option<LoggedPlot>>,
 }
 
 impl PreparedPlot {
@@ -127,7 +134,12 @@ impl PreparedPlot {
                     .sum()
             })
         });
-        series + marks
+        let logged = self.logged.lock().map_or(0, |cached| {
+            cached
+                .as_ref()
+                .map_or(0, |(_, logged)| logged.memory_bytes())
+        });
+        series + marks + logged
     }
 
     pub fn new(
@@ -140,7 +152,111 @@ impl PreparedPlot {
             series,
             y_units,
             geometry: std::sync::Mutex::new(None),
+            logged: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The plot with log10 of its values along log axes, made once for each
+    /// pair of scales: line and scatter readings, and the readings a
+    /// histogram bins along X. Values at or below zero are left out, a
+    /// line breaking where one was, as Matplotlib masks them. Boxes, bars
+    /// and histogram heights are worked out from the readings first, and
+    /// only then put on the log scale.
+    fn logged(&self, log_x: bool, log_y: bool) -> Result<std::sync::Arc<PreparedPlot>> {
+        let mut cache = self
+            .logged
+            .lock()
+            .map_err(|_| anyhow!("The plot cache is unavailable"))?;
+        if let Some((key, logged)) = cache.as_ref() {
+            if *key == (log_x, log_y) {
+                return Ok(logged.clone());
+            }
+        }
+        let log = |on: bool, value: f64| {
+            if !on {
+                Some(value)
+            } else if value > 0.0 {
+                Some(value.log10())
+            } else {
+                None
+            }
+        };
+        let plot_type = self.general.plot_type;
+        let mut series = Vec::with_capacity(self.series.len());
+        for line in &self.series {
+            records::check_cancelled()?;
+            let data = match &line.data {
+                SeriesData::Paths(paths) => SeriesData::Paths(
+                    paths
+                        .iter()
+                        .map(|path| {
+                            path.iter()
+                                .map(|&(x, y)| match log(log_x, x) {
+                                    Some(x) => (x, y.and_then(|y| log(log_y, y))),
+                                    // A time or number that cannot be shown
+                                    // breaks the line, at the old position.
+                                    None => (x, None),
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                ),
+                SeriesData::Points(points) => SeriesData::Points(
+                    points
+                        .iter()
+                        .filter_map(|&(x, y)| Some((log(log_x, x)?, log(log_y, y)?)))
+                        .collect(),
+                ),
+                SeriesData::Values(categories) if plot_type == PlotType::Histogram => {
+                    SeriesData::Values(
+                        categories
+                            .iter()
+                            .map(|(category, readings)| {
+                                (
+                                    category.clone(),
+                                    readings.iter().filter_map(|&v| log(log_x, v)).collect(),
+                                )
+                            })
+                            .collect(),
+                    )
+                }
+                SeriesData::Values(categories) => SeriesData::Values(categories.clone()),
+                SeriesData::Cells(cells) => SeriesData::Cells(cells.clone()),
+            };
+            let band = |paths: &Vec<sensor_workbench::line_plot::BandPath>| {
+                paths
+                    .iter()
+                    .map(|path| {
+                        path.iter()
+                            .map(|spread| {
+                                spread.and_then(|(low, high)| {
+                                    Some((log(log_y, low)?, log(log_y, high)?))
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect()
+            };
+            series.push(PreparedSeries {
+                identity: line.identity.clone(),
+                label: line.label.clone(),
+                data,
+                bands: sensor_workbench::line_plot::Bands {
+                    sd: band(&line.bands.sd),
+                    se: band(&line.bands.se),
+                    ci: band(&line.bands.ci),
+                    iqr: band(&line.bands.iqr),
+                },
+                time_x: line.time_x,
+            });
+        }
+        let logged = std::sync::Arc::new(PreparedPlot::new(
+            series,
+            self.general.clone(),
+            self.y_units.clone(),
+        ));
+        *cache = Some(((log_x, log_y), logged.clone()));
+        Ok(logged)
     }
 
     /// The Y axis title: the column and its unit, or "Value" with the unit
@@ -822,6 +938,9 @@ pub(super) fn y_axis_title(
         return typed.to_owned();
     }
     match plot.general.plot_type {
+        PlotType::Histogram if components.histogram_view == HistogramView::Exceedance => {
+            "Readings above (%)".to_owned()
+        }
         PlotType::Histogram => components.scale.label().to_owned(),
         PlotType::Bar if components.statistic == BarStatistic::Count => "Count".to_owned(),
         PlotType::Bar => format!("{} {}", components.statistic.label(), plot.y_label()),
@@ -846,6 +965,8 @@ enum Marks {
     /// A box for each category that has readings.
     Boxes(Vec<(usize, BoxStats)>),
     Bars(Vec<Bar>),
+    /// A line through these points, such as an exceedance curve.
+    Curve(Vec<(f64, f64)>),
     /// Histogram bars over the shared bin edges, from their bottoms (non-zero
     /// when stacked) to their tops.
     Bins {
@@ -868,7 +989,9 @@ struct Bar {
     category: usize,
     bottom: f64,
     top: f64,
-    error: Option<f64>,
+    /// How far the error bar reaches below and above the top: the same
+    /// both ways, until put on a log scale.
+    error: Option<(f64, f64)>,
 }
 
 #[derive(Clone)]
@@ -911,6 +1034,169 @@ struct Geometry {
 struct GeometryKey {
     components: PlotComponents,
     panel_variables: Vec<String>,
+    log_y: bool,
+}
+
+/// Which axes take a log scale: those set to under Axes where the plot type
+/// has numbers along them. Named calendar parts keep their linear axis, and
+/// an agreement plot its linear axes, as its differences can be negative.
+fn log_scales(plot: &PreparedPlot, axes: &PlotAxes, components: &PlotComponents) -> (bool, bool) {
+    let plot_type = plot.general.plot_type;
+    let agreement =
+        plot_type == PlotType::Scatter && components.scatter_view == ScatterView::Agreement;
+    let named = plot_type == PlotType::Line
+        && matches!(&plot.general.x[..],
+            [x] if sensor_workbench::line_plot::calendar_names(x).is_some());
+    (
+        axes.x_log && PlotAxes::x_log_applies(plot_type, plot.time_x()) && !agreement && !named,
+        axes.y_log && PlotAxes::y_log_applies(plot_type) && !agreement,
+    )
+}
+
+/// The plot as drawn on its scales: its values along log axes as log10,
+/// and its axes set to the scales it takes.
+fn on_scales(
+    plot: &PreparedPlot,
+    axes: &PlotAxes,
+    components: &PlotComponents,
+) -> Result<(Option<std::sync::Arc<PreparedPlot>>, PlotAxes)> {
+    let (x_log, y_log) = log_scales(plot, axes, components);
+    let logged = (x_log || y_log)
+        .then(|| plot.logged(x_log, y_log))
+        .transpose()?;
+    Ok((
+        logged,
+        PlotAxes {
+            x_log,
+            y_log,
+            ..axes.clone()
+        },
+    ))
+}
+
+/// Reference lines and ranges on the plot's scales: log10 of their values
+/// along a log axis, where they must be above zero.
+fn scaled_references<'a>(
+    references: Vec<(&'a ReferenceLine, Reference)>,
+    axes: &PlotAxes,
+) -> Result<Vec<(&'a ReferenceLine, Reference)>> {
+    references
+        .into_iter()
+        .map(|(line, reference)| {
+            let log = match line.axis {
+                ReferenceAxis::X => axes.x_log,
+                ReferenceAxis::Y => axes.y_log,
+            };
+            if !log {
+                return Ok((line, reference));
+            }
+            let log10 = |value: f64| {
+                anyhow::ensure!(
+                    value > 0.0,
+                    "Reference lines on a log scale must be above zero"
+                );
+                Ok(value.log10())
+            };
+            Ok((
+                line,
+                match reference {
+                    Reference::Line(value) => Reference::Line(log10(value)?),
+                    Reference::Range(low, high) => Reference::Range(log10(low)?, log10(high)?),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Where values at or below zero go on a log scale: far below any axis, so
+/// that bars and bins from zero run off its bottom.
+const LOG_FLOOR: f64 = -300.0;
+
+/// log10 of a value, or the floor for one at or below zero.
+fn log_or_floor(value: f64) -> f64 {
+    if value > 0.0 {
+        value.log10().max(LOG_FLOOR)
+    } else {
+        LOG_FLOOR
+    }
+}
+
+/// Boxes, bars and histogram bins, worked out from the readings, put on a
+/// log Y scale, as Matplotlib draws them: bars and bins rest below the
+/// axis, and each series' extent spans only what can be shown.
+fn log_marks(marks: &mut [Marks], extents: &mut [Extent]) {
+    let shown = |values: &mut dyn Iterator<Item = f64>| {
+        union(
+            values
+                .filter(|value| *value > LOG_FLOOR)
+                .map(|value| (value, value)),
+        )
+    };
+    for (marks, extent) in marks.iter_mut().zip(extents.iter_mut()) {
+        match marks {
+            Marks::Boxes(boxes) => {
+                for (_, stats) in boxes.iter_mut() {
+                    for value in [
+                        &mut stats.q1,
+                        &mut stats.median,
+                        &mut stats.q3,
+                        &mut stats.low_whisker,
+                        &mut stats.high_whisker,
+                        &mut stats.mean,
+                    ] {
+                        *value = log_or_floor(*value);
+                    }
+                    stats.outliers.retain(|value| *value > 0.0);
+                    stats
+                        .outliers
+                        .iter_mut()
+                        .for_each(|value| *value = value.log10());
+                }
+                let mut values = boxes.iter().flat_map(|(_, stats)| {
+                    [stats.low_whisker, stats.high_whisker, stats.mean]
+                        .into_iter()
+                        .chain(stats.outliers.iter().copied())
+                });
+                extent.1 = shown(&mut values);
+            }
+            Marks::Bars(bars) => {
+                for bar in bars.iter_mut() {
+                    let top = log_or_floor(bar.top);
+                    bar.error = bar.error.map(|(down, up)| {
+                        (
+                            top - log_or_floor(bar.top - down),
+                            log_or_floor(bar.top + up) - top,
+                        )
+                    });
+                    bar.bottom = log_or_floor(bar.bottom);
+                    bar.top = top;
+                }
+                let mut values = bars.iter().flat_map(|bar| {
+                    let (down, up) = bar.error.unwrap_or((0.0, 0.0));
+                    [bar.top, bar.top - down, bar.top + up]
+                });
+                extent.1 = shown(&mut values);
+                // Bars rise from the power of ten below the lowest.
+                extent.1 .0 = extent.1 .0.floor();
+            }
+            Marks::Curve(points) => {
+                points
+                    .iter_mut()
+                    .for_each(|point| point.1 = log_or_floor(point.1));
+                extent.1 = shown(&mut points.iter().map(|point| point.1));
+            }
+            Marks::Bins { bottoms, tops } => {
+                bottoms
+                    .iter_mut()
+                    .for_each(|value| *value = log_or_floor(*value));
+                tops.iter_mut()
+                    .for_each(|value| *value = log_or_floor(*value));
+                extent.1 = shown(&mut tops.iter().copied());
+                extent.1 .0 = extent.1 .0.floor();
+            }
+            _ => {}
+        }
+    }
 }
 
 /// 4% of a span on each side, or a small fixed margin around a single value.
@@ -1035,10 +1321,12 @@ impl PreparedPlot {
         components: &PlotComponents,
         panels: &[Panel],
         panel_variables: &[String],
+        log_y: bool,
     ) -> Result<std::sync::Arc<Geometry>> {
         let key = GeometryKey {
             components: components.clone(),
             panel_variables: panel_variables.to_vec(),
+            log_y,
         };
         let mut cache = self
             .geometry
@@ -1049,7 +1337,12 @@ impl PreparedPlot {
                 return Ok(geometry.clone());
             }
         }
-        let geometry = std::sync::Arc::new(geometry(self, components, panels)?);
+        let mut built = geometry(self, components, panels)?;
+        if log_y {
+            log_marks(&mut built.marks, &mut built.extents);
+            built.zero_based = false;
+        }
+        let geometry = std::sync::Arc::new(built);
         *cache = Some((key, geometry.clone()));
         Ok(geometry)
     }
@@ -1240,6 +1533,22 @@ fn geometry(
                 false,
             )
         }
+        PlotType::Histogram if components.histogram_view == HistogramView::Exceedance => {
+            for line in series {
+                records::check_cancelled()?;
+                let mut readings: Vec<f64> = values(line)
+                    .iter()
+                    .flat_map(|(_, readings)| readings.iter().copied())
+                    .filter(|value| value.is_finite())
+                    .collect();
+                readings.sort_by(f64::total_cmp);
+                let curve = exceedance_curve(&readings);
+                let x = union(readings.iter().map(|value| (*value, *value)));
+                extents.push((x, (0.0, 100.0)));
+                marks.push(Marks::Curve(curve));
+            }
+            (XAxis::Numeric, true)
+        }
         PlotType::Histogram => {
             let range = union(
                 series
@@ -1332,7 +1641,8 @@ fn geometry(
                             let error = components
                                 .shows_error_bars()
                                 .then(|| error_bar(readings, components.error_bars))
-                                .flatten();
+                                .flatten()
+                                .map(|spread| (spread, spread));
                             Some(Bar {
                                 category: category_index(category),
                                 bottom: 0.0,
@@ -1365,8 +1675,8 @@ fn geometry(
             }
             for bars in bars {
                 let y = union(std::iter::once((0.0, 0.0)).chain(bars.iter().map(|bar| {
-                    let error = bar.error.unwrap_or(0.0);
-                    (bar.top - error, bar.top + error)
+                    let (down, up) = bar.error.unwrap_or((0.0, 0.0));
+                    (bar.top - down, bar.top + up)
                 })));
                 extents.push((categories, y));
                 marks.push(Marks::Bars(bars));
@@ -1385,6 +1695,41 @@ fn geometry(
         cell_range,
         single_readings,
     })
+}
+
+/// The share of readings above each value, in percent, from sorted
+/// readings: a step down at each reading, from 100% before the first to 0%
+/// at the last, as the complement of the empirical distribution function.
+/// Repeated readings make one step.
+fn exceedance_curve(sorted: &[f64]) -> Vec<(f64, f64)> {
+    let count = sorted.len() as f64;
+    let mut curve = Vec::new();
+    let mut index = 0;
+    while index < sorted.len() {
+        let value = sorted[index];
+        let mut next = index;
+        while next < sorted.len() && sorted[next] == value {
+            next += 1;
+        }
+        curve.push((value, 100.0 * (sorted.len() - index) as f64 / count));
+        curve.push((value, 100.0 * (sorted.len() - next) as f64 / count));
+        index = next;
+    }
+    curve
+}
+
+/// The share of readings above `level` along an exceedance curve, in
+/// percent: where the curve has stepped down to after the readings at or
+/// below it.
+fn share_above(curve: &[(f64, f64)], level: f64) -> f64 {
+    let mut share = 100.0;
+    for &(value, after) in curve {
+        if value > level {
+            break;
+        }
+        share = after;
+    }
+    share
 }
 
 /// Names for the values along a heatmap axis: weekday and month names for
@@ -1781,6 +2126,10 @@ fn draw_plot<DB: DrawingBackend>(
         *references,
     );
     let panel_variables: &[String] = panel_variables;
+    // Along log axes, the plot's values as log10, from here on.
+    let (logged, scaled_axes) = on_scales(plot, axes, components)?;
+    let plot = logged.as_deref().unwrap_or(plot);
+    let axes = &scaled_axes;
     let marks = series_marks(plot, colors, panel_variables, &style.series);
     let colormap = style.heatmap.colormap.unwrap_or(components.colormap);
     let mut plot_box = None;
@@ -1864,10 +2213,11 @@ fn draw_plot<DB: DrawingBackend>(
     let gap = px(10);
     let stroke = px(2).max(1) as u32;
     let hairline = px(1).max(1) as u32;
-    let geometry = plot.geometry(components, &panels, panel_variables)?;
+    let geometry = plot.geometry(components, &panels, panel_variables, axes.y_log)?;
     let plot_type = plot.general.plot_type;
     let references = references
         .resolve(plot_type, matches!(geometry.x_axis, XAxis::Time))
+        .and_then(|references| scaled_references(references, axes))
         .map_err(|error| anyhow!("{error}. Change it under Reference lines."))?;
     let mut ranges = panel_ranges(plot_type, &geometry, &panels, axes, &references)?;
     for range in &mut ranges {
@@ -1948,6 +2298,9 @@ fn draw_plot<DB: DrawingBackend>(
     let y_label = y_axis_title(plot, components, axes, style);
     let legend_key = match plot_type {
         PlotType::Line => LegendKey::Line,
+        PlotType::Histogram if components.histogram_view == HistogramView::Exceedance => {
+            LegendKey::Line
+        }
         PlotType::Scatter => LegendKey::Marker,
         PlotType::Box | PlotType::Bar | PlotType::Histogram | PlotType::Heatmap => LegendKey::Patch,
     };
@@ -2002,11 +2355,26 @@ fn draw_plot<DB: DrawingBackend>(
     let row_gap = px(3);
     let tick_height = text_size(&x_tick_font, "0123456789:-")?.1;
     let offset_height = text_size(&offset_font, "0123456789:-")?.1;
-    let format_y = |value: f64| style.y_axis.numbers.format(value * scale, format_number);
+    let format_y = |value: f64| {
+        let value = if axes.y_log {
+            log_value(value)
+        } else {
+            value * scale
+        };
+        style.y_axis.numbers.format(value, format_number)
+    };
     let y_ticks = 6;
+    // A log axis's ticks, no more than Plotters' own number on a linear one.
+    let y_log_ticks = |low: f64, high: f64| log_ticks(low, high, |ticks| ticks.len() <= 8);
     // The widest Y tick label of any panel sets the label area for all.
     let y_labels: Vec<String> = if heatmap {
         geometry.rows.clone()
+    } else if axes.y_log {
+        ranges
+            .iter()
+            .flat_map(|(_, y)| y_log_ticks(y.0, y.1).0)
+            .map(format_y)
+            .collect()
     } else {
         ranges
             .iter()
@@ -2300,6 +2668,8 @@ fn draw_plot<DB: DrawingBackend>(
                     .map(|row| row as f64)
                     .collect();
                 (major, Vec::new())
+            } else if axes.y_log {
+                y_log_ticks(y_range.start, y_range.end)
             } else {
                 let axis = RangedCoordf64::from(y_range.clone());
                 (
@@ -2384,6 +2754,15 @@ fn draw_plot<DB: DrawingBackend>(
                         axis.labels,
                         axis.offset,
                     )
+                }
+                XAxis::Numeric if axes.x_log => {
+                    let label =
+                        |tick: &f64| style.x_axis.numbers.format(log_value(*tick), format_number);
+                    let (ticks, minor) = log_ticks(x_min, x_max, |ticks| {
+                        fits(ticks, &ticks.iter().map(label).collect::<Vec<_>>())
+                    });
+                    let labels = ticks.iter().map(label).collect();
+                    (ticks, minor, labels, None)
                 }
                 XAxis::Numeric => {
                     let format_x = |value: f64| style.x_axis.numbers.format(value, format_number);
@@ -2847,6 +3226,19 @@ fn draw_plot<DB: DrawingBackend>(
                             draw_marker(area, point, radius, mark.marker, color.mix(alpha))?;
                         }
                     }
+                    Marks::Curve(points) => {
+                        let line = Stroke {
+                            color: mark.faded(1.0),
+                            width: mark.width,
+                            dash: mark.dash,
+                        };
+                        for piece in window.polyline(points) {
+                            records::check_cancelled()?;
+                            let piece: Vec<_> =
+                                piece.iter().map(|&(x, y)| to_pixel(x, y)).collect();
+                            line.draw(area, &thin_to_columns(&piece), pixel_scale)?;
+                        }
+                    }
                     Marks::Bins { bottoms, tops } => {
                         let layout = components.histogram;
                         // Overlaid histograms show through each other.
@@ -2914,8 +3306,8 @@ fn draw_plot<DB: DrawingBackend>(
                                     outline.draw_box(area, corners, pixel_scale)?;
                                 }
                             }
-                            if let Some(error) = bar.error {
-                                let ends = [(centre, bar.top - error), (centre, bar.top + error)];
+                            if let Some((down, up)) = bar.error {
+                                let ends = [(centre, bar.top - down), (centre, bar.top + up)];
                                 if let Some((from, to)) = window.segment(ends[0], ends[1]) {
                                     // A cap marks the end of the interval, so
                                     // a clipped end gets none.
@@ -3106,7 +3498,33 @@ fn draw_plot<DB: DrawingBackend>(
             }
             if plot_type == PlotType::Scatter {
                 let agreement_view = components.scatter_view == ScatterView::Agreement;
-                if components.identity_line {
+                if components.identity_line && axes.x_log != axes.y_log {
+                    // Y = X with one log axis is a curve, drawn through many
+                    // points across the window.
+                    let points: Vec<(f64, f64)> = (0..=400)
+                        .filter_map(|step| {
+                            let x =
+                                window.x.0 + (window.x.1 - window.x.0) * f64::from(step) / 400.0;
+                            let value = if axes.x_log { 10f64.powf(x) } else { x };
+                            let y = if axes.y_log {
+                                (value > 0.0).then(|| value.log10())?
+                            } else {
+                                value
+                            };
+                            Some((x, y))
+                        })
+                        .collect();
+                    let line = Stroke {
+                        color: faded(opaque(foreground), 0.7),
+                        width: 2.0,
+                        dash: Dash::Dashed,
+                    }
+                    .styled(&[&style.scatter.identity]);
+                    for piece in window.polyline(&points) {
+                        let piece: Vec<_> = piece.iter().map(|&(x, y)| to_pixel(x, y)).collect();
+                        line.draw(area, &piece, pixel_scale)?;
+                    }
+                } else if components.identity_line {
                     // Y = X, or no difference in a Bland–Altman plot.
                     let ends = if agreement_view {
                         ((window.x.0, 0.0), (window.x.1, 0.0))
@@ -3309,26 +3727,63 @@ fn draw_plot<DB: DrawingBackend>(
                     )?;
                 }
             }
-            if plot_type == PlotType::Scatter && components.fit_summary {
+            // Each group's share above each vertical line of an exceedance
+            // curve, as for the fit summary below.
+            let exceedance = plot_type == PlotType::Histogram
+                && components.histogram_view == HistogramView::Exceedance;
+            let levels: Vec<(&str, f64)> = references
+                .iter()
+                .filter_map(|(line, reference)| match (line.axis, reference) {
+                    (ReferenceAxis::X, Reference::Line(value)) if exceedance => {
+                        Some((line.value.trim(), *value))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if (plot_type == PlotType::Scatter && components.fit_summary) || !levels.is_empty() {
                 // Each group's fit and agreement, in its colour, in a corner
                 // the legend does not take.
                 let color_of = |index: usize| marks[index].color;
-                let rows: Vec<(String, RGBColor)> = panel
-                    .series
-                    .iter()
-                    .filter_map(|&index| match &geometry.marks[index] {
-                        Marks::Points(scatter) => Some((index, scatter)),
-                        _ => None,
-                    })
-                    .flat_map(|(index, scatter)| {
-                        [
-                            scatter.agreement.map(|agreement| agreement.summary()),
-                            scatter.fit.map(|fit| fit.summary()),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .map(move |text| (text, color_of(index)))
-                    })
+                let shares = panel.series.iter().flat_map(|&index| {
+                    let curve = match &geometry.marks[index] {
+                        Marks::Curve(curve) => curve.as_slice(),
+                        _ => &[],
+                    };
+                    let label = &marks[index].label;
+                    levels
+                        .iter()
+                        .filter(move |_| !curve.is_empty())
+                        .map(move |(text, level)| {
+                            (
+                                format!(
+                                    "{label}: {}% above {text}",
+                                    significant_figures(share_above(curve, *level), 3)
+                                ),
+                                color_of(index),
+                            )
+                        })
+                });
+                let rows: Vec<(String, RGBColor)> = shares
+                    .chain(
+                        panel
+                            .series
+                            .iter()
+                            .filter_map(|&index| match &geometry.marks[index] {
+                                Marks::Points(scatter) => Some((index, scatter)),
+                                _ => None,
+                            })
+                            .flat_map(|(index, scatter)| {
+                                [
+                                    scatter.agreement.map(|agreement| agreement.summary()),
+                                    scatter
+                                        .fit
+                                        .map(|fit| fit.summary_on(axes.x_log, axes.y_log)),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .map(move |text| (text, color_of(index)))
+                            }),
+                    )
                     .collect();
                 if !rows.is_empty() {
                     let summary = &style.scatter.summary;
@@ -3345,16 +3800,24 @@ fn draw_plot<DB: DrawingBackend>(
                         row_height * rows.len() as i32 - row_gap + 2 * padding,
                     );
                     let inset = px(legend_size / 2);
-                    let legend_top_left = settings.show
-                        && settings.inside
-                        && matches!(settings.position, TopLeft | Top | Left);
-                    let corner = if legend_top_left {
-                        (
-                            x_pixels.end - inset - box_size.0,
-                            y_pixels.end - inset - box_size.1,
-                        )
-                    } else {
-                        (x_pixels.start + inset, y_pixels.start + inset)
+                    let inside = settings.show && settings.inside;
+                    let legend_top_left =
+                        inside && matches!(settings.position, TopLeft | Top | Left);
+                    let legend_top_right = inside && matches!(settings.position, TopRight | Right);
+                    let top_left = (x_pixels.start + inset, y_pixels.start + inset);
+                    let top_right = (x_pixels.end - inset - box_size.0, y_pixels.start + inset);
+                    let bottom_right = (
+                        x_pixels.end - inset - box_size.0,
+                        y_pixels.end - inset - box_size.1,
+                    );
+                    let bottom_left = (x_pixels.start + inset, y_pixels.end - inset - box_size.1);
+                    // Exceedance curves start high at the left and fall away,
+                    // leaving the top right clear.
+                    let corner = match (exceedance, legend_top_left, legend_top_right) {
+                        (true, _, true) => bottom_left,
+                        (true, _, false) => top_right,
+                        (false, true, _) => bottom_right,
+                        (false, false, _) => top_left,
                     };
                     area.draw(&Rectangle::new(
                         [corner, (corner.0 + box_size.0, corner.1 + box_size.1)],
@@ -4728,6 +5191,275 @@ mod tests {
         Ok(())
     }
 
+    /// Log scales put every plot type with numeric axes on powers of ten:
+    /// lines and points by their values, histograms binned in log space,
+    /// boxes and bars from statistics of the readings. Values at or below
+    /// zero are left out; limits and reference lines must be above zero.
+    #[test]
+    fn log_scales_put_values_on_powers_of_ten() -> Result<()> {
+        use sensor_workbench::plot_view::{ReferenceAxis, ReferenceLine, ScatterFit};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        for (room, scale) in [("Kitchen", 1.0), ("Bedroom", 3.0)] {
+            let folder = root.join("House").join(room);
+            std::fs::create_dir_all(&folder)?;
+            let mut body = String::from("timestamp,pm25,temperature_c\n");
+            for minute in 0..300u32 {
+                // From 1 to about 800, with a zero now and then.
+                let value = if minute % 50 == 7 {
+                    0.0
+                } else {
+                    scale * 10f64.powf(f64::from(minute % 30) / 11.0)
+                };
+                let temperature = 2.0 * value.max(1.0).powf(0.8);
+                body.push_str(&format!(
+                    "2026-10-01T{:02}:{:02}:00Z,{value:.3},{temperature:.3}\n",
+                    minute / 60,
+                    minute % 60,
+                ));
+            }
+            std::fs::write(folder.join("measure.csv"), body)?;
+        }
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            &root,
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let pm = "particle-monitor_PM2.5".to_owned();
+        let temperature = "particle-monitor_Temperature".to_owned();
+        let settings = |plot_type, x: &[&str], groups: &[&str]| PlotSettings {
+            general: PlotGeneral {
+                plot_type,
+                x: x.iter().map(|x| x.to_string()).collect(),
+                y: vec![pm.clone()],
+                rows: Vec::new(),
+            },
+            groups: groups.iter().map(|group| group.to_string()).collect(),
+            ..PlotSettings::default()
+        };
+        let prepare = |settings: &PlotSettings| -> Result<PreparedPlot> {
+            Ok(PreparedPlot::new(
+                prepare_plot(&workspace, &revision, &table, settings)?,
+                settings.general.clone(),
+                vec![None],
+            ))
+        };
+        let svg = |name: &str, settings: &PlotSettings| -> Result<String> {
+            let plot = prepare(settings)?;
+            let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+            let figure = Figure {
+                plot: &plot,
+                legend: &settings.legend,
+                visual: &settings.visual,
+                canvas: &settings.canvas,
+                panel_variables: &[],
+                panel_layout: PanelLayout::default(),
+                colors: &colors,
+                components: &settings.components,
+                axes: &settings.axes,
+                references: &settings.references,
+                style: &PlotStyle::default(),
+            };
+            let path = temp.path().join(format!("{name}.svg"));
+            export(&figure, ExportFormat::Svg, &path)?;
+            if let Some(out) = std::env::var_os("REVIEW_OUT") {
+                std::fs::copy(
+                    &path,
+                    std::path::PathBuf::from(out).join(format!("log-{name}.svg")),
+                )?;
+            }
+            if let Some(out) = std::env::var_os("REVIEW_OUT") {
+                let image = render_bitmap(&figure, 96.0)?;
+                let [width, height] = image.size;
+                let bytes: Vec<u8> = image
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [p.r(), p.g(), p.b()])
+                    .collect();
+                let file = std::fs::File::create(
+                    std::path::PathBuf::from(out).join(format!("log-{name}.png")),
+                )?;
+                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.write_header()?.write_image_data(&bytes)?;
+            }
+            Ok(std::fs::read_to_string(path)?)
+        };
+        // An SVG's text runs, such as tick labels.
+        let has = |svg: &str, text: &str| {
+            svg.contains(&format!(">{text}<")) || svg.contains(&format!(">\n{text}\n</text>"))
+        };
+
+        let mut line = settings(PlotType::Line, &["timestamp"], &["room"]);
+        line.axes.y_log = true;
+        let drawn = svg("line", &line)?;
+        for label in ["1", "10", "100", "1000"] {
+            assert!(has(&drawn, label), "line: {label}");
+        }
+
+        let mut scatter = settings(PlotType::Scatter, &[&temperature], &["room"]);
+        scatter.axes.x_log = true;
+        scatter.axes.y_log = true;
+        scatter.components.fit = ScatterFit::Linear;
+        let drawn = svg("scatter", &scatter)?;
+        assert!(
+            drawn.contains("log₁₀ y = 1.25 log₁₀ x"),
+            "a power law: log₁₀ y = 1.25 log₁₀ x …"
+        );
+
+        let mut histogram = settings(PlotType::Histogram, &[], &["room"]);
+        histogram.axes.x_log = true;
+        let plot = prepare(&histogram)?;
+        let logged = plot.logged(true, false)?;
+        let panels = plot_panels(&logged, &[]);
+        let shape = logged.geometry(&histogram.components, &panels, &[], false)?;
+        // Bins of equal width in log space, starting near log10(1).
+        let widths: Vec<f64> = shape
+            .edges
+            .windows(2)
+            .map(|edge| edge[1] - edge[0])
+            .collect();
+        assert!(widths.iter().all(|width| (width - widths[0]).abs() < 1e-9));
+        assert!(shape.edges[0].abs() < 0.01, "{:?}", shape.edges[0]);
+        svg("histogram", &histogram)?;
+
+        let mut bars = settings(PlotType::Bar, &["room"], &[]);
+        bars.axes.y_log = true;
+        bars.components.error_bars = sensor_workbench::plot_view::ErrorBars::Sd;
+        let plot = prepare(&bars)?;
+        let shape = plot.geometry(&bars.components, &plot_panels(&plot, &[]), &[], true)?;
+        let Marks::Bars(drawn) = &shape.marks[0] else {
+            panic!("bars")
+        };
+        let raw = plot.geometry(&bars.components, &plot_panels(&plot, &[]), &[], false)?;
+        let Marks::Bars(linear) = &raw.marks[0] else {
+            panic!("bars")
+        };
+        for (logged, linear) in drawn.iter().zip(linear) {
+            // The mean, then its log; error bars reach unequally.
+            assert!((logged.top - linear.top.log10()).abs() < 1e-12);
+            let (down, up) = logged.error.unwrap();
+            assert!(
+                logged.bottom == LOG_FLOOR && up < down || linear.error.unwrap().0 >= linear.top
+            );
+        }
+        svg("bars", &bars)?;
+
+        let mut boxes = settings(PlotType::Box, &["room"], &[]);
+        boxes.axes.y_log = true;
+        svg("boxes", &boxes)?;
+
+        // Limits and reference lines must be above zero on a log axis.
+        let mut limited = line.clone();
+        limited.axes.y_min = "0".into();
+        let error = svg("limited", &limited).unwrap_err().to_string();
+        assert!(error.contains("above zero"), "{error}");
+        let mut referenced = line.clone();
+        referenced.references.lines = vec![ReferenceLine {
+            axis: ReferenceAxis::Y,
+            value: "-1".into(),
+            ..ReferenceLine::default()
+        }];
+        let error = svg("referenced", &referenced).unwrap_err().to_string();
+        assert!(error.contains("above zero"), "{error}");
+        referenced.references.lines[0].value = "15".into();
+        svg("referenced", &referenced)?;
+        Ok(())
+    }
+
+    /// The exceedance curve steps down from 100% at each reading, and a
+    /// vertical line at a guideline adds each group's share above it.
+    #[test]
+    fn exceedance_curves_give_the_share_above_each_value() -> Result<()> {
+        let curve = exceedance_curve(&[1.0, 2.0, 2.0, 5.0]);
+        assert_eq!(
+            curve,
+            [
+                (1.0, 100.0),
+                (1.0, 75.0),
+                (2.0, 75.0),
+                (2.0, 25.0),
+                (5.0, 25.0),
+                (5.0, 0.0)
+            ]
+        );
+        assert_eq!(share_above(&curve, 0.5), 100.0);
+        assert_eq!(share_above(&curve, 2.0), 25.0);
+        assert_eq!(share_above(&curve, 3.0), 25.0);
+        assert_eq!(share_above(&curve, 9.0), 0.0);
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let mut settings = PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Histogram,
+                x: Vec::new(),
+                y: vec!["particle-monitor_PM2.5".into()],
+                rows: Vec::new(),
+            },
+            groups: ["room".to_owned()].into(),
+            ..PlotSettings::default()
+        };
+        settings.components.histogram_view = HistogramView::Exceedance;
+        settings.references.lines = vec![sensor_workbench::plot_view::ReferenceLine {
+            axis: sensor_workbench::plot_view::ReferenceAxis::X,
+            value: "15".into(),
+            label: "WHO 24-h guideline".into(),
+            ..Default::default()
+        }];
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &settings)?,
+            settings.general.clone(),
+            vec![None],
+        );
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+        let figure = Figure {
+            plot: &plot,
+            legend: &settings.legend,
+            visual: &settings.visual,
+            canvas: &settings.canvas,
+            panel_variables: &[],
+            panel_layout: PanelLayout::default(),
+            colors: &colors,
+            components: &settings.components,
+            axes: &settings.axes,
+            references: &settings.references,
+            style: &PlotStyle::default(),
+        };
+        let path = temp.path().join("exceedance.svg");
+        export(&figure, ExportFormat::Svg, &path)?;
+        let drawn = std::fs::read_to_string(&path)?;
+        assert!(drawn.contains("Readings above (%)"));
+        assert!(
+            drawn.contains("% above 15"),
+            "each group's share above the line"
+        );
+        if let Some(out) = std::env::var_os("REVIEW_OUT") {
+            let image = render_bitmap(&figure, 96.0)?;
+            let [width, height] = image.size;
+            let bytes: Vec<u8> = image
+                .pixels
+                .iter()
+                .flat_map(|p| [p.r(), p.g(), p.b()])
+                .collect();
+            let file = std::fs::File::create(std::path::PathBuf::from(out).join("exceedance.png"))?;
+            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header()?.write_image_data(&bytes)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn every_plot_type_draws_its_marks() -> Result<()> {
         use sensor_workbench::{
@@ -4958,7 +5690,7 @@ mod tests {
         assert_eq!(plot.series.len(), 2);
         let single = panels(&plot.series, &[]);
         let totals = |components: &PlotComponents| -> Result<Vec<f64>> {
-            let shape = plot.geometry(components, &single, &[])?;
+            let shape = plot.geometry(components, &single, &[], false)?;
             Ok(shape
                 .marks
                 .iter()
@@ -4998,7 +5730,7 @@ mod tests {
             scale: HistogramScale::Density,
             ..stacked.clone()
         };
-        let shape = plot.geometry(&density, &single, &[])?;
+        let shape = plot.geometry(&density, &single, &[], false)?;
         let width = shape.edges[1] - shape.edges[0];
         let Marks::Bins { tops, .. } = shape.marks.last().unwrap() else {
             panic!("bins")
@@ -5007,10 +5739,10 @@ mod tests {
 
         // Geometry is cached by its statistical settings, and rebuilt when
         // they change.
-        let first = plot.geometry(&stacked, &single, &[])?;
+        let first = plot.geometry(&stacked, &single, &[], false)?;
         assert!(std::sync::Arc::ptr_eq(
             &first,
-            &plot.geometry(&stacked, &single, &[])?
+            &plot.geometry(&stacked, &single, &[], false)?
         ));
         let more_bins = PlotComponents {
             bins: 10,
@@ -5018,7 +5750,7 @@ mod tests {
         };
         assert!(!std::sync::Arc::ptr_eq(
             &first,
-            &plot.geometry(&more_bins, &single, &[])?
+            &plot.geometry(&more_bins, &single, &[], false)?
         ));
 
         // Panels share their ranges, or fit their own; typed limits apply to
@@ -5032,7 +5764,7 @@ mod tests {
         let by_room = vec!["room".to_owned()];
         let rooms = panels(&plot.series, &by_room);
         assert_eq!(rooms.len(), 2);
-        let shape = plot.geometry(&PlotComponents::default(), &rooms, &by_room)?;
+        let shape = plot.geometry(&PlotComponents::default(), &rooms, &by_room, false)?;
         let ranges = |axes: &PlotAxes| panel_ranges(PlotType::Scatter, &shape, &rooms, axes, &[]);
         let shared = ranges(&PlotAxes::default())?;
         assert_eq!(shared[0], shared[1]);
@@ -5302,7 +6034,7 @@ mod tests {
                 band,
                 ..PlotComponents::default()
             };
-            let shape = plot.geometry(&components, &single, &[])?;
+            let shape = plot.geometry(&components, &single, &[], false)?;
             Ok(union(shape.extents.iter().map(|extent| extent.1)))
         };
         // A band widens the range it is drawn in.
@@ -5414,7 +6146,7 @@ mod tests {
                 band: ErrorBand::Ci,
                 ..PlotComponents::default()
             };
-            let shape = plot.geometry(&components, &panels(&plot.series, &[]), &[])?;
+            let shape = plot.geometry(&components, &panels(&plot.series, &[]), &[], false)?;
             match (&shape.x_axis, named) {
                 (XAxis::Named(names), true) => assert_eq!(names[6], (6.0, "Sun")),
                 (XAxis::Numeric, false) => {}
