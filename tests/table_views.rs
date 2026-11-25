@@ -2059,6 +2059,7 @@ fn source_local_bins_and_lines_follow_the_clock_going_back() -> anyhow::Result<(
             x: vec!["timestamp".into()],
             y: vec![pm.into()],
             rows: Vec::new(),
+            marker: Vec::new(),
         },
         ..PlotSettings::default()
     };

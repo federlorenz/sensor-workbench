@@ -469,6 +469,7 @@ fn calculations_on_measurements_give_a_value_per_reading() -> anyhow::Result<()>
             x: vec!["timestamp".into()],
             y: vec!["upas_corrected".into()],
             rows: Vec::new(),
+            marker: Vec::new(),
         },
         ..PlotSettings::default()
     };

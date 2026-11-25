@@ -1,4 +1,5 @@
 pub(super) mod combined;
+mod events;
 pub(super) mod styled;
 
 use super::{
@@ -27,10 +28,10 @@ use sensor_workbench::{
     line_plot::{LineIdentity, PlotSeries as PreparedSeries, SeriesData},
     plot_style::{Dash, LineLook, Marker, Over, Palette, PlotStyle, Rotation, SeriesStyle},
     plot_view::{
-        arrange_panels, typed_title, BarOrder, BarStatistic, BarStyle, HistogramLayout,
-        HistogramView, LegendPosition, LineStyle, PairSummary, PanelKey, PanelRef, PlotAxes,
-        PlotCanvas, PlotComponents, PlotGeneral, PlotLegend, PlotReferences, PlotType, PlotVisual,
-        Reference, ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
+        arrange_panels, typed_title, BarOrder, BarStatistic, BarStyle, EventSource,
+        HistogramLayout, HistogramView, LegendPosition, LineStyle, PairSummary, PanelKey, PanelRef,
+        PlotAxes, PlotCanvas, PlotComponents, PlotGeneral, PlotLegend, PlotReferences, PlotType,
+        PlotVisual, Reference, ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
     },
     query::display_view_cell,
     records,
@@ -125,6 +126,12 @@ impl PreparedPlot {
                     .map(|marks| match marks {
                         Marks::Points(scatter) => scatter.moved.as_ref().map_or(0, Vec::len) * 16,
                         Marks::Cells(cells) => cells.len() * 24,
+                        Marks::Events {
+                            traces, summary, ..
+                        } => {
+                            traces.iter().flatten().map(Vec::len).sum::<usize>() * 16
+                                + summary.len() * 40
+                        }
                         Marks::Boxes(boxes) => boxes
                             .iter()
                             .map(|(_, stats)| 64 + stats.outliers.len() * 8)
@@ -186,6 +193,11 @@ impl PreparedPlot {
         for line in &self.series {
             records::check_cancelled()?;
             let data = match &line.data {
+                // Events are found in the readings as they are, and only
+                // their traces and summary are put on the log scale.
+                SeriesData::Paths(paths) if plot_type == PlotType::Events => {
+                    SeriesData::Paths(paths.clone())
+                }
                 SeriesData::Paths(paths) => SeriesData::Paths(
                     paths
                         .iter()
@@ -248,6 +260,7 @@ impl PreparedPlot {
                     iqr: band(&line.bands.iqr),
                 },
                 time_x: line.time_x,
+                marker_changes: line.marker_changes.clone(),
             });
         }
         let logged = std::sync::Arc::new(PreparedPlot::new(
@@ -980,6 +993,14 @@ enum Marks {
         lines: Vec<Vec<(f64, f64)>>,
         summary: Vec<(f64, f64)>,
     },
+    /// Readings around events, in minutes from each start: each event's
+    /// trace, and the summary line through them with its band, at evenly
+    /// spaced moments.
+    Events {
+        traces: Vec<events::Trace>,
+        summary: Vec<(f64, Option<f64>)>,
+        band: Vec<Option<(f64, f64)>>,
+    },
     /// Histogram bars over the shared bin edges, from their bottoms (non-zero
     /// when stacked) to their tops.
     Bins {
@@ -1210,6 +1231,39 @@ fn log_marks(marks: &mut [Marks], extents: &mut [Extent]) {
                     .map(|point| point.1);
                 extent.1 = shown(&mut values);
             }
+            Marks::Events {
+                traces,
+                summary,
+                band,
+            } => {
+                // Readings at or below zero break a trace, as on a line.
+                for trace in traces.iter_mut() {
+                    *trace = std::mem::take(trace)
+                        .into_iter()
+                        .flat_map(|piece| {
+                            piece
+                                .split(|point| point.1 <= 0.0)
+                                .filter(|piece| !piece.is_empty())
+                                .map(|piece| piece.iter().map(|&(x, y)| (x, y.log10())).collect())
+                                .collect::<Vec<Vec<_>>>()
+                        })
+                        .collect();
+                }
+                for point in summary.iter_mut() {
+                    point.1 = point.1.filter(|y| *y > 0.0).map(f64::log10);
+                }
+                for spread in band.iter_mut() {
+                    *spread = spread.map(|(low, high)| (log_or_floor(low), log_or_floor(high)));
+                }
+                let mut values = traces
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .map(|point| point.1)
+                    .chain(summary.iter().filter_map(|point| point.1))
+                    .chain(band.iter().flatten().flat_map(|(low, high)| [*low, *high]));
+                extent.1 = shown(&mut values);
+            }
             Marks::Curve(points) => {
                 points
                     .iter_mut()
@@ -1345,7 +1399,9 @@ fn panel_ranges(
                 | PlotType::Box
                 | PlotType::Bar
                 | PlotType::Heatmap
-                | PlotType::Paired => x,
+                | PlotType::Paired
+                // Events span their window.
+                | PlotType::Events => x,
                 PlotType::Scatter | PlotType::Histogram => padded(x),
             };
             let padded_y = padded(y);
@@ -1580,6 +1636,93 @@ fn geometry(
                 });
             }
             (XAxis::Categories(category_names), false)
+        }
+        PlotType::Events => {
+            let settings = &components.events;
+            let before = f64::from(settings.before_minutes);
+            let after = f64::from(settings.after_minutes);
+            let level = settings.level()?;
+            let marker = plot.general.marker.first();
+            for line in series {
+                records::check_cancelled()?;
+                let starts: Vec<Vec<f64>> = match settings.source {
+                    EventSource::Level => {
+                        let level = level.ok_or_else(|| {
+                            anyhow!(
+                                "Set the level readings rise above to start an event, under \
+                                 Components."
+                            )
+                        })?;
+                        let gap = f64::from(settings.gap_minutes) * 60_000.0;
+                        line.paths()
+                            .iter()
+                            .map(|path| events::level_starts(path, level, gap))
+                            .collect()
+                    }
+                    EventSource::Marker => {
+                        let field = marker.ok_or_else(|| {
+                            anyhow!(
+                                "Choose a marker column under General to start events where \
+                                 it changes."
+                            )
+                        })?;
+                        line.marker_changes
+                            .iter()
+                            .map(|changes| {
+                                events::marker_starts(changes, field, &settings.marker_value)
+                            })
+                            .collect()
+                    }
+                };
+                let traces: Vec<events::Trace> = line
+                    .paths()
+                    .iter()
+                    .zip(&starts)
+                    .flat_map(|(path, starts)| {
+                        events::traces(path, starts, before * 60_000.0, after * 60_000.0)
+                    })
+                    .collect();
+                let (summary, band) =
+                    events::summary(&traces, (before, after), settings.summary, settings.band);
+                // The window shows in full; Y spans what is drawn.
+                let shown_traces = settings.traces.then_some(&traces).into_iter().flatten();
+                let y = union(
+                    shown_traces
+                        .flatten()
+                        .flatten()
+                        .map(|point| point.1)
+                        .chain(summary.iter().filter_map(|point| point.1))
+                        .chain(band.iter().flatten().flat_map(|(low, high)| [*low, *high]))
+                        .map(|value| (value, value)),
+                );
+                extents.push(((-before, after), y));
+                marks.push(Marks::Events {
+                    traces,
+                    summary,
+                    band,
+                });
+            }
+            let found = marks
+                .iter()
+                .any(|marks| matches!(marks, Marks::Events { traces, .. } if !traces.is_empty()));
+            if !found {
+                let why = match (settings.source, settings.marker_value.trim()) {
+                    (EventSource::Level, _) => format!(
+                        "no reading rises above {} after {} minutes with none above it. Try a \
+                         lower level or a shorter quiet gap",
+                        settings.level.trim(),
+                        settings.gap_minutes
+                    ),
+                    (EventSource::Marker, "") => {
+                        "the marker column never changes to a value that is set".to_owned()
+                    }
+                    (EventSource::Marker, value) => {
+                        format!("the marker column never changes to {value}")
+                    }
+                };
+                anyhow::bail!("No events: {why}.");
+            }
+            (XAxis::Numeric, false)
         }
         PlotType::Line => {
             for line in series {
@@ -2564,6 +2707,7 @@ fn draw_plot<DB: DrawingBackend>(
         }
         // A histogram's X axis holds the readings.
         PlotType::Histogram => plot.y_label(),
+        PlotType::Events => "Minutes from event start".to_owned(),
     };
     // A heatmap's colour bar is titled with what the colours show.
     let color_title = if components.cell_statistic == BarStatistic::Count {
@@ -2604,7 +2748,7 @@ fn draw_plot<DB: DrawingBackend>(
             LegendKey::Line
         }
         PlotType::Scatter => LegendKey::Marker,
-        PlotType::Paired => LegendKey::Line,
+        PlotType::Paired | PlotType::Events => LegendKey::Line,
         PlotType::Box | PlotType::Bar | PlotType::Histogram | PlotType::Heatmap => LegendKey::Patch,
     };
 
@@ -3402,6 +3546,67 @@ fn draw_plot<DB: DrawingBackend>(
             }
             let to_pixel =
                 |x: f64, y: f64| local(chart.plotting_area().map_coordinate(&(x, y / scale)));
+            if plot_type == PlotType::Events {
+                // The time before each event is shaded, and its start marked.
+                let before = -f64::from(components.events.before_minutes);
+                if let Some([a, b]) = window.rectangle((before, window.y.1), (0.0, window.y.0)) {
+                    area.draw(&Rectangle::new(
+                        [to_pixel(a.0, a.1), to_pixel(b.0, b.1)],
+                        foreground.mix(0.06).filled(),
+                    ))
+                    .map_err(draw_error)?;
+                }
+                if (window.x.0..=window.x.1).contains(&0.0) {
+                    let start = Stroke {
+                        color: foreground.mix(0.6),
+                        width: 1.0,
+                        dash: Dash::Dashed,
+                    };
+                    let line = [to_pixel(0.0, window.y.0), to_pixel(0.0, window.y.1)];
+                    start.draw(area, &line, pixel_scale)?;
+                }
+                // Every group's band, then every event's trace, so that no
+                // group's band or traces cover another's summary line.
+                for &index in &panel.series {
+                    let Marks::Events { summary, band, .. } = &geometry.marks[index] else {
+                        continue;
+                    };
+                    let opacity = style.series.band_opacity.unwrap_or(components.band_opacity);
+                    let fill = marks[index].color.mix(f64::from(opacity) / 100.0).filled();
+                    for polygon in band_polygons(summary, band, &window) {
+                        let polygon = envelope(
+                            polygon
+                                .iter()
+                                .map(|&(x, low, high)| (to_pixel(x, low), to_pixel(x, high)))
+                                .collect(),
+                        );
+                        if polygon.len() >= 3 {
+                            area.draw(&Polygon::new(polygon, fill))
+                                .map_err(draw_error)?;
+                        }
+                    }
+                }
+                for &index in panel.series.iter().filter(|_| components.events.traces) {
+                    let Marks::Events { traces, .. } = &geometry.marks[index] else {
+                        continue;
+                    };
+                    let mark = &marks[index];
+                    // Each event faint and thin, under the bold summary.
+                    let trace_line = Stroke {
+                        color: mark.faded(0.3),
+                        width: mark.width * 0.6,
+                        dash: mark.dash,
+                    };
+                    for piece in traces.iter().flatten() {
+                        records::check_cancelled()?;
+                        for piece in window.polyline(piece) {
+                            let piece: Vec<_> =
+                                piece.iter().map(|&(x, y)| to_pixel(x, y)).collect();
+                            trace_line.draw(area, &thin_to_columns(&piece), pixel_scale)?;
+                        }
+                    }
+                }
+            }
             for &index in &panel.series {
                 let line = &series[index];
                 let mark = &marks[index];
@@ -3609,6 +3814,24 @@ fn draw_plot<DB: DrawingBackend>(
                                 .pos(Pos::new(HPos::Center, VPos::Top));
                             area.draw_text(&title, &text, (x, y_pixels.start + px(4)))
                                 .map_err(draw_error)?;
+                        }
+                    }
+                    Marks::Events { summary, .. } => {
+                        // Bands and traces lie under every summary line,
+                        // drawn for the whole panel first.
+                        let bold = Stroke {
+                            color: opaque(color),
+                            width: mark.width * 1.25,
+                            dash: mark.dash,
+                        };
+                        for run in summary.split(|point| point.1.is_none()) {
+                            let run: Vec<(f64, f64)> =
+                                run.iter().filter_map(|&(x, y)| Some((x, y?))).collect();
+                            for piece in window.polyline(&run) {
+                                let piece: Vec<_> =
+                                    piece.iter().map(|&(x, y)| to_pixel(x, y)).collect();
+                                bold.draw(area, &thin_to_columns(&piece), pixel_scale)?;
+                            }
                         }
                     }
                     Marks::Curve(points) => {
@@ -4167,7 +4390,11 @@ fn draw_plot<DB: DrawingBackend>(
                     _ => None,
                 })
                 .collect();
-            if (plot_type == PlotType::Scatter && components.fit_summary) || !levels.is_empty() {
+            let events = plot_type == PlotType::Events;
+            if (plot_type == PlotType::Scatter && components.fit_summary)
+                || !levels.is_empty()
+                || events
+            {
                 // Each group's fit and agreement, in its colour, in a corner
                 // the legend does not take.
                 let color_of = |index: usize| marks[index].color;
@@ -4190,7 +4417,29 @@ fn draw_plot<DB: DrawingBackend>(
                             )
                         })
                 });
+                // How many events each group's summary is of, after its name.
+                let counts: Vec<(&str, String, RGBColor)> = panel
+                    .series
+                    .iter()
+                    .filter_map(|&index| {
+                        let Marks::Events { traces, .. } = &geometry.marks[index] else {
+                            return None;
+                        };
+                        let count = traces.len();
+                        let events = if count == 1 { "event" } else { "events" };
+                        Some((
+                            marks[index].label.as_str(),
+                            format!(": {count} {events}"),
+                            color_of(index),
+                        ))
+                    })
+                    .collect();
                 let rows: Vec<(String, RGBColor)> = shares
+                    .chain(
+                        counts
+                            .iter()
+                            .map(|(label, count, color)| (format!("{label}{count}"), *color)),
+                    )
                     .chain(
                         panel
                             .series
@@ -4216,6 +4465,22 @@ fn draw_plot<DB: DrawingBackend>(
                     let summary = &style.scatter.summary;
                     let (font, _) = text_styles
                         .resolve(&summary.over(&style.legend.entries), visual.legend_size)?;
+                    // Long group names are cut so the counts take at most
+                    // two fifths of the plot's width.
+                    let rows = if counts.is_empty() {
+                        rows
+                    } else {
+                        let limit = (x_pixels.end - x_pixels.start) * 2 / 5;
+                        counts
+                            .iter()
+                            .map(|(label, count, color)| {
+                                let room = limit - text_size(&font, count)?.0;
+                                let label =
+                                    plot_legend::fit_text(&font, (*label).to_owned(), room)?;
+                                Ok((format!("{label}{count}"), *color))
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    };
                     let sizes = rows
                         .iter()
                         .map(|(text, _)| text_size(&font, text))
@@ -5200,6 +5465,7 @@ mod tests {
                 x,
                 y: vec![pm.clone()],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -5430,6 +5696,7 @@ mod tests {
             x: vec![x.to_owned()],
             y: vec![pm.clone()],
             rows,
+            marker: Vec::new(),
         };
         let draw = |settings: &PlotSettings, style: &PlotStyle| -> Result<egui::ColorImage> {
             let series = prepare_plot(&workspace, &revision, &table, settings)?;
@@ -5662,6 +5929,7 @@ mod tests {
                 x: x.iter().map(|x| x.to_string()).collect(),
                 y: vec![pm.clone()],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             groups: groups.iter().map(|group| group.to_string()).collect(),
             ..PlotSettings::default()
@@ -5832,6 +6100,7 @@ mod tests {
                 x: Vec::new(),
                 y: vec!["particle-monitor_PM2.5".into()],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -5933,6 +6202,7 @@ mod tests {
                 x: vec!["room".into()],
                 y: vec!["particle-monitor_PM2.5".into()],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             groups: ["site".to_owned()].into(),
             ..PlotSettings::default()
@@ -6073,6 +6343,184 @@ mod tests {
     }
 
     #[test]
+    fn events_plots_line_readings_up_on_each_start() -> Result<()> {
+        use sensor_workbench::plot_view::{ErrorBand, EventSource, PairSummary};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        // Readings each minute for twelve hours: cooking in the kitchen
+        // three times, each clearing at its own rate, and a smaller rise in
+        // the bedroom once, each marked in the status column while it lasts.
+        for (room, events, status) in [
+            (
+                "Kitchen",
+                &[(120, 90.0, 8.0), (360, 100.0, 14.0), (600, 110.0, 20.0)][..],
+                "cooking",
+            ),
+            ("Bedroom", &[(300, 60.0, 15.0)][..], "heating"),
+        ] {
+            let folder = root.join("Home").join(room);
+            std::fs::create_dir_all(&folder)?;
+            let mut body = String::from("timestamp,pm25,status\n");
+            for minute in 0..720u32 {
+                let mut value = 10.0;
+                let mut marked = "";
+                for &(start, rise, clearing) in events {
+                    if (start..start + 40).contains(&minute) {
+                        value += rise * (-f64::from(minute - start) / clearing).exp();
+                    }
+                    if (start..start + 20).contains(&minute) {
+                        marked = status;
+                    }
+                }
+                body.push_str(&format!(
+                    "2026-10-01T{:02}:{:02}:00Z,{value:.3},{marked}\n",
+                    minute / 60,
+                    minute % 60
+                ));
+            }
+            std::fs::write(folder.join("measure.csv"), body)?;
+        }
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            &root,
+            &workspace,
+            &Config::load(std::path::Path::new("demo/schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let mut settings = PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Events,
+                x: vec!["timestamp".into()],
+                y: vec!["particle-monitor_PM2.5".into()],
+                marker: vec!["particle-monitor_Status".into()],
+                ..PlotGeneral::default()
+            },
+            groups: ["room".to_owned()].into(),
+            ..PlotSettings::default()
+        };
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &settings)?,
+            settings.general.clone(),
+            vec![Some("µg/m³".into())],
+        );
+        let panels = plot_panels(&plot, &[]);
+        // Rises need a level.
+        let error = plot.geometry(&settings.components, &panels, &[], false);
+        assert!(error.is_err_and(|error| error.to_string().contains("Set the level")));
+        settings.components.events.level = "50".into();
+        settings.components.events.before_minutes = 30;
+        settings.components.events.after_minutes = 60;
+        let shape = plot.geometry(&settings.components, &panels, &[], false)?;
+        assert!(matches!(shape.x_axis, XAxis::Numeric));
+        assert_eq!(shape.extents[1].0, (-30.0, 60.0));
+        let events = |shape: &Geometry, index: usize| match &shape.marks[index] {
+            Marks::Events {
+                traces,
+                summary,
+                band,
+            } => (traces.len(), summary.clone(), band.clone()),
+            _ => panic!("events"),
+        };
+        let (count, summary, band) = events(&shape, 1);
+        assert_eq!(count, 3, "the kitchen's three cookings");
+        assert_eq!(events(&shape, 0).0, 1);
+        // Readings every minute: a moment each minute, from 30 before.
+        let start = summary.iter().position(|(minute, _)| *minute == 0.0);
+        assert_eq!(start, Some(30));
+        let near = |a: f64, b: f64, by: f64| (a - b).abs() < by;
+        assert!(near(summary[30].1.unwrap(), 110.0, 1e-6));
+        assert!(near(summary[0].1.unwrap(), 10.0, 1e-6));
+        // 100, 110 and 120 at the start: a standard deviation of 10.
+        let (low, high) = band[30].unwrap();
+        let half = 4.302_652_73 * 10.0 / 3f64.sqrt();
+        assert!(near(high - 110.0, half, 1e-4) && near(110.0 - low, half, 1e-4));
+        // A quiet gap longer than the readings before the first cooking
+        // leaves it out: what came before them is unknown.
+        let mut components = settings.components.clone();
+        components.events.gap_minutes = 150;
+        assert_eq!(
+            events(&*plot.geometry(&components, &panels, &[], false)?, 1).0,
+            2
+        );
+        // The marker column's changes: to any set value, or to one.
+        components.events.source = EventSource::Marker;
+        let shape = plot.geometry(&components, &panels, &[], false)?;
+        assert_eq!((events(&shape, 0).0, events(&shape, 1).0), (1, 3));
+        components.events.marker_value = "Washing".into();
+        let error = plot.geometry(&components, &panels, &[], false);
+        assert!(error.is_err_and(|error| error.to_string().contains("never changes to Washing")));
+        components.events.marker_value = "Heating".into();
+        let shape = plot.geometry(&components, &panels, &[], false)?;
+        assert_eq!((events(&shape, 0).0, events(&shape, 1).0), (1, 0));
+        // A median with its interquartile range.
+        components = settings.components.clone();
+        components.events.summary = PairSummary::Median;
+        components.events.band = ErrorBand::Iqr;
+        let (_, summary, band) = events(&*plot.geometry(&components, &panels, &[], false)?, 1);
+        assert!(near(summary[30].1.unwrap(), 110.0, 1e-6));
+        let (low, high) = band[30].unwrap();
+        assert!(near(low, 105.0, 1e-6) && near(high, 115.0, 1e-6));
+
+        settings.axes.y_log = true;
+        for (name, axes) in [
+            ("linear", PlotAxes::default()),
+            ("log", settings.axes.clone()),
+        ] {
+            let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+            let figure = Figure {
+                plot: &plot,
+                legend: &settings.legend,
+                visual: &settings.visual,
+                canvas: &settings.canvas,
+                panel_variables: &[],
+                panel_layout: PanelLayout::default(),
+                colors: &colors,
+                components: &settings.components,
+                axes: &axes,
+                references: &settings.references,
+                style: &PlotStyle::default(),
+            };
+            let path = temp.path().join(format!("events-{name}.svg"));
+            export(&figure, ExportFormat::Svg, &path)?;
+            let svg = std::fs::read_to_string(&path)?;
+            let has = |text: &str| {
+                svg.contains(&format!(">{text}<")) || svg.contains(&format!(">\n{text}\n<"))
+            };
+            assert!(has("Minutes from event start"), "{name}");
+            assert!(
+                has("Kitchen: 3 events") && has("Bedroom: 1 event"),
+                "{name}"
+            );
+            let image = render_bitmap(&figure, 96.0)?;
+            // The summary lines, opaque in each room's colour.
+            for RGBColor(r, g, b) in &colors {
+                let count = image
+                    .pixels
+                    .iter()
+                    .filter(|pixel| **pixel == egui::Color32::from_rgb(*r, *g, *b))
+                    .count();
+                assert!(count > 100, "{name}: summary in {r},{g},{b}");
+            }
+            if let Some(out) = std::env::var_os("REVIEW_OUT") {
+                let [width, height] = image.size;
+                let bytes: Vec<u8> = image
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [p.r(), p.g(), p.b()])
+                    .collect();
+                let file = std::fs::File::create(
+                    std::path::PathBuf::from(out).join(format!("events-{name}.png")),
+                )?;
+                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.write_header()?.write_image_data(&bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn paired_plots_draw_a_line_for_each_pair() -> Result<()> {
         use sensor_workbench::plot_view::PairSummary;
         let temp = tempfile::tempdir()?;
@@ -6115,6 +6563,7 @@ mod tests {
                 x: vec!["period".into()],
                 y: vec!["particle-monitor_PM2.5".into()],
                 rows: vec!["household".into()],
+                marker: Vec::new(),
             },
             groups: ["arm".to_owned()].into(),
             ..PlotSettings::default()
@@ -6263,6 +6712,7 @@ mod tests {
                 x,
                 y: vec![pm.clone()],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             groups: groups.iter().map(|group| group.to_string()).collect(),
             ..PlotSettings::default()
@@ -6439,6 +6889,7 @@ mod tests {
                 x,
                 y: vec![pm.clone()],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -6784,6 +7235,7 @@ mod tests {
                 x: vec!["window_start".into()],
                 y: vec![format!("{pm}_mean")],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -6898,6 +7350,7 @@ mod tests {
                     x: vec![x.into()],
                     y: vec![format!("{pm}_mean")],
                     rows: Vec::new(),
+                    marker: Vec::new(),
                 },
                 groups: [group.to_owned()].into(),
                 ..PlotSettings::default()
@@ -6978,6 +7431,7 @@ mod tests {
                 x: vec![x.to_owned()],
                 y: vec![pm.clone()],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -7188,6 +7642,7 @@ mod tests {
                 x: vec![temperature.clone()],
                 y: vec![pm.clone()],
                 rows: vec!["room".into()],
+                marker: Vec::new(),
             },
             ..PlotSettings::default()
         };
@@ -7360,6 +7815,7 @@ mod tests {
                 x: vec!["timestamp".into()],
                 y: vec!["particle-monitor_PM2.5".into()],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             ..PlotSettings::default()
         };

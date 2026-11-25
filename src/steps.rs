@@ -276,6 +276,7 @@ mod tests {
                         x: vec!["window_start".into()],
                         y: vec![format!("{PM}_mean")],
                         rows: Vec::new(),
+                        marker: Vec::new(),
                     },
                 },
             },
@@ -389,6 +390,7 @@ mod tests {
                     x: vec!["timestamp".into()],
                     y: vec!["missing".into()],
                     rows: Vec::new(),
+                    marker: Vec::new(),
                 },
             },
         });

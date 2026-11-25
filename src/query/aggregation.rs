@@ -78,7 +78,7 @@ pub(super) fn schema(
 }
 
 /// Student's t distribution, for confidence intervals of a mean.
-pub(crate) mod student_t {
+pub mod student_t {
     use std::{cell::RefCell, collections::HashMap};
 
     /// ln Γ(x) for x > 0 (Lanczos, g = 7), accurate to about 1e-15.

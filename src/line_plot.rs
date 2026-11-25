@@ -39,6 +39,7 @@ pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
         PlotType::Box | PlotType::Bar => "text",
         PlotType::Histogram => "",
         PlotType::Heatmap | PlotType::Paired => "text, numeric or datetime",
+        PlotType::Events => "datetime",
     };
     let x_count = plot_type.x_columns();
     // Histograms ignore any X columns kept from another plot type.
@@ -101,6 +102,19 @@ pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
                 _ => {}
             },
             _ => issues.general.push(format!("{role}: select one column.")),
+        }
+    }
+    // An events plot's marker column may hold any kind of value.
+    if plot_type == PlotType::Events {
+        match plot.general.marker.as_slice() {
+            [] => {}
+            [column] if kind(column).is_none() => issues.general.push(format!(
+                "Marker column: {column} is unavailable in the current view."
+            )),
+            [_] => {}
+            _ => issues
+                .general
+                .push("Marker column: select at most one column.".to_owned()),
         }
     }
     // A heatmap colours its cells by its Y columns.
@@ -208,6 +222,10 @@ pub struct PlotSeries {
     pub bands: Bands,
     /// Whether a line's X values are times rather than numbers.
     pub time_x: bool,
+    /// For an events plot with a marker column: along each path, the times
+    /// the marker's value changes and the value it changes to. Empty
+    /// otherwise.
+    pub marker_changes: Vec<Vec<(f64, Value)>>,
 }
 
 /// A band's (lower, upper) ends for each point of one path of a line.
@@ -452,7 +470,8 @@ pub fn prepare_plot(
             .collect::<Vec<_>>()
             .join("\n"),
     );
-    if plot.general.plot_type != PlotType::Line {
+    let events = plot.general.plot_type == PlotType::Events;
+    if plot.general.plot_type != PlotType::Line && !events {
         return prepare_values(workspace, revision, table, plot);
     }
     // Lines are drawn over datetimes, or over numbers such as calendar parts.
@@ -493,6 +512,11 @@ pub fn prepare_plot(
             ]
         })
         .collect();
+    // An events plot reads its marker column to find where it changes.
+    let marker_slot = events
+        .then(|| plot.general.marker.first())
+        .flatten()
+        .map(|name| include(name));
     let id_slot = view
         .available
         .iter()
@@ -517,12 +541,11 @@ pub fn prepare_plot(
     let mut legacy_cache = None;
     let mut source_intervals = BTreeMap::<String, (usize, Vec<Option<i64>>)>::new();
     let window_ms = table.aggregation_time_bin().map(|bin| bin.width_ms());
-    type Band = [Option<(f64, f64)>; 4];
-    /// Each path's points, their bands, and the real times of readings over
-    /// source-local time.
+    /// Each path's points, their bands, the real times of readings over
+    /// source-local time, and an events plot's marker values.
     type Paths = BTreeMap<
         (Value, Option<usize>, Option<i64>),
-        (Vec<(f64, Option<f64>)>, Vec<Band>, Vec<f64>),
+        (Vec<(f64, Option<f64>)>, Vec<Band>, Vec<f64>, Vec<Value>),
     >;
     // Intern grouping values once per row and retain an independent path map
     // for each axis pairing. Rows without valid measurements never form a legend item.
@@ -621,6 +644,9 @@ pub fn prepare_plot(
                     path.1
                         .push([spread(sd), spread(se), low.zip(high), q1.zip(q3)]);
                     path.2.push(real);
+                    if let Some(slot) = marker_slot {
+                        path.3.push(row[slot].clone());
+                    }
                 }
             }
         }
@@ -642,53 +668,48 @@ pub fn prepare_plot(
                 y: y.clone(),
                 groups: groups.clone(),
             };
-            let (paths, bands): (Vec<_>, Vec<_>) = paths
+            let ((paths, bands), marker_changes): ((Vec<_>, Vec<_>), Vec<_>) = paths
                 .into_iter()
-                .filter(|(_, (path, _, _))| path.iter().any(|point| point.1.is_some()))
-                .map(|((_, _, interval), (mut path, mut band, mut real))| {
-                    // In real time order: the readings' own times, or their X.
-                    let follows_clock = real_slot.is_some() && x == "timestamp";
-                    if !real.is_sorted() {
-                        let mut order: Vec<_> = path
-                            .into_iter()
-                            .zip(band)
-                            .zip(real)
-                            .map(|((point, spread), real)| (point, spread, real))
+                .filter(|(_, (path, _, _, _))| path.iter().any(|point| point.1.is_some()))
+                .map(
+                    |((_, _, interval), (mut path, mut band, mut real, mut markers))| {
+                        // In real time order: the readings' own times, or their X.
+                        let follows_clock = real_slot.is_some() && x == "timestamp";
+                        if !real.is_sorted() {
+                            let mut order: Vec<_> = path
+                                .into_iter()
+                                .zip(band)
+                                .zip(real)
+                                .enumerate()
+                                .map(|(index, ((point, spread), real))| {
+                                    (point, spread, real, index)
+                                })
+                                .collect();
+                            // Stable, so readings at one time keep their table order.
+                            order.sort_by(|(_, _, a, _), (_, _, b, _)| a.total_cmp(b));
+                            let mut unsorted = std::mem::take(&mut markers);
+                            (path, band, real) = (Vec::new(), Vec::new(), Vec::new());
+                            for (point, spread, time, index) in order {
+                                path.push(point);
+                                band.push(spread);
+                                real.push(time);
+                                if let Some(marker) = unsorted.get_mut(index) {
+                                    markers.push(std::mem::replace(marker, Value::Missing));
+                                }
+                            }
+                        }
+                        // Where the marker changes, after its first reading, whose
+                        // value may have started before the readings did.
+                        let changes: Vec<(f64, Value)> = markers
+                            .windows(2)
+                            .zip(&path[1..])
+                            .filter(|(pair, _)| pair[0] != pair[1])
+                            .map(|(pair, point)| (point.0, pair[1].clone()))
                             .collect();
-                        // Stable, so readings at one time keep their table order.
-                        order.sort_by(|(_, _, a), (_, _, b)| a.total_cmp(b));
-                        (path, band, real) = (Vec::new(), Vec::new(), Vec::new());
-                        for (point, spread, time) in order {
-                            path.push(point);
-                            band.push(spread);
-                            real.push(time);
-                        }
-                    }
-                    let max_gap = interval
-                        .map(|interval| interval.saturating_add((interval / 4).max(1)) as f64);
-                    if max_gap.is_none() && !follows_clock {
-                        return (path, band);
-                    }
-                    let mut previous: Option<(f64, f64)> = None;
-                    let mut with_breaks = Vec::with_capacity(path.len());
-                    let mut band_breaks = Vec::with_capacity(band.len());
-                    for ((point, spread), time) in path.into_iter().zip(band).zip(real) {
-                        // A reading too late breaks the line, and so does the
-                        // clock going back, where the repeated hour starts again.
-                        let broken = previous.is_some_and(|(x, previous)| {
-                            max_gap.is_some_and(|gap| time - previous > gap)
-                                || (follows_clock && point.0 < x)
-                        });
-                        if broken {
-                            with_breaks.push((point.0, None));
-                            band_breaks.push([None; 4]);
-                        }
-                        previous = Some((point.0, time));
-                        with_breaks.push(point);
-                        band_breaks.push(spread);
-                    }
-                    (with_breaks, band_breaks)
-                })
+                        let (path, band) = with_gaps(path, band, real, interval, follows_clock);
+                        ((path, band), changes)
+                    },
+                )
                 .unzip();
             if !paths.is_empty() {
                 let y_index = plot
@@ -712,6 +733,7 @@ pub fn prepare_plot(
                     identity,
                     data: SeriesData::Paths(paths),
                     time_x,
+                    marker_changes,
                     bands: Bands {
                         sd: band(0, slots[0].is_some()),
                         se: band(1, slots[1].is_some()),
@@ -723,6 +745,41 @@ pub fn prepare_plot(
         }
     }
     Ok(series)
+}
+
+/// The spreads of a line's bands at one reading: SD, SE, CI and IQR.
+type Band = [Option<(f64, f64)>; 4];
+
+/// A path with breaks where a reading comes too late after the one before
+/// it for its known interval, and where the clock goes back, as readings
+/// over source-local time do when the repeated hour starts again.
+fn with_gaps(
+    path: Vec<(f64, Option<f64>)>,
+    band: Vec<Band>,
+    real: Vec<f64>,
+    interval: Option<i64>,
+    follows_clock: bool,
+) -> (Vec<(f64, Option<f64>)>, Vec<Band>) {
+    let max_gap = interval.map(|interval| interval.saturating_add((interval / 4).max(1)) as f64);
+    if max_gap.is_none() && !follows_clock {
+        return (path, band);
+    }
+    let mut previous: Option<(f64, f64)> = None;
+    let mut with_breaks = Vec::with_capacity(path.len());
+    let mut band_breaks = Vec::with_capacity(band.len());
+    for ((point, spread), time) in path.into_iter().zip(band).zip(real) {
+        let broken = previous.is_some_and(|(x, previous)| {
+            max_gap.is_some_and(|gap| time - previous > gap) || (follows_clock && point.0 < x)
+        });
+        if broken {
+            with_breaks.push((point.0, None));
+            band_breaks.push([None; 4]);
+        }
+        previous = Some((point.0, time));
+        with_breaks.push(point);
+        band_breaks.push(spread);
+    }
+    (with_breaks, band_breaks)
 }
 
 fn number(value: &Value) -> Option<f64> {
@@ -881,6 +938,7 @@ fn prepare_values(
                 series.push(PlotSeries {
                     bands: Bands::default(),
                     time_x: false,
+                    marker_changes: Vec::new(),
                     label: identity.label(&plot.general),
                     identity,
                     data: SeriesData::Points(points),
@@ -895,6 +953,7 @@ fn prepare_values(
                 series.push(PlotSeries {
                     bands: Bands::default(),
                     time_x: false,
+                    marker_changes: Vec::new(),
                     label: identity.label(&plot.general),
                     identity,
                     data: SeriesData::Cells(cells.into_iter().collect()),
@@ -909,6 +968,7 @@ fn prepare_values(
                 series.push(PlotSeries {
                     bands: Bands::default(),
                     time_x: false,
+                    marker_changes: Vec::new(),
                     label: identity.label(&plot.general),
                     identity,
                     data: SeriesData::Values(categories.into_iter().collect()),
@@ -1072,6 +1132,7 @@ mod tests {
                 x: vec!["timestamp".into()],
                 y: vec![pm.into()],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             groups: [status.into(), "room".into()].into(),
             ..PlotSettings::default()
@@ -1248,6 +1309,7 @@ mod tests {
                 x: vec![WINDOW_START.into()],
                 y: vec![format!("{pm}_mean")],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -1375,6 +1437,7 @@ mod tests {
                 x: vec![x.into()],
                 y: vec![format!("{pm}_mean")],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -1432,6 +1495,7 @@ mod tests {
                 x: vec![x.into()],
                 y: vec![y.into()],
                 rows: vec![rows.into()],
+                marker: Vec::new(),
             },
             groups: groups.iter().map(|group| group.to_string()).collect(),
             ..PlotSettings::default()
@@ -1463,6 +1527,7 @@ mod tests {
                     x: Vec::new(),
                     y: vec![pm.into()],
                     rows: Vec::new(),
+                    marker: Vec::new(),
                 },
                 ..PlotSettings::default()
             },
@@ -1557,6 +1622,7 @@ mod tests {
                     x: x.iter().map(|field| field.to_string()).collect(),
                     y: vec!["pm".into()],
                     rows: Vec::new(),
+                    marker: Vec::new(),
                 },
                 ..PlotSettings::default()
             };
@@ -1633,6 +1699,7 @@ sampling_seconds = 120
                 x: vec!["timestamp".into()],
                 y: vec!["test_inferred".into(), "test_configured".into()],
                 rows: Vec::new(),
+                marker: Vec::new(),
             },
             ..PlotSettings::default()
         };
