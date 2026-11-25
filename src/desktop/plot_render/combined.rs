@@ -1,9 +1,9 @@
 //! Drawing a combined figure: each part's plot in its own cell of a grid,
 //! with the figure's size, font, background and legend.
 use super::{
-    draw_plot, format_number, legend_entries, panel_ranges, plot_fonts, plot_legend, plot_panels,
-    series_marks,
-    styled::{opaque, Stroke, Swatch},
+    draw_plot, format_number, legend_entries, legend_series, panel_ranges, plot_legend,
+    plot_panels, series_marks,
+    styled::{self, faded, opaque, Stroke, Swatch, TextStyles},
     Drawable, Figure, LayoutSpace, LegendKey, LegendLayout, PanelLayout, PlotBox, PreparedPlot,
     XAxis, PALETTE,
 };
@@ -20,7 +20,7 @@ use sensor_workbench::{
         MAX_COLUMNS,
     },
     dataset::Value,
-    plot_style::PlotStyle,
+    plot_style::{Over, Palette, PlotStyle, SeriesStyle},
     plot_view::{LegendPosition, PlotLegend, PlotSettings, PlotType, PlotVisual},
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -262,6 +262,7 @@ fn figure_entries(
     colors: &[Vec<RGBColor>],
     titles: Option<&[String]>,
     foreground: RGBColor,
+    figure_series: &SeriesStyle,
 ) -> Vec<(String, Swatch, LegendKey)> {
     let mut entries: Vec<(String, Swatch, LegendKey)> = Vec::new();
     for (index, (part, colors)) in parts.iter().zip(colors).enumerate() {
@@ -271,7 +272,7 @@ fn figure_entries(
         }
         let panel_variables: Vec<String> = part.settings.panel_variables().cloned().collect();
         let key = legend_key(part.settings.general.plot_type);
-        let series = &part.settings.style.series;
+        let series = &figure_series.over(&part.settings.style.series);
         let marks = series_marks(&part.plot, colors, &panel_variables, series);
         let own = legend_entries(
             &part.plot,
@@ -308,14 +309,35 @@ fn draw_combined<DB: DrawingBackend>(
 ) -> Result<()> {
     let settings = figure.settings;
     let visual = &settings.visual;
+    let style = &settings.style;
     let draw_error = |error| anyhow!("{error}");
-    let [r, g, b] = settings.canvas.background;
-    let background = RGBColor(r, g, b);
-    let luminance = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
-    let foreground = if luminance < 128_000 { WHITE } else { BLACK };
+    let (background, foreground) = figure_colours(settings);
     area.fill(&background).map_err(draw_error)?;
     let px = |pixels: u32| (f64::from(pixels) * pixel_scale).round() as i32;
-    let family = plot_fonts::render_family(visual.font)?;
+    let text_styles = figure_text(settings, pixel_scale);
+    let (message_font, message_color) =
+        text_styles.resolve(&Default::default(), visual.tick_label_size)?;
+    // The figure's title takes a row above the rest.
+    let titled_area;
+    let area = match style.title.text.trim() {
+        "" => area,
+        title => {
+            let (font, color) =
+                text_styles.resolve(&style.title.look, visual.axis_label_size + 3)?;
+            let (_, height) = font
+                .box_size(title)
+                .map_err(|error| anyhow!("Could not measure the figure's title. {error:?}"))?;
+            let pad = px(8);
+            let (width, _) = area.dim_in_pixel();
+            let text = TextStyle::from(font)
+                .color(&color)
+                .pos(Pos::new(HPos::Center, VPos::Top));
+            area.draw_text(title, &text, (width as i32 / 2, pad))
+                .map_err(draw_error)?;
+            titled_area = area.clone().margin(pad + height as i32 + pad / 2, 0, 0, 0);
+            &titled_area
+        }
+    };
     let (width, height) = area.dim_in_pixel();
     let (width, height) = (width as i32, height as i32);
 
@@ -341,13 +363,15 @@ fn draw_combined<DB: DrawingBackend>(
 
     // One legend for the figure, unless each part draws its own.
     let mut chart = (0, 0, width, height);
-    let legend_font = (family, px(visual.legend_size)).into_font();
+    let (legend_font, _) = text_styles.resolve(&style.legend.entries, visual.legend_size)?;
+    let legend_fill = style.legend.fill.map_or(opaque(background), styled::rgba);
     let legend_settings = &settings.legend.legend;
     let entries = figure_entries(
         &ready,
         &colors,
         overlay.then_some(titles.as_slice()),
         foreground,
+        &style.series,
     );
     // An overlay has one set of axes, so one legend: the figure's.
     if !settings.legend.per_part || overlay {
@@ -367,9 +391,12 @@ fn draw_combined<DB: DrawingBackend>(
             &outside,
             &legend_font,
             bounds,
-            (pixel_scale, visual.legend_size),
+            (
+                pixel_scale,
+                style.legend.entries.size.unwrap_or(visual.legend_size),
+            ),
             false,
-            None,
+            style.legend.key_length,
         )? {
             let (w, h) = legend.size();
             let edge = px(6);
@@ -396,7 +423,13 @@ fn draw_combined<DB: DrawingBackend>(
                 area,
                 position,
                 &legend_font,
-                plot_legend::LegendLook::automatic(background, foreground, pixel_scale),
+                plot_legend::LegendLook {
+                    fill: legend_fill,
+                    border: Stroke::new(faded(opaque(foreground), 0.3), 1.0)
+                        .styled(&[&style.legend.border]),
+                    text: styled::legend_text(style, legend_fill),
+                    pixel_scale,
+                },
                 entries.iter().map(|(_, swatch, key)| (*swatch, *key)),
             )?;
         }
@@ -420,8 +453,8 @@ fn draw_combined<DB: DrawingBackend>(
         if let Err(error) = outcome {
             figure.report(format!("{error:#}"));
             chart_area.fill(&background).map_err(draw_error)?;
-            let style = TextStyle::from((family, px(visual.tick_label_size)).into_font())
-                .color(&foreground)
+            let style = TextStyle::from(message_font.clone())
+                .color(&message_color)
                 .pos(Pos::new(HPos::Center, VPos::Center));
             let (w, h) = chart_area.dim_in_pixel();
             chart_area
@@ -464,9 +497,10 @@ fn draw_combined<DB: DrawingBackend>(
         "Increase the canvas width or height, or use fewer columns or more even row heights, \
          to fit all the figure's plots"
     );
-    let label_font = (family, px(visual.axis_label_size)).into_font();
+    let (label_font, label_color) =
+        text_styles.resolve(&style.part_labels, visual.axis_label_size)?;
     let label_style = TextStyle::from(label_font.clone())
-        .color(&foreground)
+        .color(&label_color)
         .pos(Pos::new(HPos::Left, VPos::Top));
     let label_height = if settings.options.labels == PartLabels::None {
         0
@@ -536,7 +570,7 @@ fn draw_combined<DB: DrawingBackend>(
         } else {
             &hidden
         };
-        let style = part_style(&part.settings.style);
+        let style = part_style(&settings.style, &part.settings.style);
         draw_plot(
             &inner_area(row, column, span),
             &Figure {
@@ -652,8 +686,8 @@ fn draw_combined<DB: DrawingBackend>(
             let (_, _, span) = places[cell_index];
             let inner = inner_area(row, column, span);
             inner.fill(&background).map_err(draw_error)?;
-            let weak = foreground.mix(0.6);
-            let style = TextStyle::from((family, px(visual.tick_label_size)).into_font())
+            let weak = faded(message_color, 0.6);
+            let style = TextStyle::from(message_font.clone())
                 .color(&weak)
                 .pos(Pos::new(HPos::Center, VPos::Center));
             let (inner_width, inner_height) = inner.dim_in_pixel();
@@ -685,13 +719,60 @@ fn covered_below(places: &[(u32, u32, u32)], timed: &[bool], index: usize) -> bo
     })
 }
 
-/// A part's style in a figure: the figure's background shows behind every
-/// part, and a part is titled by its label rather than its plot's title.
-fn part_style(style: &PlotStyle) -> PlotStyle {
-    let mut style = style.clone();
-    style.canvas.figure = None;
+/// A part's style in a figure: the figure's settings laid over the plot's
+/// own, with the figure's background behind every part, and the part titled
+/// by its label rather than its plot's title.
+fn part_style(figure: &PlotStyle, part: &PlotStyle) -> PlotStyle {
+    let mut style = figure.over(part);
+    style.canvas.figure = figure.canvas.figure;
     style.title.text.clear();
     style
+}
+
+/// The figure's background, and the automatic colour of what is drawn on
+/// it: white on dark backgrounds, black on light.
+fn figure_colours(settings: &FigureSettings) -> (RGBColor, RGBColor) {
+    let [r, g, b] = settings
+        .style
+        .canvas
+        .figure
+        .map_or(settings.canvas.background, |color| color.rgb);
+    let luminance = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
+    let foreground = if luminance < 128_000 { WHITE } else { BLACK };
+    (RGBColor(r, g, b), foreground)
+}
+
+/// The font and colour the figure's own text starts from.
+fn figure_text(settings: &FigureSettings, pixel_scale: f64) -> TextStyles {
+    let style = &settings.style;
+    TextStyles {
+        font: style.text.font.unwrap_or(settings.visual.font),
+        color: style
+            .text
+            .color
+            .map_or(opaque(figure_colours(settings).1), styled::rgba),
+        pixel_scale,
+    }
+}
+
+/// The figure's series, each once by its automatic legend name, with the
+/// colour each takes from `palette`: for styling each series.
+pub(in crate::desktop) fn figure_series(
+    parts: &[&PreparedPart],
+    overlay: bool,
+    palette: Palette,
+) -> Vec<(String, [u8; 3])> {
+    let colors = figure_colors(parts, overlay);
+    let mut entries: Vec<(String, [u8; 3])> = Vec::new();
+    for (part, colors) in parts.iter().zip(&colors) {
+        let panel_variables: Vec<String> = part.settings.panel_variables().cloned().collect();
+        for (key, color) in legend_series(&part.plot, colors, &panel_variables, palette) {
+            if !entries.iter().any(|(known, _)| *known == key) {
+                entries.push((key, [color.0, color.1, color.2]));
+            }
+        }
+    }
+    entries
 }
 
 /// The top of each row, from 0, and the bottom of the last, at `height`:
@@ -777,22 +858,38 @@ fn draw_overlay<DB: DrawingBackend>(
     let left_y = union(&|index| !right[index], |extent| extent.1);
     let right_y = union(&|index| right[index], |extent| extent.1);
 
-    // Room at the right for the second axis: tick labels, then its title.
+    // Room at the right for the second axis: tick labels, then its title,
+    // styled as the plot on the right styles its Y axis.
     let visual = &settings.visual;
     let px = |pixels: u32| (f64::from(pixels) * pixel_scale).round() as i32;
-    let family = plot_fonts::render_family(visual.font)?;
-    let tick_font = (family, px(visual.tick_label_size)).into_font();
-    let title_font = (family, px(visual.axis_label_size)).into_font();
+    let right_part = right.iter().position(|&on_right| on_right);
+    let right_style = right_part.map_or_else(PlotStyle::default, |index| {
+        part_style(&settings.style, &parts[index].settings.style)
+    });
+    let right_text = TextStyles {
+        font: right_style.text.font.unwrap_or(visual.font),
+        color: right_style
+            .text
+            .color
+            .map_or(opaque(figure_colours(settings).1), styled::rgba),
+        pixel_scale,
+    };
+    let (tick_font, tick_color) =
+        right_text.resolve(&right_style.y_axis.labels, visual.tick_label_size)?;
+    let (title_font, title_color) =
+        right_text.resolve(&right_style.y_axis.title, visual.axis_label_size)?;
     let measure = |font: &FontDesc, text: &str| {
         font.box_size(text)
             .map(|(width, height)| (width as i32, height as i32))
             .map_err(|error| anyhow!("Could not measure axis text. {error:?}"))
     };
-    let right_part = right.iter().position(|&on_right| on_right);
     let right_ticks: Vec<f64> = right_y
         .map(|(low, high)| RangedCoordf64::from(low..high).key_points(6))
         .unwrap_or_default();
-    let right_labels: Vec<String> = right_ticks.iter().copied().map(format_number).collect();
+    let right_labels: Vec<String> = right_ticks
+        .iter()
+        .map(|&tick| right_style.y_axis.numbers.format(tick, format_number))
+        .collect();
     // Titled as that plot titles its Y axis: the title typed for it, or its
     // own.
     let right_title = right_part.map(|index| {
@@ -800,10 +897,10 @@ fn draw_overlay<DB: DrawingBackend>(
             &prepared[index],
             &parts[index].settings.components,
             &parts[index].settings.axes,
-            &parts[index].settings.style,
+            &right_style,
         )
     });
-    let tick_mark = px(5);
+    let tick_mark = right_style.y_axis.tick_length.map_or(px(5), px);
     let right_margin = match &right_title {
         Some(title) => {
             let widest = right_labels
@@ -844,7 +941,7 @@ fn draw_overlay<DB: DrawingBackend>(
             x_label_area: plot_box.as_ref().map(|drawn| drawn.label_areas.1),
             ..PanelLayout::default()
         };
-        let style = part_style(&part.settings.style);
+        let style = part_style(&settings.style, &part.settings.style);
         let drawn = draw_plot(
             area,
             &Figure {
@@ -870,32 +967,30 @@ fn draw_overlay<DB: DrawingBackend>(
     // The right-hand axis.
     if let (Some(drawn), Some((low, high)), Some(title)) = (plot_box, right_y, right_title) {
         let draw_error = |error| anyhow!("{error}");
-        let [r, g, b] = settings.canvas.background;
-        let luminance = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
-        let foreground = if luminance < 128_000 { WHITE } else { BLACK };
-        let hairline = px(1).max(1) as u32;
+        let (_, foreground) = figure_colours(settings);
+        let ticks = Stroke::new(opaque(foreground), 1.0).styled(&[
+            &right_style.y_axis.ticks,
+            &right_style.y_axis.line,
+            &right_style.canvas.frame,
+        ]);
         let to_y = |value: f64| {
             let share = (value - low) / (high - low).max(f64::MIN_POSITIVE);
             (f64::from(drawn.y.end) - share * f64::from(drawn.y.end - drawn.y.start)).round() as i32
         };
         let x = drawn.x.end;
         let label_style = TextStyle::from(tick_font.clone())
-            .color(&foreground)
+            .color(&tick_color)
             .pos(Pos::new(HPos::Left, VPos::Center));
         let mut widest = 0;
         for (tick, label) in right_ticks.iter().zip(&right_labels) {
             let y = to_y(*tick);
-            area.draw(&PathElement::new(
-                [(x, y), (x + tick_mark, y)],
-                foreground.stroke_width(hairline),
-            ))
-            .map_err(draw_error)?;
+            ticks.draw(area, &[(x, y), (x + tick_mark, y)], pixel_scale)?;
             area.draw_text(label, &label_style, (x + 2 * tick_mark, y))
                 .map_err(draw_error)?;
             widest = widest.max(measure(&tick_font, label)?.0);
         }
         let title_style = TextStyle::from(title_font.clone().transform(FontTransform::Rotate90))
-            .color(&foreground)
+            .color(&title_color)
             .pos(Pos::new(HPos::Center, VPos::Center));
         let title_height = measure(&title_font, &title)?.1;
         area.draw_text(
@@ -1145,6 +1240,139 @@ mod tests {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    /// A figure's style lays its settings over every plot's own: its
+    /// background, title, part labels, legend and palette, and a plot area
+    /// colour that replaces a plot's own. Settings it leaves unset keep each
+    /// plot's.
+    #[test]
+    fn figure_style_lays_over_every_plot() -> Result<()> {
+        use eframe::egui;
+        use sensor_workbench::plot_style::{Color, OKABE_ITO};
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let pm = "particle-monitor_PM2.5";
+        let temperature = "particle-monitor_Temperature";
+        let parts = [
+            part("PM2.5", PlotType::Line, "timestamp", pm, &[]),
+            part("Temperature", PlotType::Line, "timestamp", temperature, &[]),
+        ];
+        let yellow = Color::opaque([250, 240, 200]);
+        let cells: Vec<PartCell> = parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                let prepared =
+                    prepare_part(&workspace, &revision, part, &Default::default()).unwrap();
+                let mut settings = prepared.settings.clone();
+                // The first plot has its own plot area colour.
+                if index == 0 {
+                    settings.style.canvas.plot_area = Some(yellow);
+                }
+                PartCell::Ready(Arc::new(PreparedPart {
+                    plot: Arc::clone(&prepared.plot),
+                    settings,
+                    x_units: prepared.x_units.clone(),
+                }))
+            })
+            .collect();
+        let mut settings = FigureSettings {
+            parts: FigureParts {
+                columns: Some(2),
+                cells: parts.iter().cloned().map(Some).collect(),
+                row_heights: Vec::new(),
+            },
+            options: FigureOptions {
+                labels: PartLabels::Letters,
+                ..FigureOptions::default()
+            },
+            ..FigureSettings::default()
+        };
+        let draw = |settings: &FigureSettings| {
+            super::super::render_bitmap(
+                &CombinedFigure {
+                    settings,
+                    cells: &cells,
+                    space: None,
+                    problems: None,
+                },
+                96.0,
+            )
+        };
+        let count = |image: &egui::ColorImage, color: Color| {
+            let [r, g, b] = color.rgb;
+            image
+                .pixels
+                .iter()
+                .filter(|pixel| **pixel == egui::Color32::from_rgb(r, g, b))
+                .count()
+        };
+        let plain = draw(&settings)?;
+        let dark = Color::opaque([30, 30, 40]);
+        let pale = Color::opaque([230, 240, 255]);
+        let fill = Color::opaque([255, 230, 220]);
+        let green = Color::opaque([0, 200, 0]);
+        let style = &mut settings.style;
+        style.canvas.figure = Some(dark);
+        style.canvas.plot_area = Some(pale);
+        style.title.text = "Air quality".into();
+        style.part_labels.color = Some(green);
+        style.part_labels.bold = true;
+        style.legend.fill = Some(fill);
+        style.series.palette = sensor_workbench::plot_style::Palette::OkabeIto;
+        let styled = draw(&settings)?;
+        if let Some(out) = std::env::var_os("REVIEW_OUT") {
+            for (name, image) in [("default", &plain), ("styled", &styled)] {
+                let [width, height] = image.size;
+                let bytes: Vec<u8> = image
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [p.r(), p.g(), p.b()])
+                    .collect();
+                let file = std::fs::File::create(
+                    PathBuf::from(&out).join(format!("figure-style-{name}.png")),
+                )?;
+                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.write_header()?.write_image_data(&bytes)?;
+            }
+        }
+        // The first plot's own plot area shows until the figure sets one.
+        assert!(count(&plain, yellow) > 10_000 && count(&styled, yellow) == 0);
+        assert!(count(&plain, pale) == 0 && count(&styled, pale) > 20_000);
+        assert!(count(&plain, dark) == 0 && count(&styled, dark) > 10_000);
+        assert!(count(&styled, fill) > 300, "the figure legend's fill");
+        assert!(count(&plain, Color::opaque(OKABE_ITO[0])) == 0);
+        assert!(
+            count(&styled, Color::opaque(OKABE_ITO[0])) > 50,
+            "the figure's palette"
+        );
+        let greenish = styled
+            .pixels
+            .iter()
+            .filter(|pixel| pixel.g() > 120 && pixel.r() < 80 && pixel.b() < 80)
+            .count();
+        assert!(greenish > 10, "the part labels");
+        let path = temp.path().join("styled.svg");
+        super::super::export(
+            &CombinedFigure {
+                settings: &settings,
+                cells: &cells,
+                space: None,
+                problems: None,
+            },
+            super::super::ExportFormat::Svg,
+            &path,
+        )?;
+        assert!(std::fs::read_to_string(&path)?.contains("Air quality"));
         Ok(())
     }
 

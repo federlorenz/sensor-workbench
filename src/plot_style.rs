@@ -525,6 +525,106 @@ impl LegendStyle {
     pub const KEY_LENGTH: std::ops::RangeInclusive<u32> = 4..=120;
 }
 
+/// A marker that is not a series' own, such as a box's outliers: its edge,
+/// fill, shape and size.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PointLook {
+    /// The edge's colour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
+    /// The inside's colour; a transparent fill leaves the marker hollow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker: Option<Marker>,
+    /// Radius in pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u32>,
+}
+
+/// A box plot's parts besides the box itself, which takes its series' style.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BoxStyle {
+    /// The whiskers and their caps.
+    #[serde(skip_serializing_if = "is_default")]
+    pub whiskers: LineLook,
+    #[serde(skip_serializing_if = "is_default")]
+    pub median: LineLook,
+    #[serde(skip_serializing_if = "is_default")]
+    pub outliers: PointLook,
+    #[serde(skip_serializing_if = "is_default")]
+    pub means: PointLook,
+}
+
+/// A scatter plot's lines besides its points, and the summary of its fits.
+/// A fit or agreement line left without a colour takes its series'.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScatterStyle {
+    #[serde(skip_serializing_if = "is_default")]
+    pub fit: LineLook,
+    /// Y = X, or no difference in an agreement plot.
+    #[serde(skip_serializing_if = "is_default")]
+    pub identity: LineLook,
+    /// The mean difference in an agreement plot.
+    #[serde(skip_serializing_if = "is_default")]
+    pub bias: LineLook,
+    /// The limits of agreement.
+    #[serde(skip_serializing_if = "is_default")]
+    pub limits: LineLook,
+    #[serde(skip_serializing_if = "is_default")]
+    pub summary: TextLook,
+}
+
+/// A heatmap's colour bar: its frame and ticks, labels and title.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorBarStyle {
+    #[serde(skip_serializing_if = "is_default")]
+    pub frame: LineLook,
+    #[serde(skip_serializing_if = "is_default")]
+    pub labels: TextLook,
+    #[serde(skip_serializing_if = "is_default")]
+    pub numbers: NumberFormat,
+    #[serde(skip_serializing_if = "is_default")]
+    pub title: TextLook,
+}
+
+/// A heatmap's cells and colour bar.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeatmapStyle {
+    /// Unset, the colour map set under Components in older views.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colormap: Option<crate::colormap::Colormap>,
+    /// Lines between the cells; none unless set.
+    #[serde(skip_serializing_if = "is_default")]
+    pub edges: LineLook,
+    /// The values written in the cells; unset, dark on light cells and light
+    /// on dark.
+    #[serde(skip_serializing_if = "is_default")]
+    pub values: TextLook,
+    #[serde(skip_serializing_if = "is_default")]
+    pub color_bar: ColorBarStyle,
+}
+
+/// Every reference line and range: each keeps its own colour and dash,
+/// set with its value under References.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReferenceStyle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<Width>,
+    /// The labels; unset, in each line's colour.
+    #[serde(skip_serializing_if = "is_default")]
+    pub labels: TextLook,
+    /// A range's shading, in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range_opacity: Option<u32>,
+}
+
 /// How every component of a plot looks.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -548,6 +648,112 @@ pub struct PlotStyle {
     pub panel_titles: TextLook,
     #[serde(skip_serializing_if = "is_default")]
     pub series: SeriesStyle,
+    #[serde(skip_serializing_if = "is_default")]
+    pub boxes: BoxStyle,
+    #[serde(skip_serializing_if = "is_default")]
+    pub scatter: ScatterStyle,
+    #[serde(skip_serializing_if = "is_default")]
+    pub heatmap: HeatmapStyle,
+    #[serde(skip_serializing_if = "is_default")]
+    pub references: ReferenceStyle,
+    /// A combined figure's (a), (b) labels; not used by a plot alone.
+    #[serde(skip_serializing_if = "is_default")]
+    pub part_labels: TextLook,
+}
+
+/// Settings laid over others, as a figure's style over each of its plots':
+/// each setting made here wins, and each left unset takes the other's.
+pub trait Over {
+    fn over(&self, under: &Self) -> Self;
+}
+
+impl<T: Clone> Over for Option<T> {
+    fn over(&self, under: &Self) -> Self {
+        self.clone().or_else(|| under.clone())
+    }
+}
+
+impl Over for bool {
+    fn over(&self, under: &Self) -> Self {
+        *self || *under
+    }
+}
+
+impl Over for String {
+    fn over(&self, under: &Self) -> Self {
+        if self.trim().is_empty() {
+            under.clone()
+        } else {
+            self.clone()
+        }
+    }
+}
+
+impl<T: Clone + PartialEq> Over for Vec<T> {
+    fn over(&self, under: &Self) -> Self {
+        if self.is_empty() {
+            under.clone()
+        } else {
+            self.clone()
+        }
+    }
+}
+
+impl Over for std::collections::BTreeMap<String, SeriesLook> {
+    fn over(&self, under: &Self) -> Self {
+        let mut merged = under.clone();
+        for (key, look) in self {
+            let laid = look.over(under.get(key).unwrap_or(&SeriesLook::default()));
+            merged.insert(key.clone(), laid);
+        }
+        merged
+    }
+}
+
+/// Choices whose default means "not set".
+macro_rules! over_by_default {
+    ($($name:ty),* $(,)?) => {$(
+        impl Over for $name {
+            fn over(&self, under: &Self) -> Self {
+                if *self == Self::default() { *under } else { *self }
+            }
+        }
+    )*};
+}
+over_by_default!(Rotation, Palette);
+
+macro_rules! over_fields {
+    ($($name:ident { $($field:ident),* $(,)? })*) => {$(
+        impl Over for $name {
+            fn over(&self, under: &Self) -> Self {
+                Self { $($field: self.$field.over(&under.$field)),* }
+            }
+        }
+    )*};
+}
+over_fields! {
+    LineLook { color, width, dash }
+    TextLook { font, size, color, bold, italic }
+    NumberFormat { decimals, thousands, scientific }
+    AxisStyle {
+        line, ticks, tick_length, labels, numbers, date_format, rotation, title_text, title
+    }
+    CanvasStyle { figure, plot_area, frame, major_grid, minor_grid }
+    BaseText { font, color }
+    TitleStyle { text, look }
+    LegendStyle { fill, border, entries, key_length }
+    SeriesLook { color, width, dash, marker, marker_size, opacity, label }
+    SeriesStyle { palette, all, each, order, band_opacity, outline }
+    PointLook { color, fill, marker, size }
+    BoxStyle { whiskers, median, outliers, means }
+    ScatterStyle { fit, identity, bias, limits, summary }
+    ColorBarStyle { frame, labels, numbers, title }
+    HeatmapStyle { colormap, edges, values, color_bar }
+    ReferenceStyle { width, labels, range_opacity }
+    PlotStyle {
+        text, canvas, title, x_axis, y_axis, date_offset, legend, panel_titles, series, boxes,
+        scatter, heatmap, references, part_labels
+    }
 }
 
 impl PlotStyle {
@@ -561,6 +767,12 @@ impl PlotStyle {
             ("Date offset label", &self.date_offset),
             ("Legend entries", &self.legend.entries),
             ("Panel titles", &self.panel_titles),
+            ("Fit summary", &self.scatter.summary),
+            ("Cell values", &self.heatmap.values),
+            ("Colour bar labels", &self.heatmap.color_bar.labels),
+            ("Colour bar title", &self.heatmap.color_bar.title),
+            ("Reference labels", &self.references.labels),
+            ("Part labels", &self.part_labels),
         ];
         for (name, look) in looks {
             if let Some(size) = look.size {
@@ -590,6 +802,25 @@ impl PlotStyle {
             }
             check_date_format(&axis.date_format)
                 .map_err(|error| anyhow::anyhow!("{name}: {error}"))?;
+        }
+        for (name, point) in [
+            ("Outliers", &self.boxes.outliers),
+            ("Means", &self.boxes.means),
+        ] {
+            if let Some(size) = point.size {
+                anyhow::ensure!(
+                    SeriesLook::MARKER_SIZE.contains(&size),
+                    "{name}: enter a marker size from {} to {}",
+                    SeriesLook::MARKER_SIZE.start(),
+                    SeriesLook::MARKER_SIZE.end()
+                );
+            }
+        }
+        if let Some(opacity) = self.references.range_opacity {
+            anyhow::ensure!(
+                SeriesLook::OPACITY.contains(&opacity),
+                "Reference ranges: enter an opacity from 0 to 100"
+            );
         }
         let series = &self.series;
         for (name, look) in std::iter::once(("All series", &series.all))
@@ -768,5 +999,45 @@ mod tests {
         assert_eq!(Palette::Viridis.along(0, 4), viridis_start);
         assert!(Palette::Viridis.sequential() && !Palette::OkabeIto.sequential());
         assert_eq!(Palette::OkabeIto.cycle().len(), 8);
+    }
+
+    #[test]
+    fn a_figure_style_wins_where_set_and_keeps_the_plots_elsewhere() {
+        let mut part = PlotStyle::default();
+        part.canvas.plot_area = Some(Color::opaque([1, 2, 3]));
+        part.x_axis.labels.size = Some(9);
+        part.x_axis.rotation = Rotation::Vertical;
+        part.series.palette = Palette::Viridis;
+        part.series.each.insert(
+            "Kitchen".into(),
+            SeriesLook {
+                width: Some(Width::from_pixels(1.0)),
+                label: "North".into(),
+                ..SeriesLook::default()
+            },
+        );
+        let mut figure = PlotStyle::default();
+        figure.canvas.plot_area = Some(Color::opaque([9, 9, 9]));
+        figure.x_axis.labels.bold = true;
+        figure.series.each.insert(
+            "Kitchen".into(),
+            SeriesLook {
+                color: Some(Color::opaque([200, 0, 0])),
+                label: "Kitchen sensor".into(),
+                ..SeriesLook::default()
+            },
+        );
+        let laid = figure.over(&part);
+        assert_eq!(laid.canvas.plot_area, Some(Color::opaque([9, 9, 9])));
+        assert_eq!(laid.x_axis.labels.size, Some(9));
+        assert!(laid.x_axis.labels.bold);
+        assert_eq!(laid.x_axis.rotation, Rotation::Vertical);
+        assert_eq!(laid.series.palette, Palette::Viridis);
+        let kitchen = &laid.series.each["Kitchen"];
+        assert_eq!(kitchen.width, Some(Width::from_pixels(1.0)));
+        assert_eq!(kitchen.color, Some(Color::opaque([200, 0, 0])));
+        assert_eq!(kitchen.label, "Kitchen sensor");
+        // An unset figure style changes nothing.
+        assert_eq!(PlotStyle::default().over(&part), part);
     }
 }

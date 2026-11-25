@@ -2,7 +2,6 @@ pub(super) mod combined;
 pub(super) mod styled;
 
 use super::{
-    plot_fonts,
     plot_legend::{self, LegendKey, LegendLayout},
     plot_marks::{
         bar_value, bin_edges, category_ticks, error_bar, format_number, histogram, normalise,
@@ -26,7 +25,7 @@ use plotters::{
 use sensor_workbench::{
     dataset::Value,
     line_plot::{LineIdentity, PlotSeries as PreparedSeries, SeriesData},
-    plot_style::{Dash, Marker, Palette, PlotStyle, Rotation, SeriesStyle},
+    plot_style::{Dash, LineLook, Marker, Over, Palette, PlotStyle, Rotation, SeriesStyle},
     plot_view::{
         arrange_panels, typed_title, BarStatistic, HistogramLayout, LegendPosition, LineStyle,
         PanelKey, PanelRef, PlotAxes, PlotCanvas, PlotComponents, PlotGeneral, PlotLegend,
@@ -38,7 +37,7 @@ use sensor_workbench::{
     scatter_fit::{agreement_point, significant_figures, Agreement, LinearFit},
 };
 use std::collections::{BTreeMap, BTreeSet};
-use styled::{draw_marker, faded, opaque, Stroke, Swatch, TextStyles};
+use styled::{draw_marker, draw_point, faded, opaque, rgba, Stroke, Swatch, TextStyles};
 
 const PALETTE: [[u8; 3]; 10] = sensor_workbench::plot_style::TABLEAU;
 
@@ -1783,6 +1782,7 @@ fn draw_plot<DB: DrawingBackend>(
     );
     let panel_variables: &[String] = panel_variables;
     let marks = series_marks(plot, colors, panel_variables, &style.series);
+    let colormap = style.heatmap.colormap.unwrap_or(components.colormap);
     let mut plot_box = None;
     let [r, g, b] = style
         .canvas
@@ -1963,6 +1963,25 @@ fn draw_plot<DB: DrawingBackend>(
     // The Y title; the colour bar's title follows it.
     let (title_font, title_color) =
         text_styles.resolve(&style.y_axis.title, visual.axis_label_size)?;
+    // Small text in the plot follows the Y tick labels, and the colour bar's
+    // title the Y axis title, unless styled itself.
+    let color_bar_style = &style.heatmap.color_bar;
+    let (bar_font, bar_color) = text_styles.resolve(
+        &color_bar_style.labels.over(&style.y_axis.labels),
+        visual.tick_label_size,
+    )?;
+    let (bar_title_font, bar_title_color) = text_styles.resolve(
+        &color_bar_style.title.over(&style.y_axis.title),
+        visual.axis_label_size,
+    )?;
+    let (reference_font, _) = text_styles.resolve(
+        &style.references.labels.over(&style.y_axis.labels),
+        visual.tick_label_size,
+    )?;
+    let (value_font, _) = text_styles.resolve(
+        &style.heatmap.values.over(&style.y_axis.labels),
+        visual.tick_label_size,
+    )?;
     let (x_title_font, x_title_color) =
         text_styles.resolve(&style.x_axis.title, visual.axis_label_size)?;
     let (offset_font, offset_color) =
@@ -2042,7 +2061,7 @@ fn draw_plot<DB: DrawingBackend>(
         0..series.len(),
         &style.series,
     );
-    let (font, legend_text) = text_styles.resolve(&style.legend.entries, visual.legend_size)?;
+    let (font, _) = text_styles.resolve(&style.legend.entries, visual.legend_size)?;
     let legend_size = TextStyles::size(&style.legend.entries, visual.legend_size);
     // The edges of bars, bins and boxes, and of their legend keys, where the
     // style draws them.
@@ -2050,10 +2069,11 @@ fn draw_plot<DB: DrawingBackend>(
     let patch_outline = (legend_key == LegendKey::Patch
         && style.series.outline != Default::default())
     .then_some(outline);
+    let legend_fill = style.legend.fill.map_or(opaque(background), styled::rgba);
     let legend_look = plot_legend::LegendLook {
-        fill: style.legend.fill.map_or(opaque(background), styled::rgba),
+        fill: legend_fill,
         border: Stroke::new(faded(opaque(foreground), 0.3), 1.0).styled(&[&style.legend.border]),
-        text: legend_text,
+        text: styled::legend_text(style, legend_fill),
         pixel_scale,
     };
     use LegendPosition::*;
@@ -2134,18 +2154,21 @@ fn draw_plot<DB: DrawingBackend>(
     };
     let color_bar = color_range.filter(|_| settings.show).map(|(low, high)| {
         let ticks: Vec<f64> = RangedCoordf64::from(low..high).key_points(6);
-        let labels: Vec<String> = ticks.iter().copied().map(format_number).collect();
+        let labels: Vec<String> = ticks
+            .iter()
+            .map(|&tick| color_bar_style.numbers.format(tick, format_number))
+            .collect();
         (ticks, labels)
     });
     if let Some((_, labels)) = &color_bar {
         let widest = labels
             .iter()
-            .map(|label| text_size(&tick_font, label).map(|(width, _)| width))
+            .map(|label| text_size(&bar_font, label).map(|(width, _)| width))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .max()
             .unwrap_or(0);
-        let title_height = text_size(&title_font, &color_title)?.1;
+        let title_height = text_size(&bar_title_font, &color_title)?.1;
         chart_size.0 -=
             px(12) + px(15) + tick_mark + px(3) + widest + title_gap + title_height + px(8);
     }
@@ -2504,9 +2527,13 @@ fn draw_plot<DB: DrawingBackend>(
                     };
                     if let Some([a, b]) = corners {
                         let [r, g, b_] = line.color;
+                        let opacity = style
+                            .references
+                            .range_opacity
+                            .map_or(0.2, |percent| f64::from(percent) / 100.0);
                         area.draw(&Rectangle::new(
                             [map(a.0, a.1), map(b.0, b.1)],
-                            RGBColor(r, g, b_).mix(0.2).filled(),
+                            RGBColor(r, g, b_).mix(opacity).filled(),
                         ))
                         .map_err(draw_error)?;
                     }
@@ -2905,6 +2932,9 @@ fn draw_plot<DB: DrawingBackend>(
                     }
                     Marks::Cells(cells) => {
                         let (low, high) = color_range.unwrap_or((0.0, 1.0));
+                        let cell_edges = (style.heatmap.edges != LineLook::default()).then(|| {
+                            Stroke::new(opaque(foreground), 1.0).styled(&[&style.heatmap.edges])
+                        });
                         let texts: Vec<String> = if components.cell_values {
                             cells
                                 .iter()
@@ -2919,7 +2949,7 @@ fn draw_plot<DB: DrawingBackend>(
                         let cell_size = ((next.0 - corner.0).abs(), (next.1 - corner.1).abs());
                         let mut written = !texts.is_empty();
                         for text in &texts {
-                            let (width, height) = text_size(&tick_font, text)?;
+                            let (width, height) = text_size(&value_font, text)?;
                             if width + px(4) > cell_size.0 || height + px(2) > cell_size.1 {
                                 written = false;
                                 break;
@@ -2935,20 +2965,26 @@ fn draw_plot<DB: DrawingBackend>(
                             else {
                                 continue;
                             };
-                            let [r, g, b_] =
-                                components.colormap.color((value - low) / (high - low));
+                            let [r, g, b_] = colormap.color((value - low) / (high - low));
+                            let corners = (to_pixel(a.0, a.1), to_pixel(b.0, b.1));
                             area.draw(&Rectangle::new(
-                                [to_pixel(a.0, a.1), to_pixel(b.0, b.1)],
+                                [corners.0, corners.1],
                                 RGBColor(r, g, b_).filled(),
                             ))
                             .map_err(draw_error)?;
+                            if let Some(edges) = cell_edges {
+                                edges.draw_box(area, corners, pixel_scale)?;
+                            }
                             if written {
                                 // Dark text on light cells, light on dark.
                                 let light =
                                     299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b_)
                                         >= 128_000;
-                                let style = TextStyle::from(tick_font.clone())
-                                    .color(if light { &BLACK } else { &WHITE })
+                                let automatic = opaque(if light { BLACK } else { WHITE });
+                                let value_color =
+                                    style.heatmap.values.color.map_or(automatic, rgba);
+                                let style = TextStyle::from(value_font.clone())
+                                    .color(&value_color)
                                     .pos(Pos::new(HPos::Center, VPos::Center));
                                 area.draw_text(&texts[number], &style, to_pixel(x, y))
                                     .map_err(draw_error)?;
@@ -2960,6 +2996,12 @@ fn draw_plot<DB: DrawingBackend>(
                         // neighbours.
                         let half = slot * 0.4;
                         let edge = foreground.stroke_width(hairline);
+                        let parts = &style.boxes;
+                        let whiskers = (parts.whiskers != LineLook::default()).then(|| {
+                            Stroke::new(opaque(foreground), 1.0).styled(&[&parts.whiskers])
+                        });
+                        let median = (parts.median != LineLook::default())
+                            .then(|| Stroke::new(opaque(foreground), 2.0).styled(&[&parts.median]));
                         for (category, stats) in boxes {
                             let centre = *category as f64 + offset;
                             if let Some([a, b]) = window
@@ -2988,44 +3030,75 @@ fn draw_plot<DB: DrawingBackend>(
                                 // The whisker's cap marks its end, so only an
                                 // end that shows gets one.
                                 let end_cap = if shown_to.1 == to { cap } else { 0 };
-                                draw_error_bar(
-                                    area,
-                                    [
-                                        to_pixel(shown_from.0, shown_from.1),
-                                        to_pixel(shown_to.0, shown_to.1),
-                                    ],
-                                    [0, end_cap],
-                                    edge,
-                                )?;
+                                let ends = [
+                                    to_pixel(shown_from.0, shown_from.1),
+                                    to_pixel(shown_to.0, shown_to.1),
+                                ];
+                                match whiskers {
+                                    Some(whiskers) => {
+                                        whiskers.draw(area, &ends, pixel_scale)?;
+                                        if end_cap > 0 {
+                                            let (x, y) = ends[1];
+                                            whiskers.draw(
+                                                area,
+                                                &[(x - end_cap, y), (x + end_cap, y)],
+                                                pixel_scale,
+                                            )?;
+                                        }
+                                    }
+                                    None => draw_error_bar(area, ends, [0, end_cap], edge)?,
+                                }
                             }
                             if window.contains((centre, stats.median)) {
-                                area.draw(&PathElement::new(
-                                    [
-                                        to_pixel(centre - half, stats.median),
-                                        to_pixel(centre + half, stats.median),
-                                    ],
-                                    foreground.stroke_width(stroke),
-                                ))
-                                .map_err(draw_error)?;
+                                let ends = [
+                                    to_pixel(centre - half, stats.median),
+                                    to_pixel(centre + half, stats.median),
+                                ];
+                                match median {
+                                    Some(median) => median.draw(area, &ends, pixel_scale)?,
+                                    None => area
+                                        .draw(&PathElement::new(
+                                            ends,
+                                            foreground.stroke_width(stroke),
+                                        ))
+                                        .map_err(draw_error)?,
+                                }
                             }
                             if components.outliers {
                                 for &value in &stats.outliers {
                                     if window.contains((centre, value)) {
-                                        area.draw(&Circle::new(
-                                            to_pixel(centre, value),
-                                            px(3),
-                                            edge,
-                                        ))
-                                        .map_err(draw_error)?;
+                                        let point = to_pixel(centre, value);
+                                        if parts.outliers == Default::default() {
+                                            area.draw(&Circle::new(point, px(3), edge))
+                                                .map_err(draw_error)?;
+                                        } else {
+                                            draw_point(
+                                                area,
+                                                point,
+                                                &parts.outliers,
+                                                (opaque(foreground), None),
+                                                pixel_scale,
+                                            )?;
+                                        }
                                     }
                                 }
                             }
                             if components.means && window.contains((centre, stats.mean)) {
                                 let point = to_pixel(centre, stats.mean);
-                                area.draw(&Circle::new(point, px(3), background.filled()))
-                                    .map_err(draw_error)?;
-                                area.draw(&Circle::new(point, px(3), edge))
-                                    .map_err(draw_error)?;
+                                if parts.means == Default::default() {
+                                    area.draw(&Circle::new(point, px(3), background.filled()))
+                                        .map_err(draw_error)?;
+                                    area.draw(&Circle::new(point, px(3), edge))
+                                        .map_err(draw_error)?;
+                                } else {
+                                    draw_point(
+                                        area,
+                                        point,
+                                        &parts.means,
+                                        (opaque(foreground), Some(opaque(background))),
+                                        pixel_scale,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -3043,12 +3116,23 @@ fn draw_plot<DB: DrawingBackend>(
                         ((low, low), (high, high))
                     };
                     if let Some((a, b)) = window.segment(ends.0, ends.1) {
-                        draw_styled_segment(
-                            area,
-                            [to_pixel(a.0, a.1), to_pixel(b.0, b.1)],
-                            foreground.mix(0.7).stroke_width(stroke),
-                            LineStyle::Dashed,
-                        )?;
+                        let ends = [to_pixel(a.0, a.1), to_pixel(b.0, b.1)];
+                        if style.scatter.identity == LineLook::default() {
+                            draw_styled_segment(
+                                area,
+                                ends,
+                                foreground.mix(0.7).stroke_width(stroke),
+                                LineStyle::Dashed,
+                            )?;
+                        } else {
+                            Stroke {
+                                color: faded(opaque(foreground), 0.7),
+                                width: 2.0,
+                                dash: Dash::Dashed,
+                            }
+                            .styled(&[&style.scatter.identity])
+                            .draw(area, &ends, pixel_scale)?;
+                        }
                     }
                 }
                 for &index in &panel.series {
@@ -3058,20 +3142,40 @@ fn draw_plot<DB: DrawingBackend>(
                     let color = marks[index].color;
                     if let Some(agreement) = scatter.agreement {
                         let (low, high) = agreement.limits();
-                        for (value, style) in [
-                            (agreement.bias, LineStyle::Solid),
-                            (low, LineStyle::Dashed),
-                            (high, LineStyle::Dashed),
+                        for (value, line_style, look) in [
+                            (agreement.bias, LineStyle::Solid, &style.scatter.bias),
+                            (low, LineStyle::Dashed, &style.scatter.limits),
+                            (high, LineStyle::Dashed, &style.scatter.limits),
                         ] {
                             if let Some((a, b)) =
                                 window.segment((window.x.0, value), (window.x.1, value))
                             {
-                                draw_styled_segment(
-                                    area,
-                                    [to_pixel(a.0, a.1), to_pixel(b.0, b.1)],
-                                    color.stroke_width(stroke),
-                                    style,
-                                )?;
+                                let ends = [to_pixel(a.0, a.1), to_pixel(b.0, b.1)];
+                                if *look == LineLook::default() {
+                                    draw_styled_segment(
+                                        area,
+                                        ends,
+                                        color.stroke_width(stroke),
+                                        line_style,
+                                    )?;
+                                } else {
+                                    let dash = if line_style == LineStyle::Dashed {
+                                        Dash::Dashed
+                                    } else {
+                                        Dash::Solid
+                                    };
+                                    Stroke {
+                                        color: opaque(color),
+                                        width: 2.0,
+                                        dash,
+                                    }
+                                    .styled(&[look])
+                                    .draw(
+                                        area,
+                                        &ends,
+                                        pixel_scale,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -3079,14 +3183,20 @@ fn draw_plot<DB: DrawingBackend>(
                         let (x0, x1) = scatter.x_span;
                         if let Some((a, b)) = window.segment((x0, fit.at(x0)), (x1, fit.at(x1))) {
                             let ends = [to_pixel(a.0, a.1), to_pixel(b.0, b.1)];
+                            let fit = Stroke::new(opaque(color), 2.0).styled(&[&style.scatter.fit]);
                             // A halo keeps the line clear of the points beneath.
+                            let width = fit.pixels(pixel_scale);
                             area.draw(&PathElement::new(
                                 ends,
-                                background.stroke_width(stroke + 2 * hairline),
+                                background.stroke_width(width + 2 * hairline),
                             ))
                             .map_err(draw_error)?;
-                            area.draw(&PathElement::new(ends, color.stroke_width(stroke)))
-                                .map_err(draw_error)?;
+                            if style.scatter.fit == LineLook::default() {
+                                area.draw(&PathElement::new(ends, color.stroke_width(stroke)))
+                                    .map_err(draw_error)?;
+                            } else {
+                                fit.draw(area, &ends, pixel_scale)?;
+                            }
                         }
                     }
                 }
@@ -3097,15 +3207,23 @@ fn draw_plot<DB: DrawingBackend>(
             // keeps neighbours from overlapping.
             let mut labels: Vec<(&str, RGBColor, (i32, i32), bool)> = Vec::new();
             let nudge = px(4);
+            let reference_stroke = style.references.width.map_or(stroke, |width| {
+                (width.pixels() * pixel_scale).round().max(1.0) as u32
+            });
             for (line, reference) in &references {
                 let [r, g, b] = line.color;
                 let color = RGBColor(r, g, b);
+                let label_color = style
+                    .references
+                    .labels
+                    .color
+                    .map_or(color, |own| RGBColor(own.rgb[0], own.rgb[1], own.rgb[2]));
                 let label = line.label.trim();
                 let (low, high) = reference.span();
                 let size = if label.is_empty() {
                     (0, 0)
                 } else {
-                    text_size(&tick_font, label)?
+                    text_size(&reference_font, label)?
                 };
                 let upright = (size.1, size.0);
                 match (line.axis, *reference) {
@@ -3115,7 +3233,12 @@ fn draw_plot<DB: DrawingBackend>(
                             continue;
                         };
                         let (a, b) = (to_pixel(a.0, a.1), to_pixel(b.0, b.1));
-                        draw_styled_segment(area, [a, b], color.stroke_width(stroke), line.style)?;
+                        draw_styled_segment(
+                            area,
+                            [a, b],
+                            color.stroke_width(reference_stroke),
+                            line.style,
+                        )?;
                         // Above the line at its right end, or below it near
                         // the top of the box.
                         let top = if a.1 - nudge - size.1 >= y_pixels.start {
@@ -3123,7 +3246,7 @@ fn draw_plot<DB: DrawingBackend>(
                         } else {
                             a.1 + nudge
                         };
-                        labels.push((label, color, (b.0 - nudge - size.0, top), false));
+                        labels.push((label, label_color, (b.0 - nudge - size.0, top), false));
                     }
                     (ReferenceAxis::X, Reference::Line(value)) => {
                         let Some((a, b)) = window.segment((value, window.y.0), (value, window.y.1))
@@ -3131,16 +3254,21 @@ fn draw_plot<DB: DrawingBackend>(
                             continue;
                         };
                         let (a, b) = (to_pixel(a.0, a.1), to_pixel(b.0, b.1));
-                        draw_styled_segment(area, [a, b], color.stroke_width(stroke), line.style)?;
+                        draw_styled_segment(
+                            area,
+                            [a, b],
+                            color.stroke_width(reference_stroke),
+                            line.style,
+                        )?;
                         // Right of the line at the top, or left of it near
                         // the right of the box.
-                        let clear = nudge + stroke as i32 / 2;
+                        let clear = nudge + reference_stroke as i32 / 2;
                         let left = if a.0 + clear + upright.0 <= x_pixels.end {
                             a.0 + clear
                         } else {
                             a.0 - clear - upright.0
                         };
-                        labels.push((label, color, (left, y_pixels.start + nudge), true));
+                        labels.push((label, label_color, (left, y_pixels.start + nudge), true));
                     }
                     // A range's label sits inside it, at its top right (Y)
                     // or along its left edge (X).
@@ -3149,7 +3277,7 @@ fn draw_plot<DB: DrawingBackend>(
                             let corner = to_pixel(window.x.1, high.min(window.y.1));
                             labels.push((
                                 label,
-                                color,
+                                label_color,
                                 (corner.0 - nudge - size.0, corner.1 + nudge),
                                 false,
                             ));
@@ -3158,7 +3286,12 @@ fn draw_plot<DB: DrawingBackend>(
                     (ReferenceAxis::X, Reference::Range(..)) => {
                         if high >= window.x.0 && low <= window.x.1 {
                             let corner = to_pixel(low.max(window.x.0), window.y.1);
-                            labels.push((label, color, (corner.0 + nudge, corner.1 + nudge), true));
+                            labels.push((
+                                label,
+                                label_color,
+                                (corner.0 + nudge, corner.1 + nudge),
+                                true,
+                            ));
                         }
                     }
                 }
@@ -3168,7 +3301,7 @@ fn draw_plot<DB: DrawingBackend>(
                     draw_label(
                         area,
                         label,
-                        &tick_font,
+                        &reference_font,
                         (color, background),
                         top_left,
                         rotated,
@@ -3179,6 +3312,7 @@ fn draw_plot<DB: DrawingBackend>(
             if plot_type == PlotType::Scatter && components.fit_summary {
                 // Each group's fit and agreement, in its colour, in a corner
                 // the legend does not take.
+                let color_of = |index: usize| marks[index].color;
                 let rows: Vec<(String, RGBColor)> = panel
                     .series
                     .iter()
@@ -3193,10 +3327,13 @@ fn draw_plot<DB: DrawingBackend>(
                         ]
                         .into_iter()
                         .flatten()
-                        .map(move |text| (text, colors[index]))
+                        .map(move |text| (text, color_of(index)))
                     })
                     .collect();
                 if !rows.is_empty() {
+                    let summary = &style.scatter.summary;
+                    let (font, _) = text_styles
+                        .resolve(&summary.over(&style.legend.entries), visual.legend_size)?;
                     let sizes = rows
                         .iter()
                         .map(|(text, _)| text_size(&font, text))
@@ -3225,8 +3362,9 @@ fn draw_plot<DB: DrawingBackend>(
                     ))
                     .map_err(draw_error)?;
                     for (row, (text, color)) in rows.iter().enumerate() {
+                        let color = summary.color.map_or(opaque(*color), rgba);
                         let style = TextStyle::from(font.clone())
-                            .color(color)
+                            .color(&color)
                             .pos(Pos::new(HPos::Left, VPos::Top));
                         area.draw_text(
                             text,
@@ -3288,36 +3426,49 @@ fn draw_plot<DB: DrawingBackend>(
             let span = f64::from((bottom - top).max(1));
             for row in top..bottom {
                 let t = 1.0 - (f64::from(row - top) + 0.5) / span;
-                let [r, g, b] = components.colormap.color(t);
+                let [r, g, b] = colormap.color(t);
                 area.draw(&Rectangle::new(
                     [(left, row), (right, row + 1)],
                     RGBColor(r, g, b).filled(),
                 ))
                 .map_err(draw_error)?;
             }
-            area.draw(&Rectangle::new(
-                [(left, top), (right, bottom)],
-                foreground.stroke_width(hairline),
-            ))
-            .map_err(draw_error)?;
-            let label_style = TextStyle::from(tick_font.clone())
-                .color(&tick_color)
+            // The frame and its ticks.
+            let bar_frame = (color_bar_style.frame != LineLook::default())
+                .then(|| Stroke::new(opaque(foreground), 1.0).styled(&[&color_bar_style.frame]));
+            match bar_frame {
+                Some(frame) => frame.draw_box(area, ((left, top), (right, bottom)), pixel_scale)?,
+                None => area
+                    .draw(&Rectangle::new(
+                        [(left, top), (right, bottom)],
+                        foreground.stroke_width(hairline),
+                    ))
+                    .map_err(draw_error)?,
+            }
+            let label_style = TextStyle::from(bar_font.clone())
+                .color(&bar_color)
                 .pos(Pos::new(HPos::Left, VPos::Center));
             let mut widest = 0;
             for (tick, label) in ticks.iter().zip(labels) {
                 let y = bottom - ((tick - low) / (high - low) * span).round() as i32;
-                area.draw(&PathElement::new(
-                    [(right, y), (right + tick_mark, y)],
-                    foreground.stroke_width(hairline),
-                ))
-                .map_err(draw_error)?;
+                match bar_frame {
+                    Some(frame) => {
+                        frame.draw(area, &[(right, y), (right + tick_mark, y)], pixel_scale)?
+                    }
+                    None => area
+                        .draw(&PathElement::new(
+                            [(right, y), (right + tick_mark, y)],
+                            foreground.stroke_width(hairline),
+                        ))
+                        .map_err(draw_error)?,
+                }
                 area.draw_text(label, &label_style, (right + tick_mark + px(3), y))
                     .map_err(draw_error)?;
-                widest = widest.max(text_size(&tick_font, label)?.0);
+                widest = widest.max(text_size(&bar_font, label)?.0);
             }
-            let title_height = text_size(&title_font, &color_title)?.1;
-            let title = TextStyle::from(title_font.clone().transform(FontTransform::Rotate270))
-                .color(&title_color)
+            let title_height = text_size(&bar_title_font, &color_title)?.1;
+            let title = TextStyle::from(bar_title_font.clone().transform(FontTransform::Rotate270))
+                .color(&bar_title_color)
                 .pos(Pos::new(HPos::Center, VPos::Center));
             area.draw_text(
                 &color_title,
@@ -4293,6 +4444,286 @@ mod tests {
             let grey = draw(&grey)?;
             save("greyscale", &grey)?;
             assert!(colourful(&plain) > 200 && colourful(&grey) == 0, "{name}");
+        }
+        Ok(())
+    }
+
+    /// Each plot type's own parts take their styles: box parts, fit,
+    /// identity and agreement lines, the fit summary, heatmap cells and the
+    /// colour bar, and reference lines, ranges and labels. Left unset, each
+    /// draws as before.
+    #[test]
+    fn plot_type_parts_take_their_styles() -> Result<()> {
+        use sensor_workbench::{
+            colormap::Colormap,
+            plot_style::{Color, PointLook, Width},
+            plot_view::{ReferenceAxis, ReferenceLine, ScatterFit, ScatterView},
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        for (room, offset) in [("Kitchen", 0.0), ("Bedroom", 6.0)] {
+            let folder = root.join("House").join(room);
+            std::fs::create_dir_all(&folder)?;
+            let mut body = String::from("timestamp,pm25,temperature_c\n");
+            for minute in 0..300u32 {
+                // A few far readings, as outliers.
+                let spike = if minute % 61 == 0 { 40.0 } else { 0.0 };
+                let temperature = 18.0 + f64::from(minute % 13) / 2.0;
+                let value = offset + 8.0 + temperature / 2.0 + f64::from(minute % 7) + spike;
+                body.push_str(&format!(
+                    "2026-10-01T{:02}:{:02}:00Z,{value:.2},{temperature:.1}\n",
+                    minute / 60,
+                    minute % 60,
+                ));
+            }
+            std::fs::write(folder.join("measure.csv"), body)?;
+        }
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            &root,
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let pm = "particle-monitor_PM2.5".to_owned();
+        let temperature = "particle-monitor_Temperature".to_owned();
+        let red = Color::opaque([200, 0, 0]);
+        let blue = Color::opaque([0, 0, 200]);
+        let green = Color::opaque([0, 150, 0]);
+        let magenta = Color::opaque([200, 0, 200]);
+        let line = |color: Color, width: f64, dash: Option<Dash>| LineLook {
+            color: Some(color),
+            width: Some(Width::from_pixels(width)),
+            dash,
+        };
+        let count = |image: &egui::ColorImage, color: Color| {
+            let [r, g, b] = color.rgb;
+            image
+                .pixels
+                .iter()
+                .filter(|pixel| **pixel == egui::Color32::from_rgb(r, g, b))
+                .count()
+        };
+        // Text is smoothed, so few of its pixels are exactly its colour.
+        let near = |image: &egui::ColorImage, color: Color| {
+            let [r, g, b] = color.rgb;
+            image
+                .pixels
+                .iter()
+                .filter(|pixel| {
+                    pixel.r().abs_diff(r) < 60
+                        && pixel.g().abs_diff(g) < 60
+                        && pixel.b().abs_diff(b) < 60
+                })
+                .count()
+        };
+        let save = |name: &str, image: &egui::ColorImage| -> Result<()> {
+            if let Some(out) = std::env::var_os("REVIEW_OUT") {
+                let [width, height] = image.size;
+                let bytes: Vec<u8> = image
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [p.r(), p.g(), p.b()])
+                    .collect();
+                let file = std::fs::File::create(
+                    std::path::PathBuf::from(out).join(format!("parts-{name}.png")),
+                )?;
+                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.write_header()?.write_image_data(&bytes)?;
+            }
+            Ok(())
+        };
+        let general = |plot_type, x: &str, rows: Vec<String>| PlotGeneral {
+            plot_type,
+            x: vec![x.to_owned()],
+            y: vec![pm.clone()],
+            rows,
+        };
+        let draw = |settings: &PlotSettings, style: &PlotStyle| -> Result<egui::ColorImage> {
+            let series = prepare_plot(&workspace, &revision, &table, settings)?;
+            let plot = PreparedPlot::new(series, settings.general.clone(), vec![None]);
+            let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+            render_bitmap(
+                &Figure {
+                    plot: &plot,
+                    legend: &settings.legend,
+                    visual: &settings.visual,
+                    canvas: &settings.canvas,
+                    panel_variables: &[],
+                    panel_layout: PanelLayout::default(),
+                    colors: &colors,
+                    components: &settings.components,
+                    axes: &settings.axes,
+                    references: &settings.references,
+                    style,
+                },
+                96.0,
+            )
+        };
+        let mut cases: Vec<(&str, PlotSettings, PlotStyle)> = Vec::new();
+
+        let mut boxes = PlotSettings {
+            general: general(PlotType::Box, "room", Vec::new()),
+            ..PlotSettings::default()
+        };
+        boxes.components.outliers = true;
+        boxes.components.means = true;
+        let mut style = PlotStyle::default();
+        style.boxes.whiskers = line(red, 2.0, Some(Dash::Dashed));
+        style.boxes.median = line(blue, 3.0, None);
+        style.boxes.outliers = PointLook {
+            fill: Some(magenta),
+            marker: Some(Marker::Square),
+            size: Some(4),
+            ..PointLook::default()
+        };
+        style.boxes.means = PointLook {
+            fill: Some(green),
+            marker: Some(Marker::Diamond),
+            size: Some(5),
+            ..PointLook::default()
+        };
+        cases.push(("box", boxes, style));
+
+        let mut scatter = PlotSettings {
+            general: general(PlotType::Scatter, &temperature, Vec::new()),
+            groups: ["room".to_owned()].into(),
+            ..PlotSettings::default()
+        };
+        scatter.components.fit = ScatterFit::Linear;
+        scatter.components.identity_line = true;
+        scatter.components.fit_summary = true;
+        let mut style = PlotStyle::default();
+        style.scatter.fit = line(red, 3.0, Some(Dash::Dashed));
+        style.scatter.identity = line(blue, 2.0, Some(Dash::Solid));
+        style.scatter.summary.color = Some(magenta);
+        cases.push(("scatter", scatter.clone(), style));
+
+        let mut agreement = scatter;
+        agreement.components.scatter_view = ScatterView::Agreement;
+        agreement.components.fit = ScatterFit::None;
+        agreement.components.fit_summary = false;
+        agreement.components.identity_line = false;
+        let mut style = PlotStyle::default();
+        style.scatter.bias = line(red, 3.0, None);
+        style.scatter.limits = line(blue, 2.0, Some(Dash::Dotted));
+        cases.push(("agreement", agreement, style));
+
+        let mut heatmap = PlotSettings {
+            general: general(PlotType::Heatmap, &temperature, vec!["room".into()]),
+            ..PlotSettings::default()
+        };
+        heatmap.components.cell_values = true;
+        heatmap.visual.width = 1400;
+        let mut style = PlotStyle::default();
+        style.heatmap.colormap = Some(Colormap::Greys);
+        style.heatmap.edges = line(red, 1.0, None);
+        style.heatmap.color_bar.frame = line(blue, 2.0, None);
+        style.heatmap.values.color = Some(magenta);
+        cases.push(("heatmap", heatmap, style));
+
+        let mut references = PlotSettings {
+            general: general(PlotType::Line, "timestamp", Vec::new()),
+            groups: ["room".to_owned()].into(),
+            ..PlotSettings::default()
+        };
+        references.references.lines = vec![
+            ReferenceLine {
+                axis: ReferenceAxis::Y,
+                value: "35".into(),
+                label: "Limit".into(),
+                ..ReferenceLine::default()
+            },
+            ReferenceLine {
+                axis: ReferenceAxis::Y,
+                value: "10".into(),
+                to: "12".into(),
+                label: "Band".into(),
+                ..ReferenceLine::default()
+            },
+        ];
+        let mut style = PlotStyle::default();
+        style.references.width = Some(Width::from_pixels(5.0));
+        style.references.labels.color = Some(green);
+        style.references.labels.bold = true;
+        style.references.range_opacity = Some(60);
+        cases.push(("references", references, style));
+
+        for (name, settings, style) in cases {
+            let plain = draw(&settings, &PlotStyle::default())?;
+            let styled = draw(&settings, &style)?;
+            save(&format!("{name}-default"), &plain)?;
+            save(&format!("{name}-styled"), &styled)?;
+            match name {
+                "box" => {
+                    for color in [red, blue, magenta, green] {
+                        assert_eq!(count(&plain, color), 0, "{name} {color:?}");
+                        assert!(count(&styled, color) > 20, "{name} {color:?}");
+                    }
+                }
+                "scatter" => {
+                    for color in [red, blue] {
+                        assert!(
+                            count(&plain, color) == 0 && count(&styled, color) > 100,
+                            "{name} {color:?}"
+                        );
+                    }
+                    assert!(
+                        near(&plain, magenta) == 0 && near(&styled, magenta) > 30,
+                        "{name}: the summary"
+                    );
+                }
+                "agreement" => {
+                    for color in [red, blue] {
+                        assert!(
+                            count(&plain, color) == 0 && count(&styled, color) > 100,
+                            "{name} {color:?}"
+                        );
+                    }
+                }
+                "heatmap" => {
+                    // Greys leaves none of Viridis's greens; colour stays only
+                    // in the cells' edges, the colour bar's frame and the values.
+                    let greenish = |image: &egui::ColorImage| {
+                        image
+                            .pixels
+                            .iter()
+                            .filter(|pixel| pixel.g() > pixel.r().saturating_add(20))
+                            .count()
+                    };
+                    assert!(greenish(&plain) > 1000 && greenish(&styled) == 0, "{name}");
+                    assert!(
+                        count(&styled, red) > 100 && count(&styled, blue) > 100,
+                        "{name}"
+                    );
+                    assert!(near(&styled, magenta) > 20, "{name}: the values");
+                }
+                "references" => {
+                    let limit = Color::opaque([214, 39, 40]);
+                    assert!(
+                        count(&styled, limit) > 2 * count(&plain, limit),
+                        "{name}: wider lines"
+                    );
+                    assert!(
+                        near(&plain, green) == 0 && near(&styled, green) > 20,
+                        "{name}: labels"
+                    );
+                    // A range at 20%, then at 60%, over white.
+                    let shade = |opacity: f64| {
+                        Color::opaque([214, 39, 40].map(|c: u8| {
+                            (f64::from(c) * opacity + 255.0 * (1.0 - opacity)).round() as u8
+                        }))
+                    };
+                    assert!(near(&plain, shade(0.2)) > 1000, "{name}: the plain range");
+                    assert!(
+                        count(&styled, shade(0.6)) > 1000,
+                        "{name}: the deeper range"
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
         Ok(())
     }

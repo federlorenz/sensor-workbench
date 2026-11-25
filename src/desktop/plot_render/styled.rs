@@ -4,7 +4,7 @@ use crate::desktop::plot_fonts;
 use anyhow::{anyhow, Result};
 use plotters::{coord::Shift, prelude::*};
 use sensor_workbench::{
-    plot_style::{Color as StyleColor, Dash, LineLook, Marker, TextLook},
+    plot_style::{Color as StyleColor, Dash, LineLook, Marker, PointLook, TextLook},
     plot_view::PlotFont,
 };
 
@@ -160,6 +160,102 @@ pub(in crate::desktop) fn draw_marker<DB: DrawingBackend>(
         }
     }
     .map_err(|error| anyhow!("{error}"))
+}
+
+/// Draw a marker's outline of `radius` centred on `point`.
+fn draw_marker_outline<DB: DrawingBackend>(
+    area: &DrawingArea<DB, Shift>,
+    (x, y): (i32, i32),
+    radius: i32,
+    marker: Marker,
+    style: ShapeStyle,
+) -> Result<()> {
+    let r = f64::from(radius);
+    let at = |scale: f64| (r * scale).round() as i32;
+    let outline = |points: Vec<(i32, i32)>| {
+        let mut closed = points.clone();
+        closed.push(points[0]);
+        area.draw(&PathElement::new(closed, style))
+    };
+    match marker {
+        Marker::Circle => area.draw(&Circle::new((x, y), radius, style)),
+        Marker::Square => {
+            let half = at(0.886);
+            outline(vec![
+                (x - half, y - half),
+                (x + half, y - half),
+                (x + half, y + half),
+                (x - half, y + half),
+            ])
+        }
+        Marker::Triangle => {
+            let corner = |degrees: f64| {
+                let angle = f64::to_radians(degrees);
+                (
+                    x + (1.3 * r * angle.cos()).round() as i32,
+                    y + (1.3 * r * angle.sin()).round() as i32,
+                )
+            };
+            outline(vec![corner(-90.0), corner(30.0), corner(150.0)])
+        }
+        Marker::Diamond => {
+            let reach = at(1.25);
+            outline(vec![
+                (x, y - reach),
+                (x + reach, y),
+                (x, y + reach),
+                (x - reach, y),
+            ])
+        }
+        Marker::Cross | Marker::Plus => {
+            return draw_marker(area, (x, y), radius, marker, style.color);
+        }
+    }
+    .map_err(|error| anyhow!("{error}"))
+}
+
+/// Draw a marker that is not a series' own, such as an outlier: filled, then
+/// outlined in its edge colour. `automatic` is its edge colour and fill when
+/// the look leaves them unset; a transparent fill leaves it hollow.
+pub(in crate::desktop) fn draw_point<DB: DrawingBackend>(
+    area: &DrawingArea<DB, Shift>,
+    point: (i32, i32),
+    look: &PointLook,
+    automatic: (RGBAColor, Option<RGBAColor>),
+    pixel_scale: f64,
+) -> Result<()> {
+    let radius = (f64::from(look.size.unwrap_or(3)) * pixel_scale)
+        .round()
+        .max(1.0) as i32;
+    let marker = look.marker.unwrap_or_default();
+    let edge = look.color.map_or(automatic.0, rgba);
+    let fill = look.fill.map(rgba).or(automatic.1);
+    if let Some(fill) = fill.filter(|fill| fill.3 > 0.0) {
+        draw_marker(area, point, radius, marker, fill)?;
+    }
+    let hairline = pixel_scale.round().max(1.0) as u32;
+    draw_marker_outline(area, point, radius, marker, edge.stroke_width(hairline))
+}
+
+/// Black on light colours and white on dark, for text on `color`.
+pub(in crate::desktop) fn contrast(color: RGBAColor) -> RGBAColor {
+    let RGBAColor(r, g, b, _) = color;
+    let luminance = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
+    opaque(if luminance < 128_000 { WHITE } else { BLACK })
+}
+
+/// The legend's text colour: its own or all text's, or else the one that
+/// reads on its fill.
+pub(in crate::desktop) fn legend_text(
+    style: &sensor_workbench::plot_style::PlotStyle,
+    fill: RGBAColor,
+) -> RGBAColor {
+    style
+        .legend
+        .entries
+        .color
+        .or(style.text.color)
+        .map_or_else(|| contrast(fill), rgba)
 }
 
 pub(in crate::desktop) fn rgba(color: StyleColor) -> RGBAColor {

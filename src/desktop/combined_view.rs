@@ -2,10 +2,14 @@
 //! figure on screen, and its sidebar sections and history.
 use super::shared_plots::{PlotData, SharedPlots};
 use super::{
-    plot_controls::visual_controls,
+    plot_controls::{
+        style_editor::{style_controls, StyleContext},
+        visual_controls, StyleItem,
+    },
     plot_render::{
         combined::{
-            automatic_columns, part_axes, place, row_tops, CombinedFigure, PartCell, PreparedPart,
+            automatic_columns, figure_series, part_axes, place, row_tops, CombinedFigure, PartCell,
+            PreparedPart,
         },
         export, render_bitmap, ExportFormat, LayoutSpace, PreparedPlot,
     },
@@ -20,7 +24,7 @@ use sensor_workbench::{
     },
     line_plot::{column_unit, prepare_plot},
     model::{Revision, ViewPane},
-    plot_view::{LegendPosition, PlotType},
+    plot_view::{ErrorBand, HistogramLayout, LegendPosition, PlotComponents, PlotType},
     records::ReadCancellation,
     table_view::{TableEdit, TableLayout},
 };
@@ -38,6 +42,7 @@ pub(super) enum FigureSection {
     Legend,
     Visual,
     Canvas,
+    Style,
     Export,
     History,
 }
@@ -50,6 +55,7 @@ impl FigureSection {
             FigureEdit::Legend { .. } => Self::Legend,
             FigureEdit::Visual { .. } => Self::Visual,
             FigureEdit::Canvas { .. } => Self::Canvas,
+            FigureEdit::Style { .. } => Self::Style,
         }
     }
 }
@@ -60,6 +66,8 @@ struct FigureControls {
     applied: FigureSettings,
     /// Why a part could not be refreshed from its source, if it could not.
     refresh_problem: Option<String>,
+    /// The component selected under Style.
+    style_item: StyleItem,
 }
 
 impl FigureControls {
@@ -68,6 +76,7 @@ impl FigureControls {
             draft: settings.clone(),
             applied: settings,
             refresh_problem: None,
+            style_item: StyleItem::default(),
         }
     }
 }
@@ -856,7 +865,9 @@ impl Desktop {
             .entry(view)
             .or_insert_with(|| FigureControls::new(history.settings()));
         if controls.applied != history.settings() {
+            let style_item = controls.style_item;
             *controls = FigureControls::new(history.settings());
+            controls.style_item = style_item;
         }
         // How the prepared parts would share axes, once prepared: as the
         // options are typed, and whether they can at all.
@@ -889,6 +900,7 @@ impl Desktop {
                 (Legend, "Legend", Amber),
                 (Visual, "Visual", Blue),
                 (Canvas, "Canvas", Green),
+                (Style, "Style", Purple),
                 (Export, "Export", Teal),
                 (History, "History", Amber),
             ]
@@ -1206,10 +1218,7 @@ impl Desktop {
                 }
                 Canvas => {
                     let canvas = &mut controls.draft.canvas;
-                    ui.horizontal(|ui| {
-                        ui.label("Background colour");
-                        ui.color_edit_button_srgb(&mut canvas.background);
-                    });
+                    ui.weak("The background colour is set under Style.");
                     ui.checkbox(&mut canvas.major_grid, "Show major gridlines");
                     ui.checkbox(&mut canvas.minor_grid, "Show minor gridlines");
                     if ui
@@ -1223,6 +1232,108 @@ impl Desktop {
                             canvas: canvas.clone(),
                         }));
                     }
+                }
+                Style => {
+                    let applied = &controls.applied;
+                    let overlay = applied.options.mode == FigureMode::Overlay;
+                    let parts: Vec<&PreparedPart> = figures
+                        .drawn
+                        .as_ref()
+                        .map(|drawn| {
+                            drawn
+                                .cells
+                                .iter()
+                                .filter_map(|cell| match cell {
+                                    PartCell::Ready(part) => Some(&**part),
+                                    _ => None,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut part_types: Vec<PlotType> = Vec::new();
+                    for part in &parts {
+                        let plot_type = part.settings.general.plot_type;
+                        if !part_types.contains(&plot_type) {
+                            part_types.push(plot_type);
+                        }
+                    }
+                    if part_types.is_empty() {
+                        part_types.push(PlotType::Line);
+                    }
+                    let components =
+                        |pick: &dyn Fn(&PreparedPart) -> bool| parts.iter().any(|part| pick(part));
+                    let automatic = PlotComponents::default();
+                    let context = StyleContext {
+                        plot_type: part_types[0],
+                        time_x: components(&|part| matches!(part_axes(part, "").x, PartX::Time)),
+                        shared_date: true,
+                        legend: (!applied.legend.per_part || overlay) && applied.legend.legend.show,
+                        panels: components(&|part| {
+                            part.settings.panel_variables().next().is_some()
+                        }),
+                        background: applied.canvas.background,
+                        font: applied.visual.font,
+                        axis_label_size: applied.visual.axis_label_size,
+                        tick_label_size: applied.visual.tick_label_size,
+                        legend_size: applied.visual.legend_size,
+                        x_title: "",
+                        y_title: "",
+                        series: figure_series(&parts, overlay, controls.draft.style.series.palette),
+                        marker_size: automatic.marker_size,
+                        marker_opacity: automatic.marker_opacity,
+                        band_opacity: automatic.band_opacity,
+                        band: components(&|part| part.settings.components.band != ErrorBand::None),
+                        step: components(&|part| {
+                            part.settings.components.histogram == HistogramLayout::Step
+                        }),
+                        overlaid: false,
+                        figure: true,
+                        part_labels: applied.options.labels != PartLabels::None,
+                        part_types,
+                        references: components(&|part| !part.settings.references.lines.is_empty()),
+                        colormap: parts
+                            .iter()
+                            .find(|part| part.settings.general.plot_type == PlotType::Heatmap)
+                            .map_or(automatic.colormap, |part| part.settings.components.colormap),
+                    };
+                    ui.weak(
+                        "Settings made here apply to every plot in the figure, over the plot's \
+                         own; those left automatic keep each plot's.",
+                    );
+                    style_controls(
+                        ui,
+                        &mut controls.draft.style,
+                        &mut controls.style_item,
+                        &context,
+                    );
+                    let valid = controls.draft.style.validate();
+                    if let Err(error) = &valid {
+                        ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                controls.draft.style != Default::default(),
+                                egui::Button::new("Reset all styles"),
+                            )
+                            .clicked()
+                        {
+                            controls.draft.style = Default::default();
+                        }
+                        if ui
+                            .add_enabled(
+                                idle && valid.is_ok()
+                                    && controls.draft.style != controls.applied.style,
+                                egui::Button::new("Apply style"),
+                            )
+                            .clicked()
+                        {
+                            action = Some(FigureAction::Apply(FigureEdit::Style {
+                                style: Box::new(controls.draft.style.clone()),
+                            }));
+                        }
+                    });
                 }
                 Export => {
                     ui.weak(

@@ -1,4 +1,4 @@
-use super::plot_render::styled::{draw_marker, opaque, Stroke, Swatch};
+use super::plot_render::styled::{draw_marker, Stroke, Swatch};
 use anyhow::{anyhow, Result};
 use plotters::{
     coord::Shift,
@@ -14,19 +14,6 @@ pub(super) struct LegendLook {
     pub border: Stroke,
     pub text: RGBAColor,
     pub pixel_scale: f64,
-}
-
-impl LegendLook {
-    /// The automatic look: the background behind a faint frame, and text in
-    /// the foreground colour.
-    pub fn automatic(background: RGBColor, foreground: RGBColor, pixel_scale: f64) -> Self {
-        Self {
-            fill: opaque(background),
-            border: Stroke::new(foreground.mix(0.3), 1.0),
-            text: opaque(foreground),
-            pixel_scale,
-        }
-    }
 }
 
 /// How a legend entry shows its series.
