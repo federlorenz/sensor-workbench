@@ -200,7 +200,25 @@ cargo run --locked
    - **Bar** shows a statistic for each category: mean (the default), median,
      sum, count, minimum or maximum. Groups sit side by side, or stacked.
      Bars of means can show error bars: standard deviation, standard error,
-     or a 95% confidence interval (1.96 standard errors).
+     or a 95% confidence interval (1.96 standard errors). Groups share a
+     category only with the groups that have a value there, so a household
+     that belongs to one group has its bar on the centre.
+     - **Style** → **Points** draws a point for each category's statistic,
+       with its error bar, in place of a bar (a point-range plot). Points
+       float at their values, so the value axis need not reach zero, and
+       take the series' marker shape and size under **Style**; they never
+       stack.
+     - **Horizontal** lays the plot on its side: categories down the Y
+       axis, the first at the top, and values along X. The value limits,
+       the value axis's log scale and reference lines at Y values turn with
+       it, so a guideline stays on the value axis; under **Axes** they show
+       as **X from**, **X to** and **Log X**. Titles go with what they name.
+       **Style** still styles the axes where they are drawn: its X axis is
+       the bottom one. Horizontal bars cannot be overlaid in a combined
+       figure.
+     - **Order** → **By value, rising** or **falling** sorts the categories
+       by their mean value across the groups, after the statistic;
+       categories without values go last.
    - **Histogram** counts each Y column's readings in equal bins (20 by
      default) shared by every group and panel, overlaid, stacked or as steps,
      as counts, percentages or densities. **Share of** sets what percentages

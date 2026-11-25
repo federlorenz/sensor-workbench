@@ -11,10 +11,10 @@ use sensor_workbench::{
     dataset::FieldKind,
     line_plot::{band_issue, validate_plot},
     plot_view::{
-        heatmap_axis, numerical, BarStatistic, ErrorBand, ErrorBars, HistogramBasis,
-        HistogramLayout, HistogramScale, HistogramView, LegendPosition, LineStyle, PlotAxes,
-        PlotComponents, PlotEdit, PlotLegend, PlotReferences, PlotSettings, PlotType, PlotVisual,
-        ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
+        heatmap_axis, numerical, BarOrder, BarStatistic, BarStyle, ErrorBand, ErrorBars,
+        HistogramBasis, HistogramLayout, HistogramScale, HistogramView, LegendPosition, LineStyle,
+        PlotAxes, PlotComponents, PlotEdit, PlotLegend, PlotReferences, PlotSettings, PlotType,
+        PlotVisual, ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
     },
     table_view::TableEdit,
 };
@@ -359,6 +359,7 @@ fn axes_controls(
     plot_type: PlotType,
     time_x: bool,
     agreement: bool,
+    horizontal: bool,
     axes: &mut PlotAxes,
 ) {
     let numeric_x = !plot_type.categorical_x();
@@ -384,10 +385,18 @@ fn axes_controls(
     egui::Grid::new("axis_limits")
         .num_columns(2)
         .show(ui, |ui| {
-            field(ui, numeric_x, "X from", &mut axes.x_min, x_hint);
-            field(ui, numeric_x, "X to", &mut axes.x_max, x_hint);
-            field(ui, numeric_y, "Y from", &mut axes.y_min, "automatic");
-            field(ui, numeric_y, "Y to", &mut axes.y_max, "automatic");
+            if horizontal {
+                // On their side, bars' value limits are along X.
+                field(ui, true, "X from", &mut axes.y_min, "automatic");
+                field(ui, true, "X to", &mut axes.y_max, "automatic");
+                field(ui, false, "Y from", &mut axes.x_min, x_hint);
+                field(ui, false, "Y to", &mut axes.x_max, x_hint);
+            } else {
+                field(ui, numeric_x, "X from", &mut axes.x_min, x_hint);
+                field(ui, numeric_x, "X to", &mut axes.x_max, x_hint);
+                field(ui, numeric_y, "Y from", &mut axes.y_min, "automatic");
+                field(ui, numeric_y, "Y to", &mut axes.y_max, "automatic");
+            }
         });
     if plot_type == PlotType::Line && time_x {
         ui.weak("Times are dates such as 2026-03-01, optionally with a time.");
@@ -400,6 +409,13 @@ fn axes_controls(
         "Times, categories and heatmap rows have no log scale."
     };
     ui.horizontal(|ui| {
+        if horizontal {
+            // The value axis's log scale, kept as Y, shows along X.
+            ui.add(egui::Checkbox::new(&mut axes.y_log, "Log X"));
+            ui.add_enabled(false, egui::Checkbox::new(&mut axes.x_log, "Log Y"))
+                .on_disabled_hover_text(why);
+            return;
+        }
         ui.add_enabled(
             PlotAxes::x_log_applies(plot_type, time_x) && !agreement,
             egui::Checkbox::new(&mut axes.x_log, "Log X"),
@@ -430,9 +446,13 @@ fn references_controls(
     ui: &mut egui::Ui,
     plot_type: PlotType,
     time_x: bool,
+    horizontal: bool,
     references: &mut PlotReferences,
 ) {
     let categorical = matches!(plot_type, PlotType::Box | PlotType::Bar);
+    if horizontal {
+        ui.weak("With horizontal bars, lines at Y values run up the plot, along the value axis.");
+    }
     let width = (ui.available_width() - 70.0).max(80.0);
     let mut remove = None;
     for (index, line) in references.lines.iter_mut().enumerate() {
@@ -671,8 +691,35 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                 BarStatistic::ALL,
                 BarStatistic::label,
             );
-            ui.checkbox(&mut components.stacked_bars, "Stack groups");
-            let means = components.statistic == BarStatistic::Mean && !components.stacked_bars;
+            choose(
+                ui,
+                "Style",
+                &mut components.bar_style,
+                BarStyle::ALL,
+                BarStyle::label,
+            );
+            ui.checkbox(&mut components.horizontal, "Horizontal")
+                .on_hover_text(
+                    "Categories down the Y axis and values along X. Value limits, the value \
+                     axis's log scale and reference lines at values turn with the bars.",
+                );
+            choose(
+                ui,
+                "Order",
+                &mut components.bar_order,
+                BarOrder::ALL,
+                BarOrder::label,
+            );
+            if components.bar_order != BarOrder::Categories {
+                ui.weak("Categories by their mean across the groups.");
+            }
+            let points = components.bar_style == BarStyle::Points;
+            ui.add_enabled(
+                !points,
+                egui::Checkbox::new(&mut components.stacked_bars, "Stack groups"),
+            )
+            .on_disabled_hover_text("Points sit side by side.");
+            let means = components.statistic == BarStatistic::Mean && !components.stacks_bars();
             ui.add_enabled_ui(means, |ui| {
                 choose(
                     ui,
@@ -683,7 +730,7 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                 );
             })
             .response
-            .on_disabled_hover_text("Error bars show on unstacked bars of means.");
+            .on_disabled_hover_text("Error bars show on unstacked bars or points of means.");
         }
     }
 }
@@ -1040,7 +1087,8 @@ impl Desktop {
                         let agreement = plot_type == PlotType::Scatter
                             && controls.applied.components.scatter_view == ScatterView::Agreement;
                         let axes = &mut controls.draft.axes;
-                        axes_controls(ui, plot_type, time_x, agreement, axes);
+                        let horizontal = controls.applied.components.lies_horizontal(plot_type);
+                        axes_controls(ui, plot_type, time_x, agreement, horizontal, axes);
                         let valid = axes
                             .x_limits(plot_type, time_x)
                             .and(axes.y_limits_for(plot_type));
@@ -1058,7 +1106,8 @@ impl Desktop {
                     } else if section == References {
                         let plot_type = controls.applied.general.plot_type;
                         let references = &mut controls.draft.references;
-                        references_controls(ui, plot_type, time_x, references);
+                        let horizontal = controls.applied.components.lies_horizontal(plot_type);
+                        references_controls(ui, plot_type, time_x, horizontal, references);
                         let valid = references.resolve(plot_type, time_x);
                         if let Err(error) = &valid {
                             ui.colored_label(ui.visuals().error_fg_color, error.to_string());
@@ -1120,6 +1169,11 @@ impl Desktop {
                             part_types: vec![applied.general.plot_type],
                             references: !applied.references.lines.is_empty(),
                             colormap: applied.components.colormap,
+                            horizontal: applied
+                                .components
+                                .lies_horizontal(applied.general.plot_type),
+                            bar_points: applied.general.plot_type == PlotType::Bar
+                                && applied.components.bar_style == BarStyle::Points,
                         };
                         style_editor::style_controls(
                             ui,

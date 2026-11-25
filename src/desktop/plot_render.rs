@@ -27,10 +27,10 @@ use sensor_workbench::{
     line_plot::{LineIdentity, PlotSeries as PreparedSeries, SeriesData},
     plot_style::{Dash, LineLook, Marker, Over, Palette, PlotStyle, Rotation, SeriesStyle},
     plot_view::{
-        arrange_panels, typed_title, BarStatistic, HistogramLayout, HistogramView, LegendPosition,
-        LineStyle, PanelKey, PanelRef, PlotAxes, PlotCanvas, PlotComponents, PlotGeneral,
-        PlotLegend, PlotReferences, PlotType, PlotVisual, Reference, ReferenceAxis, ReferenceLine,
-        ScatterFit, ScatterView,
+        arrange_panels, typed_title, BarOrder, BarStatistic, BarStyle, HistogramLayout,
+        HistogramView, LegendPosition, LineStyle, PanelKey, PanelRef, PlotAxes, PlotCanvas,
+        PlotComponents, PlotGeneral, PlotLegend, PlotReferences, PlotType, PlotVisual, Reference,
+        ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
     },
     query::display_view_cell,
     records,
@@ -992,6 +992,9 @@ struct Bar {
     /// How far the error bar reaches below and above the top: the same
     /// both ways, until put on a log scale.
     error: Option<(f64, f64)>,
+    /// The offset from its category's centre and the width of its slot,
+    /// among the groups with a value there, in place of its series' slot.
+    place: Option<(f64, f64)>,
 }
 
 #[derive(Clone)]
@@ -1019,8 +1022,12 @@ struct Geometry {
     /// use, for side-by-side boxes and bars.
     slots: Vec<(f64, f64)>,
     edges: Vec<f64>,
-    /// A heatmap's row names, by position from the bottom.
+    /// A heatmap's row names, or a horizontal bar plot's categories, by
+    /// position from the bottom.
     rows: Vec<String>,
+    /// A bar plot on its side: categories up the Y axis, from the first at
+    /// the top, and values along X.
+    horizontal: bool,
     /// The range of a heatmap's cell values, across every panel.
     cell_range: Option<(f64, f64)>,
     /// Whether every heatmap cell holds one reading, such as an aggregated
@@ -1231,8 +1238,23 @@ fn panel_ranges(
     // switch from a line plot, are reported where they can be changed.
     let under_axes = |error: anyhow::Error| anyhow!("{error}. Change it under Axes.");
     let time_x = matches!(geometry.x_axis, XAxis::Time);
-    let x_limits = axes.x_limits(plot_type, time_x).map_err(under_axes)?;
-    let y_limits = axes.y_limits_for(plot_type).map_err(under_axes)?;
+    let (x_limits, y_limits) = if geometry.horizontal {
+        // Value limits, typed as Y, turn with the bars to X, on the value
+        // axis's scale.
+        let values = PlotAxes {
+            y_log: axes.x_log,
+            ..axes.clone()
+        };
+        (
+            values.y_limits_for(plot_type).map_err(under_axes)?,
+            (None, None),
+        )
+    } else {
+        (
+            axes.x_limits(plot_type, time_x).map_err(under_axes)?,
+            axes.y_limits_for(plot_type).map_err(under_axes)?,
+        )
+    };
     // Each panel's ranges: from all series when panels share an axis, or from
     // its own; padded as Matplotlib pads them (not past zero for bars and
     // histograms, whose sticky edges keep them on it); then any typed limits.
@@ -1267,6 +1289,29 @@ fn panel_ranges(
                     ReferenceAxis::Y => &mut y,
                 };
                 *range = (range.0.min(low), range.1.max(high));
+            }
+            // A horizontal bar plot's values run along X: padded, not past
+            // zero for bars; its categories, up Y, show exactly.
+            if geometry.horizontal {
+                let padded_x = padded(x);
+                let x = (
+                    if geometry.zero_based && x.0 >= 0.0 {
+                        x.0
+                    } else {
+                        padded_x.0
+                    },
+                    if geometry.zero_based && x.1 <= 0.0 {
+                        x.1
+                    } else {
+                        padded_x.1
+                    },
+                );
+                let x = (x_limits.0.unwrap_or(x.0), x_limits.1.unwrap_or(x.1));
+                anyhow::ensure!(
+                    x.0 < x.1,
+                    "The value limits leave no range: set the other limit too"
+                );
+                return Ok((x, y));
             }
             let x = match plot_type {
                 // Lines span their readings; a single time gets two seconds.
@@ -1342,6 +1387,16 @@ impl PreparedPlot {
             log_marks(&mut built.marks, &mut built.extents);
             built.zero_based = false;
         }
+        if components.lies_horizontal(self.general.plot_type) {
+            if let XAxis::Categories(names) = &built.x_axis {
+                built.rows = names.iter().rev().cloned().collect();
+            }
+            built.x_axis = XAxis::Numeric;
+            built.horizontal = true;
+            for extent in &mut built.extents {
+                *extent = (extent.1, extent.0);
+            }
+        }
         let geometry = std::sync::Arc::new(built);
         *cache = Some((key, geometry.clone()));
         Ok(geometry)
@@ -1383,7 +1438,7 @@ fn geometry(
     let categories = (-0.5, category_names.len() as f64 - 0.5);
     // Side-by-side slots within each category, among a panel's series.
     let mut slots = vec![(0.0, 0.8); series.len()];
-    let stacked = plot.general.plot_type == PlotType::Bar && components.stacked_bars;
+    let stacked = plot.general.plot_type == PlotType::Bar && components.stacks_bars();
     if matches!(plot.general.plot_type, PlotType::Box | PlotType::Bar) && !stacked {
         for panel in panels {
             let width = 0.8 / panel.series.len() as f64;
@@ -1648,11 +1703,80 @@ fn geometry(
                                 bottom: 0.0,
                                 top: value,
                                 error,
+                                place: None,
                             })
                         })
                         .collect()
                 })
                 .collect();
+            // Categories by their mean value across the groups, when sorted;
+            // categories without values go last.
+            let mut category_names = category_names;
+            if components.bar_order != BarOrder::Categories {
+                let mut totals = vec![(0.0, 0_usize); category_names.len()];
+                for bar in bars.iter().flatten() {
+                    if bar.top.is_finite() {
+                        totals[bar.category].0 += bar.top;
+                        totals[bar.category].1 += 1;
+                    }
+                }
+                let key = |index: usize| {
+                    let (sum, count) = totals[index];
+                    (count > 0).then(|| sum / count as f64)
+                };
+                let mut order: Vec<usize> = (0..category_names.len()).collect();
+                order.sort_by(|&a, &b| match (key(a), key(b)) {
+                    (Some(a), Some(b)) if components.bar_order == BarOrder::Rising => {
+                        a.total_cmp(&b)
+                    }
+                    (Some(a), Some(b)) => b.total_cmp(&a),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                });
+                let mut rank = vec![0; order.len()];
+                for (place, &old) in order.iter().enumerate() {
+                    rank[old] = place;
+                }
+                for bar in bars.iter_mut().flatten() {
+                    bar.category = rank[bar.category];
+                }
+                category_names = order
+                    .iter()
+                    .map(|&old| category_names[old].clone())
+                    .collect();
+            }
+            // Bars and points share their category only with the groups that
+            // have a value there, so a group's lone bar sits on the centre.
+            // Where every group has one, they sit in their series' slots.
+            let span = if components.bar_style == BarStyle::Points {
+                0.6
+            } else {
+                0.8
+            };
+            if !stacked {
+                for panel in panels {
+                    for category in 0..category_names.len() {
+                        let present: Vec<usize> = panel
+                            .series
+                            .iter()
+                            .copied()
+                            .filter(|&index| bars[index].iter().any(|bar| bar.category == category))
+                            .collect();
+                        let width = span / present.len().max(1) as f64;
+                        for (position, &index) in present.iter().enumerate() {
+                            for bar in &mut bars[index] {
+                                if bar.category == category {
+                                    bar.place = Some((
+                                        -span / 2.0 + width * (position as f64 + 0.5),
+                                        width,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if stacked {
                 // Positive values stack upwards from zero and negative ones
                 // downwards, in each panel.
@@ -1673,15 +1797,24 @@ fn geometry(
                     }
                 }
             }
+            let zero = components.bar_style == BarStyle::Bars;
             for bars in bars {
-                let y = union(std::iter::once((0.0, 0.0)).chain(bars.iter().map(|bar| {
-                    let (down, up) = bar.error.unwrap_or((0.0, 0.0));
-                    (bar.top - down, bar.top + up)
-                })));
+                let y = union(
+                    zero.then_some((0.0, 0.0))
+                        .into_iter()
+                        .chain(bars.iter().map(|bar| {
+                            let (down, up) = bar.error.unwrap_or((0.0, 0.0));
+                            (bar.top - down, bar.top + up)
+                        })),
+                );
                 extents.push((categories, y));
                 marks.push(Marks::Bars(bars));
             }
-            (XAxis::Categories(category_names), true)
+            // Points float at their values, so their axis need not reach zero.
+            (
+                XAxis::Categories(category_names),
+                components.bar_style == BarStyle::Bars,
+            )
         }
     };
     Ok(Geometry {
@@ -1692,6 +1825,7 @@ fn geometry(
         slots,
         edges,
         rows,
+        horizontal: false,
         cell_range,
         single_readings,
     })
@@ -1954,9 +2088,16 @@ fn draw_error_bar<DB: DrawingBackend>(
     let draw_error = |error| anyhow!("{error}");
     area.draw(&PathElement::new([from, to], style))
         .map_err(draw_error)?;
+    // Caps across the bar: level on an upright bar, upright on a level one.
+    let upright = from.0 == to.0;
     for ((x, y), cap) in [from, to].into_iter().zip(caps) {
         if cap > 0 {
-            area.draw(&PathElement::new([(x - cap, y), (x + cap, y)], style))
+            let ends = if upright {
+                [(x - cap, y), (x + cap, y)]
+            } else {
+                [(x, y - cap), (x, y + cap)]
+            };
+            area.draw(&PathElement::new(ends, style))
                 .map_err(draw_error)?;
         }
     }
@@ -2127,8 +2268,16 @@ fn draw_plot<DB: DrawingBackend>(
     );
     let panel_variables: &[String] = panel_variables;
     // Along log axes, the plot's values as log10, from here on.
-    let (logged, scaled_axes) = on_scales(plot, axes, components)?;
+    let (logged, mut scaled_axes) = on_scales(plot, axes, components)?;
     let plot = logged.as_deref().unwrap_or(plot);
+    // A horizontal bar plot's values, and their log scale set as Y, run
+    // along X.
+    let horizontal = components.lies_horizontal(plot.general.plot_type);
+    let value_log = scaled_axes.y_log;
+    if horizontal {
+        scaled_axes.x_log = value_log;
+        scaled_axes.y_log = false;
+    }
     let axes = &scaled_axes;
     let marks = series_marks(plot, colors, panel_variables, &style.series);
     let colormap = style.heatmap.colormap.unwrap_or(components.colormap);
@@ -2213,10 +2362,28 @@ fn draw_plot<DB: DrawingBackend>(
     let gap = px(10);
     let stroke = px(2).max(1) as u32;
     let hairline = px(1).max(1) as u32;
-    let geometry = plot.geometry(components, &panels, panel_variables, axes.y_log)?;
+    let geometry = plot.geometry(components, &panels, panel_variables, value_log)?;
     let plot_type = plot.general.plot_type;
+    // Lines at values turn with horizontal bars: they run up the plot.
+    let turned;
+    let (references, resolve_as) = if horizontal {
+        turned = PlotReferences {
+            lines: references
+                .lines
+                .iter()
+                .filter(|line| line.axis == ReferenceAxis::Y)
+                .map(|line| ReferenceLine {
+                    axis: ReferenceAxis::X,
+                    ..line.clone()
+                })
+                .collect(),
+        };
+        (&turned, PlotType::Scatter)
+    } else {
+        (references, plot_type)
+    };
     let references = references
-        .resolve(plot_type, matches!(geometry.x_axis, XAxis::Time))
+        .resolve(resolve_as, matches!(geometry.x_axis, XAxis::Time))
         .and_then(|references| scaled_references(references, axes))
         .map_err(|error| anyhow!("{error}. Change it under Reference lines."))?;
     let mut ranges = panel_ranges(plot_type, &geometry, &panels, axes, &references)?;
@@ -2296,8 +2463,16 @@ fn draw_plot<DB: DrawingBackend>(
         )
     };
     let y_label = y_axis_title(plot, components, axes, style);
+    // Titles go with what they name: on its side, a bar plot's values are
+    // titled along X and its categories up Y.
+    let (x_label, y_label) = if horizontal {
+        (y_label, x_label)
+    } else {
+        (x_label, y_label)
+    };
     let legend_key = match plot_type {
         PlotType::Line => LegendKey::Line,
+        PlotType::Bar if components.bar_style == BarStyle::Points => LegendKey::Marker,
         PlotType::Histogram if components.histogram_view == HistogramView::Exceedance => {
             LegendKey::Line
         }
@@ -2367,7 +2542,9 @@ fn draw_plot<DB: DrawingBackend>(
     // A log axis's ticks, no more than Plotters' own number on a linear one.
     let y_log_ticks = |low: f64, high: f64| log_ticks(low, high, |ticks| ticks.len() <= 8);
     // The widest Y tick label of any panel sets the label area for all.
-    let y_labels: Vec<String> = if heatmap {
+    // Heatmap rows, or the categories of bars on their side, name Y ticks.
+    let rows_y = heatmap || horizontal;
+    let y_labels: Vec<String> = if rows_y {
         geometry.rows.clone()
     } else if axes.y_log {
         ranges
@@ -2656,7 +2833,7 @@ fn draw_plot<DB: DrawingBackend>(
             .get_pixel_range();
             // Y ticks: Plotters' own for numbers, or each heatmap row whose
             // label has room, every second row's if not, and so on.
-            let (y_major, y_minor) = if heatmap {
+            let (y_major, y_minor) = if rows_y {
                 let rows = geometry.rows.len().max(1);
                 let per_row = f64::from(measured_y.end - measured_y.start) / rows as f64;
                 let needed = f64::from(tick_height + px(2));
@@ -2931,7 +3108,7 @@ fn draw_plot<DB: DrawingBackend>(
                     major_positions.insert(key);
                     // Categories get no vertical gridlines, which would run
                     // through their boxes and bars.
-                    if canvas.major_grid && !(categorical && key.0) {
+                    if canvas.major_grid && !(categorical && key.0) && !(rows_y && !key.0) {
                         major_grid.draw(area, &[start, end], pixel_scale)?;
                     }
                     Ok::<_, anyhow::Error>(())
@@ -3037,7 +3214,7 @@ fn draw_plot<DB: DrawingBackend>(
                     if y_tick_mark > 0 {
                         y_tick.draw(area, &[(left - y_tick_mark, y), (left, y)], pixel_scale)?;
                     }
-                    let label = if heatmap {
+                    let label = if rows_y {
                         geometry
                             .rows
                             .get(value.round() as usize)
@@ -3289,12 +3466,54 @@ fn draw_plot<DB: DrawingBackend>(
                         }
                     }
                     Marks::Bars(bars) => {
-                        let half = slot / 2.0;
+                        let points = components.bar_style == BarStyle::Points;
+                        let last = geometry.rows.len().saturating_sub(1) as f64;
+                        // Where a category and value sit: categories along X,
+                        // or up Y from the first at the top on their side.
+                        let at = |category: f64, value: f64| {
+                            if horizontal {
+                                (value, last - category)
+                            } else {
+                                (category, value)
+                            }
+                        };
                         for bar in bars {
-                            let centre = bar.category as f64 + offset;
-                            if let Some([a, b]) = window
-                                .rectangle((centre - half, bar.top), (centre + half, bar.bottom))
-                            {
+                            let (shift, width) = bar.place.unwrap_or((offset, slot));
+                            let centre = bar.category as f64 + shift;
+                            let half = width / 2.0;
+                            // A point's error bar lies beneath it.
+                            if let (true, Some((down, up))) = (points, bar.error) {
+                                let ends = [at(centre, bar.top - down), at(centre, bar.top + up)];
+                                if let Some((from, to)) = window.segment(ends[0], ends[1]) {
+                                    // A cap marks the end of the interval, so
+                                    // a clipped end gets none.
+                                    let cap = |end, shown| if end == shown { px(4) } else { 0 };
+                                    draw_error_bar(
+                                        area,
+                                        [to_pixel(from.0, from.1), to_pixel(to.0, to.1)],
+                                        [cap(ends[0], from), cap(ends[1], to)],
+                                        foreground.stroke_width(hairline),
+                                    )?;
+                                }
+                            }
+                            if points {
+                                let point = at(centre, bar.top);
+                                if window.contains(point) {
+                                    let radius = px(mark.marker_size.unwrap_or(4)).max(1);
+                                    draw_marker(
+                                        area,
+                                        to_pixel(point.0, point.1),
+                                        radius,
+                                        mark.marker,
+                                        mark.faded(1.0),
+                                    )?;
+                                }
+                                continue;
+                            }
+                            if let Some([a, b]) = window.rectangle(
+                                at(centre - half, bar.top),
+                                at(centre + half, bar.bottom),
+                            ) {
                                 let corners = (to_pixel(a.0, a.1), to_pixel(b.0, b.1));
                                 let fill = match mark.opacity {
                                     Some(opacity) => color.mix(opacity).filled(),
@@ -3306,11 +3525,11 @@ fn draw_plot<DB: DrawingBackend>(
                                     outline.draw_box(area, corners, pixel_scale)?;
                                 }
                             }
+                            // Error bars above the bars, as Matplotlib draws
+                            // them.
                             if let Some((down, up)) = bar.error {
-                                let ends = [(centre, bar.top - down), (centre, bar.top + up)];
+                                let ends = [at(centre, bar.top - down), at(centre, bar.top + up)];
                                 if let Some((from, to)) = window.segment(ends[0], ends[1]) {
-                                    // A cap marks the end of the interval, so
-                                    // a clipped end gets none.
                                     let cap = |end, shown| if end == shown { px(4) } else { 0 };
                                     draw_error_bar(
                                         area,
@@ -5457,6 +5676,169 @@ mod tests {
             encoder.set_depth(png::BitDepth::Eight);
             encoder.write_header()?.write_image_data(&bytes)?;
         }
+        Ok(())
+    }
+
+    /// A bar plot of points lies on its side, sorted by value: households
+    /// down the Y axis with the highest at the top, each point centred on its
+    /// household as only its group has a value there, values along X with
+    /// their limits, log scale and reference lines.
+    #[test]
+    fn bar_points_lie_horizontal_sorted_by_value() -> Result<()> {
+        use sensor_workbench::plot_view::{
+            BarOrder, BarStyle, ErrorBars, ReferenceAxis, ReferenceLine,
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        let households = [
+            ("Control", "HH-01", 80.0),
+            ("Control", "HH-02", 130.0),
+            ("Control", "HH-03", 60.0),
+            ("Intervention", "HH-04", 40.0),
+            ("Intervention", "HH-05", 95.0),
+            ("Intervention", "HH-06", 30.0),
+        ];
+        for (site, household, level) in households {
+            let folder = root.join(site).join(household);
+            std::fs::create_dir_all(&folder)?;
+            let mut body = String::from("timestamp,pm25\n");
+            for minute in 0..120u32 {
+                let value = level * (0.7 + f64::from(minute % 7) * 0.1);
+                body.push_str(&format!(
+                    "2026-10-01T{:02}:{:02}:00Z,{value:.2}\n",
+                    minute / 60,
+                    minute % 60
+                ));
+            }
+            std::fs::write(folder.join("measure.csv"), body)?;
+        }
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            &root,
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let mut settings = PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Bar,
+                x: vec!["room".into()],
+                y: vec!["particle-monitor_PM2.5".into()],
+                rows: Vec::new(),
+            },
+            groups: ["site".to_owned()].into(),
+            ..PlotSettings::default()
+        };
+        settings.components.bar_style = BarStyle::Points;
+        settings.components.horizontal = true;
+        settings.components.bar_order = BarOrder::Falling;
+        settings.components.error_bars = ErrorBars::Ci95;
+        settings.references.lines = vec![ReferenceLine {
+            axis: ReferenceAxis::Y,
+            value: "15".into(),
+            ..ReferenceLine::default()
+        }];
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &settings)?,
+            settings.general.clone(),
+            vec![None],
+        );
+        let panels = plot_panels(&plot, &[]);
+        let shape = plot.geometry(&settings.components, &panels, &[], false)?;
+        assert!(shape.horizontal && matches!(shape.x_axis, XAxis::Numeric));
+        // From the bottom up: the lowest first, so the highest is at the top.
+        assert_eq!(
+            shape.rows,
+            ["HH-06", "HH-04", "HH-03", "HH-01", "HH-05", "HH-02"]
+        );
+        for marks in &shape.marks {
+            let Marks::Bars(points) = marks else {
+                panic!("points")
+            };
+            assert!(
+                points.iter().all(|point| point.place == Some((0.0, 0.6))),
+                "centred"
+            );
+        }
+        // Values along X, from the points and their error bars, not zero.
+        let ranges = panel_ranges(PlotType::Bar, &shape, &panels, &settings.axes, &[])?;
+        assert!(ranges[0].0 .0 > 15.0 && ranges[0].1 == (-0.5, 5.5));
+        // Value limits, typed as Y, apply along X.
+        let mut limited = settings.axes.clone();
+        limited.y_min = "0".into();
+        limited.y_max = "200".into();
+        let ranges = panel_ranges(PlotType::Bar, &shape, &panels, &limited, &[])?;
+        assert_eq!(ranges[0].0, (0.0, 200.0));
+
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+        let render = |settings: &PlotSettings, name: &str| -> Result<(egui::ColorImage, String)> {
+            let figure = Figure {
+                plot: &plot,
+                legend: &settings.legend,
+                visual: &settings.visual,
+                canvas: &settings.canvas,
+                panel_variables: &[],
+                panel_layout: PanelLayout::default(),
+                colors: &colors,
+                components: &settings.components,
+                axes: &settings.axes,
+                references: &settings.references,
+                style: &PlotStyle::default(),
+            };
+            let path = temp.path().join(format!("{name}.svg"));
+            export(&figure, ExportFormat::Svg, &path)?;
+            let image = render_bitmap(&figure, 96.0)?;
+            if let Some(out) = std::env::var_os("REVIEW_OUT") {
+                let [width, height] = image.size;
+                let bytes: Vec<u8> = image
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [p.r(), p.g(), p.b()])
+                    .collect();
+                let file = std::fs::File::create(
+                    std::path::PathBuf::from(out).join(format!("bars-{name}.png")),
+                )?;
+                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.write_header()?.write_image_data(&bytes)?;
+            }
+            Ok((image, std::fs::read_to_string(path)?))
+        };
+        let (image, svg) = render(&settings, "points-horizontal")?;
+        assert!(svg.contains("HH-02") && svg.contains("Mean particle-monitor_PM2.5"));
+        // The line at 15 runs up the plot: a column of its red.
+        let [width, height] = image.size;
+        let red = egui::Color32::from_rgb(214, 39, 40);
+        let tallest = (0..width)
+            .map(|x| {
+                (0..height)
+                    .filter(|&y| image.pixels[y * width + x] == red)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(tallest > height / 2, "a vertical reference line: {tallest}");
+        // The markers, in each group's colour.
+        for RGBColor(r, g, b) in &colors {
+            let count = image
+                .pixels
+                .iter()
+                .filter(|pixel| **pixel == egui::Color32::from_rgb(*r, *g, *b))
+                .count();
+            assert!(count > 50, "points in {r},{g},{b}");
+        }
+        // Bars on their side, on a log value axis.
+        let mut bars = settings.clone();
+        bars.components.bar_style = BarStyle::Bars;
+        bars.axes.y_log = true;
+        let (_, svg) = render(&bars, "bars-horizontal-log")?;
+        assert!(svg.contains(">\n100\n</text>"), "log ticks along X");
+        // Upright again, in category order.
+        let mut upright = settings.clone();
+        upright.components.horizontal = false;
+        upright.components.bar_order = BarOrder::Categories;
+        render(&upright, "points-upright")?;
         Ok(())
     }
 
