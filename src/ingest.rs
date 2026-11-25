@@ -1437,6 +1437,7 @@ pub fn scan_with_options(
             "timestamp",
             "start",
             "end",
+            ELAPSED,
             "source",
             "source_record",
         ]

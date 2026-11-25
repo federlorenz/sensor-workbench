@@ -140,6 +140,7 @@ impl Plan {
                     "source",
                     "source_record",
                     "length",
+                    crate::model::ELAPSED,
                     IDENTIFIER,
                 ]);
             for name in raw_candidates {

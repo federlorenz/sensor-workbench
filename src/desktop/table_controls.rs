@@ -1938,6 +1938,7 @@ pub(super) fn heading(field: &str) -> &str {
         "timestamp" => "Datetime",
         "timestamp_utc" => "Datetime (UTC)",
         "length" => "Length",
+        "elapsed" => "Elapsed",
         WINDOW_START => "Window start",
         "source" => "Source",
         IDENTIFIER => IDENTIFIER,

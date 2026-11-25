@@ -2682,6 +2682,8 @@ fn draw_plot<DB: DrawingBackend>(
         1.0
     };
     let single = |fields: &[String], several: &str| match fields {
+        // Elapsed time is always in hours.
+        [field] if field == sensor_workbench::model::ELAPSED => format!("{} (h)", heading(field)),
         [field] => heading(field).to_owned(),
         _ => several.to_owned(),
     };
@@ -6339,6 +6341,63 @@ mod tests {
         let longer = format!("{}{next}…", cut.trim_end_matches('…'));
         assert!(width(&longer)? > 80);
         assert_eq!(plot_legend::fit_text(&font, name, 2)?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn lines_over_elapsed_hours_are_titled_in_hours() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        let folder = root.join("Home").join("Kitchen");
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(
+            folder.join("measure.csv"),
+            "timestamp,pm25\n2026-10-01T08:00:00Z,10\n2026-10-01T09:30:00Z,20\n\
+             2026-10-01T11:00:00Z,15\n",
+        )?;
+        let workspace = temp.path().join("cache");
+        let config = Config::load(std::path::Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(&root, &workspace, &config)?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let settings = PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Line,
+                x: vec!["elapsed".into()],
+                y: vec!["particle-monitor_PM2.5".into()],
+                ..PlotGeneral::default()
+            },
+            ..PlotSettings::default()
+        };
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &settings)?,
+            settings.general.clone(),
+            vec![Some("µg/m³".into())],
+        );
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+        let figure = Figure {
+            plot: &plot,
+            legend: &settings.legend,
+            visual: &settings.visual,
+            canvas: &settings.canvas,
+            panel_variables: &[],
+            panel_layout: PanelLayout::default(),
+            colors: &colors,
+            components: &settings.components,
+            axes: &settings.axes,
+            references: &settings.references,
+            style: &PlotStyle::default(),
+        };
+        let path = temp.path().join("elapsed.svg");
+        export(&figure, ExportFormat::Svg, &path)?;
+        let svg = std::fs::read_to_string(&path)?;
+        let has = |text: &str| {
+            svg.contains(&format!(">{text}<")) || svg.contains(&format!(">\n{text}\n<"))
+        };
+        assert!(has("Elapsed (h)"));
+        // Three hours from the first reading, ticked as numbers.
+        let shape = plot.geometry(&settings.components, &plot_panels(&plot, &[]), &[], false)?;
+        assert!(matches!(shape.x_axis, XAxis::Numeric));
+        assert_eq!(shape.extents[0].0, (0.0, 3.0));
         Ok(())
     }
 

@@ -360,6 +360,7 @@ fn axis_label(field: &str) -> &str {
         "timestamp" => "Datetime",
         "timestamp_utc" => "Datetime (UTC)",
         "window_start" => "Window start",
+        crate::model::ELAPSED => "Elapsed",
         _ => calendar_title(field).unwrap_or(field),
     }
 }
@@ -989,6 +990,7 @@ pub fn column_unit(revision: &Revision, table: &TableSettings, field: &str) -> O
         .iter()
         .filter(|field| !field.unit.is_empty())
         .map(|field| (field.name.as_str(), field.unit.as_str()))
+        .chain([(crate::model::ELAPSED, "h")])
         .collect();
     fn resolve(units: &BTreeMap<&str, &str>, table: &TableSettings, field: &str) -> Option<String> {
         if table.column_edits.iter().any(|edit| edit.target() == field) {

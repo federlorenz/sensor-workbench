@@ -544,7 +544,7 @@ fn physical_columns<'a, 'b: 'a>(bindings: impl Iterator<Item = &'a ShardField<'b
             ShardField::Column(name) => {
                 names.insert((*name).to_owned());
             }
-            ShardField::LocalTimestamp(_) => {
+            ShardField::LocalTimestamp(_) | ShardField::Elapsed(_) => {
                 names.insert(crate::model::TIME.to_owned());
             }
             ShardField::Calculated(field) => {
@@ -1126,7 +1126,14 @@ fn view_columns_with_schema(
         };
     }
 
-    let essentials = [IDENTIFIER, "timestamp", "start", "end", "length"];
+    let essentials = [
+        IDENTIFIER,
+        "timestamp",
+        crate::model::ELAPSED,
+        "start",
+        "end",
+        "length",
+    ];
     let simplified = settings.layout == TableLayout::Simplified;
     let schema_metadata = if simplified {
         revision.schema_metadata_names()
@@ -1998,6 +2005,16 @@ impl ViewIndex {
 pub fn display_view_cell(field: &str, value: Value) -> String {
     match (field, value) {
         ("length", Value::Record(millis)) => crate::length::format_duration_ms(millis),
+        // Hours to the nearest 3.6 ms, without trailing zeros.
+        (crate::model::ELAPSED, Value::Number(hours)) if hours.is_finite() => {
+            let text = format!("{hours:.6}");
+            let text = text.trim_end_matches('0').trim_end_matches('.');
+            if text == "-0" {
+                "0".to_owned()
+            } else {
+                text.to_owned()
+            }
+        }
         (_, value) => display_view_value(value),
     }
 }

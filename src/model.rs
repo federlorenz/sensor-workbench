@@ -11,6 +11,8 @@ use std::{
 
 pub const TIME: &str = "_timestamp_utc_ms";
 pub const ROW: &str = "_source_record";
+/// The built-in column of hours since each source's first reading.
+pub const ELAPSED: &str = "elapsed";
 pub const SENSOR: &str = "sensor";
 pub const IDENTIFIER: &str = "identifier";
 pub const VERSION: u32 = 1;
@@ -402,6 +404,7 @@ impl Config {
                 "timestamp",
                 "start",
                 "end",
+                ELAPSED,
                 "source",
                 "source_record"
             ]
@@ -580,6 +583,7 @@ pub fn is_reserved_metadata_name(name: &str) -> bool {
         "start",
         "end",
         "length",
+        ELAPSED,
         "rows",
         "group",
         "statistics",
@@ -1134,6 +1138,7 @@ impl DatasetColumns {
                     "timestamp_utc",
                     "source",
                     "source_record",
+                    ELAPSED,
                     "group",
                     "statistics",
                     "weekday",
@@ -1260,6 +1265,7 @@ impl DatasetColumns {
                 "timestamp_utc",
                 "source",
                 "source_record",
+                ELAPSED,
                 "group",
                 "statistics",
                 "weekday",
