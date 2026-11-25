@@ -233,6 +233,23 @@ cargo run --locked
      guideline, adds each group's share above it in a corner of the plot,
      as in “Kitchen: 92% above 15”. The curves take the series' line width
      and dash under **Style**.
+   - **Paired** draws one line for each pair, such as a household, across
+     the values of a condition column, such as baseline and follow-up.
+     **Conditions (X axis)** and **Pairs (one line each)** each take a
+     text, number or datetime column, and **Y axis** a numeric one. Each
+     line runs through a statistic of the pair's readings at each condition
+     (**Statistic of each pair** under **Components**: mean by default, or
+     median, sum, count, minimum or maximum), breaking where a pair lacks a
+     condition. **Summary line** draws a bold line through the mean
+     (default) or median of the pairs at each condition, or none. Each
+     group, such as a trial arm, and each Y column gets its own block of
+     conditions, side by side and named over its middle in its colour
+     (cut short with "…" when the name is wider than its block); panels
+     split them further. When not every condition's name fits under the
+     axis, every block names the same ones, such as every second. The pairs' lines are faint (35% opacity)
+     and thin, and the summary line bold, from the series' style under
+     **Style**: its opacity and width set the pairs' lines, which the
+     summary line keeps its colour over at 1.75 times the width.
    - **Heatmap** colours a grid of cells: **Columns (X axis)** and **Rows
      (Y axis)** each take a text, number or datetime column, and each cell
      shows a statistic (**Cell statistic**: mean by default, or median, sum,

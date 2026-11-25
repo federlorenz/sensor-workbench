@@ -747,8 +747,8 @@ impl AutoSeries {
                 color,
                 opacity: 100,
                 marker_size: context.marker_size,
-                lines: has(PlotType::Line) || has(PlotType::Histogram),
-                markers: has(PlotType::Scatter) || context.bar_points,
+                lines: has(PlotType::Line) || has(PlotType::Histogram) || has(PlotType::Paired),
+                markers: has(PlotType::Scatter) || has(PlotType::Paired) || context.bar_points,
             };
         }
         Self {
@@ -757,6 +757,7 @@ impl AutoSeries {
                 PlotType::Scatter => context.marker_opacity,
                 PlotType::Box => 80,
                 PlotType::Histogram if context.overlaid => 50,
+                PlotType::Paired => 35,
                 _ => 100,
             },
             marker_size: if context.bar_points {
@@ -764,8 +765,10 @@ impl AutoSeries {
             } else {
                 context.marker_size
             },
-            lines: plot_type == PlotType::Line || plot_type == PlotType::Histogram && context.step,
-            markers: plot_type == PlotType::Scatter || context.bar_points,
+            lines: matches!(plot_type, PlotType::Line | PlotType::Paired)
+                || plot_type == PlotType::Histogram && context.step,
+            markers: matches!(plot_type, PlotType::Scatter | PlotType::Paired)
+                || context.bar_points,
         }
     }
 }

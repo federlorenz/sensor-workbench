@@ -38,7 +38,7 @@ pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
         PlotType::Scatter => "numeric",
         PlotType::Box | PlotType::Bar => "text",
         PlotType::Histogram => "",
-        PlotType::Heatmap => "text, numeric or datetime",
+        PlotType::Heatmap | PlotType::Paired => "text, numeric or datetime",
     };
     let x_count = plot_type.x_columns();
     // Histograms ignore any X columns kept from another plot type.
@@ -80,23 +80,27 @@ pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
             .push("Line plot X columns must all be datetimes, or all numbers.".to_owned());
     }
     let heatmap = plot_type == PlotType::Heatmap;
-    if heatmap {
+    // Heatmap rows, or the column whose values pair readings, one line each.
+    let (role, take) = if heatmap {
+        ("Rows", "row column (Y axis)")
+    } else {
+        ("Pairs", "column to pair readings by, such as a household")
+    };
+    if heatmap || plot_type == PlotType::Paired {
         match plot.general.rows.as_slice() {
             [] => issues
                 .general
-                .push(format!("Select a {x_expected} row column (Y axis).")),
+                .push(format!("Select a {x_expected} {take}.")),
             [column] => match kind(column) {
                 None => issues.general.push(format!(
-                    "Rows: {column} is unavailable in the current view."
+                    "{role}: {column} is unavailable in the current view."
                 )),
                 Some(kind) if !heatmap_axis(kind) => issues
                     .general
-                    .push(format!("Rows: {column} must be {x_expected}.")),
+                    .push(format!("{role}: {column} must be {x_expected}.")),
                 _ => {}
             },
-            _ => issues
-                .general
-                .push("Heatmaps take one row column.".to_owned()),
+            _ => issues.general.push(format!("{role}: select one column.")),
         }
     }
     // A heatmap colours its cells by its Y columns.
@@ -738,7 +742,9 @@ fn prepare_values(
     plot: &PlotSettings,
 ) -> Result<Vec<PlotSeries>> {
     let scatter = plot.general.plot_type == PlotType::Scatter;
-    let heatmap = plot.general.plot_type == PlotType::Heatmap;
+    // Heatmaps and paired plots gather the readings of each column and
+    // row (or pair) value.
+    let heatmap = matches!(plot.general.plot_type, PlotType::Heatmap | PlotType::Paired);
     // Histograms ignore any X columns kept from another plot type.
     let x_fields: &[String] = if plot.general.plot_type == PlotType::Histogram {
         &[]
@@ -845,7 +851,7 @@ fn prepare_values(
             .collect();
         ensure!(
             distinct.len() <= MAX_HEATMAP_VALUES,
-            "The heatmap has {} {axis} ({} distinct values of {}); it shows at most {}. \
+            "The plot has {} {axis} ({} distinct values of {}); it shows at most {}. \
              Aggregate first, such as by a time bin or calendar parts.",
             distinct.len(),
             distinct.len(),

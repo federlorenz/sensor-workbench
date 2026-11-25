@@ -13,16 +13,20 @@ pub enum PlotType {
     Histogram,
     Bar,
     Heatmap,
+    /// One line for each pair, such as a household, across the values of a
+    /// condition column, such as baseline and follow-up.
+    Paired,
 }
 
 impl PlotType {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Line,
         Self::Box,
         Self::Scatter,
         Self::Histogram,
         Self::Bar,
         Self::Heatmap,
+        Self::Paired,
     ];
 
     pub fn label(self) -> &'static str {
@@ -33,6 +37,7 @@ impl PlotType {
             Self::Histogram => "Histogram",
             Self::Bar => "Bar",
             Self::Heatmap => "Heatmap",
+            Self::Paired => "Paired",
         }
     }
 
@@ -43,13 +48,13 @@ impl PlotType {
             Self::Scatter => numerical(kind),
             Self::Box | Self::Bar => kind == FieldKind::Text,
             Self::Histogram => false,
-            Self::Heatmap => heatmap_axis(kind),
+            Self::Heatmap | Self::Paired => heatmap_axis(kind),
         }
     }
 
     /// Whether X takes categories, which show in full without limits.
     pub fn categorical_x(self) -> bool {
-        matches!(self, Self::Box | Self::Bar | Self::Heatmap)
+        matches!(self, Self::Box | Self::Bar | Self::Heatmap | Self::Paired)
     }
 
     /// Box and bar plots take at most one category column, which may be left
@@ -57,7 +62,7 @@ impl PlotType {
     pub fn x_columns(self) -> std::ops::RangeInclusive<usize> {
         match self {
             Self::Line | Self::Scatter => 1..=usize::MAX,
-            Self::Heatmap => 1..=1,
+            Self::Heatmap | Self::Paired => 1..=1,
             Self::Box | Self::Bar => 0..=1,
             Self::Histogram => 0..=0,
         }
@@ -164,6 +169,16 @@ choice! {
 }
 
 choice! {
+    /// The bold line over a paired plot's pairs, through their mean or
+    /// median at each condition.
+    PairSummary {
+        Mean => "Mean",
+        Median => "Median",
+        None => "None",
+    }
+}
+
+choice! {
     /// Error bars on bars that show means.
     ErrorBars {
         None => "None",
@@ -239,6 +254,9 @@ pub struct PlotComponents {
     pub horizontal: bool,
     #[serde(skip_serializing_if = "is_default_choice")]
     pub bar_order: BarOrder,
+    /// A paired plot's summary line across its pairs.
+    #[serde(skip_serializing_if = "is_default_choice")]
+    pub pair_summary: PairSummary,
     /// Draw readings beyond the whiskers, which reach 1.5 times the
     /// interquartile range past the box.
     pub outliers: bool,
@@ -285,6 +303,7 @@ impl Default for PlotComponents {
             bar_style: BarStyle::default(),
             horizontal: false,
             bar_order: BarOrder::default(),
+            pair_summary: PairSummary::default(),
             outliers: true,
             means: false,
             band: ErrorBand::default(),
@@ -660,7 +679,7 @@ impl PlotAxes {
         match plot_type {
             PlotType::Line => !time_x,
             PlotType::Scatter | PlotType::Histogram => true,
-            PlotType::Box | PlotType::Bar | PlotType::Heatmap => false,
+            PlotType::Box | PlotType::Bar | PlotType::Heatmap | PlotType::Paired => false,
         }
     }
 
@@ -675,7 +694,9 @@ impl PlotAxes {
         let time = match plot_type {
             PlotType::Line => time_x,
             PlotType::Scatter | PlotType::Histogram => false,
-            PlotType::Box | PlotType::Bar | PlotType::Heatmap => return Ok((None, None)),
+            PlotType::Box | PlotType::Bar | PlotType::Heatmap | PlotType::Paired => {
+                return Ok((None, None))
+            }
         };
         let log = self.x_log && Self::x_log_applies(plot_type, time_x);
         Self::logged("X", Self::limits("X", &self.x_min, &self.x_max, time)?, log)
@@ -795,7 +816,9 @@ impl ReferenceLine {
         let (axis, time) = match self.axis {
             ReferenceAxis::Y => ("Y", false),
             ReferenceAxis::X => match plot_type {
-                PlotType::Box | PlotType::Bar | PlotType::Heatmap => return Ok(None),
+                PlotType::Box | PlotType::Bar | PlotType::Heatmap | PlotType::Paired => {
+                    return Ok(None)
+                }
                 PlotType::Line => ("X", time_x),
                 PlotType::Scatter | PlotType::Histogram => ("X", false),
             },

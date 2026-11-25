@@ -249,7 +249,7 @@ pub(in crate::desktop) fn figure_colors(
 
 fn legend_key(settings: &PlotSettings) -> LegendKey {
     match settings.general.plot_type {
-        PlotType::Line => LegendKey::Line,
+        PlotType::Line | PlotType::Paired => LegendKey::Line,
         PlotType::Histogram
             if settings.components.histogram_view
                 == sensor_workbench::plot_view::HistogramView::Exceedance =>

@@ -13,8 +13,8 @@ use sensor_workbench::{
     plot_view::{
         heatmap_axis, numerical, BarOrder, BarStatistic, BarStyle, ErrorBand, ErrorBars,
         HistogramBasis, HistogramLayout, HistogramScale, HistogramView, LegendPosition, LineStyle,
-        PlotAxes, PlotComponents, PlotEdit, PlotLegend, PlotReferences, PlotSettings, PlotType,
-        PlotVisual, ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
+        PairSummary, PlotAxes, PlotComponents, PlotEdit, PlotLegend, PlotReferences, PlotSettings,
+        PlotType, PlotVisual, ReferenceAxis, ReferenceLine, ScatterFit, ScatterView,
     },
     table_view::TableEdit,
 };
@@ -251,8 +251,34 @@ impl Controls {
             );
             return;
         }
+        if plot_type == PlotType::Paired {
+            required_picker(
+                ui,
+                "Conditions (X axis)",
+                columns.matching(heatmap_axis),
+                &mut self.draft.general.x,
+            );
+            required_picker(
+                ui,
+                "Pairs (one line each)",
+                columns.matching(heatmap_axis),
+                &mut self.draft.general.rows,
+            );
+            multi_picker(
+                ui,
+                "Y axis",
+                columns.matching(numerical),
+                &mut self.draft.general.y,
+            );
+            ui.weak(
+                "One line for each pair, such as a household, through a statistic of its \
+                 readings at each condition, such as baseline and follow-up. Each group \
+                 gets its own block of conditions, side by side.",
+            );
+            return;
+        }
         match plot_type {
-            PlotType::Histogram | PlotType::Heatmap => {}
+            PlotType::Histogram | PlotType::Heatmap | PlotType::Paired => {}
             PlotType::Box | PlotType::Bar => single_picker(
                 ui,
                 "Categories (X axis)",
@@ -529,6 +555,26 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
         });
     };
     match plot_type {
+        PlotType::Paired => {
+            choose(
+                ui,
+                "Statistic of each pair",
+                &mut components.statistic,
+                BarStatistic::ALL,
+                BarStatistic::label,
+            );
+            choose(
+                ui,
+                "Summary line",
+                &mut components.pair_summary,
+                PairSummary::ALL,
+                PairSummary::label,
+            );
+            ui.weak(
+                "The bold line runs through the mean or median of the pairs at each \
+                 condition.",
+            );
+        }
         PlotType::Line => {
             choose(
                 ui,
