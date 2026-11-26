@@ -1,7 +1,7 @@
 use super::*;
 use crate::table_view::{AggregateStage, Statistic, TimeBin, WINDOW_START};
 
-mod completeness;
+pub(crate) mod completeness;
 mod grouped;
 use std::{collections::BTreeMap, sync::Arc};
 

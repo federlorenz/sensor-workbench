@@ -316,7 +316,9 @@ cargo run --locked
      Coolwarm, sampled from its lookup tables.
      **Write values in cells** writes each cell's value to three
      significant figures, in dark or light text to suit the cell, when every
-     value fits its cell. Each group and each colour column gets its own
+     value fits its cell. **Mark cells below** outlines in red, inside its
+     edges, each cell whose value is below the number typed (a cell too
+     small to outline gets a red stroke across it). Each group and each colour column gets its own
      titled panel, as cells would otherwise cover each other. An axis shows
      at most 1,000 distinct values; aggregate first for more. Axis limits and
      reference lines do not apply to heatmaps, whose axes hold categories.
@@ -835,8 +837,53 @@ sources against their original values, regardless of the table filters.
 Drag either sidebar's inner edge to resize it. The arrow at the top of each
 sidebar collapses it and reopens it at its previous width when space allows.
 **Activity** controls the scan and operation log.
-Plot and Coverage are placeholders. Older table views display imported
+Older table views display imported
 records without applying historical analysis settings.
+
+## Coverages View
+
+A **Coverages View** (**New → Coverages View**) shows how completely each
+monitor recorded a measurement: a map of windows shaded by completeness,
+and a summary. Its settings are in the left sidebar, applied with **Apply
+coverage settings**; they are kept with the view, and with it when saved
+under a name (a coverage saved before it had settings opens with the
+defaults).
+
+- **Measurement**: a numeric column, or **Any reading** (a row logged,
+  whatever it holds).
+- **Window**: an amount of seconds, minutes, hours, days (the default) or
+  weeks; weeks start on Mondays.
+- **Minimum completeness**: the share of its expected readings a window
+  needs to be complete, 75% by default.
+- **Clock**: windows in each source's local time or in UTC.
+- **Name rows by**: source columns, such as a room, that name each
+  monitor's row; monitors sharing a name are told apart by the start of
+  their identifiers. Without any, rows are named by identifier.
+- **Monitors**: every monitor, or those whose chosen source column holds
+  one of the ticked values.
+
+Each monitor is expected to read once per cadence of the measurement (its
+`sampling_seconds`, else the cadence measured at scan, else the
+monitor's) from its first reading until one cadence past its last, as
+Aggregate's `completeness` statistic counts them; a blank value is not a
+reading. Its span is its own, so a monitor that started late is not
+counted against for the time before.
+
+The map is a heatmap of the windows (columns) by monitors (rows), from 0%
+to 100% in the heatmap's colour map, with a window outlined in red when it
+is below the minimum. A window a monitor has no reading in is 0%; windows
+outside a monitor's span are blank. Hovering a cell names the monitor and
+window and gives its readings against those expected. The map shows at
+most 5,000 windows: choose a wider window for more. **Map PNG…** and **Map
+SVG…** export it at a 960-pixel-wide canvas.
+
+The summary gives each monitor's first and last readings (on the map's
+clock), its cadence and where it comes from (hover it), its readings
+against those expected, its completeness over its span, and its complete
+windows out of the windows in its span. Click a column's name to sort by
+it, and again to reverse. **Summary CSV…** exports it, with times in UTC,
+and **Windows CSV…** exports every window of every monitor's span: its
+readings, those expected, its completeness and whether it is complete.
 
 ## File and folder dialogs
 

@@ -19,6 +19,8 @@ use std::path::Path;
 use std::time::Instant;
 
 mod aggregation;
+pub use aggregation::completeness::CadenceOrigin;
+pub(crate) use aggregation::completeness::Expectation;
 pub use aggregation::forget_cached as forget_cached_aggregations;
 pub use aggregation::student_t;
 mod columnar;

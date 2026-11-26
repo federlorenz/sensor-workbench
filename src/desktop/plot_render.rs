@@ -730,6 +730,35 @@ pub(super) struct PanelLayout<'a> {
     pub space: Option<&'a std::cell::Cell<Option<LayoutSpace>>>,
     /// Where to report the tick labels drawn, so they can be reworded.
     pub ticks: Option<&'a std::cell::RefCell<DrawnTicks>>,
+    /// Where to report a heatmap's grid of cells, so a pointer over the
+    /// drawing can tell which cell it is on.
+    pub grid: Option<&'a std::cell::Cell<Option<CellGrid>>>,
+}
+
+/// Where a heatmap's cells lie in the drawing, as shares of its width and
+/// height from its top left, and how many columns and rows they make: the
+/// first row at the top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CellGrid {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub columns: usize,
+    pub rows: usize,
+}
+
+impl CellGrid {
+    /// The column and row (from the top) at a point given as shares of the
+    /// drawing's width and height, if it is on a cell.
+    pub fn cell_at(&self, (x, y): (f64, f64)) -> Option<(usize, usize)> {
+        let column = (x - self.left) / (self.right - self.left);
+        let row = (y - self.top) / (self.bottom - self.top);
+        ((0.0..1.0).contains(&column) && (0.0..1.0).contains(&row)).then_some((
+            (column * self.columns as f64) as usize,
+            (row * self.rows as f64) as usize,
+        ))
+    }
 }
 
 /// The tick labels a drawing showed, as automatic text before any wording of
@@ -4030,6 +4059,41 @@ fn draw_plot<DB: DrawingBackend>(
                     }
                     Marks::Cells(cells) => {
                         let (low, high) = color_range.unwrap_or((0.0, 1.0));
+                        let columns = match &geometry.x_axis {
+                            XAxis::Categories(names) => names.len(),
+                            _ => 0,
+                        };
+                        if let Some(grid) = panel_layout.grid.filter(|_| columns > 0) {
+                            // In shares of the whole drawing, which is the
+                            // canvas at this scale.
+                            let (width, height) = (
+                                f64::from(visual.width) * pixel_scale,
+                                f64::from(visual.height) * pixel_scale,
+                            );
+                            let rows = geometry.rows.len();
+                            let corner = |x: f64, y: f64| {
+                                let (px, py) = to_pixel(x, y);
+                                (
+                                    f64::from(px + base.0) / width,
+                                    f64::from(py + base.1) / height,
+                                )
+                            };
+                            let (left, top) = corner(-0.5, rows as f64 - 0.5);
+                            let (right, bottom) = corner(columns as f64 - 0.5, -0.5);
+                            grid.set(Some(CellGrid {
+                                left,
+                                top,
+                                right,
+                                bottom,
+                                columns,
+                                rows,
+                            }));
+                        }
+                        // Cells below a value are outlined, in red, inside
+                        // their edges.
+                        let below = components.cell_below()?;
+                        let mark_width = px(2).max(1);
+                        let mark = RGBColor(214, 39, 40);
                         let cell_edges = (style.heatmap.edges != LineLook::default()).then(|| {
                             Stroke::new(opaque(foreground), 1.0).styled(&[&style.heatmap.edges])
                         });
@@ -4072,6 +4136,35 @@ fn draw_plot<DB: DrawingBackend>(
                             .map_err(draw_error)?;
                             if let Some(edges) = cell_edges {
                                 edges.draw_box(area, corners, pixel_scale)?;
+                            }
+                            if below.is_some_and(|below| value < below) {
+                                let (left, right) = (
+                                    corners.0 .0.min(corners.1 .0),
+                                    corners.0 .0.max(corners.1 .0),
+                                );
+                                let (top, bottom) = (
+                                    corners.0 .1.min(corners.1 .1),
+                                    corners.0 .1.max(corners.1 .1),
+                                );
+                                // Inset, so neighbours' marks stay apart.
+                                let inset = mark_width;
+                                if right - left > 4 * mark_width && bottom - top > 4 * mark_width {
+                                    area.draw(&Rectangle::new(
+                                        [
+                                            (left + inset, top + inset),
+                                            (right - inset - 1, bottom - inset - 1),
+                                        ],
+                                        mark.stroke_width(mark_width as u32),
+                                    ))
+                                    .map_err(draw_error)?;
+                                } else {
+                                    // Too small to outline: a mark across it.
+                                    area.draw(&PathElement::new(
+                                        vec![(left, bottom), (right, top)],
+                                        mark.stroke_width(1),
+                                    ))
+                                    .map_err(draw_error)?;
+                                }
                             }
                             if written {
                                 // Dark text on light cells, light on dark.

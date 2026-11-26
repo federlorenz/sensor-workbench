@@ -855,6 +855,15 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
             );
             ui.checkbox(&mut components.cell_values, "Write values in cells")
                 .on_hover_text("Three significant figures, where every value fits its cell.");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Mark cells below");
+                ui.add(
+                    egui::TextEdit::singleline(&mut components.cell_below)
+                        .hint_text("none")
+                        .desired_width(60.0),
+                )
+                .on_hover_text("Cells whose value is below this are outlined in red.");
+            });
         }
         PlotType::Bar => {
             choose(

@@ -567,18 +567,46 @@ pub(crate) struct Expectation {
     monitors: HashMap<String, Monitor>,
 }
 
+/// Where a measurement's cadence comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CadenceOrigin {
+    /// The field's `sampling_seconds` in the schema.
+    Declared,
+    /// Measured for the field when its source was scanned.
+    Measured,
+    /// The monitor's own: its schema's `sampling_seconds`, else the gap
+    /// between its rows measured at scan.
+    Monitor,
+}
+
+impl CadenceOrigin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Declared => "schema",
+            Self::Measured => "measured",
+            Self::Monitor => "monitor's",
+        }
+    }
+}
+
 struct Monitor {
     first: i64,
     last: i64,
     zone: SourceTimeZone,
-    /// Each measurement's cadence, in its order, where known.
-    cadences: Vec<Option<i64>>,
+    /// Each measurement's cadence and where it comes from, in its order.
+    cadences: Vec<Option<(i64, CadenceOrigin)>>,
 }
 
 impl Expectation {
+    /// The monitors' spans and their measurements' cadences, as the
+    /// completeness screen takes them: a field's declared cadence, else its
+    /// measured one, else the monitor's (declared, else measured).
     pub(crate) fn new(revision: &Revision, measurements: &[String]) -> Self {
-        let (screened, monitor_cadences, field_cadences) = monitors(revision, measurements);
-        let mut monitors: HashMap<String, Monitor> = HashMap::default();
+        let columns = DatasetColumns::new(revision);
+        type Pair = (Option<i64>, Option<i64>);
+        let mut found: HashMap<String, (i64, i64, SourceTimeZone, Pair, Vec<Pair>)> =
+            HashMap::default();
+        let mut order = Vec::new();
         for source in &revision.sources {
             let Some(id) = source.tags.get(IDENTIFIER).filter(|id| !id.is_empty()) else {
                 continue;
@@ -586,22 +614,87 @@ impl Expectation {
             let Some((first, last)) = source.bounds() else {
                 continue;
             };
-            let Some(&index) = screened.monitor_ids.get(id.as_str()) else {
-                continue;
-            };
-            let monitor = monitors.entry(id.clone()).or_insert_with(|| Monitor {
-                first,
-                last,
-                zone: source.time_zone(),
-                cadences: field_cadences[index]
-                    .iter()
-                    .map(|field| field.or(monitor_cadences[index]))
-                    .collect(),
-            });
-            monitor.first = monitor.first.min(first);
-            monitor.last = monitor.last.max(last);
+            let declared = source
+                .schema
+                .sampling_seconds
+                .filter(|seconds| *seconds > 0)
+                .map(|seconds| i64::from(seconds) * 1000);
+            let measured = source.median_gap_ms.filter(|gap| *gap > 0);
+            let fields: Vec<Pair> = measurements
+                .iter()
+                .map(|name| field_cadence(&columns, source, name))
+                .collect();
+            match found.entry(id.clone()) {
+                Entry::Vacant(entry) => {
+                    order.push(id.clone());
+                    entry.insert((
+                        first,
+                        last,
+                        source.time_zone(),
+                        (declared, measured),
+                        fields,
+                    ));
+                }
+                Entry::Occupied(mut entry) => {
+                    let monitor = entry.get_mut();
+                    monitor.0 = monitor.0.min(first);
+                    monitor.1 = monitor.1.max(last);
+                    monitor.3 = (monitor.3 .0.or(declared), monitor.3 .1.or(measured));
+                    for (stored, (declared, measured)) in monitor.4.iter_mut().zip(fields) {
+                        *stored = (stored.0.or(declared), stored.1.or(measured));
+                    }
+                }
+            }
         }
+        let monitors = found
+            .into_iter()
+            .map(|(id, (first, last, zone, monitor, fields))| {
+                let own = monitor.0.or(monitor.1);
+                let cadences = fields
+                    .into_iter()
+                    .map(|(declared, measured)| {
+                        declared
+                            .map(|cadence| (cadence, CadenceOrigin::Declared))
+                            .or(measured.map(|cadence| (cadence, CadenceOrigin::Measured)))
+                            .or(own.map(|cadence| (cadence, CadenceOrigin::Monitor)))
+                    })
+                    .collect();
+                (
+                    id,
+                    Monitor {
+                        first,
+                        last,
+                        zone,
+                        cadences,
+                    },
+                )
+            })
+            .collect();
         Self { monitors }
+    }
+
+    /// A monitor's first and last readings, in UTC milliseconds.
+    pub(crate) fn span(&self, monitor: &str) -> Option<(i64, i64)> {
+        self.monitors
+            .get(monitor)
+            .map(|monitor| (monitor.first, monitor.last))
+    }
+
+    /// A measurement's cadence for a monitor and where it comes from.
+    pub(crate) fn cadence(
+        &self,
+        monitor: &str,
+        measurement: usize,
+    ) -> Option<(i64, CadenceOrigin)> {
+        *self.monitors.get(monitor)?.cadences.get(measurement)?
+    }
+
+    /// A time of a monitor's, UTC milliseconds, on the table's clock.
+    pub(crate) fn clock(&self, monitor: &str, utc: i64, local: bool) -> i64 {
+        match self.monitors.get(monitor) {
+            Some(monitor) if local => monitor.zone.wall_time(utc),
+            _ => utc,
+        }
     }
 
     /// The readings of a measurement a monitor is expected to have in a
@@ -617,7 +710,8 @@ impl Expectation {
         local: bool,
     ) -> Option<f64> {
         let monitor = self.monitors.get(monitor)?;
-        let cadence = (*monitor.cadences.get(measurement)?).filter(|cadence| *cadence > 0)?;
+        let (cadence, _) =
+            (*monitor.cadences.get(measurement)?).filter(|(cadence, _)| *cadence > 0)?;
         let end = monitor.last.saturating_add(cadence);
         let duration = match window {
             None => end - monitor.first,

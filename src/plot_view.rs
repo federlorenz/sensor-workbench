@@ -385,6 +385,9 @@ pub struct PlotComponents {
     pub color_max: String,
     /// Write each cell's value in it, where it fits.
     pub cell_values: bool,
+    /// Outline the heatmap cells whose value is below this; empty for none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cell_below: String,
 }
 
 impl Default for PlotComponents {
@@ -418,6 +421,7 @@ impl Default for PlotComponents {
             colormap: Colormap::default(),
             color_min: String::new(),
             color_max: String::new(),
+            cell_below: String::new(),
             cell_values: false,
         }
     }
@@ -446,6 +450,7 @@ impl PlotComponents {
             "Band opacity must be between 5 and 100 percent"
         );
         self.color_limits()?;
+        self.cell_below()?;
         self.events.validate()?;
         Ok(())
     }
@@ -453,6 +458,19 @@ impl PlotComponents {
     /// The typed ends of a heatmap's colour scale.
     pub fn color_limits(&self) -> anyhow::Result<Limits> {
         PlotAxes::limits("Colour", &self.color_min, &self.color_max, false)
+    }
+
+    /// The value below which heatmap cells are outlined, if any.
+    pub fn cell_below(&self) -> anyhow::Result<Option<f64>> {
+        let text = self.cell_below.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let value: f64 = text
+            .parse()
+            .map_err(|_| anyhow::anyhow!("'{text}' is not a number to mark cells below"))?;
+        anyhow::ensure!(value.is_finite(), "Mark cells below a finite number");
+        Ok(Some(value))
     }
 
     /// Error bars apply to unstacked bars of means.
