@@ -194,3 +194,125 @@ fn coverage_settings_are_saved_with_their_views() -> anyhow::Result<()> {
     assert!(doc.load_view("Hourly PM").is_err());
     Ok(())
 }
+
+#[test]
+fn coverage_finds_gaps_and_takes_the_two_level_rule() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    three_monitors(&root)?;
+    // An attic monitor whose rows are out of time order, with 90 minutes
+    // between 09:10 and 10:40.
+    fs::create_dir_all(root.join("home/attic"))?;
+    fs::write(
+        root.join("home/attic/monitor.csv"),
+        "timestamp,pm25\n2026-01-05T10:50:00Z,1\n2026-01-05T09:00:00Z,1\n\
+         2026-01-05T10:40:00Z,1\n2026-01-05T09:10:00Z,1\n",
+    )?;
+    let workspace = temp.path().join("workspace");
+    let revision = ingest::scan(
+        &root,
+        &workspace,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let daily = CoverageSettings {
+        measurement: "particle-monitor_PM2.5".into(),
+        label_by: vec!["room".into()],
+        time_basis: TimeBasis::Utc,
+        ..CoverageSettings::default()
+    };
+    let coverage = compute(&workspace, &revision, &daily)?;
+    let by_label = |label: &str| {
+        coverage
+            .monitors
+            .iter()
+            .find(|monitor| monitor.label == label)
+            .unwrap()
+    };
+    let minutes = |gap: Option<(i64, i64)>| gap.map(|(start, end)| (end - start) / 60_000);
+    // The hall's 70 minutes without a reading make a gap of an hour or more;
+    // the kitchen's longest is 40 minutes, its blank reading not counting.
+    assert_eq!(
+        (by_label("hall").gaps, minutes(by_label("hall").longest_gap)),
+        (1, Some(70))
+    );
+    assert_eq!(
+        (
+            by_label("kitchen").gaps,
+            minutes(by_label("kitchen").longest_gap)
+        ),
+        (0, Some(40))
+    );
+    assert_eq!(minutes(by_label("bedroom").longest_gap), Some(10));
+    // Read in time order though its rows are not.
+    let attic = by_label("attic");
+    assert_eq!((attic.gaps, minutes(attic.longest_gap)), (1, Some(90)));
+    let listed: Vec<(&str, &str, &str)> = coverage
+        .gaps
+        .iter()
+        .map(|gap| {
+            (
+                coverage.monitors[gap.monitor].label.as_str(),
+                gap.start_shown.as_str(),
+                gap.end_shown.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("attic", "2026-01-05 09:10:00", "2026-01-05 10:40:00"),
+            ("hall", "2026-01-05 09:50:00", "2026-01-05 11:00:00"),
+        ]
+    );
+    let csv = coverage.gaps_csv()?;
+    assert!(
+        csv.contains("hall,")
+            && csv.ends_with(",2026-01-05T09:50:00.000Z,2026-01-05T11:00:00.000Z,4200\n")
+    );
+    // A shorter shortest gap finds the kitchen's too.
+    let shorter = CoverageSettings {
+        gap_minutes: 30,
+        ..daily.clone()
+    };
+    let coverage = compute(&workspace, &revision, &shorter)?;
+    assert_eq!(coverage.gaps.len(), 3);
+
+    // Two levels: a day counts the share of its hours with 75% of their
+    // readings. The hall's and kitchen's 10:00 fail, two of three hours;
+    // the attic has two of six readings in each of its hours.
+    let two_level = CoverageSettings {
+        two_level: true,
+        ..daily.clone()
+    };
+    let coverage = compute(&workspace, &revision, &two_level)?;
+    type Row<'a> = (&'a str, Vec<(usize, usize)>, Option<f64>);
+    let inner: Vec<Row> = coverage
+        .monitors
+        .iter()
+        .map(|monitor| {
+            (
+                monitor.label.as_str(),
+                monitor.inner.clone(),
+                monitor.cells[0].map(|cell| (cell * 100.0).round() / 100.0),
+            )
+        })
+        .collect();
+    assert_eq!(
+        inner,
+        [
+            ("attic", vec![(0, 2)], Some(0.0)),
+            ("bedroom", vec![(2, 2)], Some(100.0)),
+            ("hall", vec![(2, 3)], Some(66.67)),
+            ("kitchen", vec![(2, 3)], Some(66.67)),
+        ]
+    );
+    assert_eq!(coverage.monitors[1].windows(75), (1, 1));
+    assert_eq!(coverage.monitors[2].windows(75), (1, 0));
+    // The inner window must divide the window.
+    let wrong = CoverageSettings {
+        inner_unit: TimeUnit::Week,
+        ..two_level
+    };
+    assert!(compute(&workspace, &revision, &wrong).is_err());
+    Ok(())
+}

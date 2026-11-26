@@ -855,6 +855,14 @@ defaults).
   weeks; weeks start on Mondays.
 - **Minimum completeness**: the share of its expected readings a window
   needs to be complete, 75% by default.
+- **Two-level rule**: a window's completeness is instead the share of its
+  **Inner window**s (an hour by default) within the monitor's span that
+  are complete themselves, at the **Inner minimum** of their readings
+  (75% by default). With days and the defaults, a day is complete with 18
+  of its 24 hours at 75% or more each, the usual air-quality rule. The
+  inner window must be shorter than the window and divide it.
+- **Shortest gap**: the shortest time from a reading to the next that
+  counts as a gap, 60 minutes by default.
 - **Clock**: windows in each source's local time or in UTC.
 - **Name rows by**: source columns, such as a room, that name each
   monitor's row; monitors sharing a name are told apart by the start of
@@ -879,11 +887,27 @@ SVG…** export it at a 960-pixel-wide canvas.
 
 The summary gives each monitor's first and last readings (on the map's
 clock), its cadence and where it comes from (hover it), its readings
-against those expected, its completeness over its span, and its complete
-windows out of the windows in its span. Click a column's name to sort by
-it, and again to reverse. **Summary CSV…** exports it, with times in UTC,
-and **Windows CSV…** exports every window of every monitor's span: its
-readings, those expected, its completeness and whether it is complete.
+against those expected, its completeness over its span, its complete
+windows out of the windows in its span, its longest time from a reading
+to the next, and how many gaps it has. Click a column's name to sort by
+it, and again to reverse. Under the two-level rule, the map and complete
+windows follow the inner windows, and hovering a cell gives its complete
+inner windows too; the completeness over the span stays the share of
+readings.
+
+Below it, the gaps list each time of at least the shortest gap from a
+reading of the measurement to the next (a blank value is not a reading),
+by monitor and time: the last reading before, the next reading, and the
+length between them. The first 500 are listed.
+
+**Summary CSV…** exports the summary, with times in UTC; **Windows CSV…**
+exports every window of every monitor's span: its readings, those
+expected, its completeness, whether it is complete and, under the
+two-level rule, its complete inner windows and those in its span; and
+**Gaps CSV…** exports every gap, in UTC, with its length in seconds.
+Gaps are found from the readings in time order, read in the table's
+order; a monitor whose rows are out of time order is read again, its
+times sorted.
 
 ## File and folder dialogs
 
