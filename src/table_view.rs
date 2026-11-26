@@ -129,10 +129,14 @@ pub enum Statistic {
     /// aggregation's `confidence` level, from Student's t distribution.
     CiLow,
     CiHigh,
+    /// The share of the readings expected in the row's window that are
+    /// there, in percent: each monitor is expected to read at its cadence
+    /// from its first reading to its last.
+    Completeness,
 }
 
 impl Statistic {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Mean,
         Self::Sum,
         Self::Min,
@@ -145,6 +149,7 @@ impl Statistic {
         Self::Se,
         Self::CiLow,
         Self::CiHigh,
+        Self::Completeness,
     ];
 
     pub fn name(self) -> &'static str {
@@ -161,6 +166,7 @@ impl Statistic {
             Self::Se => "se",
             Self::CiLow => "ci_low",
             Self::CiHigh => "ci_high",
+            Self::Completeness => "completeness",
         }
     }
 
@@ -435,6 +441,28 @@ impl Aggregation {
             ensure!(
                 !calendar.components.is_empty(),
                 "Select at least one calendar component"
+            );
+        }
+        if self.statistics.contains(&Statistic::Completeness) {
+            ensure!(
+                self.group_by
+                    .iter()
+                    .any(|field| field == crate::model::IDENTIFIER),
+                "The completeness statistic needs a row for each monitor: group by identifier"
+            );
+            ensure!(
+                self.calendar.is_none(),
+                "The completeness statistic does not combine with calendar parts"
+            );
+            ensure!(
+                self.completeness.is_none(),
+                "Choose either Minimum completeness or the completeness statistic"
+            );
+            ensure!(
+                self.time
+                    .as_ref()
+                    .is_none_or(|bin| matches!(bin.field.as_str(), "timestamp" | "timestamp_utc")),
+                "The completeness statistic bins by the readings' own time"
             );
         }
         if let Some(screen) = &self.completeness {
@@ -1035,6 +1063,11 @@ fn apply(settings: &mut TableSettings, edit: &TableEdit) -> Result<()> {
             ensure!(
                 specification.completeness.is_none() || !settings.is_aggregated(),
                 "Completeness screening requires a table of measurements before aggregation"
+            );
+            ensure!(
+                !specification.statistics.contains(&Statistic::Completeness)
+                    || !settings.is_aggregated(),
+                "The completeness statistic requires a table of measurements before aggregation"
             );
             let mut input = std::mem::take(settings);
             if !input.is_aggregated() {

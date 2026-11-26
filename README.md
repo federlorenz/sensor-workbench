@@ -749,6 +749,21 @@ cargo run --locked
    `pm25_ci95_low` and `pm25_ci95_high`. **Confidence level** sets its level,
    from 50% to 99% (95% by default), which the column names show. Groups with
    a single reading leave `std`, `se` and `ci` empty.
+   `completeness` gives the share of the readings expected in a row that
+   are there, in percent (`pm25_completeness`, unit %). Each monitor is
+   expected to read once per cadence of the value column (its
+   `sampling_seconds`, else the cadence measured at scan, else the
+   monitor's) from its first reading until one cadence past its last, so a
+   monitor that misses nothing reads 100% and one that started late is not
+   counted against for the time before. With time bins, a row expects the
+   readings of its bin within that span, a bin in source-local time
+   taking its true length; without them, those of the whole span. A blank
+   value is not a reading, readings are counted after the table's filters,
+   and the share is capped at 100%. Each row must be one monitor's
+   readings: group by `identifier`, and otherwise only by columns each
+   source holds one value of, such as folder tags. It does not combine with
+   calendar parts or **Minimum completeness**, and is blank where a
+   monitor's cadence is unknown.
    **Minimum completeness** keeps only readings from windows (such as each
    monitor's hours) complete enough, before time bins or calendar parts pool
    them. Each value column is screened on its own, against the readings

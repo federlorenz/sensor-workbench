@@ -1008,10 +1008,10 @@ pub fn column_unit(revision: &Revision, table: &TableSettings, field: &str) -> O
                 .statistics
                 .iter()
                 .find(|statistic| format!("{value}_{}", statistic.name()) == field)
-                .and_then(|statistic| {
-                    (*statistic != Statistic::Count)
-                        .then(|| resolve(units, &stage.input, value))
-                        .flatten()
+                .and_then(|statistic| match statistic {
+                    Statistic::Count => None,
+                    Statistic::Completeness => Some("%".to_owned()),
+                    _ => resolve(units, &stage.input, value),
                 })
         })
     }
