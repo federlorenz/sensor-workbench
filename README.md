@@ -731,10 +731,29 @@ cargo run --locked
    **Add column** inserts an empty text, numeric, or boolean column. **Map column
    values** sets a column from typed conditions, with AND evaluated before OR.
    **Calculate column values** accepts column names (use `col('name')` for names
-   with spaces or punctuation), numbers, booleans, arithmetic, comparison, and
-   boolean operators. For example, `PM - mean(PM)` centers a measurement on the
-   rows left by earlier filters. The supported aggregate functions are
-   `mean`, `sum`, `min`, `max`, and `count`. They skip missing values.
+   with spaces or punctuation), numbers, booleans, quoted text, arithmetic,
+   comparison, and boolean operators. For example, `PM - mean(PM)` centers a
+   measurement on the rows left by earlier filters. The supported aggregate
+   functions are `mean`, `sum`, `min`, `max`, and `count`. They skip missing
+   values.
+
+   | Form | Meaning |
+   | --- | --- |
+   | `+ - * / % **` | Arithmetic on numbers |
+   | `== != < <= > >=` | Comparisons of numbers, text, booleans or times |
+   | `& \| ~` | And, or, not of true/false values |
+   | `'text'` or `"text"` | Text to compare with, exactly and case-sensitively: `col('filter type') == 'PTFE'`. Write `\'` for a quote inside |
+   | `if(condition, value_if_true, value_if_false)` | One of two values, by a true/false condition |
+   | `is_missing(x)` | True where `x` is blank |
+
+   In `if`, both values must be numbers, or both true/false; mixing them is
+   refused. A missing condition gives a missing result. Only the chosen value
+   counts, so `if(volume == 0, 0, mass / volume)` gives 0 rather than blank
+   where the volume is zero. `if` can be nested,
+   `if(x > 0, 1, if(x < 0, -1, 0))`, and combined with `is_missing` to fill
+   gaps, `if(is_missing(x), y, x)`. Statistics may appear inside, as in
+   `if(PM > mean(PM), 1, 0)`. A column named `if` or `is_missing` is still
+   reached by its name, or with `col('if')`.
    The **Expression syntax** panel lists supported math functions. Missing
    operands and non-finite results produce missing values. Calculations return
    a number or boolean and preserve the type when updating an existing column.
@@ -1035,9 +1054,26 @@ backend that supports file selection, with Zenity available as a fallback.
   too. A per-reading column cannot use statistics itself: calculate the
   statistic in a column of its own and use that column, as above. A blank or
   missing input, or a result that is not a finite number (such as a division
-  by a zero volume), leaves the value empty. Numbers declared in the schema,
-  and metadata columns whose filled-in values are all numbers, read as
-  numbers; other metadata reads as text. Metadata takes precedence over a
+  by a zero volume), leaves the value empty; use `if` to give another value
+  instead. Numbers declared in the schema, and metadata columns whose
+  filled-in values are all numbers, read as numbers; other metadata reads as
+  text, including a text column declared in the schema while it is still
+  blank. For example, a correction that applies only to one filter type, and
+  a sampled volume with a default where none was entered:
+
+  ```toml
+  [[calculated_columns]]
+  name = "volume_m3"
+  expression = "if(is_missing(col('sampled volume [m3]')), 1.44, col('sampled volume [m3]'))"
+
+  [[calculated_columns]]
+  name = "PM2_5_adjusted"
+  expression = "if(col('filter type') == 'PTFE', col('PM2_5MC') * 0.9, col('PM2_5MC'))"
+  unit = "ug*m^-3"
+  ```
+
+  A calculated column must give numbers, so a true/false `if` belongs in a
+  condition, not as the result. Metadata takes precedence over a
   measurement of the same name: a header row or metadata column such as UPAS
   `SampledVolumeOffset`, which is also a measurement in the log, gives its
   metadata value. A calculation that refers to itself or a later calculated

@@ -208,19 +208,27 @@ pub fn measured_input(source: &Source, name: &str) -> Option<String> {
     })
 }
 
-/// How each metadata column reads in calculations: as numbers when declared
-/// as numbers, or when every filled-in value is a number (such as a column
-/// added by metadata CSV import); otherwise as text.
+/// How each metadata column reads in calculations: as the source or its
+/// schema declares it; otherwise as numbers when every filled-in value is a
+/// number (such as a column added by metadata CSV import), and as text if not.
 pub fn input_kinds<'a>(
     sources: impl IntoIterator<Item = &'a Source>,
 ) -> BTreeMap<String, FieldKind> {
     let mut kinds = BTreeMap::new();
+    // The kinds each schema declares for its metadata, so a blank text column
+    // still reads as text (and can be compared with quoted text).
+    let mut schemas: BTreeMap<(&str, u32), BTreeMap<String, FieldKind>> = BTreeMap::new();
     for source in sources {
+        let schema = &source.schema;
+        let metadata = schemas
+            .entry((schema.id.as_str(), schema.version))
+            .or_insert_with(|| Names::new(schema).metadata);
         for (name, value) in &source.tags {
             let declared = source
                 .tag_types
                 .get(name)
-                .map(|declaration| declaration.kind == Kind::Number);
+                .map(|declaration| declaration.kind == Kind::Number)
+                .or_else(|| metadata.get(name).map(|kind| *kind == FieldKind::Number));
             let number = declared.unwrap_or_else(|| {
                 let value = value.trim();
                 value.is_empty() || value.parse::<f64>().is_ok()

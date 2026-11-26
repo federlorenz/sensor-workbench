@@ -266,6 +266,14 @@ fn schemas_with_unusable_calculations_are_refused() -> anyhow::Result<()> {
         ),
         ("mean(mean(col('PM2.5')))", "cannot be nested"),
         ("(col('pre_weight [mg]') * 2", "Expected \")\""),
+        ("if(col('PM2.5') > 2, true, false)", "must give numbers"),
+        ("if(col('PM2.5'), 1, 2)", "true/false condition"),
+        (
+            "if(col('PM2.5') > 2, 1, col('operator'))",
+            "both be numbers",
+        ),
+        ("if(col('PM2.5') > 2, 1)", "if expects three values"),
+        ("col('operator') == 1", "Compare values of compatible types"),
     ]
     .into_iter()
     .enumerate()
@@ -624,5 +632,83 @@ fn statistics_of_readings_give_a_value_per_source() -> anyhow::Result<()> {
     let mut corrected: Vec<_> = rows.iter().map(|row| row[column].clone()).collect();
     corrected.sort_by(|a, b| a.partial_cmp(b).unwrap());
     assert_eq!(corrected, [2.0, 2.0, 4.0, 4.0].map(Value::Number));
+    Ok(())
+}
+
+#[test]
+fn calculations_can_choose_values_with_if() -> anyhow::Result<()> {
+    use sensor_workbench::{dataset::Value, query::ViewIndex, table_view::TableHistory};
+    let temp = tempfile::tempdir()?;
+    let calculations = "[[calculated_columns]]\nname = \"operator_runtime\"\n\
+        expression = \"if(col('operator') == 'bof', col('Runtime') * 60, 0)\"\n\
+        [[calculated_columns]]\nname = \"volume_or_default\"\n\
+        expression = \"if(is_missing(col('sampled volume [m3]')), 1, col('sampled volume [m3]'))\"\n\
+        [[calculated_columns]]\nname = \"safe_ratio\"\n\
+        expression = \"if(col('sampled volume [m3]') == 0, -1, 1 / col('sampled volume [m3]'))\"\n\
+        [[calculated_columns]]\nname = \"high\"\n\
+        expression = \"if(col('PM2.5') > 1, col('PM2.5') * col('volume_or_default'), 0)\"\n";
+    let config = self::config(temp.path(), "schemas", calculations)?;
+    assert_eq!(
+        calculated::per_reading(&config.schemas[0]),
+        [false, false, false, true]
+    );
+    let (cache, revision) = scan(temp.path(), &config)?;
+    // No operator yet: a missing condition gives a missing result.
+    assert_eq!(value(&revision, "site-a", "operator_runtime"), "");
+    assert_eq!(value(&revision, "site-a", "volume_or_default"), "1");
+
+    // Text compares exactly, so "Bof" is not "bof". The zero volume takes the
+    // chosen value instead of failing on the division in the other one.
+    let keys: Vec<_> = ["site-a", "site-b"]
+        .iter()
+        .map(|site| {
+            let source = revision.sources.iter().find(|s| s.tags["site"] == *site);
+            source.unwrap().key.clone()
+        })
+        .collect();
+    let entered = [
+        (keys[0].as_str(), "operator", "bof"),
+        (keys[1].as_str(), "operator", "Bof"),
+        (keys[0].as_str(), "sampled volume [m3]", "2"),
+        (keys[1].as_str(), "sampled volume [m3]", "0"),
+    ];
+    let revision = edit_sources(
+        &cache,
+        &revision,
+        SourceEdit::SetMetadata {
+            new_columns: &[],
+            assignments: &entered,
+        },
+    )?;
+    let (revision, _) = evaluate(&cache, &revision, None)?;
+    assert_eq!(value(&revision, "site-a", "operator_runtime"), "1440");
+    assert_eq!(value(&revision, "site-b", "operator_runtime"), "0");
+    assert_eq!(value(&revision, "site-a", "volume_or_default"), "2");
+    assert_eq!(value(&revision, "site-b", "volume_or_default"), "0");
+    assert_eq!(value(&revision, "site-a", "safe_ratio"), "0.5");
+    assert_eq!(value(&revision, "site-b", "safe_ratio"), "-1");
+
+    // Per reading: PM2.5 is 1 then 2 in each log.
+    let history = TableHistory::new(sensor_workbench::table_view::TableLayout::Full);
+    let index = ViewIndex::new(&cache, &revision, &history.settings()?)?;
+    let fields = index.fields().to_vec();
+    let column = |name: &str| fields.iter().position(|field| field == name).unwrap();
+    let (site, high) = (column("site"), column("upas_high"));
+    let mut rows: Vec<_> = index
+        .read_columns(&cache, &revision, 0..index.row_count(), 0..fields.len())?
+        .into_iter()
+        .map(|row| (row[site].clone(), row[high].clone()))
+        .collect();
+    rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let text = |s: &str| Value::Text(s.into());
+    assert_eq!(
+        rows,
+        [
+            (text("site-a"), Value::Number(0.0)),
+            (text("site-a"), Value::Number(4.0)),
+            (text("site-b"), Value::Number(0.0)),
+            (text("site-b"), Value::Number(0.0)),
+        ]
+    );
     Ok(())
 }
