@@ -15,6 +15,9 @@ use std::{
 use walkdir::WalkDir;
 
 mod cache;
+mod sums;
+
+pub use sums::{ProcessorCount, ProcessorQuestion};
 
 const MAX_SCAN_WORKERS: usize = 4;
 const BATCH_CELLS: usize = 512_000;
@@ -1036,9 +1039,58 @@ struct Input<'a> {
     fingerprint: &'a cache::Fingerprint,
     tags: &'a BTreeMap<String, String>,
     db: &'a rusqlite::Connection,
+    /// Check after each source that the file did not change while it was
+    /// read. A zip of many sources checks once at the end instead.
+    check_each: bool,
 }
 
 impl Input<'_> {
+    /// The cache key of the source `schema` reads from this input. With all
+    /// variables, `schema` already has the extra fields.
+    fn source_key(
+        &self,
+        schema: &Schema,
+        sheet: &Option<String>,
+        header_identity: Option<&str>,
+    ) -> Result<String> {
+        let base_key = (
+            PARSER_VERSION,
+            self.relative,
+            sheet,
+            self.fingerprint.hash.as_str(),
+            schema,
+            self.tags,
+        );
+        if self.all_variables {
+            digest(&("all_variables", base_key, header_identity))
+        } else if header_identity.is_none() {
+            digest(&base_key)
+        } else {
+            digest(&(base_key, header_identity))
+        }
+    }
+
+    /// The source imported before under `key`, if its shards are still there.
+    fn cached_source(&self, key: &str) -> Result<Option<Source>> {
+        let cached: Option<String> = self
+            .db
+            .query_row(
+                "SELECT payload FROM imported_sources WHERE id = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(cached) = cached else {
+            return Ok(None);
+        };
+        let source: Source = serde_json::from_str(&cached)?;
+        Ok(source
+            .shards
+            .iter()
+            .all(|s| self.workspace.join("parquet").join(&s.file).is_file())
+            .then_some(source))
+    }
+
     fn ingest(
         &self,
         schema: &Schema,
@@ -1054,44 +1106,15 @@ impl Input<'_> {
         } else {
             schema
         };
-        let base_key = (
-            PARSER_VERSION,
-            self.relative,
-            &sheet,
-            self.fingerprint.hash.as_str(),
-            schema,
-            self.tags,
-        );
-        let key = if self.all_variables {
-            digest(&("all_variables", base_key, header_identity))?
-        } else if header_identity.is_none() {
-            digest(&base_key)?
-        } else {
-            digest(&(base_key, header_identity))?
-        };
+        let key = self.source_key(schema, &sheet, header_identity)?;
         let upas_volume_m3 = if schema.id.eq_ignore_ascii_case("upas") && sheet.is_none() {
             upas_preamble_volume(self.absolute, schema)?
         } else {
             None
         };
-        let cached: Option<String> = self
-            .db
-            .query_row(
-                "SELECT payload FROM imported_sources WHERE id = ?1",
-                [&key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(cached) = cached {
-            let mut source: Source = serde_json::from_str(&cached)?;
+        if let Some(mut source) = self.cached_source(&key)? {
             source.upas_volume_m3 = upas_volume_m3;
-            if source
-                .shards
-                .iter()
-                .all(|s| self.workspace.join("parquet").join(&s.file).is_file())
-            {
-                return Ok(source);
-            }
+            return Ok(source);
         }
         let cache = self.workspace.join("parquet");
         let staging = tempfile::tempdir_in(&cache)?;
@@ -1113,8 +1136,10 @@ impl Input<'_> {
                 shard.columns = Some(columns.clone());
             }
         }
-        self.fingerprint
-            .check_imported(self.absolute, self.cancellation)?;
+        if self.check_each {
+            self.fingerprint
+                .check_imported(self.absolute, self.cancellation)?;
+        }
         self.cancellation.check()?;
         for shard in &shards {
             fs::rename(staging.path().join(&shard.file), cache.join(&shard.file))?;
@@ -1148,7 +1173,10 @@ impl Input<'_> {
 
     fn csv(&self, schemas: &[Schema], forced: bool) -> Result<Source> {
         let mut candidates = Vec::new();
-        for schema in schemas.iter().filter(|schema| schema.sheet.is_none()) {
+        for schema in schemas
+            .iter()
+            .filter(|schema| schema.sheet.is_none() && schema.sums_export.is_none())
+        {
             match resolve_csv_header(self.absolute, schema) {
                 Ok((header, inherited)) => candidates.push((schema, header, inherited)),
                 Err(error) if forced => return Err(error),
@@ -1217,6 +1245,7 @@ impl Input<'_> {
                         .iter()
                         .filter(|s| {
                             s.sheet.as_ref().is_none_or(|name| name == &sheet)
+                                && s.sums_export.is_none()
                                 && matches(s, &header)
                         })
                         .collect(),
@@ -1258,6 +1287,12 @@ pub enum ScanProgress {
     Issue {
         path: String,
         detail: String,
+    },
+    /// Missions imported so far from a SUMs export zip.
+    Missions {
+        path: String,
+        done: usize,
+        total: usize,
     },
 }
 
@@ -1318,7 +1353,19 @@ pub struct ScanOptions<'a> {
     pub repair: Option<&'a ImportRepair>,
     /// Hash every candidate source file, regardless of cached file metadata.
     pub verify_contents: bool,
+    /// Asked, while scanning, which processors' events to mark in a SUMs
+    /// export that has several. Without it, all of them are.
+    pub choose_processors: Option<ChooseProcessors<'a>>,
+    /// Missions already in the dataset (upper-case IDs), which the scan skips.
+    pub known_missions: Option<&'a BTreeSet<String>>,
+    /// Told, from the import threads, how many missions of a SUMs export are done.
+    pub mission_progress: Option<MissionProgress<'a>>,
 }
+
+/// Asks which processors' events to mark, and returns the chosen ones.
+pub type ChooseProcessors<'a> = &'a (dyn Fn(&ProcessorQuestion) -> Result<Vec<String>> + Sync);
+/// Told of progress from the threads importing a SUMs export.
+pub type MissionProgress<'a> = &'a (dyn Fn(ScanProgress) + Sync);
 
 struct ScanFiles<'a> {
     root: &'a Path,
@@ -1328,6 +1375,9 @@ struct ScanFiles<'a> {
     cancellation: &'a ScanCancellation,
     all_variables: bool,
     verify_contents: bool,
+    /// The processors chosen for each SUMs export with several.
+    processors: BTreeMap<PathBuf, Vec<String>>,
+    mission_progress: Option<MissionProgress<'a>>,
 }
 
 impl ScanFiles<'_> {
@@ -1375,8 +1425,21 @@ impl ScanFiles<'_> {
                 fingerprint: &fingerprint,
                 tags: &tags,
                 db,
+                check_each: true,
             };
-            if extension == "xlsx" {
+            if extension == "zip" {
+                input.sums(
+                    &schemas,
+                    sums::ExportOptions {
+                        file: relative,
+                        decisions: self.decisions,
+                        processors: self.processors.get(path).map(Vec::as_slice),
+                        progress: self.mission_progress,
+                    },
+                    &mut sources,
+                    &mut issues,
+                )?;
+            } else if extension == "xlsx" {
                 input.excel(
                     &schemas,
                     &mut sources,
@@ -1557,12 +1620,43 @@ pub fn scan_with_options(
             .and_then(|ext| ext.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !matches!(extension.as_str(), "csv" | "txt" | "xlsx") {
+        if !matches!(extension.as_str(), "csv" | "txt" | "xlsx" | "zip") {
             continue;
         }
         files.push((entry.into_path(), extension));
     }
     progress(ScanProgress::Discovered { total: files.len() });
+    // Ask which processors to use in exports with several, before importing.
+    let mut processors = BTreeMap::new();
+    if config.schemas.iter().any(|schema| {
+        schema
+            .sums_export
+            .as_ref()
+            .is_some_and(|sums| sums.events.is_some())
+    }) {
+        for (path, extension) in &files {
+            cancellation.check()?;
+            if extension != "zip" {
+                continue;
+            }
+            // An unreadable zip is reported when it is imported.
+            let Ok(Some(found)) = sums::processors(path) else {
+                continue;
+            };
+            if found.len() < 2 {
+                continue;
+            }
+            let chosen = match options.choose_processors {
+                Some(choose) => choose(&ProcessorQuestion {
+                    path: path.strip_prefix(&root)?.display().to_string(),
+                    processors: found,
+                })?,
+                None => found.into_iter().map(|processor| processor.name).collect(),
+            };
+            cancellation.check()?;
+            processors.insert(path.clone(), chosen);
+        }
+    }
     let scan_files = ScanFiles {
         root: &root,
         workspace: &workspace,
@@ -1571,6 +1665,8 @@ pub fn scan_with_options(
         cancellation,
         all_variables: options.all_variables,
         verify_contents: options.verify_contents || options.repair.is_some(),
+        processors,
+        mission_progress: options.mission_progress,
     };
     let workers = std::thread::available_parallelism()
         .map_or(1, |count| count.get())
@@ -1645,6 +1741,7 @@ pub fn scan_with_options(
             );
         }
     }
+    skip_repeated_missions(&mut sources, &mut issues, options.known_missions);
     // File-level offsets determine cached timestamps without changing the dataset schema.
     for source in &mut sources {
         if let Some(schema) = config
@@ -1855,6 +1952,46 @@ fn schema_with_extra_fields(schema: &Schema, header: &BTreeMap<String, usize>) -
     expanded
 }
 
+/// Keep one source per SUMs mission: a mission already in the dataset, or
+/// imported earlier in this scan (in discovery order), is skipped and listed.
+fn skip_repeated_missions(
+    sources: &mut Vec<Source>,
+    issues: &mut Vec<Issue>,
+    known: Option<&BTreeSet<String>>,
+) {
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    sources.retain(|source| {
+        if source.schema.sums_export.is_none() {
+            return true;
+        }
+        let Some(mission) = source.tags.get("mission_id").map(|id| id.to_uppercase()) else {
+            return true;
+        };
+        let label = format!(
+            "{} [{}]",
+            source.path,
+            source.sheet.as_deref().unwrap_or_default()
+        );
+        let detail = if known.is_some_and(|known| known.contains(&mission)) {
+            "This mission is already in the dataset, so it was skipped".to_owned()
+        } else if let Some(first) = seen.get(&mission) {
+            format!(
+                "This mission was imported from {first} earlier in this scan, so it was skipped"
+            )
+        } else {
+            seen.insert(mission, label);
+            return true;
+        };
+        issues.push(Issue {
+            path: label,
+            detail,
+            input: None,
+            clock_unset: false,
+        });
+        false
+    });
+}
+
 fn concatenate_sources(sources: Vec<Source>) -> Result<Vec<Source>> {
     let mut output = Vec::new();
     let mut folders = BTreeMap::new();
@@ -2032,6 +2169,7 @@ fn propose_with_layout(
         missing: Vec::new(),
         fields,
         csv: layout,
+        sums_export: None,
     };
     Ok(toml::to_string_pretty(&Config {
         tag_levels,

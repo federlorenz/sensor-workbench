@@ -25,6 +25,8 @@ rusqlite = { version = "0.34", features = ["bundled"] }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = "1"
 tempfile = "3"
 toml = "0.8"
 ttf-parser = "0.25"

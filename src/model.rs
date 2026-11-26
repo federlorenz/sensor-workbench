@@ -140,6 +140,110 @@ pub struct Schema {
     pub fields: Vec<Field>,
     #[serde(default, skip_serializing_if = "CsvLayout::is_default")]
     pub csv: CsvLayout,
+    /// Read stove use monitor (SUMs) export zips instead of CSV files: one
+    /// source per mission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sums_export: Option<SumsExport>,
+}
+
+/// How a SUMs export zip (a `metrics/` folder of missions with
+/// `missions.csv`, `tags.csv`, `sensors.csv` and `events.csv`) is read.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SumsExport {
+    /// Metadata columns filled from each mission's tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tag_columns: Vec<TagColumn>,
+    /// A reading column marking the readings inside events, such as cooking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<SumsEvents>,
+}
+
+/// A metadata column holding the mission tags that are one of `values`
+/// (ignoring case) or match `pattern` (a regular expression), joined with
+/// ", " when several do.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TagColumn {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+}
+
+impl TagColumn {
+    /// The compiled `pattern`, if any.
+    pub fn compile(&self) -> Result<Option<regex::Regex>> {
+        self.pattern
+            .as_deref()
+            .map(|pattern| {
+                regex::Regex::new(pattern)
+                    .with_context(|| format!("Tag column {:?} has an invalid pattern", self.name))
+            })
+            .transpose()
+    }
+
+    /// Whether `tag` belongs in this column, given the compiled pattern.
+    pub fn matches(&self, pattern: Option<&regex::Regex>, tag: &str) -> bool {
+        self.values
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case(tag))
+            || pattern.is_some_and(|pattern| pattern.is_match(tag))
+    }
+}
+
+/// The reading column for events: 1 inside an event of the chosen
+/// processors (from its start up to, not including, its stop), 0 outside,
+/// and blank when the export has no events at all.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SumsEvents {
+    pub column: String,
+}
+
+/// The metadata a SUMs export gives each mission, with whether it is a number.
+pub const SUMS_METADATA: [(&str, bool); 11] = [
+    ("mission_id", false),
+    ("mission_name", false),
+    ("meter_name", false),
+    ("device_id", false),
+    ("sample_interval", true),
+    ("mission_start", false),
+    ("campaign", false),
+    ("organization_name", false),
+    ("creator_username", false),
+    ("notes", false),
+    ("last_data_transfer_at", false),
+];
+/// The metadata column listing all of a mission's tags.
+pub const SUMS_TAGS: &str = "tags";
+/// The metadata column naming the processors whose events were marked.
+pub const SUMS_EVENT_PROCESSORS: &str = "event_processors";
+
+impl Schema {
+    /// Every metadata column a SUMs export schema gives its sources, in
+    /// order, with whether each is a number.
+    pub fn sums_metadata(&self) -> Vec<(String, bool)> {
+        let Some(export) = &self.sums_export else {
+            return Vec::new();
+        };
+        let mut names: Vec<_> = SUMS_METADATA
+            .iter()
+            .map(|&(name, number)| (name.to_owned(), number))
+            .collect();
+        names.push((SUMS_TAGS.to_owned(), false));
+        names.extend(
+            export
+                .tag_columns
+                .iter()
+                .map(|column| (column.name.clone(), false)),
+        );
+        if export.events.is_some() {
+            names.push((SUMS_EVENT_PROCESSORS.to_owned(), false));
+        }
+        names
+    }
 }
 
 /// A source timestamp read in the schema's time zone. Around a clock change
@@ -364,11 +468,19 @@ impl Config {
                 .context("Read bundled monitor schemas")?;
             if let Some(config) = &mut config {
                 for schema in bundled.schemas {
-                    ensure!(
-                        !config.schemas.iter().any(|custom| custom.id == schema.id && custom.version == schema.version),
-                        "Custom schema {} v{} duplicates a bundled schema. Use custom schemas only, or give the custom schema a different ID or version.",
-                        schema.id, schema.version
-                    );
+                    if let Some(custom) = config
+                        .schemas
+                        .iter()
+                        .find(|custom| custom.id == schema.id && custom.version == schema.version)
+                    {
+                        // A copy of a bundled schema, such as the demo SUMs schema, is used once.
+                        ensure!(
+                            serde_json::to_value(custom)? == serde_json::to_value(&schema)?,
+                            "Custom schema {} v{} duplicates a bundled schema. Use custom schemas only, or give the custom schema a different ID or version.",
+                            schema.id, schema.version
+                        );
+                        continue;
+                    }
                     config.schemas.push(schema);
                 }
             } else {
@@ -473,6 +585,44 @@ impl Config {
                         .any(|tag| tag.eq_ignore_ascii_case(name)),
                     "Calculated column {name:?} duplicates a folder tag"
                 );
+            }
+            if let Some(export) = &schema.sums_export {
+                ensure!(
+                    schema.sheet.is_none() && schema.csv == CsvLayout::default(),
+                    "Schema {} reads SUMs export zips, so it cannot set a worksheet or CSV layout",
+                    schema.id
+                );
+                for column in &export.tag_columns {
+                    ensure!(
+                        column.values.is_empty() != column.pattern.is_none(),
+                        "Tag column {:?} needs either values or a pattern",
+                        column.name
+                    );
+                    column.compile()?;
+                }
+                for (name, _) in schema.sums_metadata() {
+                    ensure!(
+                        !name.is_empty() && name.trim() == name,
+                        "Tag column names must be non-empty, without leading or trailing spaces"
+                    );
+                    // A clash with a folder tag is reported when an export is
+                    // imported, so this schema can sit beside any folder levels.
+                    ensure!(
+                        !is_reserved_metadata_name(&name) && metadata.insert(name.to_lowercase()),
+                        "Metadata column {name:?} from the SUMs export is reserved or \
+                         duplicates another metadata column in schema {}",
+                        schema.id
+                    );
+                }
+                if let Some(events) = &export.events {
+                    ensure!(
+                        !events.column.trim().is_empty()
+                            && events.column != schema.timestamp
+                            && !events.column.starts_with("ch"),
+                        "The events column must be named, and not like the timestamp or a \
+                         channel column (ch0_temperature)"
+                    );
+                }
             }
             crate::calculated::check_schema(schema)?;
             ensure!(
@@ -1034,8 +1184,22 @@ impl Revision {
                 continue;
             }
             let folder = source.schema.csv.concatenate_by_folder && source.sheet.is_none();
-            let identity =
-                serde_json::to_vec(&("sensor-workbench/identifier/v1", folder, &source.path))?;
+            let mission = source
+                .schema
+                .sums_export
+                .as_ref()
+                .and(source.tags.get("mission_id"))
+                .map(|id| id.to_uppercase());
+            // A SUMs mission is identified by its mission ID, the same in any
+            // export; the missions of one zip share its path.
+            let identity = match mission {
+                Some(mission) => {
+                    serde_json::to_vec(&("sensor-workbench/identifier/sums-mission/v1", mission))?
+                }
+                None => {
+                    serde_json::to_vec(&("sensor-workbench/identifier/v1", folder, &source.path))?
+                }
+            };
             let hash = blake3::hash(&identity);
             let mut bytes = [0; 16];
             bytes.copy_from_slice(&hash.as_bytes()[..16]);

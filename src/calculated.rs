@@ -56,6 +56,14 @@ impl Names {
             };
             metadata.insert(name, kind);
         }
+        for (name, number) in schema.sums_metadata() {
+            let kind = if number {
+                FieldKind::Number
+            } else {
+                FieldKind::Text
+            };
+            metadata.insert(name, kind);
+        }
         // A header row or metadata column may share its name with a
         // measurement (UPAS logs repeat SampledVolumeOffset in both); the
         // metadata value is the one a calculation reads.

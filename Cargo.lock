@@ -3540,6 +3540,7 @@ dependencies = [
  "eframe",
  "egui_extras",
  "epaint_default_fonts",
+ "flate2",
  "plotters",
  "png",
  "polars",
@@ -3556,6 +3557,7 @@ dependencies = [
  "ttf-parser",
  "uuid",
  "walkdir",
+ "zip",
 ]
 
 [[package]]
