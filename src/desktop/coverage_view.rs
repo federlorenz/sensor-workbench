@@ -66,6 +66,8 @@ enum SortBy {
     Readings,
     Completeness,
     Complete,
+    LongestGap,
+    Gaps,
 }
 
 #[derive(Default)]
@@ -155,6 +157,21 @@ fn measurement_label(measurement: &str) -> String {
         "Any reading".to_owned()
     } else {
         heading(measurement).to_owned()
+    }
+}
+
+fn unit_name(amount: u32, unit: TimeUnit) -> String {
+    let unit = match unit {
+        TimeUnit::Second => "second",
+        TimeUnit::Minute => "minute",
+        TimeUnit::Hour => "hour",
+        TimeUnit::Day => "day",
+        TimeUnit::Week => "week",
+    };
+    if amount == 1 {
+        unit.to_owned()
+    } else {
+        format!("{amount} {unit}s")
     }
 }
 
@@ -248,25 +265,25 @@ impl Desktop {
             return;
         }
         let settings = &shown.settings;
-        let unit = match settings.window_unit {
-            TimeUnit::Second => "second",
-            TimeUnit::Minute => "minute",
-            TimeUnit::Hour => "hour",
-            TimeUnit::Day => "day",
-            TimeUnit::Week => "week",
-        };
-        let window = if settings.window_amount == 1 {
-            unit.to_owned()
+        let window = unit_name(settings.window_amount, settings.window_unit);
+        let rule = if settings.two_level {
+            let inner = unit_name(settings.inner_amount, settings.inner_unit);
+            format!(
+                "a window is complete with {}% or more of its {inner}s complete, each at {}% \
+                 or more of its expected readings",
+                settings.minimum_percent, settings.inner_percent
+            )
         } else {
-            format!("{} {unit}s", settings.window_amount)
+            format!(
+                "a window is complete with {}% or more of its expected readings",
+                settings.minimum_percent
+            )
         };
         ui.label(format!(
-            "{}: {} monitors over {} windows of a {window}; a window is complete with {}% or \
-             more of its expected readings.",
+            "{}: {} monitors over {} windows of a {window}; {rule}.",
             measurement_label(&settings.measurement),
             shown.monitors.len(),
             shown.windows.len(),
-            settings.minimum_percent,
         ));
         ui.horizontal_wrapped(|ui| {
             ui.label("Export:");
@@ -280,15 +297,16 @@ impl Desktop {
                     self.coverage.message = message;
                 }
             }
-            for (label, name, windows) in [
-                ("Summary CSV…", "coverage-summary.csv", false),
-                ("Windows CSV…", "coverage-windows.csv", true),
+            for (label, name, table) in [
+                ("Summary CSV…", "coverage-summary.csv", 0),
+                ("Windows CSV…", "coverage-windows.csv", 1),
+                ("Gaps CSV…", "coverage-gaps.csv", 2),
             ] {
                 if ui.button(label).clicked() {
-                    let text = if windows {
-                        shown.windows_csv()
-                    } else {
-                        shown.summary_csv()
+                    let text = match table {
+                        0 => shown.summary_csv(),
+                        1 => shown.windows_csv(),
+                        _ => shown.gaps_csv(),
                     };
                     self.coverage.message = save_csv(text, name);
                 }
@@ -304,6 +322,8 @@ impl Desktop {
                 self.coverage_map(ui, &shown, &plot, &done_key);
                 ui.add_space(8.0);
                 self.coverage_summary(ui, &shown);
+                ui.add_space(8.0);
+                coverage_gaps(ui, &shown);
             });
     }
 
@@ -386,7 +406,20 @@ impl Desktop {
                     coverage.monitors.get(row),
                     coverage.window_names.get(column),
                 ) {
+                    let inner = monitor.inner.get(column).map(|(complete, spanned)| {
+                        format!(
+                            "\n{complete} of {spanned} {}s complete",
+                            unit_name(coverage.settings.inner_amount, coverage.settings.inner_unit)
+                        )
+                    });
                     let text = match monitor.cells.get(column).copied().flatten() {
+                        Some(_) if inner.is_some() => format!(
+                            "{}\n{window}{}\n{} of {} expected readings",
+                            monitor.label,
+                            inner.unwrap_or_default(),
+                            monitor.counts[column],
+                            monitor.expected_in[column]
+                        ),
                         Some(percent) => format!(
                             "{}\n{window}\n{} of {} expected readings ({percent:.1}%)",
                             monitor.label, monitor.counts[column], monitor.expected_in[column]
@@ -423,6 +456,13 @@ impl Desktop {
                     };
                     share(a).total_cmp(&share(b))
                 }
+                SortBy::LongestGap => {
+                    let length = |monitor: &sensor_workbench::coverage::MonitorCoverage| {
+                        monitor.longest_gap.map_or(0, |(start, end)| end - start)
+                    };
+                    length(a).cmp(&length(b))
+                }
+                SortBy::Gaps => a.gaps.cmp(&b.gaps),
             };
             if descending {
                 ordering.reverse()
@@ -451,7 +491,7 @@ impl Desktop {
             };
         egui::Grid::new("coverage_summary")
             .striped(true)
-            .num_columns(7)
+            .num_columns(9)
             .spacing([16.0, 4.0])
             .show(ui, |ui| {
                 header(ui, "Monitor", SortBy::Monitor, &mut clicked);
@@ -461,6 +501,12 @@ impl Desktop {
                 header(ui, "Readings", SortBy::Readings, &mut clicked);
                 header(ui, "Completeness", SortBy::Completeness, &mut clicked);
                 header(ui, "Complete windows", SortBy::Complete, &mut clicked);
+                header(ui, "Longest gap", SortBy::LongestGap, &mut clicked);
+                let gaps = format!(
+                    "Gaps ≥ {}",
+                    length(i64::from(coverage.settings.gap_minutes) * 60_000)
+                );
+                header(ui, &gaps, SortBy::Gaps, &mut clicked);
                 ui.end_row();
                 for index in order {
                     let monitor = &coverage.monitors[index];
@@ -493,6 +539,21 @@ impl Desktop {
                     ui.label(percent(monitor.percent));
                     let (windows, complete) = monitor.windows(minimum);
                     ui.label(format!("{complete} of {windows}"));
+                    match monitor.longest_gap {
+                        Some((start, end)) => {
+                            ui.label(length(end - start)).on_hover_text(format!(
+                                "From the reading at {} UTC to the next",
+                                chrono::DateTime::from_timestamp_millis(start)
+                                    .map_or_else(String::new, |time| {
+                                        time.format("%Y-%m-%d %H:%M:%S").to_string()
+                                    })
+                            ));
+                        }
+                        None => {
+                            ui.label("—");
+                        }
+                    }
+                    ui.label(monitor.gaps.to_string());
                     ui.end_row();
                 }
             });
@@ -557,6 +618,37 @@ impl Desktop {
                     egui::DragValue::new(&mut draft.minimum_percent)
                         .range(0..=100)
                         .suffix(" %"),
+                );
+                ui.checkbox(&mut draft.two_level, "Two-level rule")
+                    .on_hover_text(
+                        "A window counts its inner windows complete enough, such as a day with 18 \
+                     of its 24 hours at 75% of their readings each",
+                    );
+                if draft.two_level {
+                    ui.label("Inner window");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut draft.inner_amount).range(1..=1000));
+                        egui::ComboBox::from_id_salt("coverage_inner_unit")
+                            .selected_text(draft.inner_unit.label())
+                            .show_ui(ui, |ui| {
+                                for unit in TimeUnit::ALL {
+                                    ui.selectable_value(&mut draft.inner_unit, unit, unit.label());
+                                }
+                            });
+                    });
+                    ui.label("Inner minimum");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.inner_percent)
+                            .range(0..=100)
+                            .suffix(" %"),
+                    );
+                    ui.weak("The minimum completeness above is then the share of inner windows.");
+                }
+                ui.label("Shortest gap");
+                ui.add(
+                    egui::DragValue::new(&mut draft.gap_minutes)
+                        .range(1..=100_000)
+                        .suffix(" min"),
                 );
                 ui.horizontal(|ui| {
                     ui.label("Clock");
@@ -664,6 +756,67 @@ impl Desktop {
     }
 }
 
+/// A length of time in days, hours, minutes and seconds, leaving out those
+/// that are zero: "1 h", "5 h 10 min", "2 d 3 h".
+fn length(millis: i64) -> String {
+    let seconds = millis.max(0) / 1000;
+    let parts = [
+        (seconds / 86_400, "d"),
+        (seconds / 3_600 % 24, "h"),
+        (seconds / 60 % 60, "min"),
+        (seconds % 60, "s"),
+    ];
+    let text: Vec<String> = parts
+        .iter()
+        .filter(|(amount, _)| *amount > 0)
+        .map(|(amount, unit)| format!("{amount} {unit}"))
+        .collect();
+    if text.is_empty() {
+        format!("{millis} ms")
+    } else {
+        text.join(" ")
+    }
+}
+
+/// Every gap of at least the shortest gap's length: its monitor, the
+/// readings either side on the map's clock, and its length.
+fn coverage_gaps(ui: &mut egui::Ui, coverage: &Coverage) {
+    const SHOWN: usize = 500;
+    let shortest = length(i64::from(coverage.settings.gap_minutes) * 60_000);
+    if coverage.gaps.is_empty() {
+        ui.weak(format!("No gap of {shortest} or more between readings."));
+        return;
+    }
+    ui.strong(format!(
+        "Gaps of {shortest} or more between readings: {}",
+        coverage.gaps.len()
+    ));
+    egui::Grid::new("coverage_gaps")
+        .striped(true)
+        .num_columns(4)
+        .spacing([16.0, 4.0])
+        .show(ui, |ui| {
+            for heading in ["Monitor", "Last reading before", "Next reading", "Length"] {
+                ui.label(egui::RichText::new(heading).strong());
+            }
+            ui.end_row();
+            for gap in coverage.gaps.iter().take(SHOWN) {
+                let monitor = &coverage.monitors[gap.monitor];
+                ui.label(&monitor.label).on_hover_text(&monitor.identifier);
+                ui.label(&gap.start_shown);
+                ui.label(&gap.end_shown);
+                ui.label(length(gap.end - gap.start));
+                ui.end_row();
+            }
+        });
+    if coverage.gaps.len() > SHOWN {
+        ui.weak(format!(
+            "The first {SHOWN} are shown; Gaps CSV… exports all {}.",
+            coverage.gaps.len()
+        ));
+    }
+}
+
 /// Export the map at its canvas size, as PNG at the export DPI or as SVG.
 fn export_map(coverage: &Coverage, plot: &PreparedPlot, format: ExportFormat) -> String {
     let extension = format.extension();
@@ -734,6 +887,15 @@ fn save_csv(text: Result<String>, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lengths_read_in_their_largest_units() {
+        assert_eq!(length(3_600_000), "1 h");
+        assert_eq!(length(18_600_000), "5 h 10 min");
+        assert_eq!(length(97_200_000), "1 d 3 h");
+        assert_eq!(length(45_000), "45 s");
+        assert_eq!(length(400), "400 ms");
+    }
     use sensor_workbench::{ingest, model::Config};
     use std::path::Path;
 
