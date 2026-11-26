@@ -273,6 +273,7 @@ pub(super) struct SourcesTable {
     ranges: BTreeMap<Field, RangeInput>,
     selected: BTreeSet<String>,
     column_name: String,
+    column_kind: Option<sensor_workbench::model::Kind>,
     column_error: Option<String>,
     editor: Option<CellEditor>,
     dialog: Option<Dialog>,
@@ -370,6 +371,20 @@ impl Desktop {
         {
             self.source_table.column_error = None;
         }
+        use sensor_workbench::model::Kind;
+        ui.label("Datatype");
+        let kind = &mut self.source_table.column_kind;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(kind, None, "Text");
+            ui.selectable_value(kind, Some(Kind::Number), "Number");
+            ui.selectable_value(kind, Some(Kind::Datetime), "Datetime");
+        });
+        if *kind == Some(Kind::Datetime) {
+            ui.weak(
+                "Enter values as year-month-day, with a time if wanted, such as 2026-05-12 \
+                 12:00:12. Without an offset, a value is in its source's time zone.",
+            );
+        }
         let can_add = !self.source_table.column_name.trim().is_empty()
             && self.document.is_some()
             && self
@@ -381,7 +396,11 @@ impl Desktop {
             .clicked()
         {
             let name = self.source_table.column_name.trim().to_owned();
-            match self.apply_source_edit(SourceEdit::AddTag { name: &name }) {
+            let edit = match self.source_table.column_kind.clone() {
+                Some(kind) => SourceEdit::AddTypedTag { name: &name, kind },
+                None => SourceEdit::AddTag { name: &name },
+            };
+            match self.apply_source_edit(edit) {
                 Ok(()) => {
                     self.source_table.column_name.clear();
                     self.source_table.column_error = None;

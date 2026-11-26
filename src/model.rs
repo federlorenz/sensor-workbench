@@ -22,6 +22,22 @@ pub const VERSION: u32 = 1;
 pub enum Kind {
     Number,
     Text,
+    /// A date and time, for metadata only, such as when a monitor was
+    /// installed. Kept as written; read in the source's time zone unless it
+    /// has its own offset.
+    Datetime,
+}
+
+impl Kind {
+    /// How a column of this kind reads in tables and calculations.
+    pub fn field_kind(&self) -> crate::dataset::FieldKind {
+        use crate::dataset::FieldKind;
+        match self {
+            Self::Number => FieldKind::Number,
+            Self::Text => FieldKind::Text,
+            Self::Datetime => FieldKind::Timestamp,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -691,6 +707,12 @@ impl Config {
             let mut sources = std::collections::BTreeSet::from([schema.timestamp.as_str()]);
             for field in &schema.fields {
                 ensure!(
+                    field.kind != Kind::Datetime,
+                    "Field {} cannot be a datetime: datetime is a metadata type. The schema's \
+                     timestamp column gives each reading's time",
+                    field.name
+                );
+                ensure!(
                     field.sampling_seconds.is_none_or(|seconds| seconds > 0),
                     "Field {} sampling interval must be at least one second",
                     field.name
@@ -745,6 +767,71 @@ pub fn is_reserved_metadata_name(name: &str) -> bool {
     ]
     .iter()
     .any(|reserved| reserved.eq_ignore_ascii_case(name))
+}
+
+/// A datetime as metadata holds it: a wall-clock time, read in its source's
+/// time zone, or an instant when written with `Z` or an offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataTime {
+    /// Milliseconds of the wall-clock time, counted as if it were UTC.
+    Wall(i64),
+    Utc(i64),
+}
+
+static METADATA_TIME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?\s*(Z|z|[+-]\d{2}(?::?\d{2})?)?$",
+    )
+    .unwrap()
+});
+
+/// What a datetime metadata value accepts, for messages.
+pub const METADATA_TIME_SPELLING: &str =
+    "year-month-day, with a time if wanted, such as 2026-05-12 or 2026-5-12 12:00:12";
+
+/// Read a datetime metadata value: year-month-day, padded or not, then
+/// optionally a time after a space or `T` (seconds and fractions optional),
+/// then optionally `Z` or an offset such as `+02:00`. Day-first and
+/// month-first dates are refused, since they cannot be told apart.
+pub fn parse_metadata_time(text: &str) -> Result<MetadataTime> {
+    let invalid = || format!("{text:?} is not a datetime. Enter {METADATA_TIME_SPELLING}");
+    let parts = METADATA_TIME.captures(text.trim()).with_context(invalid)?;
+    let number = |index: usize| -> u32 {
+        parts
+            .get(index)
+            .map_or(0, |part| part.as_str().parse().unwrap_or(u32::MAX))
+    };
+    let date =
+        NaiveDate::from_ymd_opt(number(1) as i32, number(2), number(3)).with_context(invalid)?;
+    let nanos = parts.get(7).map_or(0, |digits| {
+        format!("{:0<9}", digits.as_str())[..9].parse().unwrap_or(0)
+    });
+    let time = date
+        .and_hms_nano_opt(number(4), number(5), number(6), nanos)
+        .with_context(invalid)?;
+    let wall = time.and_utc().timestamp_millis();
+    Ok(match parts.get(8).map(|offset| offset.as_str()) {
+        None => MetadataTime::Wall(wall),
+        Some("Z" | "z") => MetadataTime::Utc(wall),
+        Some(offset) => {
+            let digits: String = offset[1..].chars().filter(char::is_ascii_digit).collect();
+            let minutes = digits[..2].parse::<i64>()? * 60
+                + digits.get(2..4).map_or(Ok(0), str::parse::<i64>)?;
+            ensure!(minutes < 24 * 60, invalid());
+            let sign = if offset.starts_with('-') { -1 } else { 1 };
+            MetadataTime::Utc(wall - sign * minutes * 60_000)
+        }
+    })
+}
+
+impl MetadataTime {
+    /// The instant, reading a wall-clock time in `zone`.
+    pub(crate) fn utc(self, zone: SourceTimeZone) -> Option<i64> {
+        match self {
+            Self::Utc(utc) => Some(utc),
+            Self::Wall(wall) => zone.utc_from_wall(wall),
+        }
+    }
 }
 
 pub fn parse_time(value: &str, format: Option<&str>, offset: i32) -> Result<i64> {
@@ -987,6 +1074,23 @@ impl SourceTimeZone {
     /// When the clock passes the whole wall-clock span `[start, start +
     /// width)` twice, as in the hour a clock goes back, the UTC time it starts
     /// the second time.
+    /// The instant of a wall-clock time here (milliseconds counted as if
+    /// UTC): the first, when the clock passes it twice, and the time it
+    /// would have been, when the clock skips it.
+    pub(crate) fn utc_from_wall(self, wall_ms: i64) -> Option<i64> {
+        let offset = match self {
+            Self::Fixed(offset) => offset,
+            Self::Named(zone) => {
+                let wall = DateTime::from_timestamp_millis(wall_ms)?.naive_utc();
+                match zone.from_local_datetime(&wall).earliest() {
+                    Some(time) => return Some(time.timestamp_millis()),
+                    None => zone.offset_from_utc_datetime(&wall).fix(),
+                }
+            }
+        };
+        wall_ms.checked_sub(i64::from(offset.local_minus_utc()) * 1000)
+    }
+
     pub(crate) fn second_pass_start(self, start: i64, width: i64) -> Option<i64> {
         let Self::Named(zone) = self else {
             return None;

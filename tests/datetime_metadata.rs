@@ -1,0 +1,336 @@
+//! Datetime metadata: read in each source's time zone, shown on the table's
+//! clock, and usable in filters, sorting and calculations.
+use sensor_workbench::{
+    calculated,
+    dataset::{edit_sources, Condition, SourceEdit, Value},
+    ingest,
+    model::*,
+    query::{table_range_condition, ViewIndex},
+    table_view::{
+        ColumnCast, ColumnEdit, ColumnKind, OwnedFilter, Sort, TableEdit, TableHistory,
+        TableLayout, TimeBasis,
+    },
+};
+use std::{fs, path::Path};
+
+const HOUR: i64 = 3_600_000;
+
+fn utc(text: &str) -> i64 {
+    match parse_metadata_time(text).unwrap() {
+        MetadataTime::Utc(time) | MetadataTime::Wall(time) => time,
+    }
+}
+
+#[test]
+fn datetimes_are_read_as_year_month_day_with_an_optional_time_and_offset() {
+    let wall = |text: &str| parse_metadata_time(text).unwrap();
+    let noon = utc("2026-05-12T12:00:12Z");
+    assert_eq!(wall("2026-5-12 12:00:12"), MetadataTime::Wall(noon));
+    assert_eq!(wall(" 2026-05-12T12:00:12 "), MetadataTime::Wall(noon));
+    assert_eq!(wall("2026-05-12 12:00"), MetadataTime::Wall(noon - 12_000));
+    assert_eq!(
+        wall("2026-05-12"),
+        MetadataTime::Wall(noon - 12 * HOUR - 12_000)
+    );
+    assert_eq!(
+        wall("2026-05-12 12:00:12.5"),
+        MetadataTime::Wall(noon + 500)
+    );
+    assert_eq!(wall("2026-05-12 12:00:12Z"), MetadataTime::Utc(noon));
+    assert_eq!(wall("2026-05-12 14:00:12+02:00"), MetadataTime::Utc(noon));
+    assert_eq!(wall("2026-05-12 10:00:12-0200"), MetadataTime::Utc(noon));
+    for invalid in [
+        "12/05/2026",
+        "2026-13-01",
+        "2026-02-30",
+        "2026-05-12 25:00",
+        "yesterday",
+        "",
+    ] {
+        let error = parse_metadata_time(invalid).unwrap_err().to_string();
+        assert!(error.contains("is not a datetime"), "{invalid}: {error}");
+        assert!(error.contains("year-month-day"), "{error}");
+    }
+}
+
+/// The kitchen monitor logs in UTC from 09:00; the bedroom one, on
+/// Kathmandu time (UTC+05:45), from 08:00 UTC, which is 13:45 there.
+fn scan(temp: &Path) -> (std::path::PathBuf, Revision) {
+    let root = temp.join("logs");
+    fs::create_dir_all(root.join("home/kitchen")).unwrap();
+    fs::create_dir_all(root.join("home/bedroom")).unwrap();
+    fs::write(
+        root.join("home/kitchen/monitor.csv"),
+        "timestamp,pm25\n2026-01-05T09:00:00Z,10\n2026-01-05T09:30:00Z,20\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("home/bedroom/monitor.csv"),
+        "timestamp,pm25\n2026-01-06T08:00:00Z,30\n2026-01-06T09:00:00Z,40\n",
+    )
+    .unwrap();
+    let workspace = temp.join("workspace");
+    let config = Config::load(Path::new("demo/schemas.toml")).unwrap();
+    let mut revision = ingest::scan(&root, &workspace, &config).unwrap();
+    for source in &mut revision.sources {
+        if source.tags["room"] == "bedroom" {
+            source.source_time_zone = Some(chrono_tz::Asia::Kathmandu);
+        }
+    }
+    (workspace, revision)
+}
+
+fn key(revision: &Revision, room: &str) -> String {
+    revision
+        .sources
+        .iter()
+        .find(|source| source.tags["room"] == room)
+        .unwrap()
+        .key
+        .clone()
+}
+
+#[test]
+fn datetime_metadata_is_read_in_each_sources_zone_and_shown_on_the_tables_clock(
+) -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (workspace, revision) = scan(temp.path());
+    let revision = edit_sources(
+        &workspace,
+        &revision,
+        SourceEdit::AddTypedTag {
+            name: "installed_at",
+            kind: Kind::Datetime,
+        },
+    )?;
+    let (kitchen, bedroom) = (key(&revision, "kitchen"), key(&revision, "bedroom"));
+    // Day-first dates are refused where they are entered, naming the cell.
+    let refused = edit_sources(
+        &workspace,
+        &revision,
+        SourceEdit::SetTag {
+            source: &kitchen,
+            name: "installed_at",
+            value: "05/01/2026 09:00",
+        },
+    )
+    .unwrap_err();
+    let message = format!("{refused:#}");
+    assert!(message.contains("Column \"installed_at\""), "{message}");
+    assert!(message.contains("is not a datetime"), "{message}");
+    // Each written on its own clock; the bedroom one in Kathmandu time.
+    let revision = edit_sources(
+        &workspace,
+        &revision,
+        SourceEdit::SetMetadata {
+            new_columns: &[],
+            assignments: &[
+                (&kitchen, "installed_at", "2026-1-5 08:00"),
+                (&bedroom, "installed_at", "2026-01-06 13:45:00"),
+            ],
+        },
+    )?;
+    // The original spelling is kept.
+    let stored = |revision: &Revision, room: &str| {
+        let key = key(revision, room);
+        let source = revision.sources.iter().find(|s| s.key == key).unwrap();
+        source.tags["installed_at"].clone()
+    };
+    assert_eq!(stored(&revision, "kitchen"), "2026-1-5 08:00");
+    // Import into a datetime column is checked too.
+    let import = edit_sources(
+        &workspace,
+        &revision,
+        SourceEdit::SetMetadata {
+            new_columns: &[],
+            assignments: &[(&kitchen, "installed_at", "next week")],
+        },
+    );
+    assert!(format!("{:#}", import.unwrap_err()).contains("is not a datetime"));
+
+    let mut history = TableHistory::new(TableLayout::Full);
+    history.push(TableEdit::Columns {
+        fields: Some(vec![
+            "room".into(),
+            "installed_at".into(),
+            "timestamp".into(),
+        ]),
+    })?;
+    history.push(TableEdit::Sort {
+        by: Some(Sort {
+            field: "timestamp".into(),
+            descending: false,
+        }),
+    })?;
+    let read = |history: &TableHistory| -> anyhow::Result<Vec<Vec<Value>>> {
+        let index = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+        assert!(index.field_kinds()[1] == sensor_workbench::dataset::FieldKind::Timestamp);
+        index.read(&workspace, &revision, 0..10)
+    };
+    let time = |text: &str| Value::Timestamp(utc(text));
+    // Source-local tables: each on its own clock, like its readings.
+    let local = read(&history)?;
+    assert_eq!(local[0][1], time("2026-01-05T08:00:00Z"));
+    assert_eq!(local[2][1], time("2026-01-06T13:45:00Z"));
+    assert_eq!(local[2][2], time("2026-01-06T13:45:00Z"));
+    // UTC tables: both as instants; 13:45 in Kathmandu is 08:00 UTC.
+    let mut in_utc = history.clone();
+    in_utc.push(TableEdit::TimeBasis {
+        basis: TimeBasis::Utc,
+    })?;
+    let rows = read(&in_utc)?;
+    assert_eq!(rows[2][1], time("2026-01-06T08:00:00Z"));
+
+    // The time since installation, the same on either clock.
+    let since = |history: &TableHistory| -> anyhow::Result<Vec<Value>> {
+        let mut table = history.clone();
+        table.push(TableEdit::ColumnValues {
+            edit: ColumnEdit::Calculate {
+                target: "Since installed".into(),
+                expression: "timestamp - col('installed_at')".into(),
+                kind: ColumnKind::Duration,
+            },
+        })?;
+        let index = ViewIndex::new(&workspace, &revision, &table.settings()?)?;
+        let fields = index.fields().to_vec();
+        let column = fields.iter().position(|f| f == "Since installed").unwrap();
+        Ok(index
+            .read(&workspace, &revision, 0..10)?
+            .into_iter()
+            .map(|row| row[column].clone())
+            .collect())
+    };
+    let spans = [HOUR, HOUR + HOUR / 2, 0, HOUR].map(Value::Duration);
+    assert_eq!(since(&history)?, spans);
+    assert_eq!(since(&in_utc)?, spans);
+
+    // Filters by a range of datetimes, on the table's clock.
+    let range = table_range_condition(
+        &revision,
+        &history.settings()?,
+        "installed_at",
+        "2026-01-06",
+        "",
+        false,
+        false,
+    )?;
+    let mut filtered = history.clone();
+    filtered.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: "installed_at".into(),
+            condition: range,
+        },
+    })?;
+    let rows = read(&filtered)?;
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|row| row[0] == Value::Text("bedroom".into())));
+    // Sorted in time order, not as text.
+    let mut sorted = history.clone();
+    sorted.push(TableEdit::Sort {
+        by: Some(Sort {
+            field: "installed_at".into(),
+            descending: true,
+        }),
+    })?;
+    assert_eq!(read(&sorted)?[0][0], Value::Text("bedroom".into()));
+    // A value written with an offset is that instant, whatever the zone.
+    let revision = edit_sources(
+        &workspace,
+        &revision,
+        SourceEdit::SetTag {
+            source: &bedroom,
+            name: "installed_at",
+            value: "2026-01-06T08:00:00Z",
+        },
+    )?;
+    let index = ViewIndex::new(&workspace, &revision, &in_utc.settings()?)?;
+    assert_eq!(
+        index.read(&workspace, &revision, 2..3)?[0][1],
+        time("2026-01-06T08:00:00Z")
+    );
+    Ok(())
+}
+
+#[test]
+fn schemas_declare_datetime_metadata_for_calculations() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let schemas = "tag_levels = [\"site\", \"room\"]\n\
+        [[schemas]]\nid = \"particle-monitor\"\nversion = 1\ntimestamp = \"timestamp\"\n\
+        metadata_columns = [[\"installed_at\", \"datetime\"], [\"removed_at\", \"datetime\"]]\n\
+        [[schemas.calculated_columns]]\nname = \"deployed_hours\"\n\
+        expression = \"(col('removed_at') - col('installed_at')) / hours(1)\"\nunit = \"h\"\n\
+        [[schemas.fields]]\nname = \"PM2.5\"\nsource = \"pm25\"\nkind = \"number\"\n";
+    let path = temp.path().join("schemas.toml");
+    fs::write(&path, schemas)?;
+    let config = Config::load(&path)?;
+    let root = temp.path().join("logs");
+    fs::create_dir_all(root.join("home/kitchen"))?;
+    fs::write(
+        root.join("home/kitchen/monitor.csv"),
+        "timestamp,pm25\n2026-01-05T09:00:00Z,10\n",
+    )?;
+    let cache = temp.path().join("cache");
+    let revision = ingest::scan(&root, &cache, &config)?;
+    let source = &revision.sources[0];
+    assert_eq!(source.tag_types["installed_at"].kind, Kind::Datetime);
+    let key = source.key.clone();
+    // As by a metadata import: two and a half days and half an hour apart.
+    let revision = edit_sources(
+        &cache,
+        &revision,
+        SourceEdit::SetMetadata {
+            new_columns: &[],
+            assignments: &[
+                (&key, "installed_at", "2026-01-05 08:00"),
+                (&key, "removed_at", "2026-01-07 20:30"),
+            ],
+        },
+    )?;
+    let evaluation = calculated::plan(&cache, &revision, None)?;
+    assert_eq!(
+        evaluation.assignments,
+        [(key.clone(), "deployed_hours".to_owned(), "60.5".to_owned())]
+    );
+
+    // Text cast to datetimes in a table, on its clock.
+    let revision = edit_sources(&cache, &revision, SourceEdit::AddTag { name: "visited" })?;
+    let revision = edit_sources(
+        &cache,
+        &revision,
+        SourceEdit::SetTag {
+            source: &key,
+            name: "visited",
+            value: "2026-2-1 10:00",
+        },
+    )?;
+    let mut history = TableHistory::new(TableLayout::Full);
+    history.push(TableEdit::ColumnValues {
+        edit: ColumnEdit::Cast {
+            target: "visited".into(),
+            to: ColumnCast::Datetime,
+        },
+    })?;
+    history.push(TableEdit::Columns {
+        fields: Some(vec!["visited".into()]),
+    })?;
+    history.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: "visited".into(),
+            condition: Condition::IsPresent,
+        },
+    })?;
+    let index = ViewIndex::new(&cache, &revision, &history.settings()?)?;
+    assert_eq!(
+        index.read(&cache, &revision, 0..1)?[0][0],
+        Value::Timestamp(utc("2026-02-01T10:00:00Z"))
+    );
+
+    // Readings have the schema's timestamp; a datetime field is refused.
+    let bad = fs::read_to_string(&path)?.replacen("kind = \"number\"", "kind = \"datetime\"", 1);
+    fs::write(&path, bad)?;
+    let error = format!("{:#}", Config::load(&path).unwrap_err());
+    assert!(error.contains("datetime is a metadata type"), "{error}");
+    Ok(())
+}
