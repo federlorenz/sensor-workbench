@@ -50,10 +50,7 @@ impl Names {
                     .map(|column| (column.name().to_owned(), column)),
             )
         {
-            let kind = match column.kind() {
-                Some(Kind::Number) => FieldKind::Number,
-                _ => FieldKind::Text,
-            };
+            let kind = column.kind().map_or(FieldKind::Text, Kind::field_kind);
             metadata.insert(name, kind);
         }
         for (name, number) in schema.sums_metadata() {
@@ -71,13 +68,7 @@ impl Names {
             .fields
             .iter()
             .filter(|field| !metadata.contains_key(&field.name))
-            .map(|field| {
-                let kind = match field.kind {
-                    Kind::Number => FieldKind::Number,
-                    Kind::Text => FieldKind::Text,
-                };
-                (field.name.clone(), kind)
-            })
+            .map(|field| (field.name.clone(), field.kind.field_kind()))
             .collect();
         Self {
             metadata,
@@ -216,6 +207,15 @@ pub fn measured_input(source: &Source, name: &str) -> Option<String> {
     })
 }
 
+/// A datetime metadata value as an instant, read in its source's time zone;
+/// missing when it is not a datetime.
+pub(crate) fn metadata_time(source: &Source, text: &str) -> Value {
+    crate::model::parse_metadata_time(text)
+        .ok()
+        .and_then(|time| time.utc(source.time_zone()))
+        .map_or(Value::Missing, Value::Timestamp)
+}
+
 /// How each metadata column reads in calculations: as the source or its
 /// schema declares it; otherwise as numbers when every filled-in value is a
 /// number (such as a column added by metadata CSV import), and as text if not.
@@ -235,14 +235,21 @@ pub fn input_kinds<'a>(
             let declared = source
                 .tag_types
                 .get(name)
-                .map(|declaration| declaration.kind == Kind::Number)
-                .or_else(|| metadata.get(name).map(|kind| *kind == FieldKind::Number));
-            let number = declared.unwrap_or_else(|| {
-                let value = value.trim();
-                value.is_empty() || value.parse::<f64>().is_ok()
-            });
+                .map(|declaration| declaration.kind.field_kind())
+                .or_else(|| metadata.get(name).copied());
+            if declared == Some(FieldKind::Timestamp) {
+                kinds.insert(name.clone(), FieldKind::Timestamp);
+                continue;
+            }
+            let number = declared.map_or_else(
+                || {
+                    let value = value.trim();
+                    value.is_empty() || value.parse::<f64>().is_ok()
+                },
+                |kind| kind == FieldKind::Number,
+            );
             let kind = kinds.entry(name.clone()).or_insert(FieldKind::Number);
-            if !number {
+            if !number && *kind != FieldKind::Timestamp {
                 *kind = FieldKind::Text;
             }
         }
@@ -288,10 +295,7 @@ pub fn evaluate(
             }
             if let Some(field) = schema.fields.iter().find(|field| field.name == name) {
                 if !source.tags.contains_key(name) {
-                    return Ok(match field.kind {
-                        Kind::Number => FieldKind::Number,
-                        Kind::Text => FieldKind::Text,
-                    });
+                    return Ok(field.kind.field_kind());
                 }
             }
             // A column not in the dataset (yet) reads as blank, and is
@@ -320,6 +324,9 @@ pub fn evaluate(
                 let value = match kinds.get(name) {
                     _ if text.is_empty() => Value::Missing,
                     Some(FieldKind::Text) if earlier(name).is_none() => Value::Text(text.into()),
+                    Some(FieldKind::Timestamp) if earlier(name).is_none() => {
+                        metadata_time(source, text)
+                    }
                     _ => text.parse().map_or(Value::Missing, Value::Number),
                 };
                 if value == Value::Missing && outer.contains(&name.as_str()) {

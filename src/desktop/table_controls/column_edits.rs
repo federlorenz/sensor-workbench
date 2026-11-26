@@ -89,6 +89,7 @@ impl ColumnControls {
                 ui.selectable_value(&mut self.kind, ColumnKind::Text, "Text");
                 ui.selectable_value(&mut self.kind, ColumnKind::Number, "Number");
                 ui.selectable_value(&mut self.kind, ColumnKind::Boolean, "Boolean");
+                ui.selectable_value(&mut self.kind, ColumnKind::Datetime, "Datetime");
             });
         ui.weak("New cells start empty.");
         ui.add_enabled(
@@ -182,6 +183,10 @@ impl ColumnControls {
                  become numbers of hours.",
             ),
             Some(ColumnCast::Duration) => ui.weak("Numbers are read as hours."),
+            Some(ColumnCast::Datetime) => ui.weak(
+                "Text such as 2026-05-12 12:00:12 is read on the table's clock; text that is \
+                 not a datetime becomes missing.",
+            ),
             _ => ui.weak(""),
         };
         let apply = ui.add_enabled(self.cast_to.is_some(), egui::Button::new("Cast values"));

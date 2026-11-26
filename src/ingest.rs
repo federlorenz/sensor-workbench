@@ -782,7 +782,8 @@ fn import_rows(
             .iter()
             .map(|f| match f.kind {
                 Kind::Number => Values::Number(Vec::new()),
-                Kind::Text => Values::Text(Vec::new()),
+                // Schemas refuse datetime measurement fields.
+                Kind::Text | Kind::Datetime => Values::Text(Vec::new()),
             })
             .collect();
         while records.len() < chunk_rows {

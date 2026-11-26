@@ -265,7 +265,7 @@ impl TableIndex {
                 .map(|field| {
                     source.tags.get(field).map(|value| {
                         crate::query::display_view_value(crate::dataset::metadata_value(
-                            catalog, field, value,
+                            catalog, source, field, value,
                         ))
                     })
                 })

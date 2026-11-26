@@ -38,6 +38,8 @@ pub enum ColumnCast {
     Number,
     /// Numbers of hours to durations.
     Duration,
+    /// Text such as `2026-05-12 12:00:12` to datetimes, on the table's clock.
+    Datetime,
 }
 
 impl ColumnCast {
@@ -45,7 +47,8 @@ impl ColumnCast {
     pub fn for_source(kind: FieldKind) -> &'static [Self] {
         match kind {
             FieldKind::Number => &[Self::Text, Self::Duration],
-            FieldKind::Text | FieldKind::Duration => &[Self::Number],
+            FieldKind::Text => &[Self::Number, Self::Datetime],
+            FieldKind::Duration => &[Self::Number],
             _ => &[],
         }
     }
@@ -55,6 +58,7 @@ impl ColumnCast {
             Self::Text => "Text",
             Self::Number => "Number",
             Self::Duration => "Duration",
+            Self::Datetime => "Datetime",
         }
     }
 
@@ -63,6 +67,7 @@ impl ColumnCast {
             Self::Text => FieldKind::Text,
             Self::Number => FieldKind::Number,
             Self::Duration => FieldKind::Duration,
+            Self::Datetime => FieldKind::Timestamp,
         }
     }
 }

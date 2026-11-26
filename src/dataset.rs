@@ -25,8 +25,14 @@ pub struct Dataset {
 /// An edit to the source catalog. Imported measurements stay in their Parquet shards.
 #[derive(Serialize)]
 pub enum SourceEdit<'a> {
+    /// Add an empty text metadata column.
     AddTag {
         name: &'a str,
+    },
+    /// Add an empty metadata column of the given kind.
+    AddTypedTag {
+        name: &'a str,
+        kind: Kind,
     },
     SetTag {
         source: &'a str,
@@ -83,6 +89,7 @@ pub fn edit_sources(
         | SourceEdit::RenameTag { name, .. }
         | SourceEdit::RemoveTag { name } => Some(*name),
         SourceEdit::AddTag { .. }
+        | SourceEdit::AddTypedTag { .. }
         | SourceEdit::SetMetadata { .. }
         | SourceEdit::Calculate { .. }
         | SourceEdit::DeleteSource { .. }
@@ -99,15 +106,28 @@ pub fn edit_sources(
         );
     }
     match &edit {
-        SourceEdit::AddTag { name } => {
+        SourceEdit::AddTag { name } | SourceEdit::AddTypedTag { name, .. } => {
+            let kind = match &edit {
+                SourceEdit::AddTypedTag { kind, .. } => kind.clone(),
+                _ => Kind::Text,
+            };
             validate_tag_name(&columns, name, None)?;
             for source in &mut revision.sources {
                 source.tags.insert((*name).into(), String::new());
+                if kind != Kind::Text {
+                    source.tag_types.insert(
+                        (*name).into(),
+                        MetadataType {
+                            kind: kind.clone(),
+                            unit: None,
+                        },
+                    );
+                }
             }
             columns.schema.fields.push(Field {
                 name: (*name).into(),
                 source: (*name).into(),
-                kind: Kind::Text,
+                kind,
                 optional: true,
                 simplified_view: true,
                 unit: String::new(),
@@ -167,6 +187,7 @@ pub fn edit_sources(
                 let index = positions
                     .get(*key)
                     .context("A selected source is no longer present")?;
+                check_datetime(&revision.sources[*index], name, value)?;
                 revision.sources[*index]
                     .tags
                     .insert((*name).into(), (*value).into());
@@ -262,6 +283,7 @@ pub fn edit_sources(
             );
             for source in &mut revision.sources {
                 if let Some(value) = values.remove(source.key.as_str()) {
+                    check_datetime(source, name, value)?;
                     source.tags.insert((*name).into(), value.into());
                 }
             }
@@ -404,10 +426,28 @@ fn set_tags(revision: &mut Revision, sources: &[&str], name: &str, value: &str) 
     ensure!(!keys.is_empty(), "No matching sources to edit");
     for source in &mut revision.sources {
         if keys.remove(source.key.as_str()) {
+            check_datetime(source, name, value)?;
             source.tags.insert(name.into(), value.into());
         }
     }
     ensure!(keys.is_empty(), "A selected source is no longer present");
+    Ok(())
+}
+
+/// A value entered in a datetime metadata column must read as a datetime.
+fn check_datetime(source: &Source, name: &str, value: &str) -> Result<()> {
+    let datetime = source
+        .tag_types
+        .get(name)
+        .is_some_and(|declaration| declaration.kind == Kind::Datetime);
+    if datetime && !value.trim().is_empty() {
+        crate::model::parse_metadata_time(value).with_context(|| {
+            format!(
+                "Column {name:?} of {}",
+                crate::records::source_label(source)
+            )
+        })?;
+    }
     Ok(())
 }
 
@@ -896,29 +936,32 @@ pub(crate) fn field_kind(columns: &DatasetColumns, field: &str) -> Result<FieldK
             .fields
             .iter()
             .find(|column| column.name == field)
-            .map(|column| match column.kind {
-                Kind::Number => FieldKind::Number,
-                Kind::Text => FieldKind::Text,
-            })
+            .map(|column| column.kind.field_kind())
             .with_context(|| format!("Unknown dataset field {field:?}")),
     }
 }
 
 /// Decode a source tag through the effective table schema. The original spelling
 /// stays in the source catalog for metadata editing and CSV round trips.
-pub(crate) fn metadata_value(columns: &DatasetColumns, name: &str, value: &str) -> Value {
+pub(crate) fn metadata_value(
+    columns: &DatasetColumns,
+    source: &Source,
+    name: &str,
+    value: &str,
+) -> Value {
     if value.is_empty() {
         return Value::Missing;
     }
-    if field_kind(columns, name).is_ok_and(|kind| kind == FieldKind::Number) {
-        value
+    match field_kind(columns, name) {
+        Ok(FieldKind::Number) => value
             .trim()
             .parse::<f64>()
             .ok()
             .filter(|number| number.is_finite())
-            .map_or(Value::Missing, Value::Number)
-    } else {
-        Value::Text(value.to_owned())
+            .map_or(Value::Missing, Value::Number),
+        // An instant; tables in source-local time show it on the source's clock.
+        Ok(FieldKind::Timestamp) => crate::calculated::metadata_time(source, value),
+        _ => Value::Text(value.to_owned()),
     }
 }
 
@@ -950,7 +993,7 @@ pub(crate) fn resolve_field<'a>(
         _ => {}
     }
     if let Some(value) = source.tags.get(field) {
-        return ShardField::Constant(metadata_value(columns, field, value));
+        return ShardField::Constant(metadata_value(columns, source, field, value));
     }
     if let Some(name) = columns.calculated_field(source, field) {
         return source
@@ -1001,10 +1044,7 @@ pub(crate) fn calculation_binding<'a>(
                         .fields
                         .iter()
                         .find(|field| field.name == input)
-                        .map(|field| match field.kind {
-                            Kind::Number => FieldKind::Number,
-                            Kind::Text => FieldKind::Text,
-                        })
+                        .map(|field| field.kind.field_kind())
                 })
                 .unwrap_or(FieldKind::Number))
         },
@@ -1034,11 +1074,11 @@ pub(crate) fn calculation_input<'a>(
 ) -> ShardField<'a> {
     if let Some(value) = source.tags.get(input) {
         let value = value.trim();
-        let number =
-            crate::calculated::input_kinds([source]).get(input) == Some(&FieldKind::Number);
-        return ShardField::Constant(match () {
+        let kind = crate::calculated::input_kinds([source]).get(input).copied();
+        return ShardField::Constant(match kind {
             _ if value.is_empty() => Value::Missing,
-            _ if number => value.parse().map_or(Value::Missing, Value::Number),
+            Some(FieldKind::Number) => value.parse().map_or(Value::Missing, Value::Number),
+            Some(FieldKind::Timestamp) => crate::calculated::metadata_time(source, value),
             _ => Value::Text(value.into()),
         });
     }

@@ -737,10 +737,12 @@ cargo run --locked
    the dataset file. A saved table runs against the current dataset,
    including newly scanned sources.
    Use **Tools → Export table…** to export the current table as CSV.
-   **Add column** inserts an empty text, numeric, or boolean column. **Map column
+   **Add column** inserts an empty text, numeric, boolean or datetime column. **Map column
    values** sets a column from typed conditions, with AND evaluated before OR.
    **Cast column values** turns numbers into text or into durations (read as
-   hours), text into numbers, and durations into numbers of hours.
+   hours), text into numbers or into datetimes (written as for datetime
+   metadata, read on the table's clock; text with an offset is that instant),
+   and durations into numbers of hours.
    **Calculate column values** accepts column names (use `col('name')` for names
    with spaces or punctuation), numbers, booleans, quoted text, arithmetic,
    comparison, and boolean operators. For example, `PM - mean(PM)` centers a
@@ -874,7 +876,22 @@ to close it. Click a sidebar section header to expand its controls and
 collapse the other section. Click the expanded header to close it.
 The Sources sidebar has
 **Summary**, **Delete sources**, **Add column**, and **Map column values**.
-**Add column** creates an empty text metadata column with the entered name.
+**Add column** creates an empty metadata column with the entered name, of
+the chosen **Datatype**: **Text** (the default), **Number** or **Datetime**.
+A datetime column takes values written year-month-day, padded or not, with
+a time after a space or `T` if wanted (seconds and fractions optional), such
+as `2026-05-12` (midnight) or `2026-5-12 12:00:12`, and optionally `Z` or an
+offset such as `+02:00`. Without an offset, a value is a time on its
+source's clock: in the source's time zone (its **Sources time zone**, else
+its schema's, else UTC). Day-first and month-first dates such as
+`12/05/2026` are refused, since they cannot be told apart. A value that is
+not a datetime is refused where it is entered, in **Sources** or by a
+metadata CSV import, naming the column and source. The value is kept as
+written. In tables, a datetime column is a datetime like the readings'
+times: shown on each source's clock in **Source local time** tables and as
+an instant in **UTC** ones, filtered by a range of datetimes, sorted in time
+order, grouped, and used in calculations, such as
+`timestamp - col('installed_at')` for the time since installation.
 **Map column values** maps a text metadata column using conditions on Sources
 columns. Join conditions with AND or OR (AND takes precedence). For list
 membership, enter one value per line. **Matches regex** is true when the
@@ -1015,12 +1032,14 @@ backend that supports file selection, with Zenity available as a fallback.
   `[name, kind, unit]`. For example:
 
   ```toml
-  metadata_columns = ["operator", ["sample_mass", "number", "g"], ["batch", "text"]]
+  metadata_columns = ["operator", ["sample_mass", "number", "g"], ["batch", "text"],
+                      ["installed_at", "datetime"]]
   ```
 
   Each matching source gets these columns, empty until filled in through source
   editing or metadata CSV import. The `number` and `text` kinds are the same as
-  for measurement fields. Names must be unique, must
+  for measurement fields; `datetime` is for metadata only, read as described
+  under **Add column** in **Sources**. Names must be unique, must
   not repeat a folder tag level or scan tag, and cannot use reserved names such
   as `identifier`, `start` or `end`.
 - Set `[[calculated_columns]]` (`[[schemas.calculated_columns]]` in a
@@ -1085,9 +1104,11 @@ backend that supports file selection, with Zenity available as a fallback.
   missing input, or a result that is not a finite number (such as a division
   by a zero volume), leaves the value empty; use `if` to give another value
   instead. Numbers declared in the schema, and metadata columns whose
-  filled-in values are all numbers, read as numbers; other metadata reads as
-  text, including a text column declared in the schema while it is still
-  blank. For example, a correction that applies only to one filter type, and
+  filled-in values are all numbers, read as numbers; datetime metadata reads
+  as datetimes, in each source's time zone, so
+  `(col('removed_at') - col('installed_at')) / hours(1)` gives the hours
+  deployed; other metadata reads as text, including a text column declared in
+  the schema while it is still blank. For example, a correction that applies only to one filter type, and
   a sampled volume with a default where none was entered:
 
   ```toml

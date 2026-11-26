@@ -645,6 +645,15 @@ fn cast_value(to: &ColumnCast, value: &Value) -> Value {
         (ColumnCast::Number, Value::Duration(millis)) => {
             Value::Number(crate::duration::hours(*millis))
         }
+        // Times as written, on the table's clock; with an offset, in UTC.
+        (ColumnCast::Datetime, Value::Text(text)) => {
+            match crate::model::parse_metadata_time(text) {
+                Ok(
+                    crate::model::MetadataTime::Wall(time) | crate::model::MetadataTime::Utc(time),
+                ) => Value::Timestamp(time),
+                Err(_) => Value::Missing,
+            }
+        }
         (ColumnCast::Duration, Value::Number(hours)) => {
             crate::duration::from_units(*hours, crate::duration::HOUR_MS)
                 .map_or(Value::Missing, Value::Duration)

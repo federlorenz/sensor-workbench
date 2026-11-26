@@ -350,6 +350,14 @@ fn resolve_view_field<'a>(
                 return ShardField::Constant(Value::Text(time_label(zone.wall_time(utc))));
             }
         }
+        // Datetime metadata on the source's clock, like its readings' times.
+        if source.tags.contains_key(field) {
+            if let ShardField::Constant(Value::Timestamp(utc)) =
+                resolve_field(columns, source, shard, field)
+            {
+                return ShardField::Constant(Value::Timestamp(zone.wall_time(utc)));
+            }
+        }
     }
     resolve_field(columns, source, shard, field)
 }
