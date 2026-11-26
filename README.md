@@ -938,7 +938,7 @@ backend that supports file selection, with Zenity available as a fallback.
 
 - Use **Browse…** beside **Source folder** to choose a directory. The scan
   visits nested folders. Enable **Bundled monitor schemas** for UPAS,
-  PurpleAir, and LCM. Enable **Custom schemas** and choose **Folder** to load your own TOML
+  PurpleAir, LCM, and stove use monitor (SUMs) export zips. Enable **Custom schemas** and choose **Folder** to load your own TOML
   schemas. Choose **TOML file** to use an existing combined configuration. Use **Tools → Dataset tools… → Propose a schema from a sample**
   to draft a custom schema.
 - A schema folder is scanned at its top level for `.toml` files. Each
@@ -1116,6 +1116,81 @@ backend that supports file selection, with Zenity available as a fallback.
   cannot be combined with `concatenate_by_folder` or worksheets. The bundled
   UPAS schema captures a short list (serial, firmware, sample name, cartridge
   ID and the main setup values); remove its `include` list to capture every row.
+- A stove use monitor (SUMs) export zip is scanned like a folder of logs,
+  with one source per mission. An export holds a `metrics/` folder with a
+  file of readings for each mission (`.json.gz`, or `.csv` in older
+  exports) and `missions.csv` (or `mission.csv`) beside it; `tags.csv`,
+  `sensors.csv` and `events.csv` are read when present, and other files,
+  such as `mission_logs.csv`, are not. Other zips are passed over. The
+  bundled `sums` schema and `demo/schemas/sums.toml` (the same schema,
+  used once when both are selected) read exports; a schema of your own does when it
+  has a `[sums_export]` section (`[schemas.sums_export]` in a combined
+  file):
+
+  ```toml
+  id = "sums"
+  version = 1
+  timestamp = "timestamp"
+  sampling_seconds = 300
+
+  [sums_export]
+  tag_columns = [
+    { name = "fuel", values = ["lpg", "charcoal", "firewood"] },
+    { name = "household", pattern = "^[0-9]+$" },
+  ]
+  events = { column = "cooking" }
+
+  [[fields]]
+  name = "dot_temperature"
+  source = "ch0_temperature"
+  kind = "number"
+  unit = "°C"
+
+  [[fields]]
+  name = "cooking"
+  source = "cooking"
+  kind = "number"
+  optional = true
+  ```
+
+  - **Readings.** Each channel and sensor type gives a column named
+    `ch{channel}_{measurement}`, with the measurement named in
+    `sensors.csv` (the standard SUMs list when the file is absent), such as
+    `ch0_temperature`; map it to a field as above, or scan with **All
+    variables** to keep every channel. Times are UTC: enter a zone such as
+    `Africa/Kigali` in **Sources time zone** for local times. A mission's
+    readings are sorted by time; a time a channel repeats keeps its first
+    reading.
+  - **Metadata.** Each source gets `mission_id`, `mission_name`,
+    `meter_name`, `device_id`, `sample_interval` (seconds), `mission_start`,
+    `campaign`, `organization_name`, `creator_username`, `notes` and
+    `last_data_transfer_at` from `missions.csv`, and `tags`, all of the
+    mission's tags joined with ", ". Each `tag_columns` entry adds a column
+    of the tags that are one of its `values` (ignoring case) or match its
+    `pattern`, a regular expression; several matches are joined with ", ".
+    These names cannot repeat another metadata column of the schema; a zip
+    whose folder levels give a tag of the same name, such as a `household`
+    folder level, is listed under **Needs attention** until the folder level
+    or the tag column is renamed. The
+    source's identifier in **Needs attention** is `export.zip [mission ID]`.
+  - **Events.** With `events`, the named column is 1 for the readings inside
+    an event in `events.csv` (from its start up to, not including, its
+    stop) and 0 for the others, as for cooking found by a processor such as
+    FireFinder. When the export has no events at all, the column is blank
+    rather than 0, since nothing was looked for. When the export has events
+    from several processors, the scan stops to ask which to use, giving
+    each one's events and missions; **Cancel scan** there stops the scan.
+    Overlapping events count once. `event_processors` names the processors
+    used. Plot cooking with **Events** and **Marker column changes**, or
+    aggregate the column: its mean is the share of time spent cooking.
+  - **Repeated missions.** Later exports repeat earlier missions. A mission
+    already in the dataset, or imported from another zip earlier in the same
+    scan, is skipped and listed under **Needs attention**.
+  - **Scanning.** Missions are imported in parallel and **Activity** counts
+    them. Rescanning an unchanged zip reuses the imported missions;
+    choosing other processors imports them again. A mission that cannot be
+    read, such as one with an unreadable time, is listed under **Needs
+    attention** while the others import.
 - **Folder tag levels** names the metadata derived from nested folders.
   Use **Add metadata tag** in the scan dialog to add source-wide metadata.
   The scan assigns a

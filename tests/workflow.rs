@@ -233,7 +233,7 @@ fn import_review_previews_and_resolves_ambiguous_schema_without_rewriting_revisi
         )
     };
     let wrong = scan(Some(ImportDecision::UseSettings {
-        schema: Some((config.schemas[3].id.clone(), config.schemas[3].version)),
+        schema: Some(("incompatible".to_owned(), 1)),
         utc_offset_minutes: None,
         time_zone: None,
         accept_unset_clock: false,
@@ -731,7 +731,13 @@ fn schema_folder_matches_single_file_import_and_keeps_folder_tags() -> anyhow::R
     let config = Config::load(Path::new("demo/schemas"))?;
     let legacy = Config::load(Path::new("demo/schemas.toml"))?;
     assert_eq!(config.tag_levels, legacy.tag_levels);
-    assert_eq!(config.schemas.len(), 2);
+    assert_eq!(config.schemas.len(), 3);
+    let schemas = |config: &Config| {
+        let mut schemas = config.schemas.clone();
+        schemas.sort_by(|a, b| a.id.cmp(&b.id));
+        serde_json::to_value(&schemas).unwrap()
+    };
+    assert_eq!(schemas(&config), schemas(&legacy));
     let revision = ingest::scan(Path::new("demo/logs"), cache.path(), &config)?;
     assert_eq!(revision.sources.len(), 3);
     assert!(revision.issues.is_empty());
@@ -739,8 +745,9 @@ fn schema_folder_matches_single_file_import_and_keeps_folder_tags() -> anyhow::R
         .sources
         .iter()
         .all(|source| source.tags.contains_key("site")));
+    // The demo SUMs schema is the bundled one, so it is used once.
     let combined = Config::for_scan(Some(Path::new("demo/schemas")), true)?;
-    assert_eq!(combined.schemas.len(), 5);
+    assert_eq!(combined.schemas.len(), 6);
     Ok(())
 }
 

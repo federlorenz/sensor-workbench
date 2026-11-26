@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, Receiver},
-        Arc,
+        Arc, Mutex,
     },
     thread,
 };
@@ -442,9 +442,19 @@ impl AttentionForm {
     }
 }
 
+/// A scan waiting for the choice of event processors in a SUMs export.
+struct ProcessorChoice {
+    question: ingest::ProcessorQuestion,
+    selected: Vec<bool>,
+    /// The chosen processors, or `None` to cancel the scan.
+    reply: mpsc::Sender<Option<Vec<String>>>,
+}
+
 struct Desktop {
     scan_progress: Option<Receiver<ingest::ScanProgress>>,
     scan_cancellation: Option<Arc<ingest::ScanCancellation>>,
+    /// Set by a running scan that asks which processors to use.
+    processor_choice: Arc<Mutex<Option<ProcessorChoice>>>,
     scan_log: Option<ScanLog>,
     attention: Option<AttentionForm>,
     repaired_revision: Option<(PathBuf, Arc<Revision>)>,
@@ -850,6 +860,8 @@ struct ScanLog {
     total: Option<usize>,
     completed: usize,
     active_files: Vec<String>,
+    /// Missions done and in all, for SUMs export zips being imported.
+    missions: BTreeMap<String, (usize, usize)>,
     lines: VecDeque<String>,
     omitted: usize,
 }
@@ -878,11 +890,17 @@ impl ScanLog {
             } => {
                 self.completed += 1;
                 self.active_files.retain(|active| active != &path);
+                self.missions.remove(&path);
                 self.push(format!(
                     "{path} · {sources} sources accepted · {issues} issues"
                 ));
             }
             Issue { path, detail } => self.push(format!("{path} · {detail}")),
+            Missions { path, done, total } => {
+                if self.active_files.contains(&path) {
+                    self.missions.insert(path, (done, total));
+                }
+            }
         }
     }
 }
@@ -892,6 +910,7 @@ impl Default for Desktop {
         Self {
             scan_progress: None,
             scan_cancellation: None,
+            processor_choice: Arc::default(),
             scan_log: None,
             attention: None,
             repaired_revision: None,
@@ -1572,6 +1591,49 @@ impl Desktop {
         let cancellation = Arc::new(ingest::ScanCancellation::default());
         self.scan_cancellation = Some(Arc::clone(&cancellation));
         let repaint = ctx.clone();
+        // Missions already in the dataset are skipped when appending.
+        let known_missions: BTreeSet<String> = active
+            .as_ref()
+            .map(|(_, revision, _)| {
+                revision
+                    .sources
+                    .iter()
+                    .filter(|source| source.schema.sums_export.is_some())
+                    .filter_map(|source| source.tags.get("mission_id"))
+                    .map(|id| id.to_uppercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pending = Arc::clone(&self.processor_choice);
+        let asking = Arc::clone(&cancellation);
+        let ask_repaint = ctx.clone();
+        // Runs on the scan thread: show the question and wait for the answer.
+        let choose_processors = move |question: &ingest::ProcessorQuestion| -> Result<Vec<String>> {
+            let (reply, answer) = mpsc::channel();
+            *pending.lock().expect("processor choice") = Some(ProcessorChoice {
+                selected: vec![true; question.processors.len()],
+                question: question.clone(),
+                reply,
+            });
+            ask_repaint.request_repaint();
+            loop {
+                match answer.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(Some(chosen)) => return Ok(chosen),
+                    Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => asking.cancel(),
+                    Err(mpsc::RecvTimeoutError::Timeout) if !asking.requested() => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                pending.lock().expect("processor choice").take();
+                ask_repaint.request_repaint();
+                anyhow::bail!(ingest::ScanCancelled);
+            }
+        };
+        let mission_send = send.clone();
+        let mission_repaint = ctx.clone();
+        let mission_progress = move |event: ingest::ScanProgress| {
+            let _ = mission_send.send(event);
+            mission_repaint.request_repaint();
+        };
         self.run(ctx, "Scanning source logs…", move || {
             let settings = settings()?;
             let scan = ingest::scan_with_options(
@@ -1585,6 +1647,9 @@ impl Desktop {
                     median_gap_length: settings.median_gap_length,
                     repair: repair.as_ref(),
                     verify_contents,
+                    choose_processors: Some(&choose_processors),
+                    known_missions: Some(&known_missions),
+                    mission_progress: Some(&mission_progress),
                 },
                 &cancellation,
                 |event| {
@@ -2235,6 +2300,67 @@ impl Desktop {
         });
     }
 
+    /// Ask which processors' events to mark in a SUMs export with several.
+    fn processor_dialog(&mut self, ctx: &egui::Context) {
+        let mut slot = self.processor_choice.lock().expect("processor choice");
+        let Some(choice) = slot.as_mut() else {
+            return;
+        };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::new("event_processors")).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 48.0).clamp(300.0, 520.0));
+            ui.heading("Choose event processors");
+            ui.label(&choice.question.path);
+            ui.label(
+                "This export has events from several processors. Readings inside the events \
+                 of the processors you choose are marked in the events column.",
+            );
+            ui.add_space(4.0);
+            for (processor, selected) in choice.question.processors.iter().zip(&mut choice.selected)
+            {
+                ui.checkbox(
+                    selected,
+                    format!(
+                        "{} — {} event{} in {} mission{}",
+                        processor.name,
+                        processor.events,
+                        if processor.events == 1 { "" } else { "s" },
+                        processor.missions,
+                        if processor.missions == 1 { "" } else { "s" },
+                    ),
+                );
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let any = choice.selected.iter().any(|selected| *selected);
+                if ui
+                    .add_enabled(any, egui::Button::new("Use selected"))
+                    .on_disabled_hover_text("Choose at least one processor")
+                    .clicked()
+                {
+                    answer = Some(Some(
+                        choice
+                            .question
+                            .processors
+                            .iter()
+                            .zip(&choice.selected)
+                            .filter(|(_, selected)| **selected)
+                            .map(|(processor, _)| processor.name.clone())
+                            .collect(),
+                    ));
+                }
+                if ui.button("Cancel scan").clicked() {
+                    answer = Some(None);
+                }
+            });
+        });
+        if let Some(answer) = answer {
+            if let Some(choice) = slot.take() {
+                let _ = choice.reply.send(answer);
+            }
+        }
+    }
+
     fn poll_scan_progress(&mut self) {
         if let (Some(progress), Some(log)) = (&self.scan_progress, &mut self.scan_log) {
             for event in progress.try_iter() {
@@ -2259,7 +2385,13 @@ impl Desktop {
             }
             match log.total {
                 Some(total) => {
-                    let fraction = log.completed as f32 / total.max(1) as f32;
+                    // A zip being imported counts by the share of its missions done.
+                    let partial: f32 = log
+                        .missions
+                        .values()
+                        .map(|&(done, all)| done as f32 / all.max(1) as f32)
+                        .sum();
+                    let fraction = (log.completed as f32 + partial) / total.max(1) as f32;
                     ui.add(
                         egui::ProgressBar::new(fraction)
                             .text(format!("{} / {total} files processed", log.completed)),
@@ -2267,8 +2399,12 @@ impl Desktop {
                     match log.active_files.as_slice() {
                         [] => {}
                         [path] => {
-                            ui.add(egui::Label::new(path).truncate())
-                                .on_hover_text(path);
+                            let label = match log.missions.get(path) {
+                                Some((done, all)) => format!("{path} · {done} / {all} missions"),
+                                None => path.clone(),
+                            };
+                            ui.add(egui::Label::new(&label).truncate())
+                                .on_hover_text(label);
                         }
                         paths => {
                             ui.label(format!("Processing {} files…", paths.len()))
@@ -3690,6 +3826,7 @@ impl eframe::App for Desktop {
         self.dataset_popup(ctx, parent);
         self.unsaved_popup(ctx, parent);
         self.show_attention_dialog(ctx);
+        self.processor_dialog(ctx);
         self.memory_settings(ctx);
         if self.show_about {
             let modal = egui::Modal::new(egui::Id::new("about")).show(ctx, |ui| {

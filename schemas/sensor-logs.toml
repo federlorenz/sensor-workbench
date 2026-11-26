@@ -925,3 +925,38 @@ source = "Humidity"
 kind = "number"
 optional = true
 unit = "%"
+
+# Stove use monitor (SUMs) export zips: a metrics/ folder with one file of readings per
+# mission, and missions.csv, tags.csv, sensors.csv and events.csv beside it. Each mission
+# becomes a source. Readings come in columns named ch{channel}_{measurement}, from
+# sensors.csv, such as ch0_temperature; mission details and tags become metadata.
+[[schemas]]
+id = "sums"
+version = 1
+timestamp = "timestamp"
+sampling_seconds = 300
+
+[schemas.sums_export]
+# Metadata columns filled from each mission's tags: listed values (ignoring case) or a
+# regular expression. Several matching tags are joined with ", ".
+tag_columns = [
+  { name = "fuel", values = ["lpg", "charcoal", "firewood"] },
+  { name = "household", pattern = "^[0-9]+$" },
+]
+# 1 inside the events in events.csv (from start up to stop), 0 outside, blank when the
+# export has no events. With several processors, the scan asks which to use.
+events = { column = "cooking" }
+
+[[schemas.fields]]
+name = "dot_temperature"
+source = "ch0_temperature"
+kind = "number"
+unit = "°C"
+simplified_view = true
+
+[[schemas.fields]]
+name = "cooking"
+source = "cooking"
+kind = "number"
+optional = true
+simplified_view = true
