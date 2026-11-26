@@ -17,6 +17,10 @@ pub(super) enum Expr {
     Binary(&'static str, Box<Expr>, Box<Expr>),
     Math(fn(f64) -> f64, Box<Expr>),
     Reduction(usize),
+    /// `if(condition, value_if_true, value_if_false)`.
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `is_missing(value)`.
+    IsMissing(Box<Expr>),
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +101,7 @@ impl<F: Fn(&str) -> Result<(usize, FieldKind)>> Parser<'_, F> {
             "~" => Expr::Unary("~", Box::new(self.parse(6)?)),
             "true" | "True" => Expr::Literal(Value::Bool(true)),
             "false" | "False" => Expr::Literal(Value::Bool(false)),
+            text if text.starts_with(['\'', '"']) => Expr::Literal(Value::Text(unquote(text)?)),
             name if self.tokens.peek() == Some(&"(") => self.call(name)?,
             number if number.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.') => {
                 let number = number.parse::<f64>()?;
@@ -131,22 +136,38 @@ impl<F: Fn(&str) -> Result<(usize, FieldKind)>> Parser<'_, F> {
                 token.starts_with(['\'', '"']),
                 "col expects a quoted column name"
             );
-            let mut chars = token[1..token.len() - 1].chars();
-            let mut column = String::new();
-            while let Some(ch) = chars.next() {
-                column.push(if ch == '\\' {
-                    chars.next().context("Invalid escaped column name")?
-                } else {
-                    ch
-                });
-            }
+            let column = unquote(token)?;
             self.expect(")")?;
             let (index, kind) = (self.resolve)(&column)?;
             return Ok(Expr::Field(index, kind));
         }
+        if name == "if" {
+            const USAGE: &str =
+                "if expects three values: if(condition, value_if_true, value_if_false)";
+            let mut values = Vec::new();
+            for separator in [",", ",", ")"] {
+                ensure!(
+                    !matches!(self.tokens.peek(), Some(&",") | Some(&")")),
+                    USAGE
+                );
+                values.push(self.parse(0)?);
+                ensure!(self.tokens.next() == Some(separator), USAGE);
+            }
+            let [condition, yes, no] = values.try_into().ok().context(USAGE)?;
+            let expr = Expr::If(Box::new(condition), Box::new(yes), Box::new(no));
+            expr.kind()?;
+            return Ok(expr);
+        }
         let before = self.reductions.len();
         let expr = self.parse(0)?;
-        self.expect(")")?;
+        ensure!(
+            self.tokens.next() == Some(")"),
+            "{name} expects one value inside its parentheses"
+        );
+        if name == "is_missing" {
+            expr.kind()?;
+            return Ok(Expr::IsMissing(Box::new(expr)));
+        }
         if let Some(reduce) = match name {
             "mean" => Some(Reduce::Mean),
             "sum" => Some(Reduce::Sum),
@@ -206,6 +227,20 @@ fn binary(token: &str) -> Option<(&'static str, u8, u8)> {
     Some((name, precedence, precedence + 1))
 }
 
+/// The text inside a quoted token, with `\'`, `\"` and `\\` escapes resolved.
+fn unquote(token: &str) -> Result<String> {
+    let mut chars = token[1..token.len() - 1].chars();
+    let mut text = String::new();
+    while let Some(ch) = chars.next() {
+        text.push(if ch == '\\' {
+            chars.next().context("Invalid escaped text")?
+        } else {
+            ch
+        });
+    }
+    Ok(text)
+}
+
 fn numeric(kind: FieldKind) -> bool {
     matches!(kind, FieldKind::Number | FieldKind::Record)
 }
@@ -230,6 +265,24 @@ impl Expr {
     pub fn kind(&self) -> Result<FieldKind> {
         Ok(match self {
             Self::Literal(Value::Bool(_)) => FieldKind::Boolean,
+            Self::Literal(Value::Text(_)) => FieldKind::Text,
+            Self::IsMissing(expr) => {
+                expr.kind()?;
+                FieldKind::Boolean
+            }
+            Self::If(condition, yes, no) => {
+                ensure!(
+                    condition.kind()? == FieldKind::Boolean,
+                    "The first value of if must be a true/false condition, such as x > 0"
+                );
+                match (yes.kind()?, no.kind()?) {
+                    (a, b) if numeric(a) && numeric(b) => FieldKind::Number,
+                    (FieldKind::Boolean, FieldKind::Boolean) => FieldKind::Boolean,
+                    _ => bail!(
+                        "The two results of if must both be numbers or both be true/false values"
+                    ),
+                }
+            }
             Self::Literal(_) | Self::Reduction(_) => FieldKind::Number,
             Self::Field(_, kind) => *kind,
             Self::Unary("~", expr) => {
@@ -277,6 +330,19 @@ impl Expr {
             Self::Literal(value) => value.clone(),
             Self::Field(index, _) => row[*index].clone(),
             Self::Reduction(index) => scalars[*index].clone(),
+            Self::IsMissing(expr) => Value::Bool(expr.eval(row, scalars) == Value::Missing),
+            Self::If(condition, yes, no) => {
+                // Only the chosen branch is evaluated, so the other cannot spoil the result.
+                let chosen = match condition.eval(row, scalars) {
+                    Value::Bool(true) => yes,
+                    Value::Bool(false) => no,
+                    _ => return Value::Missing,
+                };
+                match chosen.eval(row, scalars) {
+                    Value::Record(n) => Value::Number(n as f64),
+                    value => value,
+                }
+            }
             Self::Unary(op, expr) => {
                 let value = expr.eval(row, scalars);
                 match (*op, value) {
@@ -342,10 +408,17 @@ impl Expression {
                 Expr::Field(slot, _) => {
                     slots.insert(*slot);
                 }
-                Expr::Unary(_, input) | Expr::Math(_, input) => collect(input, slots),
+                Expr::Unary(_, input) | Expr::Math(_, input) | Expr::IsMissing(input) => {
+                    collect(input, slots)
+                }
                 Expr::Binary(_, lhs, rhs) => {
                     collect(lhs, slots);
                     collect(rhs, slots);
+                }
+                Expr::If(condition, yes, no) => {
+                    collect(condition, slots);
+                    collect(yes, slots);
+                    collect(no, slots);
                 }
                 Expr::Literal(_) | Expr::Reduction(_) => {}
             }
@@ -394,12 +467,17 @@ impl Expr {
     pub(super) fn remap(&mut self, slots: &[usize]) {
         match self {
             Self::Field(index, _) => *index = slots[*index],
-            Self::Unary(_, expr) | Self::Math(_, expr) => expr.remap(slots),
+            Self::Unary(_, expr) | Self::Math(_, expr) | Self::IsMissing(expr) => expr.remap(slots),
             Self::Binary(_, a, b) => {
                 a.remap(slots);
                 b.remap(slots);
             }
-            _ => {}
+            Self::If(condition, yes, no) => {
+                condition.remap(slots);
+                yes.remap(slots);
+                no.remap(slots);
+            }
+            Self::Literal(_) | Self::Reduction(_) => {}
         }
     }
 }
@@ -410,12 +488,19 @@ impl Expr {
             Self::Field(index, _) => {
                 needed.insert(*index);
             }
-            Self::Unary(_, expr) | Self::Math(_, expr) => expr.slots(needed),
+            Self::Unary(_, expr) | Self::Math(_, expr) | Self::IsMissing(expr) => {
+                expr.slots(needed)
+            }
             Self::Binary(_, left, right) => {
                 left.slots(needed);
                 right.slots(needed);
             }
-            _ => {}
+            Self::If(condition, yes, no) => {
+                condition.slots(needed);
+                yes.slots(needed);
+                no.slots(needed);
+            }
+            Self::Literal(_) | Self::Reduction(_) => {}
         }
     }
 }
@@ -438,6 +523,30 @@ impl Expr {
             Self::Literal(value) => Ok(constant(value, len)),
             Self::Field(index, kind) => Ok(columns[*index].cast(&dtype(*kind))?),
             Self::Reduction(index) => Ok(number(constant(&scalars[*index], len))?),
+            Self::IsMissing(expr) => Ok(evaluate(expr)?.is_null().into_column()),
+            Self::If(condition, yes, no) => {
+                let condition = evaluate(condition)?;
+                let condition = condition.bool()?;
+                let (a, b) = (evaluate(yes)?, evaluate(no)?);
+                // A missing condition gives a missing result; otherwise take the chosen row.
+                let pick = |c: Option<bool>| c.map(|c| if c { 0 } else { 1 });
+                if numeric(yes.kind()?) {
+                    let (a, b) = (number(a)?, number(b)?);
+                    let values: Float64Chunked = condition
+                        .into_iter()
+                        .zip(a.f64()?.into_iter().zip(b.f64()?))
+                        .map(|(c, (a, b))| pick(c).and_then(|i| [a, b][i]))
+                        .collect();
+                    finite(values)
+                } else {
+                    let values: BooleanChunked = condition
+                        .into_iter()
+                        .zip(a.bool()?.into_iter().zip(b.bool()?))
+                        .map(|(c, (a, b))| pick(c).and_then(|i| [a, b][i]))
+                        .collect();
+                    Ok(values.into_column())
+                }
+            }
             Self::Unary("~", expr) => Ok((!evaluate(expr)?.bool()?).into_column()),
             Self::Unary(op, expr) => {
                 let values = number(evaluate(expr)?)?;
@@ -531,12 +640,19 @@ impl Expression {
                 Expr::Field(slot, kind) => {
                     kinds.insert(*slot, *kind);
                 }
-                Expr::Unary(_, input) | Expr::Math(_, input) => collect(input, kinds),
+                Expr::Unary(_, input) | Expr::Math(_, input) | Expr::IsMissing(input) => {
+                    collect(input, kinds)
+                }
                 Expr::Binary(_, lhs, rhs) => {
                     collect(lhs, kinds);
                     collect(rhs, kinds);
                 }
-                _ => {}
+                Expr::If(condition, yes, no) => {
+                    collect(condition, kinds);
+                    collect(yes, kinds);
+                    collect(no, kinds);
+                }
+                Expr::Literal(_) | Expr::Reduction(_) => {}
             }
         }
         let mut kinds = std::collections::BTreeMap::new();
@@ -655,6 +771,29 @@ mod tests {
             "~flag & true",
             "x - mean(x)",
             "count(flag)",
+            "label == 'b'",
+            "'b' == label",
+            "other != 'b'",
+            "label < \"c\"",
+            "label == 'it\\'s'",
+            "if(flag, x, y)",
+            "if(x > 0, x, 0)",
+            "if(y == 0, 0, x / y)",
+            "if(y != 0, x / y, -1)",
+            "if(flag, record, x)",
+            "if(flag, x > 0, false)",
+            "if(x > 0, 1, if(x < 0, -1, 0))",
+            "if(if(flag, true, false), 1, 2) * 3",
+            "is_missing(x)",
+            "is_missing(label)",
+            "is_missing(x / y)",
+            "~is_missing(flag) & flag",
+            "if(is_missing(x), y, x)",
+            "if(label == 'b', x, y)",
+            "if(x > mean(x), 1, 0)",
+            "mean(if(flag, x, 0))",
+            "sum(if(is_missing(x), 1, 0))",
+            "count(if(flag, y, x))",
         ] {
             let expression = Expression::parse(source, |field| {
                 let index = names
@@ -686,6 +825,126 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    fn parse(source: &str) -> Result<Expression> {
+        let names = [
+            ("x", K::Number),
+            ("flag", K::Boolean),
+            ("label", K::Text),
+            ("if", K::Number),
+            ("is_missing", K::Boolean),
+        ];
+        Expression::parse(source, |field| {
+            let index = names
+                .iter()
+                .position(|&(name, _)| name == field)
+                .with_context(|| format!("Unknown column {field:?}"))?;
+            Ok((index, names[index].1))
+        })
+    }
+
+    fn refused(source: &str) -> String {
+        match parse(source).and_then(|expression| expression.expr.kind()) {
+            Ok(_) => panic!("{source} was accepted"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn if_and_is_missing_check_their_values() {
+        assert!(refused("if(x, 1, 2)").contains("true/false condition"));
+        assert!(refused("if(label, 1, 2)").contains("true/false condition"));
+        for mixed in [
+            "if(flag, 1, true)",
+            "if(flag, label, 'a')",
+            "if(flag, 'a', 'b')",
+        ] {
+            assert!(
+                refused(mixed).contains("both be numbers or both be true/false"),
+                "{mixed}"
+            );
+        }
+        for wrong in ["if(flag, 1)", "if(flag, 1, 2, 3)", "if(flag)", "if()"] {
+            assert!(
+                refused(wrong).contains("if expects three values"),
+                "{wrong}"
+            );
+        }
+        assert!(refused("is_missing(x, 1)").contains("is_missing expects one value"));
+        assert!(refused("abs(x, 1)").contains("abs expects one value"));
+        assert!(refused("label == 1").contains("compatible types"));
+        assert!(refused("x + 'a'").contains("numeric"));
+        assert!(refused("mean(if(flag, mean(x), 0))").contains("cannot be nested"));
+        assert!(refused("'PTFE'(x)").contains("Unexpected token"));
+    }
+
+    #[test]
+    fn if_uses_only_the_chosen_value() -> Result<()> {
+        let row = |x: Value, flag: Value| [x, flag, Missing, Missing, Missing];
+        let safe = parse("if(x == 0, 0, 1 / x)")?;
+        assert_eq!(safe.expr.eval(&row(Number(0.0), Missing), &[]), Number(0.0));
+        assert_eq!(
+            safe.expr.eval(&row(Number(4.0), Missing), &[]),
+            Number(0.25)
+        );
+        assert_eq!(safe.expr.eval(&row(Missing, Missing), &[]), Missing);
+        let fill = parse("if(flag, x, 5)")?;
+        assert_eq!(fill.expr.eval(&row(Missing, Bool(false)), &[]), Number(5.0));
+        assert_eq!(fill.expr.eval(&row(Missing, Bool(true)), &[]), Missing);
+        assert_eq!(fill.expr.eval(&row(Number(1.0), Missing), &[]), Missing);
+        Ok(())
+    }
+
+    #[test]
+    fn new_function_names_leave_columns_reachable() -> Result<()> {
+        // Columns named like the new functions still resolve when not called.
+        let expression = parse("col('if') + if")?;
+        assert!(expression.expr.kind()? == K::Number);
+        assert_eq!(
+            expression.outer_slots().into_iter().collect::<Vec<_>>(),
+            [3]
+        );
+        let expression = parse("is_missing & col('is_missing')")?;
+        assert!(expression.expr.kind()? == K::Boolean);
+        let expression = parse("if(is_missing(label), if, x)")?;
+        assert!(expression.expr.kind()? == K::Number);
+        assert_eq!(
+            expression.outer_slots().into_iter().collect::<Vec<_>>(),
+            [0, 2, 3]
+        );
+        let row = [Number(1.0), Bool(true), Missing, Number(9.0), Bool(false)];
+        assert_eq!(expression.expr.eval(&row, &[]), Number(9.0));
+        Ok(())
+    }
+
+    #[test]
+    fn text_literals_compare_exactly() -> Result<()> {
+        let row = |label: &str| {
+            [
+                Number(0.0),
+                Bool(true),
+                Text(label.into()),
+                Missing,
+                Missing,
+            ]
+        };
+        let expression = parse("label == 'PTFE'")?;
+        assert_eq!(expression.expr.eval(&row("PTFE"), &[]), Bool(true));
+        assert_eq!(expression.expr.eval(&row("ptfe"), &[]), Bool(false));
+        assert_eq!(expression.expr.eval(&row("PTFE "), &[]), Bool(false));
+        let expression = parse(r#"label == "it's \"quoted\"""#)?;
+        assert_eq!(
+            expression.expr.eval(&row(r#"it's "quoted""#), &[]),
+            Bool(true)
+        );
+        let missing = [Number(0.0), Bool(true), Missing, Missing, Missing];
+        assert_eq!(parse("label != 'off'")?.expr.eval(&missing, &[]), Missing);
+        assert_eq!(
+            parse("is_missing(label)")?.expr.eval(&missing, &[]),
+            Bool(true)
+        );
         Ok(())
     }
 }

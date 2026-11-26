@@ -114,9 +114,12 @@ impl ColumnControls {
                 .hint_text("col('PM2.5') - mean(col('PM2.5'))"),
         );
         ui.collapsing("Expression syntax", |ui| {
-            ui.label("Use column names or col('column name'), numbers, and true or false.");
+            ui.label("Use column names or col('column name'), numbers, true or false, and 'quoted text'.");
             ui.label("Arithmetic: + - * / % **. Comparisons: == != < <= > >=. Boolean: & | ~.");
+            ui.label("Text compares exactly and case-sensitively: col('filter type') == 'PTFE'.");
             ui.label("Math: abs, sqrt, exp, ln, log10, floor, ceil, round, sin, cos, tan.");
+            ui.label("Choice: if(condition, value_if_true, value_if_false). Both values must be numbers, or both true/false. A missing condition gives a missing result.");
+            ui.label("Blanks: is_missing(x) is true where x is missing, e.g. if(is_missing(x), y, x).");
             ui.label("Table statistics: mean, sum, min, max, count. They use the rows remaining at this step.");
         });
         ui.add_enabled(

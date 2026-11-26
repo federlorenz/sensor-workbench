@@ -1201,6 +1201,21 @@ impl Desktop {
                 ui.label(basis.label())
                     .on_hover_text("Time basis saved by the aggregation. Undo the aggregation to change it.");
             } else {
+                // Put the choice under the label when the sidebar is too narrow
+                // for both; otherwise the row widens, and clips, the whole sidebar.
+                let spacing = ui.spacing();
+                let chrome = spacing.icon_width + spacing.icon_spacing + 2.0 * spacing.button_padding.x;
+                let combo_width = spacing.combo_width;
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let text = ui.fonts(|fonts| {
+                    fonts
+                        .layout_no_wrap(basis.label().into(), font, egui::Color32::PLACEHOLDER)
+                        .size()
+                        .x
+                });
+                if (text + chrome).max(combo_width) > ui.available_size_before_wrap().x {
+                    ui.end_row();
+                }
                 ui.add_enabled_ui(idle, |ui| {
                     egui::ComboBox::from_id_salt("table_time_basis")
                         .selected_text(basis.label())
