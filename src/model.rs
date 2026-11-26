@@ -1415,6 +1415,12 @@ pub struct Document {
     saved_tables: BTreeMap<String, crate::table_view::TableHistory>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     saved_coverages: BTreeSet<String>,
+    /// Each open coverage view's settings, and each saved one's by name;
+    /// a coverage without any has the default settings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    coverage_settings: BTreeMap<u64, crate::coverage::CoverageSettings>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    saved_coverage_settings: BTreeMap<String, crate::coverage::CoverageSettings>,
     #[serde(default, skip_serializing)]
     figure_histories: BTreeMap<u64, crate::combined::FigureHistory>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1434,6 +1440,8 @@ impl Document {
             table_histories: BTreeMap::new(),
             saved_tables: BTreeMap::new(),
             saved_coverages: BTreeSet::new(),
+            coverage_settings: BTreeMap::new(),
+            saved_coverage_settings: BTreeMap::new(),
             figure_histories: BTreeMap::new(),
             saved_figures: BTreeMap::new(),
         }
@@ -1457,6 +1465,41 @@ impl Document {
             .chain(self.saved_figures.values())
         {
             history.validate()?;
+        }
+        for settings in self
+            .coverage_settings
+            .values()
+            .chain(self.saved_coverage_settings.values())
+        {
+            settings.validate()?;
+        }
+        Ok(())
+    }
+
+    /// A coverage view's settings: the default until set.
+    pub fn coverage_settings(&self, view: u64) -> crate::coverage::CoverageSettings {
+        self.coverage_settings
+            .get(&view)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_coverage_settings(
+        &mut self,
+        view: u64,
+        settings: crate::coverage::CoverageSettings,
+    ) -> Result<()> {
+        settings.validate()?;
+        ensure!(
+            self.views()
+                .iter()
+                .any(|(id, _, pane)| *id == view && *pane == ViewPane::Coverage),
+            "Unknown coverage view"
+        );
+        if settings == crate::coverage::CoverageSettings::default() {
+            self.coverage_settings.remove(&view);
+        } else {
+            self.coverage_settings.insert(view, settings);
         }
         Ok(())
     }
@@ -1569,6 +1612,9 @@ impl Document {
                 self.saved_tables.remove(name);
                 self.saved_figures.remove(name);
                 self.saved_coverages.insert(name.to_owned());
+                let settings = self.coverage_settings(view);
+                self.saved_coverage_settings
+                    .insert(name.to_owned(), settings);
                 Ok(())
             }
             ViewPane::Combined => {
@@ -1585,6 +1631,7 @@ impl Document {
                     .clone();
                 self.saved_tables.remove(name);
                 self.saved_coverages.remove(name);
+                self.saved_coverage_settings.remove(name);
                 self.saved_figures.insert(name.to_owned(), history);
                 Ok(())
             }
@@ -1594,7 +1641,14 @@ impl Document {
 
     pub fn load_view(&mut self, name: &str) -> Result<u64> {
         if self.saved_coverages.contains(name) {
-            self.add_named_view(ViewPane::Coverage, name)
+            let settings = self
+                .saved_coverage_settings
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
+            let id = self.add_named_view(ViewPane::Coverage, name)?;
+            self.set_coverage_settings(id, settings)?;
+            Ok(id)
         } else if let Some(history) = self.saved_figures.get(name).cloned() {
             let id = self.add_named_view(ViewPane::Combined, name)?;
             self.figure_histories.insert(id, history);
@@ -1606,6 +1660,7 @@ impl Document {
 
     pub fn delete_saved_view(&mut self, name: &str) -> Result<()> {
         if self.saved_coverages.remove(name) || self.saved_figures.remove(name).is_some() {
+            self.saved_coverage_settings.remove(name);
             Ok(())
         } else {
             self.delete_table(name)
@@ -1627,6 +1682,7 @@ impl Document {
         );
         let history = self.table_history(view).cloned().unwrap_or_default();
         self.saved_coverages.remove(name);
+        self.saved_coverage_settings.remove(name);
         self.saved_figures.remove(name);
         self.saved_tables.insert(name.to_owned(), history);
         Ok(())

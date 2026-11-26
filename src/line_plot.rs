@@ -228,6 +228,24 @@ pub struct PlotSeries {
     pub marker_changes: Vec<Vec<(f64, Value)>>,
 }
 
+impl PlotSeries {
+    /// A heatmap's one series: its cells' readings, keyed by column and row.
+    pub fn cells(cells: Vec<((Value, Value), Vec<f64>)>) -> Self {
+        Self {
+            identity: LineIdentity {
+                x: String::new(),
+                y: String::new(),
+                groups: Vec::new(),
+            },
+            label: String::new(),
+            data: SeriesData::Cells(cells),
+            bands: Bands::default(),
+            time_x: false,
+            marker_changes: Vec::new(),
+        }
+    }
+}
+
 /// A band's (lower, upper) ends for each point of one path of a line.
 pub type BandPath = Vec<Option<(f64, f64)>>;
 

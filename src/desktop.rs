@@ -380,6 +380,7 @@ enum Finished {
 mod app_settings;
 mod background;
 mod combined_view;
+mod coverage_view;
 mod plot_controls;
 mod plot_display;
 mod plot_fonts;
@@ -541,6 +542,8 @@ struct Desktop {
     /// Combined figure tabs: their sections, drawing and the Combine plots
     /// window.
     figures: combined_view::Figures,
+    /// Coverages View tabs' settings being edited and coverage worked out.
+    coverage: coverage_view::CoverageViews,
     /// Prepared plots shared by view tabs and combined figures.
     shared_plots: shared_plots::SharedPlots,
 }
@@ -971,6 +974,7 @@ impl Default for Desktop {
             show_dataset_tools: false,
             show_table_export: false,
             figures: combined_view::Figures::default(),
+            coverage: coverage_view::CoverageViews::default(),
             shared_plots: shared_plots::SharedPlots::default(),
         }
     }
@@ -1128,6 +1132,7 @@ impl Desktop {
         self.saved_form = None;
         // Figures and shared plots are of the closed data.
         self.figures = combined_view::Figures::default();
+        self.coverage.clear();
         self.shared_plots.lock().clear();
         self.plot_section = None;
         self.discard_table_display();
@@ -3574,6 +3579,8 @@ impl eframe::App for Desktop {
                 );
             } else if self.tab == Tab::Combined {
                 ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, false));
+            } else if self.tab == Tab::Coverage {
+                ui.add_enabled_ui(!modal_open, |ui| self.coverage_sidebar(ui));
             }
         }) {
             self.left_sidebar_open = !self.left_sidebar_open;
@@ -3648,9 +3655,7 @@ impl eframe::App for Desktop {
                                 ui.weak("Figure tools are unavailable in this build.");
                             }
                             Tab::Combined => self.show_combined(ui),
-                            Tab::Coverage => {
-                                ui.weak("Coverage tools are unavailable in this build.");
-                            }
+                            Tab::Coverage => self.show_coverage(ui),
                             Tab::Sources => self.sources(ui),
                             Tab::ScanReport => self.report(ui),
                         }
