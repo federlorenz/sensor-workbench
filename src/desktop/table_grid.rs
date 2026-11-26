@@ -191,6 +191,7 @@ fn datatype_label(kind: FieldKind) -> &'static str {
         FieldKind::Boolean => "Boolean",
         FieldKind::Timestamp => "Date/time",
         FieldKind::Record => "Integer",
+        FieldKind::Duration => "Duration",
     }
 }
 

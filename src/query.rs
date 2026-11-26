@@ -472,16 +472,8 @@ fn range_bound(
         Value::Timestamp(crate::model::parse_utc_range_bound(
             input, upper, time_only,
         )?)
-    } else if field == "length" {
-        let seconds = input
-            .parse::<f64>()
-            .context("Enter a duration in seconds")?;
-        let millis = (seconds * 1000.0).round();
-        ensure!(
-            seconds >= 0.0 && millis.is_finite() && millis < i64::MAX as f64,
-            "Enter a finite, non-negative duration in seconds"
-        );
-        Value::Record(millis as i64)
+    } else if view_filter_kind(revision, field)? == FieldKind::Duration {
+        Value::Duration(crate::duration::parse(input)?)
     } else {
         parse_view_value(revision, field, input)?
     };
@@ -822,14 +814,15 @@ pub fn table_cast_options(
     revision: &Revision,
     settings: &TableSettings,
     fields: &[String],
-) -> Vec<(String, crate::table_view::ColumnCast)> {
+) -> Vec<(String, &'static [crate::table_view::ColumnCast])> {
     let columns = DatasetColumns::new(revision);
     fields
         .iter()
         .filter(|field| !crate::model::is_reserved_metadata_name(field))
         .filter_map(|field| {
             let kind = edited::edited_kind(&columns, settings, field).ok()?;
-            crate::table_view::ColumnCast::for_source(kind).map(|cast| (field.clone(), cast))
+            let casts = crate::table_view::ColumnCast::for_source(kind);
+            (!casts.is_empty()).then(|| (field.clone(), casts))
         })
         .collect()
 }
@@ -953,7 +946,9 @@ pub(crate) fn source_summaries(
                 Ok(match input.bind(&frame) {
                     BoundShardField::Constant(value) => columnar::constant(value, len),
                     BoundShardField::Column(_, column) => column.clone(),
-                    BoundShardField::Computed(column) => column,
+                    BoundShardField::Computed(column) | BoundShardField::Durations(column) => {
+                        column
+                    }
                     BoundShardField::LocalTimestamp(..) | BoundShardField::Missing => {
                         Column::full_null("".into(), len, &DataType::Float64)
                     }
@@ -984,7 +979,7 @@ pub(crate) fn compute_calculated(
             Ok(match input.bind(frame) {
                 BoundShardField::Constant(value) => columnar::constant(value, len),
                 BoundShardField::Column(_, column) => column.clone(),
-                BoundShardField::Computed(column) => column,
+                BoundShardField::Computed(column) | BoundShardField::Durations(column) => column,
                 BoundShardField::LocalTimestamp(..) | BoundShardField::Missing => {
                     Column::full_null("".into(), len, &DataType::Float64)
                 }
@@ -1007,7 +1002,11 @@ pub fn table_calculation_kind(
     match expression.expr.kind()? {
         FieldKind::Number | FieldKind::Record => Ok(ColumnKind::Number),
         FieldKind::Boolean => Ok(ColumnKind::Boolean),
-        _ => anyhow::bail!("A calculation must return numbers or booleans"),
+        FieldKind::Duration => Ok(ColumnKind::Duration),
+        FieldKind::Timestamp => Ok(ColumnKind::Datetime),
+        FieldKind::Text => {
+            anyhow::bail!("A calculation must return numbers, booleans, durations or datetimes")
+        }
     }
 }
 
@@ -1031,6 +1030,7 @@ pub fn parse_table_literal(kind: FieldKind, input: &str) -> Result<Value> {
             Value::Number(number)
         }
         FieldKind::Record => Value::Record(input.trim().parse().context("Enter a whole number")?),
+        FieldKind::Duration => Value::Duration(crate::duration::parse(input)?),
     })
 }
 
@@ -1043,9 +1043,6 @@ pub fn table_range_condition(
     include_missing: bool,
     time_only: bool,
 ) -> Result<Condition> {
-    if field == "length" {
-        return view_range_condition(revision, field, from, to, include_missing, time_only);
-    }
     let kind = table_filter_kind(revision, settings, field)?;
     let local = settings.time_basis == TimeBasis::SourceLocal && field != "timestamp_utc";
     let bound = |value: &str, upper| -> Result<Option<Value>> {
@@ -1995,7 +1992,7 @@ impl ViewIndex {
             for start in (0..self.count).step_by(4096) {
                 check_cancelled()?;
                 for row in self.read(workspace, revision, start..start.saturating_add(4096))? {
-                    writer.write_record(row.into_iter().map(display_view_value))?;
+                    writer.write_record(row.into_iter().map(export_view_value))?;
                 }
             }
             writer.flush()?;
@@ -2004,20 +2001,18 @@ impl ViewIndex {
     }
 }
 
-pub fn display_view_cell(field: &str, value: Value) -> String {
-    match (field, value) {
-        ("length", Value::Record(millis)) => crate::length::format_duration_ms(millis),
-        // Hours to the nearest 3.6 ms, without trailing zeros.
-        (crate::model::ELAPSED, Value::Number(hours)) if hours.is_finite() => {
-            let text = format!("{hours:.6}");
-            let text = text.trim_end_matches('0').trim_end_matches('.');
-            if text == "-0" {
-                "0".to_owned()
-            } else {
-                text.to_owned()
-            }
-        }
-        (_, value) => display_view_value(value),
+/// A table cell as shown. Every column shows its values the same way, by
+/// type; durations such as length and elapsed as `1d 02:15:00`.
+pub fn display_view_cell(_field: &str, value: Value) -> String {
+    display_view_value(value)
+}
+
+/// A cell as a CSV export writes it: as shown, except durations as `26:15:00`,
+/// which pandas `to_timedelta` and spreadsheets read back.
+pub fn export_view_value(value: Value) -> String {
+    match value {
+        Value::Duration(millis) => crate::duration::csv(millis),
+        value => display_view_value(value),
     }
 }
 
@@ -2029,6 +2024,7 @@ pub fn display_view_value(value: Value) -> String {
         Value::Record(record) => record.to_string(),
         Value::Number(number) => number.to_string(),
         Value::Bool(value) => value.to_string(),
+        Value::Duration(millis) => crate::duration::display(millis),
     }
 }
 

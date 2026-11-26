@@ -25,6 +25,10 @@ pub enum ColumnKind {
     Text,
     Number,
     Boolean,
+    /// A length of time, from a calculation such as `timestamp - col('start')`.
+    Duration,
+    /// A date and time, from a calculation such as `timestamp + hours(2)`.
+    Datetime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,14 +36,17 @@ pub enum ColumnKind {
 pub enum ColumnCast {
     Text,
     Number,
+    /// Numbers of hours to durations.
+    Duration,
 }
 
 impl ColumnCast {
-    pub fn for_source(kind: FieldKind) -> Option<Self> {
+    /// The datatypes a column of `kind` can be cast to.
+    pub fn for_source(kind: FieldKind) -> &'static [Self] {
         match kind {
-            FieldKind::Number => Some(Self::Text),
-            FieldKind::Text => Some(Self::Number),
-            _ => None,
+            FieldKind::Number => &[Self::Text, Self::Duration],
+            FieldKind::Text | FieldKind::Duration => &[Self::Number],
+            _ => &[],
         }
     }
 
@@ -47,6 +54,7 @@ impl ColumnCast {
         match self {
             Self::Text => "Text",
             Self::Number => "Number",
+            Self::Duration => "Duration",
         }
     }
 
@@ -54,6 +62,7 @@ impl ColumnCast {
         match self {
             Self::Text => FieldKind::Text,
             Self::Number => FieldKind::Number,
+            Self::Duration => FieldKind::Duration,
         }
     }
 }
@@ -170,9 +179,13 @@ impl Statistic {
         }
     }
 
-    pub(crate) fn field_kind(self) -> FieldKind {
+    /// The kind of this statistic of values of kind `input`: statistics of
+    /// durations are durations, apart from counts and completeness.
+    pub(crate) fn field_kind(self, input: FieldKind) -> FieldKind {
         match self {
             Self::Count => FieldKind::Record,
+            Self::Completeness => FieldKind::Number,
+            _ if input == FieldKind::Duration => FieldKind::Duration,
             _ => FieldKind::Number,
         }
     }
@@ -244,6 +257,14 @@ impl TimeBin {
             .and_then(|shifted| shifted.checked_sub(shifted.rem_euclid(width)))
             .and_then(|start| start.checked_add(offset))
             .ok_or_else(|| anyhow::anyhow!("Timestamp is outside the supported time bin range"))
+    }
+
+    /// The start of the bin of a duration, such as the time since a source's
+    /// first reading: bins count from zero, whatever the unit.
+    pub(crate) fn span_start(&self, millis: i64) -> Result<i64> {
+        let width = self.width_ms();
+        ensure!(width > 0, "Time bin width must be positive");
+        Ok(millis - millis.rem_euclid(width))
     }
 }
 
@@ -403,6 +424,19 @@ impl Aggregation {
             self.statistics
                 .iter()
                 .map(move |&statistic| (self.statistic_name(field, statistic), statistic))
+        })
+    }
+
+    /// Each statistic column with the value column it summarises.
+    pub(crate) fn statistic_inputs(&self) -> impl Iterator<Item = (String, &str, Statistic)> + '_ {
+        self.values.iter().flat_map(move |field| {
+            self.statistics.iter().map(move |&statistic| {
+                (
+                    self.statistic_name(field, statistic),
+                    field.as_str(),
+                    statistic,
+                )
+            })
         })
     }
 
@@ -1012,21 +1046,29 @@ fn apply(settings: &mut TableSettings, edit: &TableEdit) -> Result<()> {
             settings.fields.clone_from(fields);
         }
         TableEdit::AddFilter { filter } => {
-            settings.filters.push(filter.clone());
+            let mut filter = filter.clone();
+            filter.condition.upgrade_saved(&filter.field);
+            settings.filters.push(filter);
             settings.filter_stages.push(settings.column_edits.len());
         }
         TableEdit::SetFilter { field, condition } => {
             settings.remove_filters_for(field);
             if let Some(condition) = condition {
+                let mut condition = condition.clone();
+                condition.upgrade_saved(field);
                 settings.filters.push(OwnedFilter {
                     field: field.clone(),
-                    condition: condition.clone(),
+                    condition,
                 });
                 settings.filter_stages.push(settings.column_edits.len());
             }
         }
         TableEdit::RemoveFilter { index, filter } => {
-            let index = match filter {
+            let filter = filter.clone().map(|mut filter| {
+                filter.condition.upgrade_saved(&filter.field);
+                filter
+            });
+            let index = match &filter {
                 None => {
                     ensure!(
                         *index < settings.filters.len(),

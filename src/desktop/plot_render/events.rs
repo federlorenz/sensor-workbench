@@ -53,7 +53,7 @@ fn is_set(value: &Value) -> bool {
     match value {
         Value::Missing | Value::Bool(false) => false,
         Value::Number(number) => *number != 0.0 && !number.is_nan(),
-        Value::Record(number) => *number != 0,
+        Value::Record(number) | Value::Duration(number) => *number != 0,
         Value::Text(text) => !text.trim().is_empty(),
         Value::Bool(true) | Value::Timestamp(_) => true,
     }
@@ -71,6 +71,7 @@ pub(super) fn marker_starts(changes: &[(f64, Value)], field: &str, wanted: &str)
         let as_number = match value {
             Value::Number(value) => Some(*value),
             Value::Record(value) => Some(*value as f64),
+            Value::Duration(millis) => Some(sensor_workbench::duration::hours(*millis)),
             _ => None,
         };
         match (number, as_number) {

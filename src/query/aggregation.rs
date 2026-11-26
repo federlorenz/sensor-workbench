@@ -14,15 +14,32 @@ pub(super) fn field_kind(
     if spec.group_by.iter().any(|field| field == name) {
         return edited::edited_kind(columns, &stage.input, name);
     }
-    if spec.time.is_some() && name == WINDOW_START {
-        return Ok(FieldKind::Timestamp);
+    if let Some(bin) = spec.time.as_ref().filter(|_| name == WINDOW_START) {
+        return window_kind(columns, stage, bin);
     }
     if spec.calendar_fields().any(|field| field == name) {
         return Ok(FieldKind::Record);
     }
-    spec.statistic_fields()
-        .find_map(|(field, stat)| (field == name).then(|| stat.field_kind()))
-        .with_context(|| format!("Unknown aggregate column {name:?}"))
+    let (_, input, stat) = spec
+        .statistic_inputs()
+        .find(|(field, _, _)| field == name)
+        .with_context(|| format!("Unknown aggregate column {name:?}"))?;
+    Ok(stat.field_kind(edited::edited_kind(columns, &stage.input, input)?))
+}
+
+/// Time bins of a datetime start at datetimes; of a duration, such as
+/// elapsed, at durations.
+fn window_kind(
+    columns: &DatasetColumns,
+    stage: &AggregateStage,
+    bin: &TimeBin,
+) -> Result<FieldKind> {
+    Ok(
+        match edited::edited_kind(columns, &stage.input, &bin.field)? {
+            FieldKind::Duration => FieldKind::Duration,
+            _ => FieldKind::Timestamp,
+        },
+    )
 }
 
 pub(super) fn schema(
@@ -33,20 +50,26 @@ pub(super) fn schema(
     for field in &spec.values {
         let kind = edited::edited_kind(columns, &stage.input, field)?;
         ensure!(
-            matches!(kind, FieldKind::Number | FieldKind::Record),
-            "Aggregation value column {field:?} must be numeric"
+            matches!(
+                kind,
+                FieldKind::Number | FieldKind::Record | FieldKind::Duration
+            ),
+            "Aggregation value column {field:?} must be numeric or a duration"
         );
     }
-    let time_fields = spec
-        .time
-        .iter()
-        .map(|bin| &bin.field)
-        .chain(spec.calendar.iter().map(|calendar| &calendar.field))
-        .chain(
-            spec.completeness
-                .iter()
-                .map(|screen| &screen.interval.field),
+    if let Some(bin) = &spec.time {
+        let kind = edited::edited_kind(columns, &stage.input, &bin.field)?;
+        ensure!(
+            matches!(kind, FieldKind::Timestamp | FieldKind::Duration),
+            "Column {:?} must be a datetime or a duration for time bins",
+            bin.field
         );
+    }
+    let time_fields = spec.calendar.iter().map(|calendar| &calendar.field).chain(
+        spec.completeness
+            .iter()
+            .map(|screen| &screen.interval.field),
+    );
     for field in time_fields {
         ensure!(
             edited::edited_kind(columns, &stage.input, field)? == FieldKind::Timestamp,
@@ -63,17 +86,17 @@ pub(super) fn schema(
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    if spec.time.is_some() {
-        fields.push((WINDOW_START.to_owned(), FieldKind::Timestamp));
+    if let Some(bin) = &spec.time {
+        fields.push((WINDOW_START.to_owned(), window_kind(columns, stage, bin)?));
     }
     fields.extend(
         spec.calendar_fields()
             .map(|name| (name.to_owned(), FieldKind::Record)),
     );
-    fields.extend(
-        spec.statistic_fields()
-            .map(|(name, stat)| (name, stat.field_kind())),
-    );
+    for (name, input, stat) in spec.statistic_inputs() {
+        let kind = stat.field_kind(edited::edited_kind(columns, &stage.input, input)?);
+        fields.push((name, kind));
+    }
     Ok(fields)
 }
 
@@ -228,6 +251,8 @@ fn numeric(value: &Value) -> Option<f64> {
     match value {
         Value::Number(value) if value.is_finite() => Some(*value),
         Value::Record(value) => Some(*value as f64),
+        // Durations are summarised in milliseconds.
+        Value::Duration(millis) => Some(*millis as f64),
         _ => None,
     }
 }
@@ -775,20 +800,23 @@ fn compute(
                     None => None,
                 };
                 let window = if let Some((column, bin)) = time.zip(spec.time.as_ref()) {
-                    let Value::Timestamp(timestamp) = row[column] else {
-                        continue;
-                    };
-                    Some(Value::Timestamp(match bin_utc.zip(bin_zone) {
-                        Some((utc, zone)) => {
-                            let utc = match row[utc] {
-                                Value::Timestamp(utc) => Some(utc),
-                                _ => None,
-                            };
-                            local_window_key(bin, timestamp, zone, utc, &mut memo)?
+                    match row[column] {
+                        Value::Duration(millis) => Some(Value::Duration(bin.span_start(millis)?)),
+                        Value::Timestamp(timestamp) => {
+                            Some(Value::Timestamp(match bin_utc.zip(bin_zone) {
+                                Some((utc, zone)) => {
+                                    let utc = match row[utc] {
+                                        Value::Timestamp(utc) => Some(utc),
+                                        _ => None,
+                                    };
+                                    local_window_key(bin, timestamp, zone, utc, &mut memo)?
+                                }
+                                None if local_bins => bin.start(timestamp)?.saturating_mul(2),
+                                None => bin.start(timestamp)?,
+                            }))
                         }
-                        None if local_bins => bin.start(timestamp)?.saturating_mul(2),
-                        None => bin.start(timestamp)?,
-                    }))
+                        _ => continue,
+                    }
                 } else {
                     None
                 };
@@ -876,6 +904,19 @@ fn compute(
             }
         }
         rows.push(key);
+    }
+    // Statistics of durations were summarised in milliseconds.
+    let kinds: Vec<_> = schema(columns, stage)?
+        .into_iter()
+        .map(|(_, kind)| kind)
+        .collect();
+    for row in &mut rows {
+        for (value, kind) in row.iter_mut().zip(&kinds) {
+            if let (FieldKind::Duration, Value::Number(millis)) = (kind, &*value) {
+                *value =
+                    crate::duration::from_units(*millis, 1).map_or(Value::Missing, Value::Duration);
+            }
+        }
     }
     log_timing(started, &index, &rows);
     Ok(rows)

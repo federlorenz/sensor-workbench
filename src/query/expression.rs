@@ -15,8 +15,14 @@ pub(super) enum Expr {
     Field(usize, FieldKind),
     Unary(&'static str, Box<Expr>),
     Binary(&'static str, Box<Expr>, Box<Expr>),
-    Math(fn(f64) -> f64, Box<Expr>),
-    Reduction(usize),
+    /// A function of one number, by name.
+    Math(&'static str, fn(f64) -> f64, Box<Expr>),
+    /// A whole-column statistic, with the kind it gives (a number, or a
+    /// duration for durations other than counts).
+    Reduction(usize, FieldKind),
+    /// `days(n)`, `hours(n)`, `minutes(n)` or `seconds(n)`: a duration of
+    /// so many of that unit, in milliseconds.
+    ToDuration(i64, Box<Expr>),
     /// `if(condition, value_if_true, value_if_false)`.
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `is_missing(value)`.
@@ -180,13 +186,32 @@ impl<F: Fn(&str) -> Result<(usize, FieldKind)>> Parser<'_, F> {
                 before == self.reductions.len(),
                 "Aggregate functions cannot be nested"
             );
-            if !matches!(reduce, Reduce::Count) {
-                ensure!(numeric(expr.kind()?), "{name} requires numeric values");
-            } else {
-                expr.kind()?;
-            }
+            let input = expr.kind()?;
+            let kind = match reduce {
+                Reduce::Count => FieldKind::Number,
+                _ if input == FieldKind::Duration => FieldKind::Duration,
+                _ => {
+                    ensure!(
+                        numeric(input),
+                        "{name} requires numeric values or durations"
+                    );
+                    FieldKind::Number
+                }
+            };
             self.reductions.push((reduce, expr));
-            return Ok(Expr::Reduction(before));
+            return Ok(Expr::Reduction(before, kind));
+        }
+        let unit = match name {
+            "days" => Some(crate::duration::DAY_MS),
+            "hours" => Some(crate::duration::HOUR_MS),
+            "minutes" => Some(crate::duration::MINUTE_MS),
+            "seconds" => Some(crate::duration::SECOND_MS),
+            _ => None,
+        };
+        if let Some(unit) = unit {
+            let expr = Expr::ToDuration(unit, Box::new(expr));
+            expr.kind()?;
+            return Ok(expr);
         }
         let math: fn(f64) -> f64 = match name {
             "abs" => f64::abs,
@@ -202,7 +227,11 @@ impl<F: Fn(&str) -> Result<(usize, FieldKind)>> Parser<'_, F> {
             "tan" => f64::tan,
             _ => bail!("Unknown column function {name:?}"),
         };
-        Ok(Expr::Math(math, Box::new(expr)))
+        let name = match name {
+            "abs" => "abs",
+            _ => "math",
+        };
+        Ok(Expr::Math(name, math, Box::new(expr)))
     }
 }
 
@@ -261,6 +290,87 @@ fn finite(value: f64) -> Value {
     }
 }
 
+fn temporal_kind(kind: FieldKind) -> bool {
+    matches!(kind, FieldKind::Duration | FieldKind::Timestamp)
+}
+
+fn is_temporal(value: &Value) -> bool {
+    matches!(value, Value::Duration(_) | Value::Timestamp(_))
+}
+
+fn kind_name(kind: FieldKind) -> &'static str {
+    match kind {
+        FieldKind::Duration => "a duration",
+        FieldKind::Timestamp => "a datetime",
+        FieldKind::Number | FieldKind::Record => "a number",
+        FieldKind::Boolean => "a true/false value",
+        FieldKind::Text => "text",
+    }
+}
+
+/// What arithmetic gives: numbers from numbers; with durations and datetimes,
+/// datetime ± duration = datetime, datetime − datetime = duration,
+/// duration ± duration = duration, duration × or ÷ number = duration, and
+/// duration ÷ duration = number.
+fn arithmetic_kind(op: &str, left: FieldKind, right: FieldKind) -> Result<FieldKind> {
+    use FieldKind::{Duration as D, Timestamp as T};
+    Ok(match (op, left, right) {
+        (_, a, b) if numeric(a) && numeric(b) => FieldKind::Number,
+        ("+", T, D) | ("+", D, T) | ("-", T, D) => T,
+        ("-", T, T) | ("+" | "-", D, D) => D,
+        ("*", D, n) | ("*", n, D) | ("/", D, n) if numeric(n) => D,
+        ("/", D, D) => FieldKind::Number,
+        _ if temporal_kind(left) || temporal_kind(right) => bail!(
+            "{op} cannot combine {} and {}. Durations add to and subtract from datetimes and \
+             durations, multiply and divide by numbers, and divide by durations to give numbers, \
+             such as elapsed / hours(1)",
+            kind_name(left),
+            kind_name(right)
+        ),
+        _ => bail!("Arithmetic requires numeric operands"),
+    })
+}
+
+/// A duration of `millis` scaled by `factor`, to the nearest millisecond.
+fn scaled(millis: i64, factor: f64) -> Value {
+    crate::duration::from_units(factor, millis).map_or(Value::Missing, Value::Duration)
+}
+
+/// Arithmetic with a duration or datetime on either side, as `arithmetic_kind`
+/// allows it; results out of range or not finite are missing.
+fn temporal(op: &str, left: &Value, right: &Value) -> Value {
+    use Value::{Duration as D, Timestamp as T};
+    let missing = Value::Missing;
+    match (op, left, right) {
+        ("+", T(time), D(span)) | ("+", D(span), T(time)) => {
+            time.checked_add(*span).map_or(missing, T)
+        }
+        ("-", T(time), D(span)) => time.checked_sub(*span).map_or(missing, T),
+        ("-", T(a), T(b)) => a.checked_sub(*b).map_or(missing, D),
+        ("+", D(a), D(b)) => a.checked_add(*b).map_or(missing, D),
+        ("-", D(a), D(b)) => a.checked_sub(*b).map_or(missing, D),
+        ("/", D(a), D(b)) => finite(*a as f64 / *b as f64),
+        ("*", D(span), n) | ("*", n, D(span)) => {
+            number(n).map_or(missing, |factor| scaled(*span, factor))
+        }
+        ("/", D(span), n) => number(n)
+            .filter(|divisor| *divisor != 0.0)
+            .map_or(missing, |divisor| scaled(*span, 1.0 / divisor)),
+        _ => missing,
+    }
+}
+
+/// A statistic's value as the kind it gives: durations are summarised in
+/// milliseconds.
+fn reduced(value: &Value, kind: FieldKind) -> Value {
+    match (kind, value) {
+        (FieldKind::Duration, Value::Number(millis)) => {
+            crate::duration::from_units(*millis, 1).map_or(Value::Missing, Value::Duration)
+        }
+        (_, value) => value.clone(),
+    }
+}
+
 impl Expr {
     pub fn kind(&self) -> Result<FieldKind> {
         Ok(match self {
@@ -277,13 +387,33 @@ impl Expr {
                 );
                 match (yes.kind()?, no.kind()?) {
                     (a, b) if numeric(a) && numeric(b) => FieldKind::Number,
-                    (FieldKind::Boolean, FieldKind::Boolean) => FieldKind::Boolean,
+                    (a, b)
+                        if a == b
+                            && matches!(
+                                a,
+                                FieldKind::Boolean | FieldKind::Duration | FieldKind::Timestamp
+                            ) =>
+                    {
+                        a
+                    }
                     _ => bail!(
-                        "The two results of if must both be numbers or both be true/false values"
+                        "The two results of if must be alike: both numbers, both true/false \
+                         values, both durations or both datetimes"
                     ),
                 }
             }
-            Self::Literal(_) | Self::Reduction(_) => FieldKind::Number,
+            Self::Literal(Value::Duration(_)) => FieldKind::Duration,
+            Self::Literal(Value::Timestamp(_)) => FieldKind::Timestamp,
+            Self::Literal(_) => FieldKind::Number,
+            Self::Reduction(_, kind) => *kind,
+            Self::ToDuration(_, expr) => {
+                ensure!(
+                    numeric(expr.kind()?),
+                    "days, hours, minutes and seconds take a number, such as hours(2). For a \
+                     number of hours from a duration, divide by one hour: elapsed / hours(1)"
+                );
+                FieldKind::Duration
+            }
             Self::Field(_, kind) => *kind,
             Self::Unary("~", expr) => {
                 ensure!(
@@ -292,7 +422,12 @@ impl Expr {
                 );
                 FieldKind::Boolean
             }
-            Self::Unary(_, expr) | Self::Math(_, expr) => {
+            Self::Unary(_, expr) | Self::Math("abs", _, expr)
+                if expr.kind()? == FieldKind::Duration =>
+            {
+                FieldKind::Duration
+            }
+            Self::Unary(_, expr) | Self::Math(_, _, expr) => {
                 ensure!(numeric(expr.kind()?), "Expected a numeric operand");
                 FieldKind::Number
             }
@@ -313,13 +448,7 @@ impl Expr {
                         );
                         FieldKind::Boolean
                     }
-                    _ => {
-                        ensure!(
-                            numeric(left) && numeric(right),
-                            "Arithmetic requires numeric operands"
-                        );
-                        FieldKind::Number
-                    }
+                    op => arithmetic_kind(op, left, right)?,
                 }
             }
         })
@@ -329,7 +458,10 @@ impl Expr {
         match self {
             Self::Literal(value) => value.clone(),
             Self::Field(index, _) => row[*index].clone(),
-            Self::Reduction(index) => scalars[*index].clone(),
+            Self::Reduction(index, kind) => reduced(&scalars[*index], *kind),
+            Self::ToDuration(unit, expr) => number(&expr.eval(row, scalars))
+                .and_then(|amount| crate::duration::from_units(amount, *unit))
+                .map_or(Value::Missing, Value::Duration),
             Self::IsMissing(expr) => Value::Bool(expr.eval(row, scalars) == Value::Missing),
             Self::If(condition, yes, no) => {
                 // Only the chosen branch is evaluated, so the other cannot spoil the result.
@@ -347,14 +479,22 @@ impl Expr {
                 let value = expr.eval(row, scalars);
                 match (*op, value) {
                     ("~", Value::Bool(value)) => Value::Bool(!value),
+                    ("-", Value::Duration(millis)) => {
+                        millis.checked_neg().map_or(Value::Missing, Value::Duration)
+                    }
+                    ("+", Value::Duration(millis)) => Value::Duration(millis),
                     ("-", value) => number(&value).map_or(Value::Missing, |n| finite(-n)),
                     ("+", value) => number(&value).map_or(Value::Missing, finite),
                     _ => Value::Missing,
                 }
             }
-            Self::Math(fun, expr) => {
-                number(&expr.eval(row, scalars)).map_or(Value::Missing, |n| finite(fun(n)))
-            }
+            Self::Math(_, fun, expr) => match expr.eval(row, scalars) {
+                // abs is the one function of a duration.
+                Value::Duration(millis) => {
+                    millis.checked_abs().map_or(Value::Missing, Value::Duration)
+                }
+                value => number(&value).map_or(Value::Missing, |n| finite(fun(n))),
+            },
             Self::Binary(op, left, right) => {
                 let (left, right) = (left.eval(row, scalars), right.eval(row, scalars));
                 if left == Value::Missing || right == Value::Missing {
@@ -377,6 +517,7 @@ impl Expr {
                         }
                         _ => Value::Missing,
                     },
+                    op if is_temporal(&left) || is_temporal(&right) => temporal(op, &left, &right),
                     op => numbers.map_or(Value::Missing, |(a, b)| {
                         finite(match op {
                             "+" => a + b,
@@ -408,9 +549,10 @@ impl Expression {
                 Expr::Field(slot, _) => {
                     slots.insert(*slot);
                 }
-                Expr::Unary(_, input) | Expr::Math(_, input) | Expr::IsMissing(input) => {
-                    collect(input, slots)
-                }
+                Expr::Unary(_, input)
+                | Expr::Math(_, _, input)
+                | Expr::ToDuration(_, input)
+                | Expr::IsMissing(input) => collect(input, slots),
                 Expr::Binary(_, lhs, rhs) => {
                     collect(lhs, slots);
                     collect(rhs, slots);
@@ -420,7 +562,7 @@ impl Expression {
                     collect(yes, slots);
                     collect(no, slots);
                 }
-                Expr::Literal(_) | Expr::Reduction(_) => {}
+                Expr::Literal(_) | Expr::Reduction(..) => {}
             }
         }
         let mut slots = std::collections::BTreeSet::new();
@@ -443,7 +585,11 @@ impl Summary {
             return;
         }
         self.count += 1;
-        if let Some(value) = number(&value) {
+        let value = match value {
+            Value::Duration(millis) => Some(millis as f64),
+            value => number(&value),
+        };
+        if let Some(value) = value {
             self.value = match self.operation {
                 Reduce::Min if self.count > 1 => self.value.min(value),
                 Reduce::Max if self.count > 1 => self.value.max(value),
@@ -467,7 +613,10 @@ impl Expr {
     pub(super) fn remap(&mut self, slots: &[usize]) {
         match self {
             Self::Field(index, _) => *index = slots[*index],
-            Self::Unary(_, expr) | Self::Math(_, expr) | Self::IsMissing(expr) => expr.remap(slots),
+            Self::Unary(_, expr)
+            | Self::Math(_, _, expr)
+            | Self::ToDuration(_, expr)
+            | Self::IsMissing(expr) => expr.remap(slots),
             Self::Binary(_, a, b) => {
                 a.remap(slots);
                 b.remap(slots);
@@ -477,7 +626,7 @@ impl Expr {
                 yes.remap(slots);
                 no.remap(slots);
             }
-            Self::Literal(_) | Self::Reduction(_) => {}
+            Self::Literal(_) | Self::Reduction(..) => {}
         }
     }
 }
@@ -488,9 +637,10 @@ impl Expr {
             Self::Field(index, _) => {
                 needed.insert(*index);
             }
-            Self::Unary(_, expr) | Self::Math(_, expr) | Self::IsMissing(expr) => {
-                expr.slots(needed)
-            }
+            Self::Unary(_, expr)
+            | Self::Math(_, _, expr)
+            | Self::ToDuration(_, expr)
+            | Self::IsMissing(expr) => expr.slots(needed),
             Self::Binary(_, left, right) => {
                 left.slots(needed);
                 right.slots(needed);
@@ -500,7 +650,7 @@ impl Expr {
                 yes.slots(needed);
                 no.slots(needed);
             }
-            Self::Literal(_) | Self::Reduction(_) => {}
+            Self::Literal(_) | Self::Reduction(..) => {}
         }
     }
 }
@@ -515,14 +665,44 @@ impl Expr {
         use super::columnar::{constant, dtype, finite};
         use polars::prelude::{
             BooleanChunked, ChunkApply, ChunkCompareEq, ChunkCompareIneq, Column, DataType,
-            Float64Chunked, IntoColumn,
+            Float64Chunked, Int64Chunked, IntoColumn,
         };
         let evaluate = |expr: &Expr| expr.eval_columns(columns, scalars, len);
         let number = |column: Column| column.cast(&DataType::Float64);
+        // Durations and datetimes, row by row with the row evaluator's rules.
+        let rowwise = |inputs: &[(&Expr, Column)],
+                       out: FieldKind,
+                       apply: &dyn Fn(&[Value]) -> Value|
+         -> Result<Column> {
+            let kinds = inputs
+                .iter()
+                .map(|(expr, _)| expr.kind())
+                .collect::<Result<Vec<_>>>()?;
+            let mut values = Vec::with_capacity(len);
+            let mut row = vec![Value::Missing; inputs.len()];
+            for index in 0..len {
+                for ((slot, (_, column)), kind) in row.iter_mut().zip(inputs).zip(&kinds) {
+                    *slot = super::columnar::value(column, index, *kind)?;
+                }
+                values.push(apply(&row));
+            }
+            Ok(super::columnar::from_values(values.into_iter(), out))
+        };
         match self {
             Self::Literal(value) => Ok(constant(value, len)),
             Self::Field(index, kind) => Ok(columns[*index].cast(&dtype(*kind))?),
-            Self::Reduction(index) => Ok(number(constant(&scalars[*index], len))?),
+            Self::Reduction(index, FieldKind::Duration) => Ok(constant(
+                &reduced(&scalars[*index], FieldKind::Duration),
+                len,
+            )
+            .cast(&DataType::Int64)?),
+            Self::Reduction(index, _) => Ok(number(constant(&scalars[*index], len))?),
+            Self::ToDuration(unit, expr) => Ok(number(evaluate(expr)?)?
+                .f64()?
+                .into_iter()
+                .map(|amount| crate::duration::from_units(amount?, *unit))
+                .collect::<Int64Chunked>()
+                .into_column()),
             Self::IsMissing(expr) => Ok(evaluate(expr)?.is_null().into_column()),
             Self::If(condition, yes, no) => {
                 let condition = evaluate(condition)?;
@@ -530,7 +710,15 @@ impl Expr {
                 let (a, b) = (evaluate(yes)?, evaluate(no)?);
                 // A missing condition gives a missing result; otherwise take the chosen row.
                 let pick = |c: Option<bool>| c.map(|c| if c { 0 } else { 1 });
-                if numeric(yes.kind()?) {
+                if temporal_kind(yes.kind()?) {
+                    let (a, b) = (a.cast(&DataType::Int64)?, b.cast(&DataType::Int64)?);
+                    let values: Int64Chunked = condition
+                        .into_iter()
+                        .zip(a.i64()?.into_iter().zip(b.i64()?))
+                        .map(|(c, (a, b))| pick(c).and_then(|i| [a, b][i]))
+                        .collect();
+                    Ok(values.into_column())
+                } else if numeric(yes.kind()?) {
                     let (a, b) = (number(a)?, number(b)?);
                     let values: Float64Chunked = condition
                         .into_iter()
@@ -548,6 +736,21 @@ impl Expr {
                 }
             }
             Self::Unary("~", expr) => Ok((!evaluate(expr)?.bool()?).into_column()),
+            Self::Unary(op, expr) | Self::Math(op, _, expr)
+                if expr.kind()? == FieldKind::Duration =>
+            {
+                let values = evaluate(expr)?.cast(&DataType::Int64)?;
+                Ok(values
+                    .i64()?
+                    .into_iter()
+                    .map(|millis| match *op {
+                        "-" => millis?.checked_neg(),
+                        "abs" => millis?.checked_abs(),
+                        _ => millis,
+                    })
+                    .collect::<Int64Chunked>()
+                    .into_column())
+            }
             Self::Unary(op, expr) => {
                 let values = number(evaluate(expr)?)?;
                 let values = values.f64()?;
@@ -557,8 +760,19 @@ impl Expr {
                     values.clone()
                 })
             }
-            Self::Math(function, expr) => {
+            Self::Math(_, function, expr) => {
                 finite(number(evaluate(expr)?)?.f64()?.apply_values(*function))
+            }
+            Self::Binary(op, left, right)
+                if !matches!(*op, "&" | "|" | "==" | "!=" | "<" | "<=" | ">" | ">=")
+                    && (temporal_kind(left.kind()?) || temporal_kind(right.kind()?)) =>
+            {
+                let inputs = [(&**left, evaluate(left)?), (&**right, evaluate(right)?)];
+                rowwise(&inputs, self.kind()?, &|row| match row {
+                    [Value::Missing, _] | [_, Value::Missing] => Value::Missing,
+                    [a, b] => temporal(op, a, b),
+                    _ => unreachable!("two operands"),
+                })
             }
             Self::Binary(op, left, right) => {
                 let mut a = evaluate(left)?;
@@ -640,9 +854,10 @@ impl Expression {
                 Expr::Field(slot, kind) => {
                     kinds.insert(*slot, *kind);
                 }
-                Expr::Unary(_, input) | Expr::Math(_, input) | Expr::IsMissing(input) => {
-                    collect(input, kinds)
-                }
+                Expr::Unary(_, input)
+                | Expr::Math(_, _, input)
+                | Expr::ToDuration(_, input)
+                | Expr::IsMissing(input) => collect(input, kinds),
                 Expr::Binary(_, lhs, rhs) => {
                     collect(lhs, kinds);
                     collect(rhs, kinds);
@@ -652,7 +867,7 @@ impl Expression {
                     collect(yes, kinds);
                     collect(no, kinds);
                 }
-                Expr::Literal(_) | Expr::Reduction(_) => {}
+                Expr::Literal(_) | Expr::Reduction(..) => {}
             }
         }
         let mut kinds = std::collections::BTreeMap::new();
@@ -688,7 +903,7 @@ mod tests {
     use super::*;
     use crate::query::columnar;
     use FieldKind as K;
-    use Value::{Bool, Missing, Number, Record, Text, Timestamp};
+    use Value::{Bool, Duration, Missing, Number, Record, Text, Timestamp};
 
     #[test]
     fn columnar_operators_match_saved_row_expression_semantics() -> Result<()> {
@@ -701,6 +916,7 @@ mod tests {
             ("date", K::Timestamp),
             ("later", K::Timestamp),
             ("record", K::Record),
+            ("span", K::Duration),
         ];
         let rows = [
             vec![
@@ -712,6 +928,7 @@ mod tests {
                 Timestamp(1),
                 Timestamp(2),
                 Record(7),
+                Duration(3_600_000),
             ],
             vec![
                 Number(0.0),
@@ -722,6 +939,7 @@ mod tests {
                 Missing,
                 Timestamp(0),
                 Record(1),
+                Duration(-90_000),
             ],
             vec![
                 Missing,
@@ -731,6 +949,7 @@ mod tests {
                 Text("b".into()),
                 Timestamp(2),
                 Timestamp(1),
+                Missing,
                 Missing,
             ],
             vec![
@@ -742,6 +961,7 @@ mod tests {
                 Timestamp(3),
                 Timestamp(3),
                 Record(2),
+                Duration(0),
             ],
         ];
         let columns: Vec<_> = names
@@ -794,6 +1014,31 @@ mod tests {
             "mean(if(flag, x, 0))",
             "sum(if(is_missing(x), 1, 0))",
             "count(if(flag, y, x))",
+            "later - date",
+            "date + span",
+            "span + date",
+            "date - span",
+            "span + span",
+            "span - hours(1)",
+            "span * 2",
+            "2.5 * span",
+            "span / 4",
+            "span / 0",
+            "span / hours(1)",
+            "span / span",
+            "-span",
+            "abs(span)",
+            "span > minutes(30)",
+            "span == seconds(0)",
+            "if(flag, span, days(1))",
+            "if(flag, date, later)",
+            "mean(span)",
+            "span - mean(span)",
+            "max(span) - min(span)",
+            "sum(span) / count(span)",
+            "hours(x)",
+            "date - hours(y)",
+            "is_missing(span)",
         ] {
             let expression = Expression::parse(source, |field| {
                 let index = names
@@ -862,7 +1107,7 @@ mod tests {
             "if(flag, 'a', 'b')",
         ] {
             assert!(
-                refused(mixed).contains("both be numbers or both be true/false"),
+                refused(mixed).contains("The two results of if must be alike"),
                 "{mixed}"
             );
         }
@@ -878,6 +1123,68 @@ mod tests {
         assert!(refused("x + 'a'").contains("numeric"));
         assert!(refused("mean(if(flag, mean(x), 0))").contains("cannot be nested"));
         assert!(refused("'PTFE'(x)").contains("Unexpected token"));
+    }
+
+    #[test]
+    fn durations_combine_with_datetimes_and_numbers_only_as_time_does() -> Result<()> {
+        let names = [
+            ("x", K::Number),
+            ("date", K::Timestamp),
+            ("later", K::Timestamp),
+            ("span", K::Duration),
+        ];
+        let parse = |source: &str| {
+            Expression::parse(source, |field| {
+                let index = names
+                    .iter()
+                    .position(|&(name, _)| name == field)
+                    .context("unknown")?;
+                Ok((index, names[index].1))
+            })
+            .and_then(|expression| expression.expr.kind().map(|kind| (expression, kind)))
+        };
+        for (source, kind) in [
+            ("later - date", K::Duration),
+            ("date + span", K::Timestamp),
+            ("span / hours(1)", K::Number),
+            ("span * x", K::Duration),
+            ("mean(span)", K::Duration),
+            ("count(span)", K::Number),
+            ("abs(-span)", K::Duration),
+        ] {
+            assert!(parse(source)?.1 == kind, "{source}");
+        }
+        for (source, message) in [
+            ("date + later", "+ cannot combine a datetime and a datetime"),
+            ("span * span", "* cannot combine a duration and a duration"),
+            ("span + 1", "+ cannot combine a duration and a number"),
+            ("x - date", "- cannot combine a number and a datetime"),
+            ("1 / span", "/ cannot combine a number and a duration"),
+            ("hours(span)", "divide by one hour: elapsed / hours(1)"),
+            ("sqrt(span)", "Expected a numeric operand"),
+            ("if(x > 0, span, 1)", "must be alike"),
+        ] {
+            let error = parse(source).err().map(|error| error.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(message)),
+                "{source}: {error:?}"
+            );
+        }
+        // An hour and a half, and a day after a datetime, to the millisecond.
+        let row = [
+            Number(1.5),
+            Timestamp(0),
+            Timestamp(86_400_000),
+            Duration(0),
+        ];
+        let value = |source: &str| parse(source).unwrap().0.expr.eval(&row, &[]);
+        assert_eq!(value("hours(x)"), Duration(5_400_000));
+        assert_eq!(value("(later - date) / hours(1)"), Number(24.0));
+        assert_eq!(value("date + days(1) == later"), Bool(true));
+        assert_eq!(value("hours(x) / 4"), Duration(1_350_000));
+        Ok(())
     }
 
     #[test]

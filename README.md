@@ -79,22 +79,31 @@ cargo run --locked
    the two passes of a repeated bin apart, as two rows of the same
    **Window start**, the first pass first; a bin longer than the repeat,
    such as a day, holds both.
-   **Length** displays source duration as days, hours, minutes, seconds, and milliseconds
-   (for example, `1d 01:02:05.007`). CSV exports use milliseconds.
-   **Elapsed** (`elapsed`, unit h) gives each reading's time since its
-   source's first reading, in hours: `0` for the earliest reading of each
-   source, across all its files or sheets, even when rows come out of
-   order. It is shown by default after the datetime. Filters, sorting and
-   the table time setting do not move its zero, and it counts real time,
-   so a clock change makes no jump. It is a number like any other: filter
-   it by a range of hours, sort it, calculate with it (`elapsed * 60` for
-   minutes), aggregate it, or plot over it, such as on a line plot's X
-   axis, titled "Elapsed (h)". The table shows it to six decimals (3.6 ms),
-   without trailing zeros; CSV exports and plots use the exact value. It
-   is worked out from each reading's time and the first reading recorded
-   at scan time, so datasets scanned before it existed have it too.
-   `elapsed` is a reserved name: folder tags, scan tags and added columns
-   cannot use it.
+   **Length** and **Elapsed** are durations, a column type of their own,
+   kept to the millisecond. The table shows a duration as days and a clock,
+   `1d 02:15:00`, with milliseconds only when there are some
+   (`0d 00:00:10.500`) and a minus sign before the whole duration when it
+   is negative. CSV exports write hours past 24 instead, `26:15:00` and
+   `-02:15:00`, which pandas `pd.to_timedelta` and spreadsheets read back
+   with the sign intact. Filters take a duration as a clock (`2:30:00`,
+   `1d 02:00:00`, `26:15:00`) or an amount with a unit (`2.5h`, `90m`,
+   `45s`, `3d`, `500ms`). **Length** is a source's logging time without
+   gaps. **Elapsed** (`elapsed`) is each reading's time since its source's
+   first reading: zero for the earliest reading of each source, across all
+   its files or sheets, even when rows come out of order. It is shown by
+   default after the datetime. Filters, sorting and the table time setting
+   do not move its zero, and it counts real time, so a clock change makes
+   no jump. Filter it by a range of durations, sort it, calculate with it
+   (`elapsed / hours(1)` for hours as a number), aggregate it, bin by it,
+   or plot over it: plots draw durations in hours, so a line plot's X axis
+   over it is titled "Elapsed (h)". It is worked out from each reading's
+   time and the first reading recorded at scan time, so datasets scanned
+   before it existed have it too. A filter saved when `elapsed` was a
+   number of hours still applies, read as hours; a saved calculation that
+   used it as a number, such as `elapsed * 60`, stops with a message
+   saying to divide by a unit instead (`elapsed / minutes(1)`). `elapsed`
+   is a reserved name: folder tags, scan tags and added columns cannot use
+   it.
    The display icon beside **Undo** and **Redo** switches a Full or
    Simplified view between **Table**, which a view shows first, and
    **Plot**. Each tab keeps its own choice. Table preparation and viewport
@@ -656,8 +665,8 @@ cargo run --locked
    to change their order. In **Filters**, choose one of the displayed columns.
    Text categories load automatically from the rows currently in the table.
    You can also match text with a regular expression or set inclusive numerical
-   or datetime bounds in the selected column's clock. Datetime filters accept time-of-day bounds and
-   length bounds are entered in seconds. **Positive** keeps matches and **Negative**
+   or datetime bounds in the selected column's clock. Datetime filters accept time-of-day bounds, and
+   duration bounds, such as for length, take `2:30:00`, `1d 02:00:00` or `2.5h`. **Positive** keeps matches and **Negative**
    removes them. Applying another filter narrows the current result, even when
    it uses the same column. Applying an operation prepares its form for the
    next operation. The **Undo** and **Redo** icons are at the top of the
@@ -730,6 +739,8 @@ cargo run --locked
    Use **Tools → Export table…** to export the current table as CSV.
    **Add column** inserts an empty text, numeric, or boolean column. **Map column
    values** sets a column from typed conditions, with AND evaluated before OR.
+   **Cast column values** turns numbers into text or into durations (read as
+   hours), text into numbers, and durations into numbers of hours.
    **Calculate column values** accepts column names (use `col('name')` for names
    with spaces or punctuation), numbers, booleans, quoted text, arithmetic,
    comparison, and boolean operators. For example, `PM - mean(PM)` centers a
@@ -745,9 +756,19 @@ cargo run --locked
    | `'text'` or `"text"` | Text to compare with, exactly and case-sensitively: `col('filter type') == 'PTFE'`. Write `\'` for a quote inside |
    | `if(condition, value_if_true, value_if_false)` | One of two values, by a true/false condition |
    | `is_missing(x)` | True where `x` is blank |
+   | `days(n)`, `hours(n)`, `minutes(n)`, `seconds(n)` | A duration of `n` of that unit: `hours(1.5)` |
+   | `datetime - datetime` | The duration between them: `timestamp - col('start')` |
+   | `datetime + duration`, `datetime - duration` | A datetime: `timestamp + hours(2)` |
+   | `duration + duration`, `duration - duration` | A duration |
+   | `duration * number`, `duration / number` | A duration: `elapsed / 2` |
+   | `duration / duration` | A number: `elapsed / hours(1)` is hours, `elapsed / minutes(1)` minutes |
 
-   In `if`, both values must be numbers, or both true/false; mixing them is
-   refused. A missing condition gives a missing result. Only the chosen value
+   Comparisons take durations too, such as `elapsed > minutes(30)`, and
+   `abs`, a minus sign, `mean`, `sum`, `min` and `max` of durations are
+   durations (`count` is a number). Other combinations, such as a duration
+   plus a number, are refused with a message saying what durations combine
+   with. In `if`, both values must be numbers, both true/false, both
+   durations or both datetimes; mixing them is refused. A missing condition gives a missing result. Only the chosen value
    counts, so `if(volume == 0, 0, mass / volume)` gives 0 rather than blank
    where the volume is zero. `if` can be nested,
    `if(x > 0, 1, if(x < 0, -1, 0))`, and combined with `is_missing` to fill
@@ -756,7 +777,8 @@ cargo run --locked
    reached by its name, or with `col('if')`.
    The **Expression syntax** panel lists supported math functions. Missing
    operands and non-finite results produce missing values. Calculations return
-   a number or boolean and preserve the type when updating an existing column.
+   a number, boolean, duration or datetime and preserve the type when updating
+   an existing column.
    Edits replay from the saved table history over the imported dataset. Row-wise
    transformations are evaluated when a page is read. Filtering and sorting
    scan just the columns they need. Whole-table statistics scan their input
@@ -769,7 +791,14 @@ cargo run --locked
    t distribution with n − 1 degrees of freedom, as two columns such as
    `pm25_ci95_low` and `pm25_ci95_high`. **Confidence level** sets its level,
    from 50% to 99% (95% by default), which the column names show. Groups with
-   a single reading leave `std`, `se` and `ci` empty.
+   a single reading leave `std`, `se` and `ci` empty. Statistics of a
+   duration, such as `elapsed`, are durations, apart from `count`.
+   **Time bins** also take a duration as the **Time column**: bins of
+   `elapsed` count from each source's first reading, so 1-hour bins give,
+   for example, the mean temperature in each hour of every deployment, lined
+   up from their starts. Such bins start at zero whatever the unit, and
+   **Window start** is a duration. Calendar parts, completeness and
+   **Minimum completeness** need a datetime.
    `completeness` gives the share of the readings expected in a row that
    are there, in percent (`pm25_completeness`, unit %). Each monitor is
    expected to read once per cadence of the value column (its

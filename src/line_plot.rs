@@ -602,6 +602,7 @@ pub fn prepare_plot(
                 Value::Timestamp(time) if time_x => Some(time as f64),
                 Value::Number(number) if !time_x && number.is_finite() => Some(number),
                 Value::Record(number) if !time_x => Some(number as f64),
+                Value::Duration(millis) if !time_x => Some(crate::duration::hours(millis)),
                 _ => None,
             };
             if !x_slots.iter().any(|&slot| x_value(&row[slot]).is_some()) {
@@ -633,6 +634,7 @@ pub fn prepare_plot(
                     let number = match row[y_slot] {
                         Value::Number(n) if n.is_finite() => Some(n),
                         Value::Record(n) => Some(n as f64),
+                        Value::Duration(millis) => Some(crate::duration::hours(millis)),
                         _ => None,
                     };
                     let interval = match x.as_str() {
@@ -805,6 +807,8 @@ fn number(value: &Value) -> Option<f64> {
     match value {
         Value::Number(number) if number.is_finite() => Some(*number),
         Value::Record(number) => Some(*number as f64),
+        // Durations are drawn in hours.
+        Value::Duration(millis) => Some(crate::duration::hours(*millis)),
         _ => None,
     }
 }
@@ -1002,6 +1006,12 @@ fn prepare_values(
 /// keep the unit of their value column, apart from counts, and grouping columns
 /// keep theirs. A column replaced by a column edit has no known unit.
 pub fn column_unit(revision: &Revision, table: &TableSettings, field: &str) -> Option<String> {
+    // Durations are drawn in hours, whatever column they are in.
+    if crate::query::table_filter_kind(revision, table, field)
+        .is_ok_and(|kind| kind == FieldKind::Duration)
+    {
+        return Some("h".to_owned());
+    }
     let schema = DatasetColumns::new(revision).schema;
     let units: BTreeMap<_, _> = schema
         .fields

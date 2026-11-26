@@ -90,7 +90,11 @@ impl AggregateControls {
             .iter()
             .zip(kinds)
             .filter_map(|(field, kind)| {
-                matches!(kind, FieldKind::Number | FieldKind::Record).then_some(field)
+                matches!(
+                    kind,
+                    FieldKind::Number | FieldKind::Record | FieldKind::Duration
+                )
+                .then_some(field)
             })
             .collect();
         let timestamps: Vec<_> = fields
@@ -98,6 +102,19 @@ impl AggregateControls {
             .zip(kinds)
             .filter_map(|(field, kind)| (*kind == FieldKind::Timestamp).then_some(field))
             .collect();
+        // Time bins also take durations, such as elapsed; calendar parts and
+        // screening need datetimes.
+        let time_columns: Vec<_> = fields
+            .iter()
+            .zip(kinds)
+            .filter_map(|(field, kind)| {
+                matches!(kind, FieldKind::Timestamp | FieldKind::Duration).then_some(field)
+            })
+            .collect();
+        let span = fields
+            .iter()
+            .zip(kinds)
+            .any(|(field, kind)| field == &self.time_field && *kind == FieldKind::Duration);
         self.groups.retain(|field| fields.contains(field));
         self.values.retain(|field| numeric.contains(&field));
 
@@ -172,12 +189,16 @@ impl AggregateControls {
             });
         }
 
-        let has_time = !timestamps.is_empty();
+        let has_time = !time_columns.is_empty();
+        if span {
+            self.calendar.clear();
+            self.screen_enabled = false;
+        }
         ui.add_enabled(
             has_time,
             egui::Checkbox::new(&mut self.time_enabled, "Time bins"),
         );
-        ui.add_enabled_ui(has_time, |ui| {
+        ui.add_enabled_ui(has_time && !span, |ui| {
             ui.label("Calendar parts");
             let caption = if self.calendar.is_empty() {
                 "Choose calendar parts".to_owned()
@@ -205,7 +226,7 @@ impl AggregateControls {
             self.screen_enabled = false;
         }
         let screening = ui.add_enabled(
-            can_screen && has_time,
+            can_screen && has_time && !span,
             egui::Checkbox::new(&mut self.screen_enabled, "Screen incomplete windows"),
         ).on_hover_text("Requires measurement rows and a timestamp. Each selected value column must meet the minimum in each monitor window.");
         if screening.changed() && self.screen_enabled {
@@ -224,21 +245,25 @@ impl AggregateControls {
 
         let temporal = self.time_enabled || !self.calendar.is_empty() || self.screen_enabled;
         if temporal && has_time {
-            if !timestamps.contains(&&self.time_field) {
-                self.time_field = timestamps
+            if !time_columns.contains(&&self.time_field) {
+                self.time_field = time_columns
                     .iter()
                     .find(|field| field.as_str() == WINDOW_START)
+                    .or(timestamps.first())
                     .copied()
-                    .unwrap_or(timestamps[0])
+                    .unwrap_or(time_columns[0])
                     .clone();
             }
-            ui.label("Timestamp column");
+            ui.label("Time column");
             column_picker(
                 ui,
                 "aggregate_time",
                 &mut self.time_field,
-                timestamps.iter().copied(),
+                time_columns.iter().copied(),
             );
+            if span {
+                ui.weak("Bins of a duration count from zero. Calendar parts and screening need a datetime.");
+            }
         }
 
         let time = (self.time_enabled && has_time).then(|| {
