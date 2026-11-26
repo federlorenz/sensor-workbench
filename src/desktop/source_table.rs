@@ -2,7 +2,6 @@ use super::{Desktop, SourcesSidebar, TABLE_ROW_HEIGHT};
 use anyhow::{ensure, Context, Result};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
-use sensor_workbench::length::format_duration_ms;
 use sensor_workbench::{
     dataset::{edit_sources, SourceEdit},
     model::{parse_time, time_label, Revision, Source, IDENTIFIER, SENSOR},
@@ -65,7 +64,7 @@ impl SourceCell {
             Self::Text(text) => text.clone(),
             Self::Rows(rows) => rows.to_string(),
             Self::Timestamp(time) => time_label(*time),
-            Self::Length(millis) => format_duration_ms(*millis),
+            Self::Length(millis) => sensor_workbench::duration::display(*millis),
         }
     }
 }

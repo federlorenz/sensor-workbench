@@ -268,10 +268,7 @@ fn schemas_with_unusable_calculations_are_refused() -> anyhow::Result<()> {
         ("(col('pre_weight [mg]') * 2", "Expected \")\""),
         ("if(col('PM2.5') > 2, true, false)", "must give numbers"),
         ("if(col('PM2.5'), 1, 2)", "true/false condition"),
-        (
-            "if(col('PM2.5') > 2, 1, col('operator'))",
-            "both be numbers",
-        ),
+        ("if(col('PM2.5') > 2, 1, col('operator'))", "must be alike"),
         ("if(col('PM2.5') > 2, 1)", "if expects three values"),
         ("col('operator') == 1", "Compare values of compatible types"),
     ]

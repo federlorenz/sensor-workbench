@@ -322,10 +322,10 @@ optional = true
         assert_eq!(available, fields);
         let rows = index.read(&doc.workspace, revision, 0..2)?;
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|row| row[5] == Value::Record(60_000)));
-        // Hours since the first reading: a minute apart.
-        assert_eq!(rows[0][2], Value::Number(0.0));
-        assert_eq!(rows[1][2], Value::Number(1.0 / 60.0));
+        assert!(rows.iter().all(|row| row[5] == Value::Duration(60_000)));
+        // The time since the first reading: a minute apart.
+        assert_eq!(rows[0][2], Value::Duration(0));
+        assert_eq!(rows[1][2], Value::Duration(60_000));
         Ok(())
     };
     check(&doc, &revision, full, true)?;
@@ -2313,13 +2313,16 @@ fn combined_figures_are_saved_loaded_and_duplicated_as_views() -> anyhow::Result
 }
 
 #[test]
-fn elapsed_hours_count_from_each_sources_first_reading() -> anyhow::Result<()> {
+fn elapsed_is_a_duration_from_each_sources_first_reading() -> anyhow::Result<()> {
     use sensor_workbench::{
         dataset::FieldKind,
         line_plot::{column_unit, prepare_plot},
         plot_view::{PlotGeneral, PlotSettings, PlotType},
         query::{display_view_cell, table_range_condition},
-        table_view::{Aggregation, ColumnEdit, ColumnKind, Statistic, TimeBasis},
+        table_view::{
+            Aggregation, ColumnCast, ColumnEdit, ColumnKind, Statistic, TimeBasis, TimeBin,
+            TimeUnit,
+        },
     };
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("logs");
@@ -2361,31 +2364,34 @@ fn elapsed_hours_count_from_each_sources_first_reading() -> anyhow::Result<()> {
             descending: false,
         }),
     })?;
-    let hours = |history: &sensor_workbench::table_view::TableHistory| -> anyhow::Result<_> {
-        let index = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
-        Ok(index
+    let column = |history: &sensor_workbench::table_view::TableHistory,
+                  index: usize|
+     -> anyhow::Result<Vec<Value>> {
+        let view = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+        Ok(view
             .read(&workspace, &revision, 0..10)?
             .into_iter()
-            .map(|row| row[1].clone())
-            .collect::<Vec<_>>())
+            .map(|row| row[index].clone())
+            .collect())
     };
-    let number = |values: &[f64]| {
-        values
+    const S: i64 = 1000;
+    const M: i64 = 60 * S;
+    let spans = |millis: &[i64]| {
+        millis
             .iter()
-            .copied()
-            .map(Value::Number)
+            .map(|&ms| Value::Duration(ms))
             .collect::<Vec<_>>()
     };
-    let all = number(&[0.0, 0.25, 0.5, 1.0, 0.0, 10.0 / 3600.0, 1.0]);
-    assert_eq!(hours(history)?, all);
+    let all = spans(&[0, 15 * M, 30 * M, 60 * M, 0, 10 * S, 60 * M]);
+    assert_eq!(column(history, 1)?, all);
     let index = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
-    assert!(index.field_kinds()[1] == FieldKind::Number);
+    assert!(index.field_kinds()[1] == FieldKind::Duration);
     // The same in UTC: elapsed time does not depend on the clock shown.
     let mut utc = history.clone();
     utc.push(TableEdit::TimeBasis {
         basis: TimeBasis::Utc,
     })?;
-    assert_eq!(hours(&utc)?, all);
+    assert_eq!(column(&utc, 1)?, all);
     // Filters leave the first reading where it was.
     let mut filtered = history.clone();
     filtered.push(TableEdit::AddFilter {
@@ -2394,75 +2400,244 @@ fn elapsed_hours_count_from_each_sources_first_reading() -> anyhow::Result<()> {
             condition: Condition::Ge(Value::Number(20.0)),
         },
     })?;
-    assert_eq!(hours(&filtered)?, number(&[0.5, 1.0, 10.0 / 3600.0, 1.0]));
-    // A range of hours, as numbers.
+    assert_eq!(
+        column(&filtered, 1)?,
+        spans(&[30 * M, 60 * M, 10 * S, 60 * M])
+    );
+    // A range of durations.
     let range = table_range_condition(
         &revision,
         &history.settings()?,
         "elapsed",
-        "0.2",
-        "0.6",
+        "0:12:00",
+        "0.6h",
         false,
         false,
     )?;
-    filtered.push(TableEdit::AddFilter {
+    let mut ranged = filtered.clone();
+    ranged.push(TableEdit::AddFilter {
         filter: OwnedFilter {
             field: "elapsed".into(),
             condition: range,
         },
     })?;
-    assert_eq!(hours(&filtered)?, number(&[0.5]));
-    // Calculations take it like any number.
-    let mut minutes = history.clone();
-    minutes.push(TableEdit::ColumnValues {
-        edit: ColumnEdit::Calculate {
-            target: "Minutes".into(),
-            expression: "elapsed * 60".into(),
-            kind: ColumnKind::Number,
+    assert_eq!(column(&ranged, 1)?, spans(&[30 * M]));
+    assert!(table_range_condition(
+        &revision,
+        &history.settings()?,
+        "elapsed",
+        "2",
+        "",
+        false,
+        false
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("Enter a duration such as 2:30:00"));
+    // A filter saved when elapsed was a number of hours still applies.
+    let mut saved = filtered.clone();
+    saved.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: "elapsed".into(),
+            condition: Condition::Range {
+                min: Some(Value::Number(0.2)),
+                max: Some(Value::Number(0.6)),
+                include_missing: false,
+                time_only: false,
+            },
         },
     })?;
-    minutes.push(TableEdit::Columns {
-        fields: Some(vec!["room".into(), "Minutes".into()]),
-    })?;
+    assert_eq!(column(&saved, 1)?, spans(&[30 * M]));
+
+    // Calculations: a number from a duration by dividing by a unit.
+    let calculate = |target: &str, expression: &str, kind| {
+        let mut table = history.clone();
+        table.push(TableEdit::ColumnValues {
+            edit: ColumnEdit::Calculate {
+                target: target.into(),
+                expression: expression.into(),
+                kind,
+            },
+        })?;
+        table.push(TableEdit::Columns {
+            fields: Some(vec!["room".into(), target.into()]),
+        })?;
+        Ok::<_, anyhow::Error>(table)
+    };
+    let minutes = calculate("Minutes", "elapsed / minutes(1)", ColumnKind::Number)?;
     assert_eq!(
-        hours(&minutes)?,
-        number(&[0.0, 15.0, 30.0, 60.0, 0.0, 10.0 / 3600.0 * 60.0, 60.0])
+        column(&minutes, 1)?,
+        [0.0, 15.0, 30.0, 60.0, 0.0, 1.0 / 6.0, 60.0].map(Value::Number)
     );
-    // Shown to the nearest 3.6 ms, without trailing zeros.
+    // A step saved when elapsed was hours says what to change.
+    let old = column(
+        &calculate("Minutes", "elapsed * 60", ColumnKind::Number)?,
+        1,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{old:#}").contains("elapsed / hours(1) gives hours"),
+        "{old:#}"
+    );
+    // Durations and datetimes as results, through both evaluators.
+    let later = calculate("Later", "elapsed + hours(1)", ColumnKind::Duration)?;
+    assert_eq!(
+        column(&later, 1)?,
+        spans(&[
+            60 * M,
+            75 * M,
+            90 * M,
+            120 * M,
+            60 * M,
+            60 * M + 10 * S,
+            120 * M
+        ])
+    );
+    let start = calculate("First reading", "timestamp - elapsed", ColumnKind::Datetime)?;
+    let starts = column(&start, 1)?;
+    assert!(starts[..4].iter().all(|value| *value == starts[0]));
+    assert!(matches!(starts[0], Value::Timestamp(_)));
+    // Cast a duration column to hours, and back.
+    let mut cast = later.clone();
+    cast.push(TableEdit::ColumnValues {
+        edit: ColumnEdit::Cast {
+            target: "Later".into(),
+            to: ColumnCast::Number,
+        },
+    })?;
+    assert_eq!(column(&cast, 1)?[1], Value::Number(1.25));
+    cast.push(TableEdit::ColumnValues {
+        edit: ColumnEdit::Cast {
+            target: "Later".into(),
+            to: ColumnCast::Duration,
+        },
+    })?;
+    assert_eq!(column(&cast, 1)?[1], Value::Duration(75 * M));
+
+    // Shown as days and a clock, exported as hours past 24.
     let shown: Vec<_> = all
         .iter()
         .map(|value| display_view_cell("elapsed", value.clone()))
         .collect();
-    assert_eq!(shown, ["0", "0.25", "0.5", "1", "0", "0.002778", "1"]);
-    // Aggregated like any number.
-    let mut summary = history.clone();
-    summary.push(TableEdit::Aggregate {
-        specification: Aggregation {
-            confidence: 95,
-            time_basis: TimeBasis::default(),
-            group_by: vec!["room".into()],
-            values: vec!["elapsed".into()],
-            statistics: vec![Statistic::Max],
-            time: None,
-            calendar: None,
-            completeness: None,
-        },
-    })?;
+    assert_eq!(
+        shown,
+        [
+            "0d 00:00:00",
+            "0d 00:15:00",
+            "0d 00:30:00",
+            "0d 01:00:00",
+            "0d 00:00:00",
+            "0d 00:00:10",
+            "0d 01:00:00"
+        ]
+    );
+    let csv = temp.path().join("elapsed.csv");
+    ViewIndex::new(&workspace, &revision, &history.settings()?)?
+        .export_csv(&workspace, &revision, &csv)?;
+    let exported = fs::read_to_string(&csv)?;
+    assert!(
+        exported.contains(",00:15:00,") && exported.contains(",00:00:10,"),
+        "{exported}"
+    );
+
+    // Statistics of a duration are durations, apart from counts.
+    let aggregate = |time: Option<TimeBin>, statistics: Vec<Statistic>, values: Vec<String>| {
+        let mut summary = history.clone();
+        summary.push(TableEdit::Aggregate {
+            specification: Aggregation {
+                confidence: 95,
+                time_basis: TimeBasis::default(),
+                group_by: vec!["room".into()],
+                values,
+                statistics,
+                time,
+                calendar: None,
+                completeness: None,
+            },
+        })?;
+        Ok::<_, anyhow::Error>(summary)
+    };
+    let summary = aggregate(
+        None,
+        vec![Statistic::Max, Statistic::Mean, Statistic::Count],
+        vec!["elapsed".into()],
+    )?;
     let settings = summary.settings()?;
     let rows =
         ViewIndex::new(&workspace, &revision, &settings)?.read(&workspace, &revision, 0..5)?;
+    let room = |name: &str| Value::Text(name.into());
     assert_eq!(
         rows,
         [
-            vec![Value::Text("bedroom".into()), Value::Number(1.0)],
-            vec![Value::Text("kitchen".into()), Value::Number(1.0)],
+            vec![
+                room("bedroom"),
+                Value::Duration(60 * M),
+                Value::Duration((60 * M + 10 * S) / 3),
+                Value::Record(3)
+            ],
+            vec![
+                room("kitchen"),
+                Value::Duration(60 * M),
+                Value::Duration(105 * M / 4),
+                Value::Record(4)
+            ],
         ]
     );
     assert_eq!(
         column_unit(&revision, &settings, "elapsed_max").as_deref(),
         Some("h")
     );
-    // A line over elapsed hours has a numeric X axis in hours.
+    assert_eq!(column_unit(&revision, &settings, "elapsed_count"), None);
+
+    // Time bins of elapsed line sources up from their first readings.
+    let bins = TimeBin {
+        field: "elapsed".into(),
+        amount: 30,
+        unit: TimeUnit::Minute,
+    };
+    let binned = aggregate(
+        Some(bins.clone()),
+        vec![Statistic::Count, Statistic::Mean],
+        vec![pm.into()],
+    )?;
+    let settings = binned.settings()?;
+    let rows =
+        ViewIndex::new(&workspace, &revision, &settings)?.read(&workspace, &revision, 0..10)?;
+    let bin = |room_name: &str, start: i64, count: i64, mean: f64| {
+        vec![
+            room(room_name),
+            Value::Duration(start),
+            Value::Record(count),
+            Value::Number(mean),
+        ]
+    };
+    assert_eq!(
+        rows,
+        [
+            bin("bedroom", 0, 2, 15.0),
+            bin("bedroom", 60 * M, 1, 30.0),
+            bin("kitchen", 0, 2, 12.5),
+            bin("kitchen", 30 * M, 1, 20.0),
+            bin("kitchen", 60 * M, 1, 30.0),
+        ]
+    );
+    // Completeness needs the readings' own datetimes.
+    let mut per_monitor = history.clone();
+    let refused = per_monitor.push(TableEdit::Aggregate {
+        specification: Aggregation {
+            confidence: 95,
+            time_basis: TimeBasis::default(),
+            group_by: vec!["identifier".into()],
+            values: vec![pm.into()],
+            statistics: vec![Statistic::Completeness],
+            time: Some(bins),
+            calendar: None,
+            completeness: None,
+        },
+    });
+    assert!(format!("{:#}", refused.unwrap_err()).contains("readings' own time"));
+
+    // A line over elapsed has a numeric X axis in hours.
     let table = history.settings()?;
     assert_eq!(
         column_unit(&revision, &table, "elapsed").as_deref(),

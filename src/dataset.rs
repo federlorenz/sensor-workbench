@@ -516,6 +516,9 @@ pub enum Value {
     Text(String),
     Timestamp(i64),
     Record(i64),
+    /// A length of time in milliseconds, such as the time since a source's
+    /// first reading. It can be negative.
+    Duration(i64),
 }
 
 impl Value {
@@ -534,9 +537,9 @@ impl Value {
             (Self::Number(a), Self::Number(b)) => a.partial_cmp(b),
             (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
             (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
-            (Self::Timestamp(a), Self::Timestamp(b)) | (Self::Record(a), Self::Record(b)) => {
-                Some(a.cmp(b))
-            }
+            (Self::Timestamp(a), Self::Timestamp(b))
+            | (Self::Record(a), Self::Record(b))
+            | (Self::Duration(a), Self::Duration(b)) => Some(a.cmp(b)),
             _ => None,
         }
     }
@@ -549,6 +552,7 @@ impl Value {
             Self::Timestamp(_) => 3,
             Self::Record(_) => 4,
             Self::Bool(_) => 5,
+            Self::Duration(_) => 6,
         }
     }
 }
@@ -614,6 +618,8 @@ pub enum FieldKind {
     Number,
     Timestamp,
     Record,
+    /// Milliseconds, shown as `1d 02:15:00`.
+    Duration,
 }
 
 impl FieldKind {
@@ -623,13 +629,52 @@ impl FieldKind {
             (Self::Boolean, Value::Bool(_))
             | (Self::Text, Value::Text(_))
             | (Self::Timestamp, Value::Timestamp(_))
-            | (Self::Record, Value::Record(_)) => true,
+            | (Self::Record, Value::Record(_))
+            | (Self::Duration, Value::Duration(_)) => true,
             _ => false,
         }
     }
 }
 
 impl Condition {
+    /// Bring a filter saved before `elapsed` and `length` were durations up
+    /// to date: `elapsed` held hours, and `length` whole milliseconds.
+    pub(crate) fn upgrade_saved(&mut self, field: &str) {
+        let upgrade = |value: &mut Value| match (field, &*value) {
+            (ELAPSED, Value::Number(hours)) => {
+                *value = crate::duration::from_units(*hours, crate::duration::HOUR_MS)
+                    .map_or(Value::Missing, Value::Duration);
+            }
+            ("length", Value::Record(millis)) => *value = Value::Duration(*millis),
+            _ => {}
+        };
+        if !matches!(field, ELAPSED | "length") {
+            return;
+        }
+        let upgrade_set = |values: &mut BTreeSet<Value>| {
+            *values = std::mem::take(values)
+                .into_iter()
+                .map(|mut value| {
+                    upgrade(&mut value);
+                    value
+                })
+                .collect();
+        };
+        match self {
+            Self::Eq(value)
+            | Self::Ne(value)
+            | Self::Lt(value)
+            | Self::Le(value)
+            | Self::Gt(value)
+            | Self::Ge(value) => upgrade(value),
+            Self::In(values) => values.iter_mut().for_each(upgrade),
+            Self::Categories { hidden } | Self::SelectedCategories(hidden) => upgrade_set(hidden),
+            Self::Range { min, max, .. } => min.iter_mut().chain(max).for_each(upgrade),
+            Self::Negated(condition) => condition.upgrade_saved(field),
+            Self::Regex(_) | Self::IsMissing | Self::IsPresent => {}
+        }
+    }
+
     pub(crate) fn base(&self) -> &Self {
         match self {
             Self::Negated(condition) => condition.base(),
@@ -744,7 +789,7 @@ pub(crate) enum ShardField<'a> {
     Constant(Value),
     Column(&'a str),
     LocalTimestamp(SourceTimeZone),
-    /// Hours since the source's first reading, at this UTC time in
+    /// The time since the source's first reading, at this UTC time in
     /// milliseconds, from each reading's time.
     Elapsed(i64),
     /// A per-reading calculated column, computed from other fields of the
@@ -764,6 +809,8 @@ pub(crate) enum BoundShardField<'a> {
     LocalTimestamp(SourceTimeZone, &'a Column),
     /// A calculated column, one value per row of the frame.
     Computed(Column),
+    /// Durations in milliseconds, one per row of the frame.
+    Durations(Column),
     Missing,
 }
 
@@ -784,8 +831,8 @@ impl ShardField<'_> {
             Self::Elapsed(first) => frame
                 .column(TIME)
                 .ok()
-                .and_then(|column| elapsed_hours(column, *first).ok())
-                .map_or(BoundShardField::Missing, BoundShardField::Computed),
+                .and_then(|column| elapsed(column, *first).ok())
+                .map_or(BoundShardField::Missing, BoundShardField::Durations),
             Self::Calculated(field) => crate::query::compute_calculated(field, frame)
                 .map_or(BoundShardField::Missing, BoundShardField::Computed),
         }
@@ -796,14 +843,14 @@ impl ShardField<'_> {
     }
 }
 
-/// Hours from `first` (UTC milliseconds) to each reading's time.
-fn elapsed_hours(times: &Column, first: i64) -> Result<Column> {
-    let hours: polars::prelude::Float64Chunked = times
+/// Milliseconds from `first` (UTC milliseconds) to each reading's time.
+fn elapsed(times: &Column, first: i64) -> Result<Column> {
+    let millis: polars::prelude::Int64Chunked = times
         .i64()?
         .into_iter()
-        .map(|time| Some(time?.saturating_sub(first) as f64 / 3_600_000.0))
+        .map(|time| Some(time?.saturating_sub(first)))
         .collect();
-    Ok(polars::prelude::IntoColumn::into_column(hours))
+    Ok(polars::prelude::IntoColumn::into_column(millis))
 }
 
 impl BoundShardField<'_> {
@@ -812,6 +859,12 @@ impl BoundShardField<'_> {
             Self::Constant(value) => return Ok(value.clone()),
             Self::Column(name, column) => (name, column),
             Self::Computed(ref column) => ("", column),
+            Self::Durations(ref column) => {
+                return Ok(match column.get(row)? {
+                    AnyValue::Int64(value) => Value::Duration(value),
+                    _ => Value::Missing,
+                });
+            }
             Self::LocalTimestamp(zone, column) => {
                 return Ok(match column.get(row)? {
                     AnyValue::Int64(value) => Value::Timestamp(zone.wall_time(value)),
@@ -835,8 +888,8 @@ impl BoundShardField<'_> {
 pub(crate) fn field_kind(columns: &DatasetColumns, field: &str) -> Result<FieldKind> {
     match field {
         "timestamp" | "timestamp_utc" => Ok(FieldKind::Timestamp),
-        "source_record" | "length" => Ok(FieldKind::Record),
-        ELAPSED => Ok(FieldKind::Number),
+        "source_record" => Ok(FieldKind::Record),
+        "length" | ELAPSED => Ok(FieldKind::Duration),
         "source" | IDENTIFIER => Ok(FieldKind::Text),
         _ => columns
             .schema
@@ -886,7 +939,7 @@ pub(crate) fn resolve_field<'a>(
                 })
         }
         "length" => {
-            return ShardField::Constant(source.length().map_or(Value::Missing, Value::Record))
+            return ShardField::Constant(source.length().map_or(Value::Missing, Value::Duration))
         }
         "source" => {
             return ShardField::Constant(Value::Text(shard.origin.as_ref().map_or_else(

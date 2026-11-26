@@ -89,6 +89,8 @@ pub(super) fn partial(
     let mut parts: Vec<Vec<i64>> = calendar.map_or_else(Vec::new, |(_, spec)| {
         vec![Vec::new(); spec.components.len()]
     });
+    // Bins of a duration, such as elapsed, count from zero.
+    let spans = time.is_some_and(|(index, _)| kinds[index] == FieldKind::Duration);
     let time = time
         .map(|(index, bin)| Ok::<_, anyhow::Error>((columns[index].cast(&DataType::Int64)?, bin)))
         .transpose()?;
@@ -126,6 +128,7 @@ pub(super) fn partial(
                     continue;
                 };
                 Some(match &local_bins {
+                    _ if spans => bin.span_start(timestamp)?,
                     Some((utc, zone)) => {
                         local_window_key(bin, timestamp, *zone, utc.get(index), &mut memo)?
                     }
@@ -168,7 +171,11 @@ pub(super) fn partial(
     let mut group_kinds: Vec<_> = keys.iter().map(|&index| kinds[index]).collect();
     if time.is_some() {
         group_keys.push(Int64Chunked::from_vec("".into(), windows).into_column());
-        group_kinds.push(FieldKind::Timestamp);
+        group_kinds.push(if spans {
+            FieldKind::Duration
+        } else {
+            FieldKind::Timestamp
+        });
     }
     for part in parts {
         group_keys.push(Int64Chunked::from_vec("".into(), part).into_column());

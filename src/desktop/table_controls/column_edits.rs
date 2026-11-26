@@ -82,6 +82,8 @@ impl ColumnControls {
                 ColumnKind::Text => "Text",
                 ColumnKind::Number => "Number",
                 ColumnKind::Boolean => "Boolean",
+                ColumnKind::Duration => "Duration",
+                ColumnKind::Datetime => "Datetime",
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.kind, ColumnKind::Text, "Text");
@@ -120,6 +122,7 @@ impl ColumnControls {
             ui.label("Math: abs, sqrt, exp, ln, log10, floor, ceil, round, sin, cos, tan.");
             ui.label("Choice: if(condition, value_if_true, value_if_false). Both values must be numbers, or both true/false. A missing condition gives a missing result.");
             ui.label("Blanks: is_missing(x) is true where x is missing, e.g. if(is_missing(x), y, x).");
+            ui.label("Durations: days(n), hours(n), minutes(n), seconds(n). timestamp - col('start') is a duration; timestamp + hours(2) a datetime; elapsed / hours(1) a number of hours.");
             ui.label("Table statistics: mean, sum, min, max, count. They use the rows remaining at this step.");
         });
         ui.add_enabled(
@@ -138,10 +141,10 @@ impl ColumnControls {
     pub fn cast(
         &mut self,
         ui: &mut egui::Ui,
-        options: &[(String, ColumnCast)],
+        options: &[(String, &[ColumnCast])],
     ) -> Option<ColumnEdit> {
         if options.is_empty() {
-            ui.weak("No text or numeric columns are available to cast.");
+            ui.weak("No text, numeric or duration columns are available to cast.");
             return None;
         }
         if !options.iter().any(|(name, _)| name == &self.cast_field) {
@@ -156,25 +159,31 @@ impl ColumnControls {
         ) {
             self.cast_to = None;
         }
-        let available = options
+        let available: &[ColumnCast] = options
             .iter()
-            .find_map(|(name, to)| (name == &self.cast_field).then_some(*to));
-        if self.cast_to != available {
+            .find_map(|(name, to)| (name == &self.cast_field).then_some(*to))
+            .unwrap_or_default();
+        if self.cast_to.is_some_and(|to| !available.contains(&to)) {
             self.cast_to = None;
         }
         ui.label("Cast to");
-        ui.add_enabled_ui(available.is_some(), |ui| {
+        ui.add_enabled_ui(!available.is_empty(), |ui| {
             egui::ComboBox::from_id_salt("cast_to")
                 .selected_text(self.cast_to.map_or("Choose datatype", ColumnCast::label))
                 .show_ui(ui, |ui| {
-                    if let Some(to) = available {
+                    for &to in available {
                         ui.selectable_value(&mut self.cast_to, Some(to), to.label());
                     }
                 });
         });
-        if available == Some(ColumnCast::Number) {
-            ui.weak("Text that cannot be parsed as a finite number becomes missing.");
-        }
+        match self.cast_to {
+            Some(ColumnCast::Number) => ui.weak(
+                "Text that cannot be parsed as a finite number becomes missing. Durations \
+                 become numbers of hours.",
+            ),
+            Some(ColumnCast::Duration) => ui.weak("Numbers are read as hours."),
+            _ => ui.weak(""),
+        };
         let apply = ui.add_enabled(self.cast_to.is_some(), egui::Button::new("Cast values"));
         self.cast_to
             .filter(|_| apply.clicked())

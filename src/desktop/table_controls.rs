@@ -35,7 +35,7 @@ pub(super) struct TableState {
     version: TableVersion,
     pub(super) settings: TableSettings,
     columns: OnceLock<ViewColumns>,
-    casts: OnceLock<Vec<(String, ColumnCast)>>,
+    casts: OnceLock<Vec<(String, &'static [ColumnCast])>>,
     field_kinds: OnceLock<Result<Vec<FieldKind>, String>>,
 }
 
@@ -1431,7 +1431,7 @@ impl Desktop {
                             let hint = match kind {
                                 FieldKind::Timestamp if draft.time_only => "HH:MM or HH:MM:SS",
                                 FieldKind::Timestamp => "YYYY-MM-DD or date and time",
-                                _ if field == "length" => "Duration in seconds",
+                                FieldKind::Duration => "2:30:00, 1d 02:00:00, 2.5h or 90m",
                                 FieldKind::Record => "Whole number",
                                 _ => "Number",
                             };

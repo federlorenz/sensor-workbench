@@ -98,28 +98,9 @@ pub(crate) fn source_timing(
     Ok(timing(times, sampling_ms, median_gap))
 }
 
-pub fn format_duration_ms(millis: i64) -> String {
-    let millis = millis.max(0);
-    let seconds = millis / 1000;
-    let days = seconds / 86_400;
-    let hours = seconds / 3_600 % 24;
-    let minutes = seconds / 60 % 60;
-    format!(
-        "{days}d {hours:02}:{minutes:02}:{:02}.{:03}",
-        seconds % 60,
-        millis % 1000
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{calculate, format_duration_ms};
-
-    #[test]
-    fn duration_format_preserves_days_and_fractional_seconds() {
-        assert_eq!(format_duration_ms(0), "0d 00:00:00.000");
-        assert_eq!(format_duration_ms(90_125_007), "1d 01:02:05.007");
-    }
+    use super::calculate;
 
     const S: i64 = 1000;
 

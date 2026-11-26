@@ -8,7 +8,7 @@ use polars::prelude::{
 pub(super) fn dtype(kind: FieldKind) -> DataType {
     match kind {
         FieldKind::Number => DataType::Float64,
-        FieldKind::Record | FieldKind::Timestamp => DataType::Int64,
+        FieldKind::Record | FieldKind::Timestamp | FieldKind::Duration => DataType::Int64,
         FieldKind::Text => DataType::String,
         FieldKind::Boolean => DataType::Boolean,
     }
@@ -18,7 +18,9 @@ pub(super) fn constant(value: &Value, len: usize) -> Column {
     let (kind, scalar) = match value {
         Value::Missing => (DataType::Null, AnyValue::Null),
         Value::Number(n) => (DataType::Float64, AnyValue::Float64(*n)),
-        Value::Record(n) | Value::Timestamp(n) => (DataType::Int64, AnyValue::Int64(*n)),
+        Value::Record(n) | Value::Timestamp(n) | Value::Duration(n) => {
+            (DataType::Int64, AnyValue::Int64(*n))
+        }
         Value::Bool(b) => (DataType::Boolean, AnyValue::Boolean(*b)),
         Value::Text(text) => (
             DataType::String,
@@ -33,6 +35,7 @@ pub(super) fn value(column: &Column, row: usize, kind: FieldKind) -> Result<Valu
         AnyValue::Null => Value::Missing,
         AnyValue::Float64(n) => Value::Number(n),
         AnyValue::Int64(n) if kind == FieldKind::Timestamp => Value::Timestamp(n),
+        AnyValue::Int64(n) if kind == FieldKind::Duration => Value::Duration(n),
         AnyValue::Int64(n) => Value::Record(n),
         AnyValue::Boolean(b) => Value::Bool(b),
         AnyValue::String(s) => Value::Text(s.to_owned()),
@@ -51,9 +54,9 @@ pub(super) fn from_values(values: impl Iterator<Item = Value>, kind: FieldKind) 
             })
             .collect::<Float64Chunked>()
             .into_column(),
-        FieldKind::Record | FieldKind::Timestamp => values
+        FieldKind::Record | FieldKind::Timestamp | FieldKind::Duration => values
             .map(|value| match value {
-                Value::Record(n) | Value::Timestamp(n) => Some(n),
+                Value::Record(n) | Value::Timestamp(n) | Value::Duration(n) => Some(n),
                 _ => None,
             })
             .collect::<Int64Chunked>()
@@ -117,7 +120,9 @@ pub(super) fn project(
             BoundShardField::Constant(value) => constant(value, len),
             BoundShardField::Missing => Column::full_null("".into(), len, &expected),
             BoundShardField::Column(_, column) if column.dtype() == &expected => select(column)?,
-            BoundShardField::Computed(column) => select(&column.cast(&expected)?)?,
+            BoundShardField::Computed(column) | BoundShardField::Durations(column) => {
+                select(&column.cast(&expected)?)?
+            }
             BoundShardField::LocalTimestamp(zone, column) if column.dtype() == &DataType::Int64 => {
                 select(column)?
                     .i64()?

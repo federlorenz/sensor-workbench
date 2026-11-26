@@ -81,7 +81,11 @@ impl PlotType {
 pub fn heatmap_axis(kind: FieldKind) -> bool {
     matches!(
         kind,
-        FieldKind::Text | FieldKind::Number | FieldKind::Record | FieldKind::Timestamp
+        FieldKind::Text
+            | FieldKind::Number
+            | FieldKind::Record
+            | FieldKind::Timestamp
+            | FieldKind::Duration
     )
 }
 
@@ -491,8 +495,12 @@ impl PlotComponents {
     }
 }
 
+/// Numbers, whole numbers, and durations (drawn in hours).
 pub fn numerical(kind: FieldKind) -> bool {
-    matches!(kind, FieldKind::Number | FieldKind::Record)
+    matches!(
+        kind,
+        FieldKind::Number | FieldKind::Record | FieldKind::Duration
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,6 +9,8 @@ pub(super) fn column_kind(kind: ColumnKind) -> FieldKind {
         ColumnKind::Text => FieldKind::Text,
         ColumnKind::Number => FieldKind::Number,
         ColumnKind::Boolean => FieldKind::Boolean,
+        ColumnKind::Duration => FieldKind::Duration,
+        ColumnKind::Datetime => FieldKind::Timestamp,
     }
 }
 
@@ -249,7 +251,7 @@ impl Plan {
                 ColumnEdit::Cast { to, .. } => {
                     let (target, kind) = resolve(name)?;
                     ensure!(
-                        ColumnCast::for_source(kind) == Some(*to),
+                        ColumnCast::for_source(kind).contains(to),
                         "Column {name:?} cannot be cast to {}",
                         to.label()
                     );
@@ -265,9 +267,23 @@ impl Plan {
                         inferred = FieldKind::Number;
                     }
                     let kind = column_kind(*kind);
+                    // A saved step may predate elapsed being a duration.
                     ensure!(
-                        matches!(kind, FieldKind::Number | FieldKind::Boolean) && inferred == kind,
-                        "The expression result must match the numeric or boolean output type"
+                        !(kind == FieldKind::Number && inferred == FieldKind::Duration),
+                        "This calculation now gives a duration, because it uses one, such as \
+                         elapsed. For a number, divide by a unit: elapsed / hours(1) gives hours, \
+                         elapsed / minutes(1) minutes"
+                    );
+                    ensure!(
+                        matches!(
+                            kind,
+                            FieldKind::Number
+                                | FieldKind::Boolean
+                                | FieldKind::Duration
+                                | FieldKind::Timestamp
+                        ) && inferred == kind,
+                        "The expression result must match the numeric, boolean, duration or \
+                         datetime output type"
                     );
                     if let Some(previous) = known.get(name) {
                         ensure!(
@@ -547,6 +563,18 @@ enum Transform {
 }
 
 impl Transform {
+    /// The kind of the values this transform writes.
+    fn output_kind(&self) -> FieldKind {
+        match self {
+            Self::Map { kind, .. } => *kind,
+            Self::Cast { to, .. } => to.kind(),
+            Self::Calculate { expression, .. } => match expression.kind() {
+                Ok(FieldKind::Record) | Err(_) => FieldKind::Number,
+                Ok(kind) => kind,
+            },
+        }
+    }
+
     fn target(&self) -> usize {
         match self {
             Self::Map { target, .. }
@@ -613,6 +641,14 @@ impl Transform {
 fn cast_value(to: &ColumnCast, value: &Value) -> Value {
     match (to, value) {
         (ColumnCast::Text, Value::Number(number)) => Value::Text(number.to_string()),
+        // Durations and numbers of hours.
+        (ColumnCast::Number, Value::Duration(millis)) => {
+            Value::Number(crate::duration::hours(*millis))
+        }
+        (ColumnCast::Duration, Value::Number(hours)) => {
+            crate::duration::from_units(*hours, crate::duration::HOUR_MS)
+                .map_or(Value::Missing, Value::Duration)
+        }
         (ColumnCast::Number, Value::Text(text)) => text
             .trim()
             .parse::<f64>()
@@ -636,6 +672,23 @@ struct Evaluation<'a> {
 }
 
 impl Evaluation<'_> {
+    /// The kind of `slot`'s values after the first `applied` transforms:
+    /// the last of them to write it, or else the input column's kind.
+    fn slot_kind(&self, slot: usize, kinds: &[FieldKind], applied: usize) -> FieldKind {
+        self.transforms[..applied]
+            .iter()
+            .rev()
+            .find(|transform| transform.target() == slot)
+            .map(|transform| transform.output_kind())
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .position(|&input| input == slot)
+                    .map(|input| kinds[input])
+            })
+            .unwrap_or(FieldKind::Record)
+    }
+
     fn kinds(&self, columns: &DatasetColumns) -> Result<Vec<FieldKind>> {
         self.fields
             .iter()
@@ -662,7 +715,7 @@ impl Evaluation<'_> {
         for (&slot, column) in self.slots.iter().zip(inputs) {
             slots[slot] = column;
         }
-        for transform in &self.transforms {
+        for (applied, transform) in self.transforms.iter().enumerate() {
             check_cancelled()?;
             let target = transform.target();
             slots[target] = match transform {
@@ -688,11 +741,7 @@ impl Evaluation<'_> {
                             check_cancelled()?;
                         }
                         for &slot in &needed {
-                            let kind = self
-                                .slots
-                                .iter()
-                                .position(|&input| input == slot)
-                                .map_or(FieldKind::Record, |input| kinds[input]);
+                            let kind = self.slot_kind(slot, kinds, applied);
                             row[slot] = columnar::value(&slots[slot], index, kind)?;
                         }
                         transform.apply(&mut row);
@@ -703,7 +752,8 @@ impl Evaluation<'_> {
                 Transform::Cast { to, .. } => columnar::from_values(
                     (0..len)
                         .map(|index| {
-                            let value = columnar::value(&slots[target], index, FieldKind::Record)?;
+                            let kind = self.slot_kind(target, kinds, applied);
+                            let value = columnar::value(&slots[target], index, kind)?;
                             Ok(cast_value(to, &value))
                         })
                         .collect::<Result<Vec<_>>>()?
@@ -779,12 +829,7 @@ impl Evaluation<'_> {
                             .output
                             .iter()
                             .map(|&slot| {
-                                let kind = self
-                                    .slots
-                                    .iter()
-                                    .position(|&input| input == slot)
-                                    .map_or(FieldKind::Record, |input| kinds[input]);
-                                (slot, kind)
+                                (slot, self.slot_kind(slot, &kinds, self.transforms.len()))
                             })
                             .collect();
                         for (index, offset) in range.enumerate() {
