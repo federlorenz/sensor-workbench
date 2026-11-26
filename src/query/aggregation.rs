@@ -341,6 +341,8 @@ impl Measures {
     /// A statistic, with confidence intervals at `confidence` percent.
     fn result_at(&mut self, statistic: Statistic, confidence: u8) -> Value {
         let value = match statistic {
+            // Worked out from the row's monitor and window, not its readings.
+            Statistic::Completeness => return Value::Missing,
             Statistic::Count => return Value::Record(self.count),
             Statistic::Sum => self.sum,
             _ if self.count == 0 => return Value::Missing,
@@ -818,6 +820,17 @@ fn compute(
             Ok(())
         })?;
     }
+    // The completeness statistic compares each row's readings with those
+    // its monitor was expected to have in its window.
+    let expectation = spec
+        .statistics
+        .contains(&Statistic::Completeness)
+        .then(|| {
+            monitor_groups(revision, columns, &stage.input, &spec.group_by)?;
+            Ok::<_, anyhow::Error>(completeness::Expectation::new(revision, &spec.values))
+        })
+        .transpose()?;
+    let monitor_key = spec.group_by.iter().position(|field| field == IDENTIFIER);
     let mut rows = Vec::with_capacity(groups.len());
     for (offset, (mut key, mut measurements)) in groups.into_iter().enumerate() {
         if offset % 1024 == 0 {
@@ -830,23 +843,70 @@ fn compute(
                 *window = bin_start(*window);
             }
         }
-        for measure in &mut measurements {
+        let monitor = monitor_key.and_then(|index| match &key[index] {
+            Value::Text(id) => Some(id.clone()),
+            _ => None,
+        });
+        let window = spec
+            .time
+            .as_ref()
+            .and_then(|bin| match key.get(keys.len()) {
+                Some(Value::Timestamp(start)) => Some((*start, bin.width_ms())),
+                _ => None,
+            });
+        for (measurement, measure) in measurements.iter_mut().enumerate() {
             // A measurement screened out of every window in this row is
             // blank, its count too, rather than counting zero readings.
             if screening.is_some() && measure.count == 0 {
                 key.extend(spec.statistics.iter().map(|_| Value::Missing));
                 continue;
             }
-            key.extend(
-                spec.statistics
-                    .iter()
-                    .map(|&statistic| measure.result_at(statistic, spec.confidence)),
-            );
+            for &statistic in &spec.statistics {
+                let value = match (statistic, &expectation, &monitor) {
+                    (Statistic::Completeness, Some(expectation), Some(monitor)) => expectation
+                        .readings(monitor, measurement, window, local_bins)
+                        .filter(|expected| *expected > 0.0)
+                        .map_or(Value::Missing, |expected| {
+                            Value::Number((measure.count as f64 * 100.0 / expected).min(100.0))
+                        }),
+                    (Statistic::Completeness, ..) => Value::Missing,
+                    _ => measure.result_at(statistic, spec.confidence),
+                };
+                key.push(value);
+            }
         }
         rows.push(key);
     }
     log_timing(started, &index, &rows);
     Ok(rows)
+}
+
+/// The completeness statistic needs each row to be one monitor's readings:
+/// grouped by identifier, and otherwise only by columns each source holds one
+/// value of, such as folder tags, and that the table does not edit.
+fn monitor_groups(
+    revision: &Revision,
+    columns: &DatasetColumns,
+    input: &crate::table_view::TableSettings,
+    group_by: &[String],
+) -> Result<()> {
+    for name in group_by.iter().filter(|name| *name != IDENTIFIER) {
+        let per_source = !input.column_edits.iter().any(|edit| edit.target() == name)
+            && revision.sources.iter().all(|source| {
+                source.shards.first().is_none_or(|shard| {
+                    matches!(
+                        crate::dataset::resolve_field(columns, source, shard, name),
+                        crate::dataset::ShardField::Constant(_)
+                    )
+                })
+            });
+        ensure!(
+            per_source,
+            "The completeness statistic needs a row for each monitor: {name:?} varies within \
+             a source, so group by identifier and source columns only"
+        );
+    }
+    Ok(())
 }
 
 fn log_timing(started: Instant, index: &ViewIndex, rows: &Rows) {

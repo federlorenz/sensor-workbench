@@ -2503,3 +2503,168 @@ fn elapsed_hours_count_from_each_sources_first_reading() -> anyhow::Result<()> {
     assert!(scan_tag.is_err());
     Ok(())
 }
+
+#[test]
+fn completeness_compares_readings_with_each_monitors_cadence() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        line_plot::column_unit,
+        table_view::{
+            Aggregation, CalendarComponent, CalendarGrouping, Statistic, TimeBasis, TimeBin,
+            TimeUnit,
+        },
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("logs");
+    fs::create_dir_all(root.join("home/kitchen"))?;
+    fs::create_dir_all(root.join("home/bedroom"))?;
+    // Every ten minutes from 09:00 to 11:50, missing 10:00 to 10:20, with a
+    // blank reading at 11:20.
+    let mut kitchen = String::from("timestamp,pm25,status\n");
+    for step in 0..18 {
+        let minute = 9 * 60 + step * 10;
+        if (600..630).contains(&minute) {
+            continue;
+        }
+        let value = if minute == 11 * 60 + 20 {
+            String::new()
+        } else {
+            "12".into()
+        };
+        kitchen.push_str(&format!(
+            "2026-01-05T{:02}:{:02}:00Z,{value},{}\n",
+            minute / 60,
+            minute % 60,
+            if step % 2 == 0 { "on" } else { "off" }
+        ));
+    }
+    fs::write(root.join("home/kitchen/monitor.csv"), kitchen)?;
+    // Complete, from 09:30 to 10:20.
+    let mut bedroom = String::from("timestamp,pm25,status\n");
+    for step in 0..6 {
+        let minute = 9 * 60 + 30 + step * 10;
+        bedroom.push_str(&format!(
+            "2026-01-05T{:02}:{:02}:00Z,8,on\n",
+            minute / 60,
+            minute % 60
+        ));
+    }
+    fs::write(root.join("home/bedroom/monitor.csv"), bedroom)?;
+    let workspace = temp.path().join("workspace");
+    let config = Config::load(Path::new("demo/schemas.toml"))?;
+    let mut revision = ingest::scan(&root, &workspace, &config)?;
+    let pm = "particle-monitor_PM2.5";
+    let aggregate = |revision: &sensor_workbench::model::Revision,
+                     group_by: &[&str],
+                     time: Option<TimeBin>,
+                     basis: TimeBasis,
+                     calendar: Option<CalendarGrouping>|
+     -> anyhow::Result<(Vec<Vec<Value>>, String)> {
+        let mut doc = Document::new(workspace.canonicalize()?, revision.id.clone());
+        let view = doc.add_table(TableLayout::Full)?;
+        let history = doc.table_history_mut(view)?;
+        history.push(TableEdit::Aggregate {
+            specification: Aggregation {
+                confidence: 95,
+                time_basis: basis,
+                group_by: group_by.iter().map(|name| (*name).to_owned()).collect(),
+                values: vec![pm.into()],
+                statistics: vec![Statistic::Count, Statistic::Completeness],
+                time,
+                calendar,
+                completeness: None,
+            },
+        })?;
+        let settings = history.settings()?;
+        let unit =
+            column_unit(revision, &settings, &format!("{pm}_completeness")).unwrap_or_default();
+        let index = ViewIndex::new(&workspace, revision, &settings)?;
+        Ok((index.read(&workspace, revision, 0..50)?, unit))
+    };
+    let hours = || {
+        Some(TimeBin {
+            field: "timestamp".into(),
+            amount: 1,
+            unit: TimeUnit::Hour,
+        })
+    };
+    let percent = |rows: &[Vec<Value>], column: usize| -> Vec<f64> {
+        rows.iter()
+            .map(|row| match row[column] {
+                Value::Number(value) => (value * 100.0).round() / 100.0,
+                _ => f64::NAN,
+            })
+            .collect()
+    };
+    // Hour by hour, by monitor and room: the bedroom from 09:30 is
+    // complete in its first half hour; the kitchen misses half of 10:00 and
+    // one reading of 11:00.
+    let (rows, unit) = aggregate(
+        &revision,
+        &["room", "identifier"],
+        hours(),
+        TimeBasis::Utc,
+        None,
+    )?;
+    assert_eq!(unit, "%");
+    let rooms: Vec<_> = rows.iter().map(|row| row[0].clone()).collect();
+    assert_eq!(
+        rooms,
+        ["bedroom", "bedroom", "kitchen", "kitchen", "kitchen"]
+            .map(|room| Value::Text(room.into()))
+    );
+    assert_eq!(percent(&rows, 4), [100.0, 100.0, 100.0, 50.0, 83.33]);
+    // Over each monitor's whole span: 14 of 18 readings.
+    let (rows, _) = aggregate(&revision, &["identifier"], None, TimeBasis::Utc, None)?;
+    let mut overall = percent(&rows, 2);
+    overall.sort_by(f64::total_cmp);
+    assert_eq!(overall, [77.78, 100.0]);
+    // In the kitchen's own clock, Kathmandu (UTC+05:45): its first local
+    // hour holds the quarter hour from 14:45, two readings of two.
+    for source in &mut revision.sources {
+        if source.tags["room"] == "kitchen" {
+            source.source_time_zone = Some(chrono_tz::Asia::Kathmandu);
+        }
+    }
+    let (rows, _) = aggregate(
+        &revision,
+        &["room", "identifier"],
+        hours(),
+        TimeBasis::SourceLocal,
+        None,
+    )?;
+    let kitchen: Vec<_> = rows
+        .iter()
+        .filter(|row| row[0] == Value::Text("kitchen".into()))
+        .cloned()
+        .collect();
+    assert_eq!(percent(&kitchen, 4)[..2], [100.0, 66.67]);
+    // Rows that are not one monitor's readings have no completeness.
+    let error = aggregate(&revision, &["room"], hours(), TimeBasis::Utc, None).unwrap_err();
+    assert!(error.to_string().contains("group by identifier"), "{error}");
+    let error = aggregate(
+        &revision,
+        &["identifier", "particle-monitor_Status"],
+        hours(),
+        TimeBasis::Utc,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("varies within a source"),
+        "{error}"
+    );
+    let calendar = CalendarGrouping {
+        field: "timestamp".into(),
+        components: vec![CalendarComponent::HourOfDay],
+    };
+    let error = aggregate(
+        &revision,
+        &["identifier"],
+        None,
+        TimeBasis::Utc,
+        Some(calendar),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("calendar parts"), "{error}");
+    Ok(())
+}

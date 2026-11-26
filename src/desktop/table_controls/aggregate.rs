@@ -136,6 +136,12 @@ impl AggregateControls {
                         "Confidence interval for the mean, from Student's t with n − 1 degrees \
                          of freedom: two columns, such as pm25_ci95_low and pm25_ci95_high",
                     ),
+                    Statistic::Completeness => response.on_hover_text(
+                        "The share of expected readings present, in percent: each monitor is \
+                         expected to read at its cadence from its first reading to its last. \
+                         Group by identifier (and source columns such as folder tags), with \
+                         or without time bins",
+                    ),
                     _ => response,
                 };
                 if response.changed() {

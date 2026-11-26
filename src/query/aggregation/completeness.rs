@@ -557,3 +557,96 @@ fn median_gap(mut times: Vec<i64>) -> Option<i64> {
         .collect();
     crate::length::median(&mut gaps)
 }
+
+/// The readings each monitor is expected to have: one at each step of a
+/// measurement's cadence (else the monitor's) from its first reading until
+/// one step past its last, so a monitor that misses nothing has all it is
+/// expected to. Sources sharing an identifier are one monitor, spanning
+/// from the first's first reading to the last's last.
+pub(crate) struct Expectation {
+    monitors: HashMap<String, Monitor>,
+}
+
+struct Monitor {
+    first: i64,
+    last: i64,
+    zone: SourceTimeZone,
+    /// Each measurement's cadence, in its order, where known.
+    cadences: Vec<Option<i64>>,
+}
+
+impl Expectation {
+    pub(crate) fn new(revision: &Revision, measurements: &[String]) -> Self {
+        let (screened, monitor_cadences, field_cadences) = monitors(revision, measurements);
+        let mut monitors: HashMap<String, Monitor> = HashMap::default();
+        for source in &revision.sources {
+            let Some(id) = source.tags.get(IDENTIFIER).filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let Some((first, last)) = source.bounds() else {
+                continue;
+            };
+            let Some(&index) = screened.monitor_ids.get(id.as_str()) else {
+                continue;
+            };
+            let monitor = monitors.entry(id.clone()).or_insert_with(|| Monitor {
+                first,
+                last,
+                zone: source.time_zone(),
+                cadences: field_cadences[index]
+                    .iter()
+                    .map(|field| field.or(monitor_cadences[index]))
+                    .collect(),
+            });
+            monitor.first = monitor.first.min(first);
+            monitor.last = monitor.last.max(last);
+        }
+        Self { monitors }
+    }
+
+    /// The readings of a measurement a monitor is expected to have in a
+    /// window `(start, width)` of the table's clock, or over its whole span
+    /// without one; None where its cadence is unknown. A window in the
+    /// sources' local clock (`local`) takes its true length where it lies
+    /// within the span, as one the clock goes back in is an hour longer.
+    pub(crate) fn readings(
+        &self,
+        monitor: &str,
+        measurement: usize,
+        window: Option<(i64, i64)>,
+        local: bool,
+    ) -> Option<f64> {
+        let monitor = self.monitors.get(monitor)?;
+        let cadence = (*monitor.cadences.get(measurement)?).filter(|cadence| *cadence > 0)?;
+        let end = monitor.last.saturating_add(cadence);
+        let duration = match window {
+            None => end - monitor.first,
+            Some((start, width)) => {
+                let clock = |utc: i64| {
+                    if local {
+                        monitor.zone.wall_time(utc)
+                    } else {
+                        utc
+                    }
+                };
+                let (first, end) = (clock(monitor.first), clock(end));
+                let stop = start.saturating_add(width);
+                let (low, high) = (start.max(first), stop.min(end));
+                if high <= low {
+                    0
+                } else if local && low == start && high == stop {
+                    monitor.zone.wall_interval_width(start, width)?
+                } else {
+                    high - low
+                }
+            }
+        };
+        Some(if duration <= 0 {
+            0.0
+        } else {
+            (duration as f64 / cadence as f64)
+                .round_ties_even()
+                .max(1.0)
+        })
+    }
+}
