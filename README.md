@@ -801,7 +801,11 @@ cargo run --locked
    `min`, `max` and `mean` of durations between datetimes. Each is shown on
    the clock only in the table. **Map column values** compares datetimes as
    shown, on the table's clock, and a datetime it writes is read on that
-   clock (a skipped or repeated clock time takes the earlier reading).
+   clock; as for casts, a clock time the source skipped or repeated is
+   blank. **Datetime (UTC)** stays UTC throughout: it is shown, sorted,
+   filtered, compared in conditions and exported in UTC beside any column
+   edits. A datetime calculated from it is shown on the table's clock, like
+   every calculated datetime.
    After an aggregation, rows mix sources, so datetimes there are the clock
    times shown.
    Comparisons take durations too, such as `elapsed > minutes(30)`, and
