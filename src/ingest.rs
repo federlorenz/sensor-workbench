@@ -590,7 +590,7 @@ pub fn propose_for_input(
     )
 }
 
-fn choose<'a>(candidates: Vec<&'a Schema>) -> Result<&'a Schema> {
+fn choose(candidates: Vec<&Schema>) -> Result<&Schema> {
     match candidates.as_slice() {
         [schema] => Ok(*schema),
         [] => bail!("No configured schema matches the header"),

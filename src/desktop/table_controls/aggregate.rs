@@ -10,6 +10,12 @@ use sensor_workbench::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// What standard errors and confidence intervals take for granted.
+const INDEPENDENT_READINGS: &str =
+    "Assumes each group's readings are independent. Readings close in time from one monitor, or \
+     several monitors in one household, are not: aggregate to the independent unit first (for \
+     example a mean per household, or per monitor and day), then take se or ci of those means.";
+
 #[derive(Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct AggregateControls {
@@ -148,11 +154,14 @@ impl AggregateControls {
                          median line its interquartile band",
                     ),
                     Statistic::Std => response.on_hover_text("Sample standard deviation (n − 1)"),
-                    Statistic::Se => response.on_hover_text("Standard error of the mean: std / √n"),
-                    Statistic::CiLow => response.on_hover_text(
+                    Statistic::Se => response.on_hover_text(format!(
+                        "Standard error of the mean: std / √n.\n\n{INDEPENDENT_READINGS}"
+                    )),
+                    Statistic::CiLow => response.on_hover_text(format!(
                         "Confidence interval for the mean, from Student's t with n − 1 degrees \
-                         of freedom: two columns, such as pm25_ci95_low and pm25_ci95_high",
-                    ),
+                         of freedom: two columns, such as pm25_ci95_low and pm25_ci95_high.\n\n\
+                         {INDEPENDENT_READINGS}"
+                    )),
                     Statistic::Completeness => response.on_hover_text(
                         "The share of expected readings present, in percent: each monitor is \
                          expected to read at its cadence from its first reading to its last. \

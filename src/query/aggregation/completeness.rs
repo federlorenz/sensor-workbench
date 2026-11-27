@@ -74,57 +74,34 @@ impl ScreenedWindows<'_> {
     }
 }
 
+/// Where a completeness screen finds its readings in the projected table.
+#[derive(Clone, Copy)]
+pub(super) struct ScreenColumns<'a> {
+    pub monitor: usize,
+    pub time: usize,
+    pub absolute_time: usize,
+    pub measurements: &'a [usize],
+    /// Windows follow each source's local clock.
+    pub local: bool,
+}
+
 pub(super) fn screen<'a>(
     workspace: &Path,
     revision: &'a Revision,
     index: &ViewIndex,
     specification: &CompletenessScreen,
-    monitor_column: usize,
-    time_column: usize,
-    absolute_time_column: usize,
-    measurements: &[usize],
-    local: bool,
+    at: ScreenColumns<'_>,
 ) -> Result<ScreenedWindows<'a>> {
-    if measurements.len() <= 64 {
-        match screen_sorted(
-            workspace,
-            revision,
-            index,
-            specification,
-            monitor_column,
-            time_column,
-            absolute_time_column,
-            measurements,
-            local,
-        ) {
+    if at.measurements.len() <= 64 {
+        match screen_sorted(workspace, revision, index, specification, at) {
             Err(error) if error.is::<columnar::UnsupportedProjection>() => {}
             result => return result,
         }
     }
-    match screen_batches(
-        workspace,
-        revision,
-        index,
-        specification,
-        monitor_column,
-        time_column,
-        absolute_time_column,
-        measurements,
-        local,
-        true,
-    ) {
-        Err(error) if error.is::<columnar::UnsupportedProjection>() => screen_batches(
-            workspace,
-            revision,
-            index,
-            specification,
-            monitor_column,
-            time_column,
-            absolute_time_column,
-            measurements,
-            local,
-            false,
-        ),
+    match screen_batches(workspace, revision, index, specification, at, true) {
+        Err(error) if error.is::<columnar::UnsupportedProjection>() => {
+            screen_batches(workspace, revision, index, specification, at, false)
+        }
         result => result,
     }
 }
@@ -134,13 +111,16 @@ fn screen_batches<'a>(
     revision: &'a Revision,
     index: &ViewIndex,
     specification: &CompletenessScreen,
-    monitor_column: usize,
-    time_column: usize,
-    absolute_time_column: usize,
-    measurements: &[usize],
-    local: bool,
+    at: ScreenColumns<'_>,
     columnar: bool,
 ) -> Result<ScreenedWindows<'a>> {
+    let ScreenColumns {
+        monitor: monitor_column,
+        time: time_column,
+        absolute_time: absolute_time_column,
+        measurements,
+        local,
+    } = at;
     let names: Vec<String> = measurements
         .iter()
         .map(|&column| index.fields()[column].clone())
@@ -268,12 +248,15 @@ fn screen_sorted<'a>(
     revision: &'a Revision,
     index: &ViewIndex,
     specification: &CompletenessScreen,
-    monitor_column: usize,
-    time_column: usize,
-    absolute_time_column: usize,
-    measurements: &[usize],
-    local: bool,
+    at: ScreenColumns<'_>,
 ) -> Result<ScreenedWindows<'a>> {
+    let ScreenColumns {
+        monitor: monitor_column,
+        time: time_column,
+        absolute_time: absolute_time_column,
+        measurements,
+        local,
+    } = at;
     let names: Vec<String> = measurements
         .iter()
         .map(|&column| index.fields()[column].clone())

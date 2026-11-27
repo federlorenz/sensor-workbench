@@ -86,11 +86,13 @@ impl<'d, 'f> Query<'d, 'f> {
                     continue;
                 }
                 collect_values(
-                    self.workspace(),
-                    &columns,
-                    source,
-                    shard,
-                    &selection,
+                    ShardRead {
+                        workspace: self.workspace(),
+                        columns: &columns,
+                        source,
+                        shard,
+                        selection: &selection,
+                    },
                     field,
                     self.time_basis,
                     &mut values,
@@ -231,11 +233,13 @@ impl<'d, 'f> TableData<'d, 'f> {
         for block in &self.blocks {
             check_cancelled()?;
             collect_values(
-                self.query.workspace(),
-                &self.columns,
-                block.source,
-                block.shard,
-                &block.selection,
+                ShardRead {
+                    workspace: self.query.workspace(),
+                    columns: &self.columns,
+                    source: block.source,
+                    shard: block.shard,
+                    selection: &block.selection,
+                },
                 field,
                 self.query.time_basis,
                 &mut values,
@@ -299,16 +303,30 @@ impl<'d, 'f> PlotData<'d, 'f> {
     }
 }
 
+/// One shard of a source, read through the dataset's columns and a row
+/// selection.
+#[derive(Clone, Copy)]
+pub(crate) struct ShardRead<'a> {
+    pub workspace: &'a Path,
+    pub columns: &'a DatasetColumns,
+    pub source: &'a Source,
+    pub shard: &'a Shard,
+    pub selection: &'a Selection,
+}
+
 fn collect_values(
-    path: &Path,
-    columns: &DatasetColumns,
-    source: &Source,
-    shard: &Shard,
-    selection: &Selection,
+    read: ShardRead<'_>,
     field: &str,
     basis: TimeBasis,
     values: &mut BTreeSet<Value>,
 ) -> Result<()> {
+    let ShardRead {
+        workspace: path,
+        columns,
+        source,
+        shard,
+        selection,
+    } = read;
     let binding = resolve_view_field(columns, source, shard, field, basis);
     match binding {
         ShardField::Constant(value) => {
@@ -529,11 +547,13 @@ pub fn view_categories(
         for shard in &source.shards {
             check_cancelled()?;
             collect_values(
-                workspace,
-                &columns,
-                source,
-                shard,
-                &Selection::All,
+                ShardRead {
+                    workspace,
+                    columns: &columns,
+                    source,
+                    shard,
+                    selection: &Selection::All,
+                },
                 field,
                 TimeBasis::Utc,
                 &mut values,
@@ -1652,11 +1672,13 @@ impl ViewIndex {
             check_cancelled()?;
             let source = &revision.sources[block.source];
             collect_values(
-                workspace,
-                &self.columns,
-                source,
-                &source.shards[block.shard],
-                &block.selection,
+                ShardRead {
+                    workspace,
+                    columns: &self.columns,
+                    source,
+                    shard: &source.shards[block.shard],
+                    selection: &block.selection,
+                },
                 field,
                 self.time_basis,
                 &mut values,
@@ -1872,11 +1894,13 @@ impl ViewIndex {
             let range = start..(start + BATCH).min(end);
             if let Some(edited) = &self.edited {
                 edited.visit_columns(
-                    workspace,
-                    &self.columns,
-                    source,
-                    shard,
-                    &block.selection,
+                    ShardRead {
+                        workspace,
+                        columns: &self.columns,
+                        source,
+                        shard,
+                        selection: &block.selection,
+                    },
                     range,
                     |columns, len| visit(Some(source), columns, len),
                 )?;
@@ -1975,11 +1999,13 @@ impl ViewIndex {
         let cache = self.order.as_ref().map(|_| &self.page_cache);
         if let Some(edited) = &self.edited {
             edited.read(
-                workspace,
-                &self.columns,
-                source,
-                shard,
-                selection,
+                ShardRead {
+                    workspace,
+                    columns: &self.columns,
+                    source,
+                    shard,
+                    selection,
+                },
                 range,
                 columns,
                 cache,

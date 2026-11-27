@@ -193,7 +193,10 @@ fn sidebar_tab(
                     .min_size(egui::vec2(width, 23.0))
                     .truncate()
                     .fill(fill)
-                    .stroke(egui::Stroke::new(1.0, if selected { accent } else { fill })),
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        if selected { accent } else { fill },
+                    )),
             )
         })
         .inner;
@@ -213,7 +216,7 @@ fn sidebar_tab(
     };
     ui.painter().add(egui::Shape::line(
         points.into_iter().map(|point| center + point).collect(),
-        egui::Stroke::new(1.0, accent),
+        egui::Stroke::new(1.0_f32, accent),
     ));
     response.clicked()
 }
@@ -340,16 +343,17 @@ enum MetadataRequest {
 }
 
 enum Finished {
+    // Revisions are large, so the finished jobs that carry them box them.
     Scanned {
         workspace: PathBuf,
-        scan: Revision,
+        scan: Box<Revision>,
         repaired: bool,
-        appended: Option<Revision>,
+        appended: Option<Box<Revision>>,
     },
     Inspected(Vec<Vec<String>>),
     SchemasChecked(Vec<ingest::SchemaCheck>),
     ImportDraft(String),
-    Opened(Document, Revision, Option<project::ProjectWorkspace>),
+    Opened(Document, Box<Revision>, Option<project::ProjectWorkspace>),
     Merged(Dataset),
     DatasetSaved(PathBuf),
     Proposed(String),
@@ -588,9 +592,11 @@ struct PendingBlock {
     receiver: Receiver<Result<Vec<CachedRow>>>,
 }
 
+/// A table's rows: the imported records or a prepared view. Both indexes are
+/// large and differ in size, so they are boxed.
 enum TableRows {
-    Imported(records::TableIndex),
-    View(sensor_workbench::query::ViewIndex),
+    Imported(Box<records::TableIndex>),
+    View(Box<sensor_workbench::query::ViewIndex>),
 }
 
 impl TableRows {
@@ -725,6 +731,14 @@ struct RawTable {
     scrolling_down: bool,
 }
 
+/// The dataset a background table read works on, kept alive while it runs.
+#[derive(Clone, Copy)]
+struct ReadTarget<'a> {
+    workspace: &'a Path,
+    revision: &'a Arc<Revision>,
+    project_workspace: &'a Option<Arc<project::ProjectWorkspace>>,
+}
+
 impl RawTable {
     /// Roughly how much memory the table keeps: its index and the text of
     /// the rows read for the grid.
@@ -745,7 +759,7 @@ impl RawTable {
     }
 
     fn new(index: records::TableIndex) -> Self {
-        Self::with_index(TableRows::Imported(index))
+        Self::with_index(TableRows::Imported(Box::new(index)))
     }
 
     fn with_index(index: TableRows) -> Self {
@@ -783,11 +797,14 @@ impl RawTable {
         drawn: TableRange,
         visible_columns: TableRange,
         column_count: usize,
-        workspace: &Path,
-        revision: &Arc<Revision>,
-        project_workspace: &Option<Arc<project::ProjectWorkspace>>,
+        target: ReadTarget<'_>,
         ctx: &egui::Context,
     ) {
+        let ReadTarget {
+            workspace,
+            revision,
+            project_workspace,
+        } = target;
         if drawn.start != self.last_top {
             self.scrolling_down = drawn.start > self.last_top;
             self.last_top = drawn.start;
@@ -1301,6 +1318,7 @@ impl Desktop {
                 repaired,
                 appended,
             }) => {
+                let (scan, appended) = (*scan, appended.map(|revision| *revision));
                 self.attention = None;
                 self.sources_open = true;
                 if repaired && self.document.is_some() {
@@ -1385,7 +1403,7 @@ impl Desktop {
                 self.tab = Tab::Sources;
             }
             Ok(Finished::Opened(doc, revision, workspace)) => {
-                self.open_document(doc, revision, workspace);
+                self.open_document(doc, *revision, workspace);
                 // As opened, after the tabs it opens with.
                 self.saved_form = self
                     .document
@@ -1723,9 +1741,9 @@ impl Desktop {
             };
             Ok(Finished::Scanned {
                 workspace,
-                scan,
+                scan: Box::new(scan),
                 repaired: repair.is_some(),
-                appended,
+                appended: appended.map(Box::new),
             })
         });
     }
@@ -1933,14 +1951,14 @@ impl Desktop {
                     let path = PathBuf::from(self.document_path.trim());
                     self.run(ctx, "Opening view…", move || {
                         let (doc, revision, workspace) = project::open_document(&path)?;
-                        Ok(Finished::Opened(doc, revision, workspace))
+                        Ok(Finished::Opened(doc, Box::new(revision), workspace))
                     });
                 }
                 DatasetDialog::OpenDataset => {
                     let path = PathBuf::from(self.project_path.trim());
                     self.run(ctx, "Opening dataset…", move || {
                         let (doc, revision, workspace) = project::open(&path)?;
-                        Ok(Finished::Opened(doc, revision, Some(workspace)))
+                        Ok(Finished::Opened(doc, Box::new(revision), Some(workspace)))
                     });
                 }
                 DatasetDialog::SaveDataset => unreachable!(),
@@ -2944,9 +2962,11 @@ impl Desktop {
                 drawn,
                 visible_columns,
                 column_count,
-                &doc.workspace,
-                revision,
-                &self.project_workspace,
+                ReadTarget {
+                    workspace: &doc.workspace,
+                    revision,
+                    project_workspace: &self.project_workspace,
+                },
                 ctx,
             );
         }

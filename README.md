@@ -821,7 +821,12 @@ cargo run --locked
    t distribution with n − 1 degrees of freedom, as two columns such as
    `pm25_ci95_low` and `pm25_ci95_high`. **Confidence level** sets its level,
    from 50% to 99% (95% by default), which the column names show. Groups with
-   a single reading leave `std`, `se` and `ci` empty. Statistics of a
+   a single reading leave `std`, `se` and `ci` empty. `se` and `ci` assume
+   each group's readings are independent. Readings close in time from one
+   monitor, or several monitors in one household, are not, and treating
+   them as independent makes the interval far too narrow: aggregate to the
+   independent unit first (for example a mean per household, or per monitor
+   and day), then aggregate those means with `se` or `ci`. Statistics of a
    duration, such as `elapsed`, are durations, apart from `count`.
    **Time bins** also take a duration as the **Time column**: bins of
    `elapsed` count from each source's first reading, so 1-hour bins give,

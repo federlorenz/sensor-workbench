@@ -656,7 +656,7 @@ impl Config {
                 "Unsupported CSV delimiter"
             );
             ensure!(
-                schema.fields.len() > 0,
+                !schema.fields.is_empty(),
                 "Schema {} has no measurement fields",
                 schema.id
             );
