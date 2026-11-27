@@ -35,7 +35,14 @@ fn subsequent_scans_preserve_metadata_and_views_in_portable_datasets() -> anyhow
     )?;
     assert_eq!(&second.sources[0].tags[IDENTIFIER], original_identifier);
     let cache = cache.canonicalize()?;
-    let appended = append_scan(&document.workspace, &first, &cache, &second, &cancellation)?;
+    let appended = append_scan(
+        &document.workspace,
+        &first,
+        &cache,
+        &second,
+        true,
+        &cancellation,
+    )?;
     document.revision.clone_from(&appended.id);
     assert_eq!(appended.sources.len(), 2);
     assert_eq!(&appended.sources[0].tags[IDENTIFIER], original_identifier);

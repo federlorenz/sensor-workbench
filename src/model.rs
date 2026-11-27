@@ -1014,6 +1014,15 @@ pub struct Source {
     /// in the schema's time zone (the clock moved forward past it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_times: Option<SkippedTimes>,
+    /// Hash of the imported file's contents; for a folder of concatenated
+    /// files, of their hashes. Appending skips files already in the dataset
+    /// by it. Older datasets omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    /// Where the file (or concatenated folder) was imported from, as an
+    /// absolute path at the time. Older datasets omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<PathBuf>,
 }
 
 /// Readings a source's import left out for local times its clock skipped.

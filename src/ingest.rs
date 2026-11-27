@@ -1084,7 +1084,10 @@ impl Input<'_> {
         let Some(cached) = cached else {
             return Ok(None);
         };
-        let source: Source = serde_json::from_str(&cached)?;
+        let mut source: Source = serde_json::from_str(&cached)?;
+        // Catalog entries from before content hashes were kept lack them.
+        source.content_hash = Some(self.fingerprint.hash.clone());
+        source.imported_from = Some(self.absolute.to_owned());
         Ok(source
             .shards
             .iter()
@@ -1164,6 +1167,8 @@ impl Input<'_> {
             length_ms: None,
             median_gap_ms: None,
             skipped_times,
+            content_hash: Some(self.fingerprint.hash.clone()),
+            imported_from: Some(self.absolute.to_owned()),
         };
         self.db.execute(
             "INSERT OR REPLACE INTO imported_sources (id, payload) VALUES (?1, ?2)",
@@ -1789,7 +1794,8 @@ pub fn scan_with_options(
                 .collect();
         }
     }
-    let mut sources = concatenate_sources(sources)?;
+    let (mut sources, disagreements) = concatenate_sources(sources)?;
+    issues.extend(disagreements);
     for source in &mut sources {
         source.source_time_zone = options.source_time_zone;
         for name in metadata_tags.keys() {
@@ -1995,10 +2001,14 @@ fn skip_repeated_missions(
     });
 }
 
-fn concatenate_sources(sources: Vec<Source>) -> Result<Vec<Source>> {
+/// Join the sources of a folder whose schema concatenates by folder into
+/// one source per folder. Tags the files agree on are kept; where they
+/// disagree the first file's value is kept and the disagreement is listed.
+/// Types, units and skipped readings are merged.
+fn concatenate_sources(sources: Vec<Source>) -> Result<(Vec<Source>, Vec<Issue>)> {
     let mut output = Vec::new();
-    let mut folders = BTreeMap::new();
-    for mut source in sources {
+    let mut folders: BTreeMap<_, Vec<Source>> = BTreeMap::new();
+    for source in sources {
         if !source.schema.csv.concatenate_by_folder || source.sheet.is_some() {
             output.push(source);
             continue;
@@ -2008,50 +2018,130 @@ fn concatenate_sources(sources: Vec<Source>) -> Result<Vec<Source>> {
             .unwrap_or(Path::new(""))
             .to_string_lossy()
             .into_owned();
-        for shard in &mut source.shards {
-            shard.origin = Some(ShardOrigin {
-                key: source.key.clone(),
-                path: source.path.clone(),
-            });
+        let group = (source.schema.id.clone(), source.schema.version, folder);
+        folders.entry(group).or_default().push(source);
+    }
+    let mut issues = Vec::new();
+    for (group, mut members) in folders {
+        members.sort_by(|a, b| a.path.cmp(&b.path));
+        let folder = &group.2;
+        let path = if folder.is_empty() {
+            ".".to_owned()
+        } else {
+            folder.clone()
+        };
+        let file_name = |source: &Source| {
+            Path::new(&source.path).file_name().map_or_else(
+                || source.path.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        };
+        // Each tag's non-blank values, by file, in file order.
+        let mut values: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for member in &members {
+            for (name, value) in &member.tags {
+                let entry = values.entry(name.clone()).or_default();
+                if !value.trim().is_empty() {
+                    entry.push((file_name(member), value.clone()));
+                }
+            }
         }
-        let group = (
-            source.schema.id.clone(),
-            source.schema.version,
-            folder.clone(),
-        );
-        let combined = folders.entry(group).or_insert_with(|| Source {
-            key: String::new(),
-            path: if folder.is_empty() {
-                ".".into()
-            } else {
-                folder
-            },
+        let mut tags = BTreeMap::new();
+        for (name, found) in values {
+            let first = found
+                .first()
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default();
+            if found.iter().any(|(_, value)| *value != first) {
+                let listed = found
+                    .iter()
+                    .map(|(file, value)| format!("{file} {value:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                issues.push(Issue {
+                    path: path.clone(),
+                    detail: format!(
+                        "The files in this folder disagree on {name}: {listed}. The first value is kept."
+                    ),
+                    input: None,
+                    clock_unset: false,
+                });
+            }
+            tags.insert(name, first);
+        }
+        let mut header_tags = Vec::new();
+        let mut tag_info = BTreeMap::new();
+        let mut tag_types = BTreeMap::new();
+        let mut skipped_times: Option<SkippedTimes> = None;
+        let mut shards = Vec::new();
+        let mut hashes = Vec::new();
+        let imported_from = members[0]
+            .imported_from
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let schema = members[0].schema.clone();
+        for member in members {
+            for name in member.header_tags {
+                if !header_tags.contains(&name) {
+                    header_tags.push(name);
+                }
+            }
+            for (name, info) in member.tag_info {
+                tag_info.entry(name).or_insert(info);
+            }
+            for (name, declaration) in member.tag_types {
+                tag_types.entry(name).or_insert(declaration);
+            }
+            if let Some(skipped) = member.skipped_times {
+                match &mut skipped_times {
+                    Some(total) => total.rows += skipped.rows,
+                    None => skipped_times = Some(skipped),
+                }
+            }
+            hashes.push(member.content_hash.clone());
+            for mut shard in member.shards {
+                shard.origin = Some(ShardOrigin {
+                    key: member.key.clone(),
+                    path: member.path.clone(),
+                });
+                shards.push(shard);
+            }
+        }
+        shards.sort_by_key(|shard| shard.min);
+        // The folder's contents, whatever the files are called or where
+        // the folder is.
+        hashes.sort();
+        let content_hash = hashes
+            .iter()
+            .all(Option::is_some)
+            .then(|| digest(&("concatenated_v1", &hashes)))
+            .transpose()?;
+        output.push(Source {
+            key: digest(&group)?,
+            path,
             sheet: None,
-            schema: source.schema,
-            tags: source.tags,
+            schema,
+            tags,
             source_time_zone: None,
             upas_volume_m3: None,
-            shards: Vec::new(),
+            shards,
             original_identifier: None,
             imported_bounds: None,
             field_cadence_ms: None,
-            header_tags: Vec::new(),
-            tag_info: BTreeMap::new(),
-            tag_types: BTreeMap::new(),
+            header_tags,
+            tag_info,
+            tag_types,
             scan_tags: Vec::new(),
             length_ms: None,
             median_gap_ms: None,
-            skipped_times: None,
+            skipped_times,
+            content_hash,
+            imported_from,
         });
-        combined.shards.extend(source.shards);
-    }
-    for (group, mut source) in folders {
-        source.shards.sort_by_key(|shard| shard.min);
-        source.key = digest(&group)?;
-        output.push(source);
     }
     output.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(output)
+    Ok((output, issues))
 }
 
 pub fn propose(
@@ -2178,4 +2268,85 @@ fn propose_with_layout(
         tag_levels,
         schemas: vec![schema],
     })?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_concatenation_keeps_agreed_tags_and_lists_disagreements() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        fs::create_dir_all(root.join("home/kitchen"))?;
+        for (name, value) in [("a.csv", 1), ("b.csv", 2)] {
+            fs::write(
+                root.join("home/kitchen").join(name),
+                format!("timestamp,pm25\n2026-01-05T0{value}:00:00Z,{value}\n"),
+            )?;
+        }
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let mut sources = scan(&root, &temp.path().join("cache"), &config)?.sources;
+        assert_eq!(sources.len(), 2);
+        for source in &mut sources {
+            source.schema.csv.concatenate_by_folder = true;
+            source.tags.remove(IDENTIFIER);
+        }
+        let (a, b) = (0, 1);
+        sources[a].tags.insert("operator".into(), "bof".into());
+        sources[b].tags.insert("operator".into(), "Bof".into());
+        sources[a].tags.insert("note".into(), String::new());
+        sources[b]
+            .tags
+            .insert("note".into(), "filter changed".into());
+        sources[a].tag_types.insert(
+            "weight".into(),
+            MetadataType {
+                kind: Kind::Number,
+                unit: None,
+            },
+        );
+        sources[b].tag_info.insert("weight".into(), "kg".into());
+        sources[a].skipped_times = Some(SkippedTimes {
+            rows: 2,
+            first_record: 4,
+            first_value: "2026-03-29T01:00:00".into(),
+        });
+        sources[b].skipped_times = Some(SkippedTimes {
+            rows: 3,
+            first_record: 2,
+            first_value: "2026-03-29T01:30:00".into(),
+        });
+        let reversed: Vec<_> = sources.iter().rev().cloned().collect();
+        let (joined, issues) = concatenate_sources(sources)?;
+        assert_eq!(joined.len(), 1);
+        let source = &joined[0];
+        assert_eq!(source.path, "home/kitchen");
+        assert_eq!(source.tags["room"], "kitchen");
+        assert_eq!(source.tags["operator"], "bof");
+        assert_eq!(source.tags["note"], "filter changed");
+        assert_eq!(source.tag_types["weight"].kind, Kind::Number);
+        assert_eq!(source.tag_info["weight"], "kg");
+        let skipped = source.skipped_times.as_ref().unwrap();
+        assert_eq!((skipped.rows, skipped.first_record), (5, 4));
+        assert_eq!(source.shards.len(), 2);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].path, "home/kitchen");
+        assert!(
+            issues[0].detail.contains(
+                "disagree on operator: a.csv \"bof\", b.csv \"Bof\". The first value is kept"
+            ),
+            "{}",
+            issues[0].detail
+        );
+        // The folder's contents decide its hash, not the order or names.
+        let (again, _) = concatenate_sources(reversed)?;
+        assert!(source.content_hash.is_some());
+        assert_eq!(again[0].content_hash, source.content_hash);
+        assert_eq!(
+            source.imported_from.as_deref(),
+            Some(root.join("home/kitchen").as_path())
+        );
+        Ok(())
+    }
 }
