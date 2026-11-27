@@ -294,7 +294,7 @@ impl Variance {
 }
 
 fn median(samples: &mut [f64]) -> f64 {
-    let even = samples.len() % 2 == 0;
+    let even = samples.len().is_multiple_of(2);
     let (lower, middle, _) = samples.select_nth_unstable_by(samples.len() / 2, f64::total_cmp);
     if even {
         let lower_middle = lower.iter().copied().max_by(f64::total_cmp).unwrap();
@@ -673,11 +673,13 @@ fn compute(
                 revision,
                 &index,
                 specification,
-                monitor,
-                column,
-                absolute_time.expect("completeness time projection"),
-                &values,
-                local_screen,
+                completeness::ScreenColumns {
+                    monitor,
+                    time: column,
+                    absolute_time: absolute_time.expect("completeness time projection"),
+                    measurements: &values,
+                    local: local_screen,
+                },
             )?,
         ))
     } else {
@@ -748,22 +750,25 @@ fn compute(
                     screened.batch(&columns[*monitor], &columns[*time], &spec.interval, zone)
                 })
                 .transpose()?;
-            grouped::partial(
-                &columns,
-                &index.field_kinds,
-                len,
-                &keys,
-                time.zip(spec.time.as_ref()),
-                bin_utc.map(|utc| {
+            let grouping = grouped::Grouping {
+                keys: &keys,
+                time: time.zip(spec.time.as_ref()),
+                local_bins: bin_utc.map(|utc| {
                     let zone = source.map_or(
                         SourceTimeZone::Fixed(chrono::FixedOffset::east_opt(0).expect("UTC")),
                         Source::time_zone,
                     );
                     (utc, zone)
                 }),
-                calendar.zip(spec.calendar.as_ref()),
-                &values,
-                &spec.statistics,
+                calendar: calendar.zip(spec.calendar.as_ref()),
+                values: &values,
+                statistics: &spec.statistics,
+            };
+            grouped::partial(
+                &columns,
+                &index.field_kinds,
+                len,
+                grouping,
                 included.as_deref(),
             )
         },

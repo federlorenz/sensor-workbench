@@ -33,9 +33,15 @@ fn add(
     statistics: &[Statistic],
     included: Option<&[Option<&[bool]>]>,
 ) -> Result<()> {
-    let batch = partial(
-        columns, kinds, len, keys, time, None, calendar, values, statistics, included,
-    )?;
+    let grouping = Grouping {
+        keys,
+        time,
+        local_bins: None,
+        calendar,
+        values,
+        statistics,
+    };
+    let batch = partial(columns, kinds, len, grouping, included)?;
     merge(groups, fresh, batch, statistics)
 }
 
@@ -69,20 +75,36 @@ pub(super) fn merge(
     Ok(())
 }
 
+/// How a batch's rows are grouped and what is computed for each group, by
+/// column position in the batch.
+#[derive(Clone, Copy)]
+pub(super) struct Grouping<'a> {
+    pub keys: &'a [usize],
+    pub time: Option<(usize, &'a TimeBin)>,
+    /// Bins on each source's local clock: the UTC time column and the zone.
+    pub local_bins: Option<(usize, SourceTimeZone)>,
+    pub calendar: Option<(usize, &'a CalendarGrouping)>,
+    pub values: &'a [usize],
+    pub statistics: &'a [Statistic],
+}
+
 /// Group a batch's readings, without touching the running totals, so that
 /// batches can be grouped in parallel.
 pub(super) fn partial(
     columns: &[Column],
     kinds: &[FieldKind],
     len: usize,
-    keys: &[usize],
-    time: Option<(usize, &TimeBin)>,
-    local_bins: Option<(usize, SourceTimeZone)>,
-    calendar: Option<(usize, &CalendarGrouping)>,
-    values: &[usize],
-    statistics: &[Statistic],
+    grouping: Grouping<'_>,
     included: Option<&[Option<&[bool]>]>,
 ) -> Result<BatchGroups> {
+    let Grouping {
+        keys,
+        time,
+        local_bins,
+        calendar,
+        values,
+        statistics,
+    } = grouping;
     let mut output = BatchGroups::new();
     let mut selected = Vec::new();
     let mut windows = Vec::new();

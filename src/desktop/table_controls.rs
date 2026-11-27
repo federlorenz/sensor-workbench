@@ -797,7 +797,7 @@ impl Desktop {
             version,
             prepared,
             result: result
-                .map(|index| RawTable::with_index(TableRows::View(index)))
+                .map(|index| RawTable::with_index(TableRows::View(Box::new(index))))
                 .map_err(|error| format!("{error:#}")),
         });
     }

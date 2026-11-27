@@ -329,8 +329,8 @@ impl Plan {
             }
         }
         let mut width = input.len();
-        for index in raw_count..slots.indices.len() {
-            remap[index] = width;
+        for slot in remap.iter_mut().take(slots.indices.len()).skip(raw_count) {
+            *slot = width;
             width += 1;
         }
         for step in &mut steps {
@@ -895,14 +895,17 @@ impl Evaluation<'_> {
 
     fn for_each_columns(
         &self,
-        workspace: &Path,
-        columns: &DatasetColumns,
-        source: &Source,
-        shard: &Shard,
-        selection: &Selection,
+        read: ShardRead<'_>,
         range: Range<usize>,
         mut visit: impl FnMut(&[Column], usize) -> Result<()>,
     ) -> Result<()> {
+        let ShardRead {
+            workspace,
+            columns,
+            source,
+            shard,
+            selection,
+        } = read;
         let projection = Projection::new(columns, source, shard, &self.fields, self.time_basis);
         let context = self.context(columns, source)?;
         visit_projection(
@@ -925,15 +928,18 @@ impl Evaluation<'_> {
 
     fn for_each(
         &self,
-        workspace: &Path,
-        columns: &DatasetColumns,
-        source: &Source,
-        shard: &Shard,
-        selection: &Selection,
+        read: ShardRead<'_>,
         range: Range<usize>,
         cache: Option<&PageCache>,
         mut visit: impl FnMut(usize, &mut [Value]) -> Result<()>,
     ) -> Result<()> {
+        let ShardRead {
+            workspace,
+            columns,
+            source,
+            shard,
+            selection,
+        } = read;
         let projection = Projection::new(columns, source, shard, &self.fields, self.time_basis);
         let mut row = vec![Value::Missing; self.width];
         let vector = self
@@ -1004,6 +1010,10 @@ impl Evaluation<'_> {
         )
     }
 }
+
+/// A prepared edited table: the table, its blocks, the row order when the
+/// edits sort or aggregate, and the row count.
+pub(super) type Prepared = (EditedTable, Vec<ViewBlock>, Option<Vec<ViewRow>>, usize);
 
 pub(super) struct EditedTable {
     time_basis: TimeBasis,
@@ -1078,7 +1088,7 @@ impl EditedTable {
         columns: &DatasetColumns,
         settings: &TableSettings,
         fields: &[String],
-    ) -> Result<(Self, Vec<ViewBlock>, Option<Vec<ViewRow>>, usize)> {
+    ) -> Result<Prepared> {
         let profile = std::env::var_os("SENSOR_WORKBENCH_PROFILE_TABLE").is_some();
         let begin = Instant::now();
         let plan = Plan::new(columns, settings, fields)?;
@@ -1131,11 +1141,13 @@ impl EditedTable {
                         for start in (0..count).step_by(16_384) {
                             let range = start..(start + 16_384).min(count);
                             let result = evaluation.for_each_columns(
-                                workspace,
-                                columns,
-                                source,
-                                shard,
-                                &block.selection,
+                                ShardRead {
+                                    workspace,
+                                    columns,
+                                    source,
+                                    shard,
+                                    selection: &block.selection,
+                                },
                                 range.clone(),
                                 |columns, len| {
                                     let mut mask = None::<BooleanChunked>;
@@ -1188,11 +1200,13 @@ impl EditedTable {
                                     return Err(error);
                                 }
                                 evaluation.for_each(
-                                    workspace,
-                                    columns,
-                                    source,
-                                    shard,
-                                    &block.selection,
+                                    ShardRead {
+                                        workspace,
+                                        columns,
+                                        source,
+                                        shard,
+                                        selection: &block.selection,
+                                    },
                                     range,
                                     None,
                                     |row, values| {
@@ -1253,11 +1267,13 @@ impl EditedTable {
                                 let end = block.selection.len(shard);
                                 for start in (0..end).step_by(16_384) {
                                     evaluation.for_each_columns(
-                                        workspace,
-                                        columns,
-                                        source,
-                                        shard,
-                                        &block.selection,
+                                        ShardRead {
+                                            workspace,
+                                            columns,
+                                            source,
+                                            shard,
+                                            selection: &block.selection,
+                                        },
                                         start..(start + 16_384).min(end),
                                         |slots, len| {
                                             for ((_, expr), summary) in
@@ -1289,11 +1305,13 @@ impl EditedTable {
                                 let source = &revision.sources[block.source];
                                 let shard = &source.shards[block.shard];
                                 evaluation.for_each(
-                                    workspace,
-                                    columns,
-                                    source,
-                                    shard,
-                                    &block.selection,
+                                    ShardRead {
+                                        workspace,
+                                        columns,
+                                        source,
+                                        shard,
+                                        selection: &block.selection,
+                                    },
                                     0..block.selection.len(shard),
                                     None,
                                     |_, row| {
@@ -1342,11 +1360,13 @@ impl EditedTable {
                 let shard = &source.shards[block.shard];
                 let mut offset = 0;
                 evaluation.for_each(
-                    workspace,
-                    columns,
-                    source,
-                    shard,
-                    &block.selection,
+                    ShardRead {
+                        workspace,
+                        columns,
+                        source,
+                        shard,
+                        selection: &block.selection,
+                    },
                     0..block.selection.len(shard),
                     None,
                     |_, row| {
@@ -1384,11 +1404,13 @@ impl EditedTable {
             let source = &revision.sources[block.source];
             let shard = &source.shards[block.shard];
             evaluation.for_each(
-                workspace,
-                columns,
-                source,
-                shard,
-                &block.selection,
+                ShardRead {
+                    workspace,
+                    columns,
+                    source,
+                    shard,
+                    selection: &block.selection,
+                },
                 0..block.selection.len(shard),
                 None,
                 |_, row| {
@@ -1402,41 +1424,25 @@ impl EditedTable {
 
     pub(super) fn visit_columns(
         &self,
-        workspace: &Path,
-        columns: &DatasetColumns,
-        source: &Source,
-        shard: &Shard,
-        selection: &Selection,
+        read: ShardRead<'_>,
         range: Range<usize>,
         mut visit: impl FnMut(Vec<Column>, usize) -> Result<()>,
     ) -> Result<()> {
         let evaluation = self.evaluation(self.fields.iter().copied().collect());
-        evaluation.for_each_columns(
-            workspace,
-            columns,
-            source,
-            shard,
-            selection,
-            range,
-            |slots, len| {
-                visit(
-                    self.fields
-                        .iter()
-                        .map(|&slot| slots[slot].clone())
-                        .collect(),
-                    len,
-                )
-            },
-        )
+        evaluation.for_each_columns(read, range, |slots, len| {
+            visit(
+                self.fields
+                    .iter()
+                    .map(|&slot| slots[slot].clone())
+                    .collect(),
+                len,
+            )
+        })
     }
 
     pub fn read(
         &self,
-        workspace: &Path,
-        columns: &DatasetColumns,
-        source: &Source,
-        shard: &Shard,
-        selection: &Selection,
+        read: ShardRead<'_>,
         range: Range<usize>,
         output: Range<usize>,
         cache: Option<&PageCache>,
@@ -1444,19 +1450,10 @@ impl EditedTable {
         let fields = &self.fields[output];
         let evaluation = self.evaluation(fields.iter().copied().collect());
         let mut rows = Vec::with_capacity(range.len());
-        evaluation.for_each(
-            workspace,
-            columns,
-            source,
-            shard,
-            selection,
-            range,
-            cache,
-            |_, row| {
-                rows.push(fields.iter().map(|&slot| row[slot].clone()).collect());
-                Ok(())
-            },
-        )?;
+        evaluation.for_each(read, range, cache, |_, row| {
+            rows.push(fields.iter().map(|&slot| row[slot].clone()).collect());
+            Ok(())
+        })?;
         Ok(rows)
     }
 }

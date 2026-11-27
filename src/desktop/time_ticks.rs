@@ -463,6 +463,7 @@ impl TimeAxis {
         }
     }
 
+    #[cfg(test)]
     pub fn label(&self, time: i64) -> &str {
         self.ticks
             .iter()
