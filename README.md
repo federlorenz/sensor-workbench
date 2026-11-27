@@ -741,7 +741,9 @@ cargo run --locked
    values** sets a column from typed conditions, with AND evaluated before OR.
    **Cast column values** turns numbers into text or into durations (read as
    hours), text into numbers or into datetimes (written as for datetime
-   metadata, read on the table's clock; text with an offset is that instant),
+   metadata and read on the table's clock; text with an offset is that
+   instant, shown on the table's clock, so in a Dar es Salaam table
+   `2026-05-12T09:00Z` and `2026-05-12 12:00` are the same),
    and durations into numbers of hours.
    **Calculate column values** accepts column names (use `col('name')` for names
    with spaces or punctuation), numbers, booleans, quoted text, arithmetic,
@@ -765,6 +767,15 @@ cargo run --locked
    | `duration * number`, `duration / number` | A duration: `elapsed / 2` |
    | `duration / duration` | A number: `elapsed / hours(1)` is hours, `elapsed / minutes(1)` minutes |
 
+   Durations between datetimes are real time, whichever clock the table
+   shows: in **Source local time** tables the calculation reads each
+   datetime's instant (the readings' own UTC times, and datetime metadata as
+   entered), so across a clock change `timestamp - col('installed_at')` is
+   not off by an hour, and two readings shown at the same 01:30 when the
+   clocks go back are an hour apart. Adding a duration to a datetime adds
+   real time too, shown on the clock: in London on the night the clocks go
+   forward, 00:30 plus `hours(1)` is 02:30. After an aggregation, rows mix
+   sources, so datetimes there are the clock times shown.
    Comparisons take durations too, such as `elapsed > minutes(30)`, and
    `abs`, a minus sign, `mean`, `sum`, `min` and `max` of durations are
    durations (`count` is a number). Other combinations, such as a duration
@@ -881,9 +892,13 @@ the chosen **Datatype**: **Text** (the default), **Number** or **Datetime**.
 A datetime column takes values written year-month-day, padded or not, with
 a time after a space or `T` if wanted (seconds and fractions optional), such
 as `2026-05-12` (midnight) or `2026-5-12 12:00:12`, and optionally `Z` or an
-offset such as `+02:00`. Without an offset, a value is a time on its
-source's clock: in the source's time zone (its **Sources time zone**, else
-its schema's, else UTC). Day-first and month-first dates such as
+offset such as `+02:00` (hours 00 to 23, minutes 00 to 59). Without an
+offset, a value is a time on its source's clock: in the source's time zone
+(its **Sources time zone**, else its schema's, else UTC). A clock time that
+did not happen there, because the clocks went forward, is refused, and so is
+one that happened twice when they went back; the message gives the offsets
+to write instead, such as `2026-10-25 01:30+01:00` for the first and
+`+00:00` for the second. Day-first and month-first dates such as
 `12/05/2026` are refused, since they cannot be told apart. A value that is
 not a datetime is refused where it is entered, in **Sources** or by a
 metadata CSV import, naming the column and source. The value is kept as

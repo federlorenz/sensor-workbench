@@ -334,3 +334,194 @@ fn schemas_declare_datetime_metadata_for_calculations() -> anyhow::Result<()> {
     assert!(error.contains("datetime is a metadata type"), "{error}");
     Ok(())
 }
+
+/// A London monitor with readings on both clock changes of 2026: 00:30 and
+/// 01:30 UTC on 29 March (00:30 GMT, then 02:30 BST), and on 25 October
+/// (01:30 BST, then 01:30 GMT: the same clock time twice).
+fn london(temp: &Path) -> (std::path::PathBuf, Revision, String) {
+    let root = temp.join("logs");
+    fs::create_dir_all(root.join("home/kitchen")).unwrap();
+    fs::write(
+        root.join("home/kitchen/monitor.csv"),
+        "timestamp,pm25\n2026-03-29T00:30:00Z,1\n2026-03-29T01:30:00Z,2\n\
+         2026-10-25T00:30:00Z,3\n2026-10-25T01:30:00Z,4\n",
+    )
+    .unwrap();
+    let workspace = temp.join("workspace");
+    let config = Config::load(Path::new("demo/schemas.toml")).unwrap();
+    let mut revision = ingest::scan(&root, &workspace, &config).unwrap();
+    revision.sources[0].source_time_zone = Some(chrono_tz::Europe::London);
+    let key = revision.sources[0].key.clone();
+    let revision = edit_sources(
+        &workspace,
+        &revision,
+        SourceEdit::AddTypedTag {
+            name: "installed_at",
+            kind: Kind::Datetime,
+        },
+    )
+    .unwrap();
+    (workspace, revision, key)
+}
+
+fn set(workspace: &Path, revision: &Revision, key: &str, value: &str) -> anyhow::Result<Revision> {
+    edit_sources(
+        workspace,
+        revision,
+        SourceEdit::SetTag {
+            source: key,
+            name: "installed_at",
+            value,
+        },
+    )
+}
+
+#[test]
+fn local_times_the_clock_skipped_or_repeated_need_an_offset() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (workspace, revision, key) = london(temp.path());
+    let refused =
+        |value: &str| format!("{:#}", set(&workspace, &revision, &key, value).unwrap_err());
+    let skipped = refused("2026-03-29 01:30");
+    assert!(
+        skipped
+            .contains("2026-03-29 01:30 didn't happen in Europe/London (the clocks went forward)")
+            && skipped.contains("add an offset such as +00:00"),
+        "{skipped}"
+    );
+    let twice = refused("2026-10-25 01:30");
+    assert!(
+        twice.contains("2026-10-25 01:30 happens twice in Europe/London")
+            && twice.contains("+01:00 for the first, +00:00 for the second"),
+        "{twice}"
+    );
+    // An offset says which is meant; other times need none.
+    for value in [
+        "2026-10-25 01:30+00:00",
+        "2026-10-25 01:30+01:00",
+        "2026-03-29 02:30",
+    ] {
+        set(&workspace, &revision, &key, value)?;
+    }
+    // Offsets have hours and minutes each in range.
+    let offset = refused("2026-05-12 12:00:00+02:75");
+    assert!(offset.contains("invalid offset \"+02:75\""), "{offset}");
+    assert!(parse_metadata_time("2026-05-12 12:00:00+24:00").is_err());
+    assert!(parse_metadata_time("2026-05-12 12:00:00+23:59").is_ok());
+    Ok(())
+}
+
+#[test]
+fn durations_between_datetimes_are_real_time_on_any_clock() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (workspace, revision, key) = london(temp.path());
+    // Midnight GMT on the day the clocks go forward.
+    let revision = set(&workspace, &revision, &key, "2026-03-29 00:00")?;
+    let calculate = |basis: TimeBasis, expression: &str, kind| -> anyhow::Result<Vec<Value>> {
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(TableEdit::TimeBasis { basis })?;
+        history.push(TableEdit::ColumnValues {
+            edit: ColumnEdit::Calculate {
+                target: "Result".into(),
+                expression: expression.into(),
+                kind,
+            },
+        })?;
+        history.push(TableEdit::Columns {
+            fields: Some(vec!["Result".into()]),
+        })?;
+        history.push(TableEdit::Sort {
+            by: Some(Sort {
+                field: "timestamp".into(),
+                descending: false,
+            }),
+        })?;
+        let index = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+        Ok(index
+            .read(&workspace, &revision, 0..10)?
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect())
+    };
+    const M: i64 = 60_000;
+    let autumn = utc("2026-10-25T00:30:00Z") - utc("2026-03-29T00:00:00Z");
+    let since = [30 * M, 90 * M, autumn, autumn + 60 * M].map(Value::Duration);
+    for basis in [TimeBasis::SourceLocal, TimeBasis::Utc] {
+        // 02:30 BST is an hour and a half after midnight GMT, not two and a
+        // half; the two readings at 01:30 on 25 October are an hour apart.
+        assert_eq!(
+            calculate(
+                basis,
+                "timestamp - col('installed_at')",
+                ColumnKind::Duration
+            )?,
+            since,
+            "{basis:?}"
+        );
+        assert_eq!(
+            calculate(
+                basis,
+                "(timestamp - col('installed_at')) / hours(1)",
+                ColumnKind::Number
+            )?[1],
+            Value::Number(1.5)
+        );
+    }
+    // Adding real time, shown on the clock: 00:30 GMT plus an hour is 02:30 BST.
+    let later = calculate(
+        TimeBasis::SourceLocal,
+        "timestamp + hours(1)",
+        ColumnKind::Datetime,
+    )?;
+    assert_eq!(later[0], Value::Timestamp(utc("2026-03-29T02:30:00Z")));
+    // And the first 01:30 on 25 October plus an hour is the second 01:30.
+    assert_eq!(later[2], Value::Timestamp(utc("2026-10-25T01:30:00Z")));
+    let in_utc = calculate(TimeBasis::Utc, "timestamp + hours(1)", ColumnKind::Datetime)?;
+    assert_eq!(in_utc[0], Value::Timestamp(utc("2026-03-29T01:30:00Z")));
+    Ok(())
+}
+
+#[test]
+fn text_cast_to_datetimes_is_the_same_instant_with_or_without_an_offset() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (workspace, mut revision, key) = london(temp.path());
+    revision.sources[0].source_time_zone = Some(chrono_tz::Africa::Dar_es_Salaam);
+    let revision = edit_sources(
+        &workspace,
+        &revision,
+        SourceEdit::AddTag { name: "visited" },
+    )?;
+    let cast = |value: &str, basis: TimeBasis| -> anyhow::Result<Value> {
+        let revision = edit_sources(
+            &workspace,
+            &revision,
+            SourceEdit::SetTag {
+                source: &key,
+                name: "visited",
+                value,
+            },
+        )?;
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(TableEdit::TimeBasis { basis })?;
+        history.push(TableEdit::ColumnValues {
+            edit: ColumnEdit::Cast {
+                target: "visited".into(),
+                to: ColumnCast::Datetime,
+            },
+        })?;
+        history.push(TableEdit::Columns {
+            fields: Some(vec!["visited".into()]),
+        })?;
+        let index = ViewIndex::new(&workspace, &revision, &history.settings()?)?;
+        Ok(index.read(&workspace, &revision, 0..1)?[0][0].clone())
+    };
+    // 09:00 UTC is noon in Dar es Salaam (UTC+03:00).
+    let noon = Value::Timestamp(utc("2026-05-12T12:00:00Z"));
+    assert_eq!(cast("2026-05-12 12:00", TimeBasis::SourceLocal)?, noon);
+    assert_eq!(cast("2026-05-12T09:00:00Z", TimeBasis::SourceLocal)?, noon);
+    // On a UTC table's clock, text without an offset is UTC.
+    let nine = Value::Timestamp(utc("2026-05-12T09:00:00Z"));
+    assert_eq!(cast("2026-05-12T09:00:00Z", TimeBasis::Utc)?, nine);
+    assert_eq!(cast("2026-05-12 09:00", TimeBasis::Utc)?, nine);
+    Ok(())
+}

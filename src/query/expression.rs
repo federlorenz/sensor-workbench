@@ -847,35 +847,46 @@ impl Expr {
     }
 }
 
+impl Expr {
+    /// The slots this expression reads, with their kinds.
+    pub(super) fn slot_kinds(&self) -> std::collections::BTreeMap<usize, FieldKind> {
+        let mut kinds = std::collections::BTreeMap::new();
+        Expression::collect(self, &mut kinds);
+        kinds
+    }
+}
+
 impl Expression {
     pub(super) fn slot_kinds(&self) -> std::collections::BTreeMap<usize, FieldKind> {
-        fn collect(expr: &Expr, kinds: &mut std::collections::BTreeMap<usize, FieldKind>) {
-            match expr {
-                Expr::Field(slot, kind) => {
-                    kinds.insert(*slot, *kind);
-                }
-                Expr::Unary(_, input)
-                | Expr::Math(_, _, input)
-                | Expr::ToDuration(_, input)
-                | Expr::IsMissing(input) => collect(input, kinds),
-                Expr::Binary(_, lhs, rhs) => {
-                    collect(lhs, kinds);
-                    collect(rhs, kinds);
-                }
-                Expr::If(condition, yes, no) => {
-                    collect(condition, kinds);
-                    collect(yes, kinds);
-                    collect(no, kinds);
-                }
-                Expr::Literal(_) | Expr::Reduction(..) => {}
-            }
-        }
         let mut kinds = std::collections::BTreeMap::new();
-        collect(&self.expr, &mut kinds);
+        Self::collect(&self.expr, &mut kinds);
         for (_, reduction) in &self.reductions {
-            collect(reduction, &mut kinds);
+            Self::collect(reduction, &mut kinds);
         }
         kinds
+    }
+
+    /// Record the slots `expr` reads, with their kinds, into `kinds`.
+    fn collect(expr: &Expr, kinds: &mut std::collections::BTreeMap<usize, FieldKind>) {
+        match expr {
+            Expr::Field(slot, kind) => {
+                kinds.insert(*slot, *kind);
+            }
+            Expr::Unary(_, input)
+            | Expr::Math(_, _, input)
+            | Expr::ToDuration(_, input)
+            | Expr::IsMissing(input) => Self::collect(input, kinds),
+            Expr::Binary(_, lhs, rhs) => {
+                Self::collect(lhs, kinds);
+                Self::collect(rhs, kinds);
+            }
+            Expr::If(condition, yes, no) => {
+                Self::collect(condition, kinds);
+                Self::collect(yes, kinds);
+                Self::collect(no, kinds);
+            }
+            Expr::Literal(_) | Expr::Reduction(..) => {}
+        }
     }
 }
 

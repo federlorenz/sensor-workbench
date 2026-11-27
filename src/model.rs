@@ -815,21 +815,27 @@ pub fn parse_metadata_time(text: &str) -> Result<MetadataTime> {
         Some("Z" | "z") => MetadataTime::Utc(wall),
         Some(offset) => {
             let digits: String = offset[1..].chars().filter(char::is_ascii_digit).collect();
-            let minutes = digits[..2].parse::<i64>()? * 60
-                + digits.get(2..4).map_or(Ok(0), str::parse::<i64>)?;
-            ensure!(minutes < 24 * 60, invalid());
+            let hours = digits[..2].parse::<i64>()?;
+            let minutes = digits.get(2..4).map_or(Ok(0), str::parse::<i64>)?;
+            // Hours and minutes each in range: +02:75 is not +03:15.
+            ensure!(
+                hours < 24 && minutes < 60,
+                "{text:?} has an invalid offset {offset:?}: hours must be 00 to 23 and minutes \
+                 00 to 59"
+            );
             let sign = if offset.starts_with('-') { -1 } else { 1 };
-            MetadataTime::Utc(wall - sign * minutes * 60_000)
+            MetadataTime::Utc(wall - sign * (hours * 60 + minutes) * 60_000)
         }
     })
 }
 
 impl MetadataTime {
-    /// The instant, reading a wall-clock time in `zone`.
-    pub(crate) fn utc(self, zone: SourceTimeZone) -> Option<i64> {
+    /// The instant, reading a wall-clock time in `zone`. A time the clock
+    /// skipped, or passed twice, is refused: an offset says which is meant.
+    pub(crate) fn utc(self, zone: SourceTimeZone) -> Result<i64> {
         match self {
-            Self::Utc(utc) => Some(utc),
-            Self::Wall(wall) => zone.utc_from_wall(wall),
+            Self::Utc(utc) => Ok(utc),
+            Self::Wall(wall) => zone.exact_utc_from_wall(wall),
         }
     }
 }
@@ -1089,6 +1095,45 @@ impl SourceTimeZone {
             }
         };
         wall_ms.checked_sub(i64::from(offset.local_minus_utc()) * 1000)
+    }
+
+    /// The one instant of a wall-clock time here, refusing a time the clock
+    /// skipped or passed twice, with what to write instead.
+    pub(crate) fn exact_utc_from_wall(self, wall_ms: i64) -> Result<i64> {
+        let Self::Named(zone) = self else {
+            return self
+                .utc_from_wall(wall_ms)
+                .context("The datetime is out of range");
+        };
+        let wall = DateTime::from_timestamp_millis(wall_ms)
+            .context("The datetime is out of range")?
+            .naive_utc();
+        let shown = wall.format("%Y-%m-%d %H:%M");
+        let offset = |time: DateTime<chrono_tz::Tz>| {
+            let seconds = time.offset().fix().local_minus_utc();
+            let sign = if seconds < 0 { '-' } else { '+' };
+            let minutes = seconds.unsigned_abs() / 60;
+            format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+        };
+        match zone.from_local_datetime(&wall) {
+            chrono::LocalResult::Single(time) => Ok(time.timestamp_millis()),
+            chrono::LocalResult::Ambiguous(first, second) => anyhow::bail!(
+                "{shown} happens twice in {} (the clocks went back). Add the offset: {} for \
+                 the first, {} for the second",
+                zone.name(),
+                offset(first),
+                offset(second)
+            ),
+            chrono::LocalResult::None => {
+                // The offset in force before the clocks changed.
+                let before = offset(zone.from_utc_datetime(&(wall - chrono::Duration::days(1))));
+                anyhow::bail!(
+                    "{shown} didn't happen in {} (the clocks went forward). Check the time, or \
+                     add an offset such as {before}",
+                    zone.name()
+                )
+            }
+        }
     }
 
     pub(crate) fn second_pass_start(self, start: i64, width: i64) -> Option<i64> {
