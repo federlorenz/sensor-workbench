@@ -2924,6 +2924,41 @@ impl Desktop {
                         let rows = imported_row_count(revision);
                         ui.label(format!("Imported sources: {}", revision.sources.len()));
                         ui.label(format!("Imported records: {rows}"));
+                        let unreadable = revision.unreadable_metadata();
+                        if !unreadable.is_empty() {
+                            ui.add_space(4.0);
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                if unreadable.len() == 1 {
+                                    "1 metadata value can't be read".to_owned()
+                                } else {
+                                    format!("{} metadata values can't be read", unreadable.len())
+                                },
+                            )
+                            .on_hover_text(
+                                "Values in number or datetime columns that don't read as that \
+                                 type. They are kept as written, shown in red in the table, \
+                                 and count as missing in tables and plots.",
+                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt("unreadable_metadata")
+                                .max_height(160.0)
+                                .show(ui, |ui| {
+                                    for item in &unreadable {
+                                        let source = revision
+                                            .sources
+                                            .iter()
+                                            .find(|source| source.key == item.source)
+                                            .map(records::source_label)
+                                            .unwrap_or_default();
+                                        ui.label(format!(
+                                            "{source} · {}: {}",
+                                            item.column, item.value
+                                        ))
+                                        .on_hover_text(&item.reason);
+                                    }
+                                });
+                        }
                     }
                 }
             },

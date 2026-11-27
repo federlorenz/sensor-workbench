@@ -21,8 +21,14 @@ cargo run --locked
    (in file order), schema metadata columns, and any other columns
    (alphabetically). **Export metadata columns** uses the same order. Hover over an identifier to
    see the source path. Click a header to sort or filter using categories,
-   inclusive numeric bounds, or UTC date/time bounds. Filters combine
-   across columns and affect only the Sources table.
+   inclusive numeric bounds, or UTC date/time bounds. Number metadata
+   columns sort numerically (9 before 10) and datetime ones in time order,
+   each value read in its source's time zone; both filter by a range
+   (numbers, or UTC dates and times) instead of categories. Values are
+   shown as written. A value that can't be read as its column's type is
+   shown in red, with the reason on hover; it sorts after the readable
+   values (missing ones come last), and range filters count it as missing.
+   Filters combine across columns and affect only the Sources table.
    Click a metadata cell to edit its text, then press Enter to commit or
    Escape to cancel. Metadata headers offer **Edit visible cells…**, which
    sets one value for all sources matching the current filters, including
@@ -899,10 +905,20 @@ did not happen there, because the clocks went forward, is refused, and so is
 one that happened twice when they went back; the message gives the offsets
 to write instead, such as `2026-10-25 01:30+01:00` for the first and
 `+00:00` for the second. Day-first and month-first dates such as
-`12/05/2026` are refused, since they cannot be told apart. A value that is
-not a datetime is refused where it is entered, in **Sources** or by a
-metadata CSV import, naming the column and source. The value is kept as
-written. In tables, a datetime column is a datetime like the readings'
+`12/05/2026` are refused, since they cannot be told apart. A number
+column takes digits with a dot for decimals, such as `12.5`, `-3` or
+`1.2e3`; `12,5`, thousands separators, units and words are refused.
+Values are checked where they are entered: a cell, **Edit visible
+cells…**, **Map column values** and a metadata CSV import all refuse a
+value that is not a number or datetime, naming the column and source. The
+value is kept as written. A column's type applies to the whole dataset:
+sources added by a later scan take it (and the dataset takes a type the new
+sources declare), and their values are checked. Values that can't be read,
+whether from a scan, an older dataset or an appended batch, are kept as
+written: a scan lists each under **Needs attention** with its file and
+column, and **Summary** counts those in the dataset now ("2 metadata values
+can't be read") and lists them, with the reason on hover. They count as
+missing in tables and plots. In tables, a datetime column is a datetime like the readings'
 times: shown on each source's clock in **Source local time** tables and as
 an instant in **UTC** ones, filtered by a range of datetimes, sorted in time
 order, grouped, and used in calculations, such as
@@ -1174,8 +1190,10 @@ backend that supports file selection, with Zenity available as a fallback.
   exclude rules appears even when its value is absent. A schema unit takes
   precedence over the third field from the file. Hover over the column header
   in **Sources** to see the unit or note. Numeric metadata is available for
-  filtering and aggregation in **Full Table**. Blank or invalid numeric values
-  are read as missing there. A name that is reserved, repeated, or already used by a folder
+  filtering and aggregation in **Full Table**. Blank values are missing. A
+  declared number or datetime value that can't be read, such as `24,5`, is
+  kept as written, listed under **Needs attention** with the file and
+  column, and read as missing. A name that is reserved, repeated, or already used by a folder
   tag, schema metadata column, or scan tag fails that file and is listed under
   **Needs attention**; set a `prefix` or `exclude` the row. Header metadata
   cannot be combined with `concatenate_by_folder` or worksheets. The bundled

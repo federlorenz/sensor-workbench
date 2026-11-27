@@ -4,7 +4,10 @@ use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use sensor_workbench::{
     dataset::{edit_sources, SourceEdit},
-    model::{parse_time, time_label, Revision, Source, IDENTIFIER, SENSOR},
+    model::{
+        parse_metadata_number, parse_time, time_label, Kind, MetadataReading, Revision, Source,
+        IDENTIFIER, SENSOR,
+    },
     records,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,7 +27,19 @@ fn compare_source_cells(
     direction: Direction,
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering;
+    // Values that can't be read as the column's type come after readable
+    // ones, and missing values last, in either direction.
+    let rank = |cell: &Option<SourceCell>| match cell {
+        Some(SourceCell::Unreadable(..)) => 1,
+        None => 2,
+        Some(_) => 0,
+    };
+    match rank(a).cmp(&rank(b)) {
+        Ordering::Equal => {}
+        order => return order,
+    }
     match (a, b) {
+        (Some(SourceCell::Unreadable(a, _)), Some(SourceCell::Unreadable(b, _))) => a.cmp(b),
         (Some(a), Some(b)) => {
             let order = a.cmp(b);
             if direction == Direction::Ascending {
@@ -50,21 +65,101 @@ fn source_checkbox(ui: &mut egui::Ui, checked: &mut bool, indeterminate: bool) -
     .inner
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug)]
 enum SourceCell {
     Text(String),
     Rows(usize),
     Timestamp(i64),
     Length(i64),
+    /// A number metadata value, with its text as written.
+    Number(f64, String),
+    /// A datetime metadata value: its instant, with its text as written.
+    Datetime(i64, String),
+    /// A number or datetime metadata value that can't be read: its text and
+    /// the reason.
+    Unreadable(String, String),
 }
 
 impl SourceCell {
     fn label(&self) -> String {
         match self {
-            Self::Text(text) => text.clone(),
+            Self::Text(text)
+            | Self::Number(_, text)
+            | Self::Datetime(_, text)
+            | Self::Unreadable(text, _) => text.clone(),
             Self::Rows(rows) => rows.to_string(),
             Self::Timestamp(time) => time_label(*time),
             Self::Length(millis) => sensor_workbench::duration::display(*millis),
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Text(_) => 0,
+            Self::Rows(_) => 1,
+            Self::Timestamp(_) => 2,
+            Self::Length(_) => 3,
+            Self::Number(..) => 4,
+            Self::Datetime(..) => 5,
+            Self::Unreadable(..) => 6,
+        }
+    }
+}
+
+/// Typed values compare by what they mean (a number, an instant), not by how
+/// they are written.
+impl Ord for SourceCell {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Text(a), Self::Text(b)) | (Self::Unreadable(a, _), Self::Unreadable(b, _)) => {
+                a.cmp(b)
+            }
+            (Self::Rows(a), Self::Rows(b)) => a.cmp(b),
+            (Self::Timestamp(a), Self::Timestamp(b))
+            | (Self::Length(a), Self::Length(b))
+            | (Self::Datetime(a, _), Self::Datetime(b, _)) => a.cmp(b),
+            (Self::Number(a, _), Self::Number(b, _)) => a.total_cmp(b),
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+
+impl PartialOrd for SourceCell {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SourceCell {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for SourceCell {}
+
+/// A metadata column's type, which applies to every source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TagKind {
+    Text,
+    Number,
+    Datetime,
+}
+
+impl TagKind {
+    fn of(kinds: &BTreeMap<String, Kind>, name: &str) -> Self {
+        match kinds.get(name) {
+            Some(Kind::Number) => Self::Number,
+            Some(Kind::Datetime) => Self::Datetime,
+            _ => Self::Text,
+        }
+    }
+
+    fn kind(self) -> Option<Kind> {
+        match self {
+            Self::Text => None,
+            Self::Number => Some(Kind::Number),
+            Self::Datetime => Some(Kind::Datetime),
         }
     }
 }
@@ -74,7 +169,7 @@ enum Field {
     Identifier,
     Sensor,
     Rows,
-    Tag(String),
+    Tag(String, TagKind),
     Start,
     End,
     Length,
@@ -87,7 +182,7 @@ impl Field {
             Self::Identifier => "identifier",
             Self::Sensor => "Monitor/sensor name",
             Self::Rows => "Rows",
-            Self::Tag(name) => name,
+            Self::Tag(name, _) => name,
             Self::Start => "Start datetime (UTC)",
             Self::End => "End datetime (UTC)",
             Self::Length => "Length",
@@ -111,12 +206,22 @@ impl Field {
                 source.tags.get(SENSOR).unwrap_or(&source.schema.id).clone(),
             )),
             Self::Rows => Some(SourceCell::Rows(source.shards.iter().map(|s| s.rows).sum())),
-            Self::Tag(name) => source
-                .tags
-                .get(name)
-                .filter(|value| !value.is_empty())
-                .cloned()
-                .map(SourceCell::Text),
+            Self::Tag(name, kind) => {
+                let text = source.tags.get(name).filter(|value| !value.is_empty())?;
+                let Some(kind) = kind.kind() else {
+                    return Some(SourceCell::Text(text.clone()));
+                };
+                match source.read_metadata(&kind, text) {
+                    Ok(Some(MetadataReading::Number(number))) => {
+                        Some(SourceCell::Number(number, text.clone()))
+                    }
+                    Ok(Some(MetadataReading::Instant(time))) => {
+                        Some(SourceCell::Datetime(time, text.clone()))
+                    }
+                    Ok(None) => None,
+                    Err(error) => Some(SourceCell::Unreadable(text.clone(), format!("{error:#}"))),
+                }
+            }
             Self::Start => span().map(|(start, _)| SourceCell::Timestamp(start)),
             Self::End => span().map(|(_, end)| SourceCell::Timestamp(end)),
             Self::Length => source.length().map(SourceCell::Length),
@@ -129,7 +234,7 @@ impl Field {
             Self::Identifier => 280.0,
             Self::Sensor => 195.0,
             Self::Rows => 82.0,
-            Self::Tag(_) => 120.0,
+            Self::Tag(..) => 120.0,
             Self::Start | Self::End if localize_time => 246.0,
             Self::Start | Self::End => 188.0,
             Self::Length => 132.0,
@@ -155,6 +260,13 @@ fn parse_source_literal(field: &Field, input: &str) -> Result<SourceCell> {
         Field::Start | Field::End => SourceCell::Timestamp(
             parse_time(value, None, 0).context("Enter a UTC date and time or YYYY-MM-DD")?,
         ),
+        Field::Tag(_, TagKind::Number) => {
+            SourceCell::Number(parse_metadata_number(value)?, value.to_owned())
+        }
+        Field::Tag(_, TagKind::Datetime) => SourceCell::Datetime(
+            parse_time(value, None, 0).context("Enter a UTC date and time or YYYY-MM-DD")?,
+            value.to_owned(),
+        ),
         _ => SourceCell::Text(input.to_owned()),
     })
 }
@@ -179,7 +291,10 @@ impl Filter {
                 include_missing,
                 time_only,
             } => {
-                let Some(mut value) = value else {
+                // Typed values that can't be read count as missing here.
+                let Some(mut value) =
+                    value.filter(|value| !matches!(value, SourceCell::Unreadable(..)))
+                else {
                     return *include_missing;
                 };
                 if let (true, SourceCell::Timestamp(timestamp)) = (*time_only, &value) {
@@ -219,7 +334,13 @@ impl RangeInput {
                 return Ok(None);
             }
             Ok(Some(match field {
-                Field::Rows | Field::Length => parse_source_literal(field, input)?,
+                Field::Rows | Field::Length | Field::Tag(_, TagKind::Number) => {
+                    parse_source_literal(field, input)?
+                }
+                Field::Tag(_, TagKind::Datetime) => SourceCell::Datetime(
+                    sensor_workbench::model::parse_utc_range_bound(input, upper, false)?,
+                    input.to_owned(),
+                ),
                 Field::Start | Field::End => SourceCell::Timestamp(
                     sensor_workbench::model::parse_utc_range_bound(input, upper, self.time_only)?,
                 ),
@@ -340,8 +461,9 @@ impl SourcesTable {
             .iter()
             .flat_map(|source| source.tags.keys())
             .collect();
+        let kinds = revision.metadata_kinds();
         let available = |field: &Field| match field {
-            Field::Tag(name) => tags.contains(name),
+            Field::Tag(name, kind) => tags.contains(name) && TagKind::of(&kinds, name) == *kind,
             _ => true,
         };
         self.filters.retain(|field, _| available(field));
@@ -431,7 +553,13 @@ impl Desktop {
             Field::TimeZone,
         ]
         .into_iter()
-        .chain(revision.ordered_tags().into_iter().map(Field::Tag))
+        .chain({
+            let kinds = revision.metadata_kinds();
+            revision.ordered_tags().into_iter().map(move |name| {
+                let kind = TagKind::of(&kinds, &name);
+                Field::Tag(name, kind)
+            })
+        })
         .collect();
         let tag_info: std::collections::BTreeMap<&str, &str> = revision
             .sources
@@ -525,7 +653,7 @@ impl Desktop {
                                 .truncate();
                                 let hint = "Click for filters, sorting and column actions";
                                 let hover = match field {
-                                    Field::Tag(name) => tag_info
+                                    Field::Tag(name, _) => tag_info
                                         .get(name.as_str())
                                         .map_or_else(|| hint.to_owned(), |info| format!("{info}\n\n{hint}")),
                                     _ => hint.to_owned(),
@@ -556,7 +684,7 @@ impl Desktop {
                             }
                             for field in &fields {
                                 row.col(|ui| {
-                                    let tag = if let Field::Tag(name) = field {
+                                    let tag = if let Field::Tag(name, _) = field {
                                         Some(name)
                                     } else {
                                         None
@@ -587,16 +715,25 @@ impl Desktop {
                                         }
                                         return;
                                     }
-                                    let text = field
-                                        .value(source)
+                                    let value = field.value(source);
+                                    let unreadable = match &value {
+                                        Some(SourceCell::Unreadable(_, reason)) => Some(reason.clone()),
+                                        _ => None,
+                                    };
+                                    let text = value
                                         .map(|value| match value {
                                             SourceCell::Timestamp(time) if localize_time => source.local_time_label(time),
                                             value => value.label(),
                                         })
                                         .unwrap_or_else(|| "—".into());
+                                    let shown = if unreadable.is_some() {
+                                        egui::RichText::new(&text).color(ui.visuals().error_fg_color)
+                                    } else {
+                                        egui::RichText::new(&text)
+                                    };
                                     let response = ui.add_sized(
                                         ui.available_size(),
-                                        egui::Label::new(&text)
+                                        egui::Label::new(shown)
                                             .truncate()
                                             .sense(egui::Sense::click()),
                                     );
@@ -625,7 +762,9 @@ impl Desktop {
                                             focus: true,
                                         });
                                     }
-                                    let hover = if matches!(field, Field::Identifier) {
+                                    let hover = if let Some(reason) = &unreadable {
+                                        format!("{reason}\nClick to edit, Enter to save, Esc to cancel")
+                                    } else if matches!(field, Field::Identifier) {
                                         format!("{text}\n{}", records::source_label(source))
                                     } else if tag.is_some() && !show_checkboxes {
                                         format!(
@@ -728,7 +867,7 @@ impl Desktop {
                     ui.separator();
                     self.source_table
                         .filter_controls(ui, menu, self.revision.as_deref());
-                    if let Field::Tag(name) = &menu.field {
+                    if let Field::Tag(name, _) = &menu.field {
                         ui.separator();
                         if let Some(ColumnEdit::Rename(replacement)) = &mut menu.edit {
                             ui.text_edit_singleline(replacement);
@@ -853,7 +992,7 @@ impl SourcesTable {
             }
         });
         match menu.field {
-            Field::Identifier | Field::Sensor | Field::Tag(_) | Field::TimeZone => {
+            Field::Identifier | Field::Sensor | Field::Tag(_, TagKind::Text) | Field::TimeZone => {
                 let categories: BTreeSet<_> = revision
                     .into_iter()
                     .flat_map(|r| &r.sources)
@@ -906,7 +1045,14 @@ impl SourcesTable {
                         }
                     }
                     Field::Length => "Duration in seconds",
+                    Field::Tag(_, TagKind::Number) => "Number, such as 12.5",
+                    Field::Tag(_, TagKind::Datetime) => "YYYY-MM-DD or UTC date and time",
                     _ => "Whole row count",
+                };
+                let missing = if matches!(menu.field, Field::Tag(..)) {
+                    "Include missing and unreadable values"
+                } else {
+                    "Include missing values"
                 };
                 let range = &mut menu.range;
                 for (label, value) in [
@@ -918,7 +1064,7 @@ impl SourcesTable {
                         ui.add(egui::TextEdit::singleline(value).hint_text(hint));
                     });
                 }
-                ui.checkbox(&mut range.include_missing, "Include missing values");
+                ui.checkbox(&mut range.include_missing, missing);
                 if ui.button("Apply filter").clicked() {
                     match range.filter(&menu.field) {
                         Ok(filter) => {
@@ -958,7 +1104,9 @@ mod tests {
         assert!(filter.includes(Some(SourceCell::Rows(9))));
         assert!(!filter.includes(Some(SourceCell::Rows(8))));
         assert!(!filter.includes(None));
-        assert!(input.filter(&Field::Tag("site".into())).is_err());
+        assert!(input
+            .filter(&Field::Tag("site".into(), TagKind::Text))
+            .is_err());
 
         let by_date = RangeInput {
             min: "2026-01-05".into(),
@@ -987,6 +1135,85 @@ mod tests {
         assert!(
             compare_source_cells(&None, &Some(SourceCell::Rows(1)), Direction::Descending).is_gt()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn typed_metadata_sorts_by_meaning_with_unreadable_values_last() -> Result<()> {
+        let number = |text: &str| Some(SourceCell::Number(text.parse().unwrap(), text.into()));
+        let unreadable = Some(SourceCell::Unreadable(
+            "12,5".into(),
+            "isn't a number".into(),
+        ));
+        let mut cells = [
+            None,
+            unreadable.clone(),
+            number("10"),
+            number("9"),
+            number("-2.5"),
+        ];
+        for direction in [Direction::Ascending, Direction::Descending] {
+            cells.sort_by(|a, b| compare_source_cells(a, b, direction));
+            let labels: Vec<_> = cells
+                .iter()
+                .map(|cell| cell.as_ref().map_or("—".into(), SourceCell::label))
+                .collect();
+            let expected = if direction == Direction::Ascending {
+                ["-2.5", "9", "10", "12,5", "—"]
+            } else {
+                ["10", "9", "-2.5", "12,5", "—"]
+            };
+            assert_eq!(labels, expected);
+        }
+        // Equal numbers written differently are equal; datetimes compare by instant.
+        assert_eq!(number("12"), number("12.0"));
+        let early = SourceCell::Datetime(0, "2026-01-05 10:00+05:00".into());
+        let late = SourceCell::Datetime(1, "2026-01-05 06:00".into());
+        assert!(early < late);
+
+        let field = Field::Tag("weight".into(), TagKind::Number);
+        let filter = RangeInput {
+            min: "9".into(),
+            max: "10".into(),
+            include_missing: false,
+            ..Default::default()
+        }
+        .filter(&field)?;
+        assert!(filter.includes(number("9.5")));
+        assert!(!filter.includes(number("100")));
+        assert!(!filter.includes(unreadable.clone()));
+        assert!(!filter.includes(None));
+        let error = RangeInput {
+            min: "9,5".into(),
+            ..Default::default()
+        }
+        .filter(&field)
+        .err()
+        .map(|error| format!("{error:#}"))
+        .unwrap_or_default();
+        assert!(error.contains("Use a dot"), "{error}");
+        let lenient = RangeInput {
+            min: "9".into(),
+            ..Default::default()
+        }
+        .filter(&field)?;
+        assert!(lenient.includes(unreadable));
+
+        let installed = Field::Tag("installed_at".into(), TagKind::Datetime);
+        let by_day = RangeInput {
+            min: "2026-01-05".into(),
+            max: "2026-01-05".into(),
+            ..Default::default()
+        }
+        .filter(&installed)?;
+        let at = |text: &str| -> Result<Option<SourceCell>> {
+            Ok(Some(SourceCell::Datetime(
+                parse_time(text, None, 0)?,
+                text.into(),
+            )))
+        };
+        assert!(by_day.includes(at("2026-01-05T23:00:00Z")?));
+        assert!(!by_day.includes(at("2026-01-06T00:00:00Z")?));
         Ok(())
     }
 }
