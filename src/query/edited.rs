@@ -79,9 +79,10 @@ impl Predicate {
     /// table's clock, the clock the condition was written on.
     fn matches_on(&self, row: &[Value], clock: Option<&Clock>) -> bool {
         match (clock, &row[self.index]) {
-            (Some(clock), Value::Timestamp(_)) => self
-                .condition
-                .matches(&clock.shown(row[self.index].clone()), self.regex.as_ref()),
+            (Some(clock), Value::Timestamp(_)) => self.condition.matches(
+                &clock.shown_at(self.index, row[self.index].clone()),
+                self.regex.as_ref(),
+            ),
             _ => self.matches(row),
         }
     }
@@ -660,21 +661,36 @@ impl Transform {
 /// evaluated, every datetime is an instant (milliseconds since 1970 UTC):
 /// inputs are read in UTC, and calculations, casts and mappings work on
 /// instants. Values are shown on the source's clock only when they leave
-/// the evaluation, and conditions compare datetimes as shown.
+/// the evaluation, and conditions compare datetimes as shown. The
+/// `timestamp_utc` column is always shown and compared in UTC.
+#[derive(Clone, Copy)]
 struct Clock {
     zone: crate::model::SourceTimeZone,
+    /// The slot of `timestamp_utc`, if the evaluation reads it.
+    utc_slot: Option<usize>,
 }
 
 impl Clock {
-    /// A datetime written on this clock, as an instant. A clock time that
-    /// was skipped or repeated takes the earliest reading.
+    /// A datetime written on this clock, as an instant. A clock time the
+    /// source skipped or repeated names no single instant, so it is missing.
+    /// (`timestamp_utc` is reserved, so nothing writes to it.)
     fn instant(&self, value: &Value) -> Value {
         match *value {
             Value::Timestamp(wall) => self
                 .zone
-                .utc_from_wall(wall)
+                .exact_utc_from_wall(wall)
                 .map_or(Value::Missing, Value::Timestamp),
             ref value => value.clone(),
+        }
+    }
+
+    /// A value of `slot` as shown: on this clock, or in UTC for
+    /// `timestamp_utc`.
+    fn shown_at(&self, slot: usize, value: Value) -> Value {
+        if self.utc_slot == Some(slot) {
+            value
+        } else {
+            self.shown(value)
         }
     }
 
@@ -753,6 +769,8 @@ struct Evaluation<'a> {
     /// Whether datetimes leave the evaluation shown on the source's clock
     /// (in source-local tables), or as instants.
     shown: bool,
+    /// The slot of `timestamp_utc`, which is never shown on a local clock.
+    utc_slot: Option<usize>,
 }
 
 impl Evaluation<'_> {
@@ -762,8 +780,10 @@ impl Evaluation<'_> {
         let zone = source.time_zone();
         Ok(SourceContext {
             kinds: self.kinds(columns)?,
-            clock: (self.time_basis == TimeBasis::SourceLocal && !zone.is_utc())
-                .then_some(Clock { zone }),
+            clock: (self.time_basis == TimeBasis::SourceLocal && !zone.is_utc()).then_some(Clock {
+                zone,
+                utc_slot: self.utc_slot,
+            }),
         })
     }
 
@@ -787,7 +807,8 @@ impl Evaluation<'_> {
         if let (Some(clock), true) = (clock, self.shown) {
             for &slot in &self.output {
                 if let Value::Timestamp(_) = row[slot] {
-                    row[slot] = clock.shown(std::mem::replace(&mut row[slot], Value::Missing));
+                    let value = std::mem::replace(&mut row[slot], Value::Missing);
+                    row[slot] = clock.shown_at(slot, value);
                 }
             }
         }
@@ -887,7 +908,9 @@ impl Evaluation<'_> {
         }
         if let (Some(clock), true) = (clock, self.shown) {
             for &slot in &self.output {
-                if self.slot_kind(slot, kinds, self.transforms.len()) == FieldKind::Timestamp {
+                if clock.utc_slot != Some(slot)
+                    && self.slot_kind(slot, kinds, self.transforms.len()) == FieldKind::Timestamp
+                {
                     slots[slot] = clock.shown_column(&slots[slot])?;
                 }
             }
@@ -1060,6 +1083,7 @@ impl EditedTable {
             width: self.width,
             output,
             shown: true,
+            utc_slot: self.input.iter().position(|field| field == "timestamp_utc"),
         }
     }
 

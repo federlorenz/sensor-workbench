@@ -806,3 +806,162 @@ fn malformed_datetimes_and_durations_are_refused() {
     }
     assert!(parse_metadata_time("2026-05-12 12:00:00+0230").is_ok());
 }
+
+/// Rows of `fields`, in time order, after `edits` on a table in `basis`.
+fn table(
+    workspace: &Path,
+    revision: &Revision,
+    basis: TimeBasis,
+    edits: Vec<TableEdit>,
+    fields: &[&str],
+) -> anyhow::Result<Vec<Vec<Value>>> {
+    let mut history = TableHistory::new(TableLayout::Full);
+    history.push(TableEdit::TimeBasis { basis })?;
+    for edit in edits {
+        history.push(edit)?;
+    }
+    history.push(TableEdit::Columns {
+        fields: Some(fields.iter().map(|field| (*field).into()).collect()),
+    })?;
+    history.push(TableEdit::Sort {
+        by: Some(Sort {
+            field: "timestamp_utc".into(),
+            descending: false,
+        }),
+    })?;
+    let index = ViewIndex::new(workspace, revision, &history.settings()?)?;
+    index.read(workspace, revision, 0..10)
+}
+
+/// `timestamp_utc` is UTC on every table: shown, filtered and mapped in UTC,
+/// whatever other columns are calculated, while `timestamp` is on the
+/// source's clock.
+#[test]
+fn the_utc_timestamp_stays_utc_beside_column_edits() -> anyhow::Result<()> {
+    for (zone, offset) in [
+        (chrono_tz::Africa::Dar_es_Salaam, [3 * HOUR; 4]),
+        (chrono_tz::Europe::London, [0, HOUR, HOUR, 0]),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let (workspace, mut revision, _) = london(temp.path());
+        revision.sources[0].source_time_zone = Some(zone);
+        let readings = [
+            "2026-03-29T00:30:00Z",
+            "2026-03-29T01:30:00Z",
+            "2026-10-25T00:30:00Z",
+            "2026-10-25T01:30:00Z",
+        ]
+        .map(utc);
+        let three = || TableEdit::ColumnValues {
+            edit: calculate("Three", "1 + 2", ColumnKind::Number),
+        };
+        let expected: Vec<_> = readings
+            .iter()
+            .zip(offset)
+            .map(|(&time, offset)| vec![Value::Timestamp(time + offset), Value::Timestamp(time)])
+            .collect();
+        for edits in [vec![], vec![three()]] {
+            let shown = table(
+                &workspace,
+                &revision,
+                TimeBasis::SourceLocal,
+                edits,
+                &["timestamp", "timestamp_utc"],
+            )?;
+            assert_eq!(shown, expected, "{zone}");
+        }
+        // Filtering on it after an edit uses UTC bounds.
+        let filtered = table(
+            &workspace,
+            &revision,
+            TimeBasis::SourceLocal,
+            vec![
+                three(),
+                TableEdit::AddFilter {
+                    filter: OwnedFilter {
+                        field: "timestamp_utc".into(),
+                        condition: Condition::Ge(Value::Timestamp(readings[1])),
+                    },
+                },
+            ],
+            &["timestamp_utc"],
+        )?;
+        assert_eq!(filtered.len(), 3, "{zone}");
+        assert_eq!(filtered[0], [Value::Timestamp(readings[1])], "{zone}");
+        // A mapping condition on it is in UTC.
+        let mapped = table(
+            &workspace,
+            &revision,
+            TimeBasis::SourceLocal,
+            vec![
+                TableEdit::ColumnValues {
+                    edit: ColumnEdit::Add {
+                        name: "Late".into(),
+                        kind: ColumnKind::Boolean,
+                    },
+                },
+                TableEdit::ColumnValues {
+                    edit: ColumnEdit::Map {
+                        target: "Late".into(),
+                        rules: vec![MapRule {
+                            field: "timestamp_utc".into(),
+                            condition: Condition::Ge(Value::Timestamp(readings[1])),
+                            or: false,
+                        }],
+                        when_true: Value::Bool(true),
+                        otherwise: Some(Value::Bool(false)),
+                    },
+                },
+            ],
+            &["Late", "timestamp_utc"],
+        )?;
+        let late: Vec<_> = mapped.iter().map(|row| row[0].clone()).collect();
+        assert_eq!(late, [false, true, true, true].map(Value::Bool), "{zone}");
+    }
+    Ok(())
+}
+
+/// A datetime mapped into a column follows the rules metadata entry and
+/// casts do: a clock time the source skipped or repeated is blank.
+#[test]
+fn mapped_local_times_that_were_skipped_or_repeated_are_missing() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (workspace, revision, _) = london(temp.path());
+    for (at, expected) in [
+        ("2026-03-29T01:30:00Z", Value::Missing),
+        ("2026-10-25T01:30:00Z", Value::Missing),
+        (
+            "2026-10-25T02:30:00Z",
+            Value::Timestamp(utc("2026-10-25T02:30:00Z")),
+        ),
+    ] {
+        let rows = table(
+            &workspace,
+            &revision,
+            TimeBasis::SourceLocal,
+            vec![
+                TableEdit::ColumnValues {
+                    edit: ColumnEdit::Add {
+                        name: "Visit".into(),
+                        kind: ColumnKind::Datetime,
+                    },
+                },
+                TableEdit::ColumnValues {
+                    edit: ColumnEdit::Map {
+                        target: "Visit".into(),
+                        rules: vec![MapRule {
+                            field: "timestamp".into(),
+                            condition: Condition::IsPresent,
+                            or: false,
+                        }],
+                        when_true: Value::Timestamp(utc(at)),
+                        otherwise: None,
+                    },
+                },
+            ],
+            &["Visit"],
+        )?;
+        assert_eq!(rows[0], [expected], "{at}");
+    }
+    Ok(())
+}
