@@ -65,13 +65,15 @@ pub fn from_units(amount: f64, unit_ms: i64) -> Option<i64> {
 
 static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(-)?\s*(?:(\d+)\s*(?:d|days?)\s+)?(\d+):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,3})\d*)?)?$",
+        r"^(-)?\s*(?:([0-9]+)\s*(?:d|days?)\s+)?([0-9]+):([0-9]{1,2})(?::([0-9]{1,2})(?:\.([0-9]{1,3})[0-9]*)?)?$",
     )
     .unwrap()
 });
 static AMOUNT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(-)?\s*(\d+(?:\.\d*)?|\.\d+)\s*(ms|s|sec|secs|m|min|mins|h|hr|hrs|d|days?)$")
-        .unwrap()
+    Regex::new(
+        r"^(-)?\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*(ms|s|sec|secs|m|min|mins|h|hr|hrs|d|days?)$",
+    )
+    .unwrap()
 });
 
 /// Read a duration written as a clock, `2:30:00` or `1d 02:00:00` (the table's

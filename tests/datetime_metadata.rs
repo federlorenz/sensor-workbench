@@ -7,7 +7,7 @@ use sensor_workbench::{
     model::*,
     query::{table_range_condition, ViewIndex},
     table_view::{
-        ColumnCast, ColumnEdit, ColumnKind, OwnedFilter, Sort, TableEdit, TableHistory,
+        ColumnCast, ColumnEdit, ColumnKind, MapRule, OwnedFilter, Sort, TableEdit, TableHistory,
         TableLayout, TimeBasis,
     },
 };
@@ -524,4 +524,285 @@ fn text_cast_to_datetimes_is_the_same_instant_with_or_without_an_offset() -> any
     assert_eq!(cast("2026-05-12T09:00:00Z", TimeBasis::Utc)?, nine);
     assert_eq!(cast("2026-05-12 09:00", TimeBasis::Utc)?, nine);
     Ok(())
+}
+
+/// The values of `field`, in time order, after `edits` on a table in `basis`.
+fn edited(
+    workspace: &Path,
+    revision: &Revision,
+    basis: TimeBasis,
+    edits: Vec<ColumnEdit>,
+    field: &str,
+) -> anyhow::Result<Vec<Value>> {
+    let mut history = TableHistory::new(TableLayout::Full);
+    history.push(TableEdit::TimeBasis { basis })?;
+    for edit in edits {
+        history.push(TableEdit::ColumnValues { edit })?;
+    }
+    history.push(TableEdit::Columns {
+        fields: Some(vec![field.into()]),
+    })?;
+    history.push(TableEdit::Sort {
+        by: Some(Sort {
+            field: "timestamp".into(),
+            descending: false,
+        }),
+    })?;
+    let index = ViewIndex::new(workspace, revision, &history.settings()?)?;
+    Ok(index
+        .read(workspace, revision, 0..10)?
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect())
+}
+
+fn calculate(target: &str, expression: &str, kind: ColumnKind) -> ColumnEdit {
+    ColumnEdit::Calculate {
+        target: target.into(),
+        expression: expression.into(),
+        kind,
+    }
+}
+
+fn cast_visited() -> ColumnEdit {
+    ColumnEdit::Cast {
+        target: "visited".into(),
+        to: ColumnCast::Datetime,
+    }
+}
+
+fn with_visited(
+    workspace: &Path,
+    revision: &Revision,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<Revision> {
+    let revision = edit_sources(workspace, revision, SourceEdit::AddTag { name: "visited" })?;
+    edit_sources(
+        workspace,
+        &revision,
+        SourceEdit::SetTag {
+            source: key,
+            name: "visited",
+            value,
+        },
+    )
+}
+
+/// A calculated datetime is an instant too: a column calculated from it
+/// is real time, even in the hour the clocks repeat.
+#[test]
+fn calculations_on_calculated_datetimes_keep_the_instant() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (workspace, revision, key) = london(temp.path());
+    for basis in [TimeBasis::SourceLocal, TimeBasis::Utc] {
+        let difference = edited(
+            &workspace,
+            &revision,
+            basis,
+            vec![
+                calculate("Later", "timestamp + hours(1)", ColumnKind::Datetime),
+                calculate(
+                    "Difference",
+                    "col('Later') - timestamp",
+                    ColumnKind::Duration,
+                ),
+            ],
+            "Difference",
+        )?;
+        assert_eq!(difference, vec![Value::Duration(HOUR); 4], "{basis:?}");
+        let largest = edited(
+            &workspace,
+            &revision,
+            basis,
+            vec![
+                calculate("Later", "timestamp + hours(1)", ColumnKind::Datetime),
+                calculate("Gap", "max(col('Later') - timestamp)", ColumnKind::Duration),
+            ],
+            "Gap",
+        )?;
+        assert_eq!(largest, vec![Value::Duration(HOUR); 4], "{basis:?}");
+        // Whole-column statistics see instants as well: the shortest time
+        // since installation is that of the first reading.
+        let revision = set(&workspace, &revision, &key, "2026-03-29 00:00")?;
+        let elapsed = edited(
+            &workspace,
+            &revision,
+            basis,
+            vec![calculate(
+                "Since first",
+                "(timestamp - col('installed_at')) - min(timestamp - col('installed_at'))",
+                ColumnKind::Duration,
+            )],
+            "Since first",
+        )?;
+        let autumn = utc("2026-10-25T00:30:00Z") - utc("2026-03-29T00:30:00Z");
+        assert_eq!(
+            elapsed,
+            [0, HOUR, autumn, autumn + HOUR].map(Value::Duration),
+            "{basis:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Text cast to datetimes can be calculated with, on any clock.
+#[test]
+fn datetimes_cast_from_text_can_be_calculated_with() -> anyhow::Result<()> {
+    for zone in [chrono_tz::Africa::Dar_es_Salaam, chrono_tz::Europe::London] {
+        let temp = tempfile::tempdir()?;
+        let (workspace, mut revision, key) = london(temp.path());
+        revision.sources[0].source_time_zone = Some(zone);
+        for visited in ["2026-03-29T00:30:00Z", "2026-03-29 00:30+00:00"] {
+            let revision = with_visited(&workspace, &revision, &key, visited)?;
+            for basis in [TimeBasis::SourceLocal, TimeBasis::Utc] {
+                let since = edited(
+                    &workspace,
+                    &revision,
+                    basis,
+                    vec![
+                        cast_visited(),
+                        calculate("Since", "timestamp - col('visited')", ColumnKind::Duration),
+                    ],
+                    "Since",
+                )?;
+                assert_eq!(
+                    since[..2],
+                    [Value::Duration(0), Value::Duration(HOUR)],
+                    "{zone} {basis:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Casting text to a datetime follows the rules metadata entry does: a clock
+/// time that was skipped or repeated names no single instant, so it is
+/// missing; an offset says which is meant.
+#[test]
+fn casts_to_local_times_that_were_skipped_or_repeated_are_missing() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (workspace, revision, key) = london(temp.path());
+    for (visited, local, in_utc) in [
+        (
+            "2026-03-29 01:30",
+            Value::Missing,
+            utc("2026-03-29T01:30:00Z"),
+        ),
+        (
+            "2026-10-25 01:30",
+            Value::Missing,
+            utc("2026-10-25T01:30:00Z"),
+        ),
+        (
+            "2026-10-25 01:30+01:00",
+            Value::Timestamp(utc("2026-10-25T01:30:00Z")),
+            utc("2026-10-25T00:30:00Z"),
+        ),
+        (
+            "2026-10-25 01:30+00:00",
+            Value::Timestamp(utc("2026-10-25T01:30:00Z")),
+            utc("2026-10-25T01:30:00Z"),
+        ),
+        (
+            "2026-03-29 02:30",
+            Value::Timestamp(utc("2026-03-29T02:30:00Z")),
+            utc("2026-03-29T02:30:00Z"),
+        ),
+    ] {
+        let revision = with_visited(&workspace, &revision, &key, visited)?;
+        let cast = |basis| {
+            edited(
+                &workspace,
+                &revision,
+                basis,
+                vec![cast_visited()],
+                "visited",
+            )
+        };
+        assert_eq!(cast(TimeBasis::SourceLocal)?[0], local, "{visited}");
+        // A UTC table reads text without an offset as UTC, which has no gaps.
+        assert_eq!(
+            cast(TimeBasis::Utc)?[0],
+            Value::Timestamp(in_utc),
+            "{visited}"
+        );
+    }
+    Ok(())
+}
+
+/// Map conditions on datetimes are written on the table's clock, and a
+/// datetime it writes is read on that clock.
+#[test]
+fn mapping_datetimes_uses_the_tables_clock() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (workspace, revision, _) = london(temp.path());
+    let edits = |at: &str| {
+        vec![
+            ColumnEdit::Add {
+                name: "Phase".into(),
+                kind: ColumnKind::Datetime,
+            },
+            ColumnEdit::Map {
+                target: "Phase".into(),
+                rules: vec![MapRule {
+                    field: "timestamp".into(),
+                    condition: Condition::Ge(Value::Timestamp(utc(at))),
+                    or: false,
+                }],
+                when_true: Value::Timestamp(utc("2026-10-25T02:00:00Z")),
+                otherwise: None,
+            },
+            calculate("Until", "col('Phase') - timestamp", ColumnKind::Duration),
+        ]
+    };
+    // The condition is on the clock shown: 02:30 BST on 29 March is the
+    // second reading (01:30 UTC).
+    let local = edited(
+        &workspace,
+        &revision,
+        TimeBasis::SourceLocal,
+        edits("2026-03-29T02:30:00Z"),
+        "Phase",
+    )?;
+    let two = Value::Timestamp(utc("2026-10-25T02:00:00Z"));
+    assert_eq!(
+        local,
+        [Value::Missing, two.clone(), two.clone(), two.clone()]
+    );
+    // 02:00 GMT on 25 October is half an hour after the last reading
+    // (01:30 GMT) and an hour and a half after the one before (01:30 BST).
+    let until = edited(
+        &workspace,
+        &revision,
+        TimeBasis::SourceLocal,
+        edits("2026-03-29T02:30:00Z"),
+        "Until",
+    )?;
+    assert_eq!(
+        until[2..],
+        [Value::Duration(90 * 60_000), Value::Duration(30 * 60_000)]
+    );
+    Ok(())
+}
+
+/// Malformed datetimes and durations are refused, never a crash, including
+/// digits of other scripts.
+#[test]
+fn malformed_datetimes_and_durations_are_refused() {
+    for text in [
+        "2026-05-12 12:00:00+\u{660}\u{662}:\u{660}\u{660}",
+        "\u{662}\u{660}\u{662}\u{666}-05-12 12:00",
+        "2026-05-12 12:00:00+2",
+        "2026-05-12 12:00:00+",
+        "2026-05-12 12:00:00+0230x",
+        "2026-05-12 \u{967}\u{968}:00",
+    ] {
+        assert!(parse_metadata_time(text).is_err(), "{text}");
+    }
+    for text in ["\u{662}:30:00", "\u{663}h", "1d \u{662}:00:00"] {
+        assert!(sensor_workbench::duration::parse(text).is_err(), "{text}");
+    }
+    assert!(parse_metadata_time("2026-05-12 12:00:00+0230").is_ok());
 }

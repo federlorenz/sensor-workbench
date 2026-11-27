@@ -789,7 +789,8 @@ pub enum MetadataTime {
 
 static METADATA_TIME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?\s*(Z|z|[+-]\d{2}(?::?\d{2})?)?$",
+        // ASCII digits only: `\d` would also take digits of other scripts.
+        r"^([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})(?:[ T]([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]{1,9}))?)?)?\s*(Z|z|[+-][0-9]{2}(?::?[0-9]{2})?)?$",
     )
     .unwrap()
 });
@@ -854,9 +855,15 @@ pub fn parse_metadata_time(text: &str) -> Result<MetadataTime> {
         None => MetadataTime::Wall(wall),
         Some("Z" | "z") => MetadataTime::Utc(wall),
         Some(offset) => {
-            let digits: String = offset[1..].chars().filter(char::is_ascii_digit).collect();
-            let hours = digits[..2].parse::<i64>()?;
-            let minutes = digits.get(2..4).map_or(Ok(0), str::parse::<i64>)?;
+            let digits: String = offset.chars().filter(char::is_ascii_digit).collect();
+            let hours = digits
+                .get(..2)
+                .and_then(|hours| hours.parse::<i64>().ok())
+                .with_context(invalid)?;
+            let minutes = match digits.get(2..) {
+                None | Some("") => 0,
+                Some(minutes) => minutes.parse::<i64>().ok().with_context(invalid)?,
+            };
             // Hours and minutes each in range: +02:75 is not +03:15.
             ensure!(
                 hours < 24 && minutes < 60,

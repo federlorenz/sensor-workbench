@@ -12,9 +12,10 @@ use std::collections::BTreeSet;
 
 /// What standard errors and confidence intervals take for granted.
 const INDEPENDENT_READINGS: &str =
-    "Assumes each group's readings are independent. Readings close in time from one monitor, or \
-     several monitors in one household, are not: aggregate to the independent unit first (for \
-     example a mean per household, or per monitor and day), then take se or ci of those means.";
+    "Assumes each group's readings are independent. Readings close in time from one monitor \
+     are not, nor are several days from the same monitor or household, nor several monitors in \
+     one household. Aggregate to the independent unit first, usually the household (in a trial, \
+     the unit that was randomised), and take se or ci of those means.";
 
 #[derive(Deserialize, Serialize)]
 #[serde(default)]

@@ -2,7 +2,7 @@
 //! dataset, checked on entry, and values that can't be read kept as written
 //! and listed.
 use sensor_workbench::{
-    dataset::{append_scan, edit_sources, SourceEdit},
+    dataset::{append_scan, edit_sources, Dataset, SourceEdit},
     ingest,
     model::*,
 };
@@ -238,5 +238,57 @@ fn appended_sources_take_the_datasets_column_types() -> anyhow::Result<()> {
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("isn't a number"));
+    Ok(())
+}
+
+/// Merging datasets treats column types as appending a scan does.
+#[test]
+fn merged_datasets_share_column_types() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let open =
+        |name: &str, metadata: &[(String, String)], typed: bool| -> anyhow::Result<Dataset> {
+            let (cache, mut revision) = scan(temp.path(), name, metadata)?;
+            if typed {
+                revision = edit_sources(
+                    &cache,
+                    &revision,
+                    SourceEdit::AddTypedTag {
+                        name: "weight",
+                        kind: Kind::Number,
+                    },
+                )?;
+                let key = revision.sources[0].key.clone();
+                revision = edit_sources(
+                    &cache,
+                    &revision,
+                    SourceEdit::SetTag {
+                        source: &key,
+                        name: "weight",
+                        value: "12",
+                    },
+                )?;
+            }
+            let path = temp.path().join(format!("{name}.swb"));
+            sensor_workbench::project::save(
+                &path,
+                &Document::new(cache.canonicalize()?, revision.id.clone()),
+                &revision,
+            )?;
+            Dataset::open(&path)
+        };
+    let typed = open("typed", &[], true)?;
+    let plain = open("plain", &[("weight".into(), "heavy".into())], false)?;
+    for merged in [typed.append(&plain)?, plain.append(&typed)?] {
+        let revision = merged.revision();
+        assert!(revision
+            .sources
+            .iter()
+            .all(|source| source.tag_types["weight"].kind == Kind::Number));
+        assert_eq!(revision.issues.len(), 1, "{:?}", revision.issues);
+        assert!(revision.issues[0]
+            .detail
+            .contains("\"heavy\" isn't a number"));
+        assert_eq!(revision.unreadable_metadata().len(), 1);
+    }
     Ok(())
 }
