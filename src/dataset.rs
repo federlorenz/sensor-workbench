@@ -187,7 +187,13 @@ pub fn edit_sources(
                 let index = positions
                     .get(*key)
                     .context("A selected source is no longer present")?;
-                check_datetime(&revision.sources[*index], name, value)?;
+                let declaration = metadata_declarations(&revision.sources).remove(*name);
+                check_metadata(
+                    declaration.as_ref(),
+                    &mut revision.sources[*index],
+                    name,
+                    value,
+                )?;
                 revision.sources[*index]
                     .tags
                     .insert((*name).into(), (*value).into());
@@ -281,9 +287,10 @@ pub fn edit_sources(
                 values.len() == assignments.len(),
                 "A source has more than one assignment"
             );
+            let declaration = metadata_declarations(&revision.sources).remove(*name);
             for source in &mut revision.sources {
                 if let Some(value) = values.remove(source.key.as_str()) {
-                    check_datetime(source, name, value)?;
+                    check_metadata(declaration.as_ref(), source, name, value)?;
                     source.tags.insert((*name).into(), value.into());
                 }
             }
@@ -424,9 +431,10 @@ fn delete_sources(
 fn set_tags(revision: &mut Revision, sources: &[&str], name: &str, value: &str) -> Result<()> {
     let mut keys: BTreeSet<_> = sources.iter().copied().collect();
     ensure!(!keys.is_empty(), "No matching sources to edit");
+    let declaration = metadata_declarations(&revision.sources).remove(name);
     for source in &mut revision.sources {
         if keys.remove(source.key.as_str()) {
-            check_datetime(source, name, value)?;
+            check_metadata(declaration.as_ref(), source, name, value)?;
             source.tags.insert(name.into(), value.into());
         }
     }
@@ -434,22 +442,29 @@ fn set_tags(revision: &mut Revision, sources: &[&str], name: &str, value: &str) 
     Ok(())
 }
 
-/// A value entered in a datetime metadata column must read as a datetime.
-fn check_datetime(source: &Source, name: &str, value: &str) -> Result<()> {
-    let datetime = source
+/// A value entered in a number or datetime metadata column must read as
+/// that type. The column's type is dataset-wide, so the source takes it.
+fn check_metadata(
+    declaration: Option<&MetadataType>,
+    source: &mut Source,
+    name: &str,
+    value: &str,
+) -> Result<()> {
+    let Some(declaration) = declaration else {
+        return Ok(());
+    };
+    source
+        .read_metadata(&declaration.kind, value)
+        .with_context(|| {
+            format!(
+                "Column {name:?} of {}",
+                crate::records::source_label(source)
+            )
+        })?;
+    source
         .tag_types
-        .get(name)
-        .is_some_and(|declaration| declaration.kind == Kind::Datetime);
-    if datetime && !value.trim().is_empty() {
-        crate::model::parse_metadata_time(value)
-            .and_then(|time| time.utc(source.time_zone()))
-            .with_context(|| {
-                format!(
-                    "Column {name:?} of {}",
-                    crate::records::source_label(source)
-                )
-            })?;
-    }
+        .entry(name.into())
+        .or_insert_with(|| declaration.clone());
     Ok(())
 }
 
@@ -526,9 +541,14 @@ pub fn append_scan(
         sources.push(source);
     }
 
+    // Column types are dataset-wide: appended sources take the dataset's
+    // types (and the dataset theirs). The scan already listed values it
+    // couldn't read; values in newly typed columns are checked here.
+    let unreadable = crate::model::adopt_metadata_types(&mut sources, usize::MAX)?;
     let mut revision = derived_revision(sources);
     revision.issues.clone_from(&current.issues);
     revision.issues.extend(scan.issues.iter().cloned());
+    revision.issues.extend(unreadable);
     let mut columns = DatasetColumns::new(&revision);
     for field in DatasetColumns::new(current).schema.fields {
         if !columns
@@ -962,12 +982,7 @@ pub(crate) fn metadata_value(
         return Value::Missing;
     }
     match field_kind(columns, name) {
-        Ok(FieldKind::Number) => value
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|number| number.is_finite())
-            .map_or(Value::Missing, Value::Number),
+        Ok(FieldKind::Number) => parse_metadata_number(value).map_or(Value::Missing, Value::Number),
         // An instant; tables in source-local time show it on the source's clock.
         Ok(FieldKind::Timestamp) => crate::calculated::metadata_time(source, value),
         _ => Value::Text(value.to_owned()),
@@ -1086,7 +1101,9 @@ pub(crate) fn calculation_input<'a>(
         let kind = crate::calculated::input_kinds([source]).get(input).copied();
         return ShardField::Constant(match kind {
             _ if value.is_empty() => Value::Missing,
-            Some(FieldKind::Number) => value.parse().map_or(Value::Missing, Value::Number),
+            Some(FieldKind::Number) => {
+                parse_metadata_number(value).map_or(Value::Missing, Value::Number)
+            }
             Some(FieldKind::Timestamp) => crate::calculated::metadata_time(source, value),
             _ => Value::Text(value.into()),
         });

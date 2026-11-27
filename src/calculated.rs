@@ -327,7 +327,8 @@ pub fn evaluate(
                     Some(FieldKind::Timestamp) if earlier(name).is_none() => {
                         metadata_time(source, text)
                     }
-                    _ => text.parse().map_or(Value::Missing, Value::Number),
+                    _ => crate::model::parse_metadata_number(text)
+                        .map_or(Value::Missing, Value::Number),
                 };
                 if value == Value::Missing && outer.contains(&name.as_str()) {
                     missing.push(name.clone());

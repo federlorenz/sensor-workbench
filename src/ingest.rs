@@ -1860,8 +1860,10 @@ pub fn scan_with_options(
         source_time_zone: options.source_time_zone,
         median_gap_length: options.median_gap_length,
     };
+    // A metadata column's type applies to every source; values that can't
+    // be read as it are kept as written and listed.
+    issues.extend(crate::model::adopt_metadata_types(&mut sources, 0)?);
     let id = digest(&(&settings, &sources, &issues, &decisions))?;
-    validate_tag_types(&sources)?;
     let mut revision = Revision {
         id,
         sources,

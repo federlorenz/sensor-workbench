@@ -1,4 +1,4 @@
-use super::{parse_source_literal, Desktop, Field, SourceCell};
+use super::{parse_source_literal, Desktop, Field, SourceCell, TagKind};
 use anyhow::{ensure, Context, Result};
 use eframe::egui;
 use regex::Regex;
@@ -117,6 +117,9 @@ impl Predicate<'_> {
             (Operator::Missing, value) => value.is_none(),
             (Operator::Present, value) => value.is_some(),
             (_, None) => false,
+            // A typed value that can't be read differs from every value but
+            // compares with none.
+            (op, Some(SourceCell::Unreadable(..))) if op != Operator::Regex => op == Operator::Ne,
             (op, Some(value)) => match op {
                 Operator::Eq => value == self.values[0],
                 Operator::Ne => value != self.values[0],
@@ -254,6 +257,8 @@ impl Mapping {
                             Some(Field::Rows) => "Whole row count",
                             Some(Field::Length) => "Duration in seconds",
                             Some(Field::Start | Field::End) => "UTC date and time",
+                            Some(Field::Tag(_, TagKind::Number)) => "Number, such as 12.5",
+                            Some(Field::Tag(_, TagKind::Datetime)) => "UTC date and time",
                             _ => "Value",
                         };
                         ui.add(egui::TextEdit::singleline(&mut rule.value).hint_text(hint));
@@ -313,6 +318,7 @@ impl Desktop {
         let Some(revision) = self.revision.clone().filter(|_| self.document.is_some()) else {
             return;
         };
+        let kinds = revision.metadata_kinds();
         let tags: Vec<_> = revision
             .sources
             .iter()
@@ -320,7 +326,7 @@ impl Desktop {
             .filter(|name| !matches!(name.as_str(), IDENTIFIER | SENSOR))
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .map(|name| Field::Tag(name.clone()))
+            .map(|name| Field::Tag(name.clone(), TagKind::of(&kinds, name)))
             .collect();
         let fields: Vec<_> = [
             Field::Identifier,
@@ -394,8 +400,8 @@ mod tests {
         let fields = [
             Field::Rows,
             Field::Sensor,
-            Field::Tag("site".into()),
-            Field::Tag("room".into()),
+            Field::Tag("site".into(), TagKind::Text),
+            Field::Tag("room".into(), TagKind::Text),
         ];
         let mut mapping = Mapping {
             rules: vec![
@@ -507,7 +513,10 @@ mod tests {
             temp.path(),
             &config,
         )?;
-        let fields = [Field::Tag("site".into()), Field::Tag("room".into())];
+        let fields = [
+            Field::Tag("site".into(), TagKind::Text),
+            Field::Tag("room".into(), TagKind::Text),
+        ];
         let count = |field: &Field, pattern: &str| -> Result<usize> {
             let mapping = Mapping {
                 rules: vec![Rule {

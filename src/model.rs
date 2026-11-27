@@ -29,6 +29,15 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The kind's name in messages, such as "number".
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Number => "number",
+            Self::Text => "text",
+            Self::Datetime => "datetime",
+        }
+    }
+
     /// How a column of this kind reads in tables and calculations.
     pub fn field_kind(&self) -> crate::dataset::FieldKind {
         use crate::dataset::FieldKind;
@@ -785,6 +794,37 @@ static METADATA_TIME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::n
     .unwrap()
 });
 
+/// Read a number metadata value, written with a dot for decimals, such as
+/// `12.5`, `-3` or `1.2e3`. Commas, units and words are refused.
+pub fn parse_metadata_number(text: &str) -> Result<f64> {
+    let trimmed = text.trim();
+    match trimmed.parse::<f64>() {
+        Ok(number) if number.is_finite() => Ok(number),
+        _ if trimmed.contains(',') => anyhow::bail!(
+            "{text:?} isn't a number. Use a dot for decimals, such as 12.5, and no thousands separators"
+        ),
+        _ => anyhow::bail!("{text:?} isn't a number. Enter digits, such as 12 or 12.5"),
+    }
+}
+
+/// A typed metadata value read from its text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MetadataReading {
+    Number(f64),
+    /// An instant, in milliseconds since 1970 UTC.
+    Instant(i64),
+}
+
+/// A metadata value that can't be read as its column's type. It is kept as
+/// written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadableMetadata {
+    pub source: String,
+    pub column: String,
+    pub value: String,
+    pub reason: String,
+}
+
 /// What a datetime metadata value accepts, for messages.
 pub const METADATA_TIME_SPELLING: &str =
     "year-month-day, with a time if wanted, such as 2026-05-12 or 2026-5-12 12:00:12";
@@ -985,6 +1025,43 @@ pub struct SkippedTimes {
 }
 
 impl Source {
+    /// Read a metadata cell as `kind`. Blank cells, and cells of text
+    /// columns, read as `None`. Datetimes without an offset are in the
+    /// source's time zone.
+    pub fn read_metadata(&self, kind: &Kind, text: &str) -> Result<Option<MetadataReading>> {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(match kind {
+            Kind::Number => Some(MetadataReading::Number(parse_metadata_number(text)?)),
+            Kind::Datetime => Some(MetadataReading::Instant(
+                parse_metadata_time(text)?.utc(self.time_zone())?,
+            )),
+            Kind::Text => None,
+        })
+    }
+
+    /// This source's metadata values that can't be read as their column's
+    /// type, by column name.
+    pub(crate) fn unreadable_metadata(
+        &self,
+        declarations: &BTreeMap<String, MetadataType>,
+    ) -> Vec<UnreadableMetadata> {
+        declarations
+            .iter()
+            .filter_map(|(name, declaration)| {
+                let value = self.tags.get(name)?;
+                let error = self.read_metadata(&declaration.kind, value).err()?;
+                Some(UnreadableMetadata {
+                    source: self.key.clone(),
+                    column: name.clone(),
+                    value: value.clone(),
+                    reason: format!("{error:#}"),
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn time_zone(&self) -> SourceTimeZone {
         if let Some(zone) = self.source_time_zone.or(self.schema.time_zone) {
             SourceTimeZone::Named(zone)
@@ -1287,6 +1364,25 @@ impl Revision {
     /// Metadata tag names (without the generated identifier and sensor) in display order:
     /// scanned folder and scan tags, header tags, schema metadata columns, then any other
     /// tags alphabetically.
+    /// The type of each typed metadata column (number or datetime). Other
+    /// columns are text.
+    pub fn metadata_kinds(&self) -> BTreeMap<String, Kind> {
+        metadata_declarations(&self.sources)
+            .into_iter()
+            .map(|(name, declaration)| (name, declaration.kind))
+            .collect()
+    }
+
+    /// Metadata values that can't be read as their column's type, in source
+    /// order. They are kept as written.
+    pub fn unreadable_metadata(&self) -> Vec<UnreadableMetadata> {
+        let declarations = metadata_declarations(&self.sources);
+        self.sources
+            .iter()
+            .flat_map(|source| source.unreadable_metadata(&declarations))
+            .collect()
+    }
+
     pub fn ordered_tags(&self) -> Vec<String> {
         let present: std::collections::BTreeSet<&str> = self
             .sources
@@ -1359,6 +1455,71 @@ impl Revision {
         }
         Ok(())
     }
+}
+
+/// The declared type of each typed metadata column. A column's type applies
+/// to every source that has it.
+pub(crate) fn metadata_declarations<'a>(
+    sources: impl IntoIterator<Item = &'a Source>,
+) -> BTreeMap<String, MetadataType> {
+    let mut declarations = BTreeMap::new();
+    for source in sources {
+        for (name, declaration) in &source.tag_types {
+            if declaration.kind != Kind::Text {
+                declarations
+                    .entry(name.clone())
+                    .or_insert_with(|| declaration.clone());
+            }
+        }
+    }
+    declarations
+}
+
+/// Give every source the dataset's type for each typed metadata column it
+/// has, then list the values that can't be read as that type. Sources from
+/// `check_from` on are checked in full; earlier ones only in the columns
+/// whose type they took here.
+pub(crate) fn adopt_metadata_types(
+    sources: &mut [Source],
+    check_from: usize,
+) -> Result<Vec<Issue>> {
+    validate_tag_types(sources.iter())?;
+    let declarations = metadata_declarations(sources.iter());
+    let mut issues = Vec::new();
+    for (index, source) in sources.iter_mut().enumerate() {
+        let mut checked = BTreeMap::new();
+        for (name, declaration) in &declarations {
+            if !source.tags.contains_key(name) {
+                continue;
+            }
+            if !source.tag_types.contains_key(name) {
+                source.tag_types.insert(name.clone(), declaration.clone());
+                if let Some(unit) = &declaration.unit {
+                    source
+                        .tag_info
+                        .entry(name.clone())
+                        .or_insert_with(|| unit.clone());
+                }
+            } else if index < check_from {
+                continue;
+            }
+            checked.insert(name.clone(), declaration.clone());
+        }
+        for unreadable in source.unreadable_metadata(&checked) {
+            issues.push(Issue {
+                path: source.path.clone(),
+                detail: format!(
+                    "Metadata column {:?} ({}): {}. The value is kept as written; correct it on the Sources tab.",
+                    unreadable.column,
+                    checked[&unreadable.column].kind.label(),
+                    unreadable.reason
+                ),
+                input: None,
+                clock_unset: false,
+            });
+        }
+    }
+    Ok(issues)
 }
 
 pub(crate) fn validate_tag_types<'a>(sources: impl IntoIterator<Item = &'a Source>) -> Result<()> {
