@@ -1310,7 +1310,12 @@ impl Dataset {
                 sources.push(source);
             }
         }
+        // Column types are dataset-wide, as when a scan is added: sources
+        // take the type the other dataset declares, and values in newly
+        // typed columns that can't be read are listed.
+        let unreadable = crate::model::adopt_metadata_types(&mut sources, usize::MAX)?;
         let mut revision = derived_revision(sources);
+        revision.issues = unreadable;
         // Keep names from empty inputs and fields absent from their retained sources.
         let mut columns = if revision.sources.is_empty() {
             DatasetColumns::new(&self.revision)

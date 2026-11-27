@@ -761,7 +761,11 @@ cargo run --locked
    metadata and read on the table's clock; text with an offset is that
    instant, shown on the table's clock, so in a Dar es Salaam table
    `2026-05-12T09:00Z` and `2026-05-12 12:00` are the same),
-   and durations into numbers of hours.
+   and durations into numbers of hours. As for datetime metadata, in a
+   **Source local time** table a clock time the source's clocks skipped or
+   repeated, such as `2026-10-25 01:30` in London, names no single instant
+   and casts to a blank; write the offset (`+01:00` or `+00:00`) to say
+   which is meant. A UTC table reads text without an offset as UTC.
    **Calculate column values** accepts column names (use `col('name')` for names
    with spaces or punctuation), numbers, booleans, quoted text, arithmetic,
    comparison, and boolean operators. For example, `PM - mean(PM)` centers a
@@ -791,8 +795,15 @@ cargo run --locked
    not off by an hour, and two readings shown at the same 01:30 when the
    clocks go back are an hour apart. Adding a duration to a datetime adds
    real time too, shown on the clock: in London on the night the clocks go
-   forward, 00:30 plus `hours(1)` is 02:30. After an aggregation, rows mix
-   sources, so datetimes there are the clock times shown.
+   forward, 00:30 plus `hours(1)` is 02:30. Every datetime in the table's
+   calculations is an instant, whether read, calculated, cast or mapped, so
+   a column calculated from a calculated datetime is exact too, and so are
+   `min`, `max` and `mean` of durations between datetimes. Each is shown on
+   the clock only in the table. **Map column values** compares datetimes as
+   shown, on the table's clock, and a datetime it writes is read on that
+   clock (a skipped or repeated clock time takes the earlier reading).
+   After an aggregation, rows mix sources, so datetimes there are the clock
+   times shown.
    Comparisons take durations too, such as `elapsed > minutes(30)`, and
    `abs`, a minus sign, `mean`, `sum`, `min` and `max` of durations are
    durations (`count` is a number). Other combinations, such as a duration
@@ -823,10 +834,13 @@ cargo run --locked
    from 50% to 99% (95% by default), which the column names show. Groups with
    a single reading leave `std`, `se` and `ci` empty. `se` and `ci` assume
    each group's readings are independent. Readings close in time from one
-   monitor, or several monitors in one household, are not, and treating
-   them as independent makes the interval far too narrow: aggregate to the
-   independent unit first (for example a mean per household, or per monitor
-   and day), then aggregate those means with `se` or `ci`. Statistics of a
+   monitor are not, nor are several days from the same monitor or
+   household, nor several monitors in one household, and treating them as
+   independent makes the interval far too narrow. Aggregate to the
+   independent unit first, usually the household (in a trial, the unit
+   that was randomised), then aggregate those means with `se` or `ci`.
+   Means per monitor and day are still repeated measures of the same
+   monitor. Statistics of a
    duration, such as `elapsed`, are durations, apart from `count`.
    **Time bins** also take a duration as the **Time column**: bins of
    `elapsed` count from each source's first reading, so 1-hour bins give,
@@ -901,7 +915,10 @@ which inputs were missing.
 Use **Dataset → Merge datasets…** to append two or more saved `.swb`
 datasets. Add files with the system chooser, reorder them if needed, and
 click **Merge datasets**. The result opens on **Sources**. Use **Save
-dataset** to save the result as a new `.swb`.
+dataset** to save the result as a new `.swb`. As when a scan is added, a
+metadata column's type applies to the whole result: sources from one
+dataset take a type the other declares, and values that can't be read as
+it are kept as written and listed under **Needs attention**.
 
 The **New** icon in the left sidebar opens a Full View, Simplified View,
 Sources View, or Coverages View. Click a view tab to activate it, or **×**

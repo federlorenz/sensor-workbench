@@ -847,15 +847,6 @@ impl Expr {
     }
 }
 
-impl Expr {
-    /// The slots this expression reads, with their kinds.
-    pub(super) fn slot_kinds(&self) -> std::collections::BTreeMap<usize, FieldKind> {
-        let mut kinds = std::collections::BTreeMap::new();
-        Expression::collect(self, &mut kinds);
-        kinds
-    }
-}
-
 impl Expression {
     pub(super) fn slot_kinds(&self) -> std::collections::BTreeMap<usize, FieldKind> {
         let mut kinds = std::collections::BTreeMap::new();
