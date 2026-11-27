@@ -339,6 +339,9 @@ fn resolve_view_field<'a>(
     field: &str,
     basis: TimeBasis,
 ) -> ShardField<'a> {
+    if let Some(field) = field.strip_prefix(crate::dataset::UTC_COMPANION) {
+        return resolve_view_field(columns, source, shard, field, TimeBasis::Utc);
+    }
     if basis == TimeBasis::SourceLocal {
         let zone = source.time_zone();
         if field == "timestamp" && !zone.is_utc() {

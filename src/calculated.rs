@@ -212,7 +212,7 @@ pub fn measured_input(source: &Source, name: &str) -> Option<String> {
 pub(crate) fn metadata_time(source: &Source, text: &str) -> Value {
     crate::model::parse_metadata_time(text)
         .ok()
-        .and_then(|time| time.utc(source.time_zone()))
+        .and_then(|time| time.utc(source.time_zone()).ok())
         .map_or(Value::Missing, Value::Timestamp)
 }
 

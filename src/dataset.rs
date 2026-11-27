@@ -441,12 +441,14 @@ fn check_datetime(source: &Source, name: &str, value: &str) -> Result<()> {
         .get(name)
         .is_some_and(|declaration| declaration.kind == Kind::Datetime);
     if datetime && !value.trim().is_empty() {
-        crate::model::parse_metadata_time(value).with_context(|| {
-            format!(
-                "Column {name:?} of {}",
-                crate::records::source_label(source)
-            )
-        })?;
+        crate::model::parse_metadata_time(value)
+            .and_then(|time| time.utc(source.time_zone()))
+            .with_context(|| {
+                format!(
+                    "Column {name:?} of {}",
+                    crate::records::source_label(source)
+                )
+            })?;
     }
     Ok(())
 }
@@ -925,7 +927,14 @@ impl BoundShardField<'_> {
     }
 }
 
+/// Before a field name, the same field in UTC: table calculations in
+/// source-local time read the instants of datetimes from these.
+pub(crate) const UTC_COMPANION: &str = "\u{1}utc:";
+
 pub(crate) fn field_kind(columns: &DatasetColumns, field: &str) -> Result<FieldKind> {
+    if let Some(field) = field.strip_prefix(UTC_COMPANION) {
+        return field_kind(columns, field);
+    }
     match field {
         "timestamp" | "timestamp_utc" => Ok(FieldKind::Timestamp),
         "source_record" => Ok(FieldKind::Record),

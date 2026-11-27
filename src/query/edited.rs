@@ -2,6 +2,7 @@
 use super::*;
 use crate::table_view::{ColumnCast, ColumnEdit, ColumnKind, OwnedFilter};
 use expression::{Expression, Summary};
+use polars::prelude::{DataType, IntoColumn};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 pub(super) fn column_kind(kind: ColumnKind) -> FieldKind {
@@ -524,7 +525,8 @@ impl AggregateEdits {
             for chunk in output.chunks_mut(1024) {
                 check_cancelled()?;
                 for row in chunk {
-                    transform.apply(row);
+                    // Rows after an aggregation mix sources: datetimes stay on the clock shown.
+                    transform.apply(row, None);
                 }
             }
         }
@@ -603,7 +605,7 @@ impl Transform {
         }
     }
 
-    fn apply(&self, row: &mut [Value]) {
+    fn apply(&self, row: &mut [Value], clock: Option<&Clock>) {
         match self {
             Self::Map {
                 target,
@@ -622,14 +624,27 @@ impl Transform {
                 }
             }
             Self::Cast { target, to } => {
-                row[*target] = cast_value(to, &row[*target]);
+                row[*target] = cast_value(to, &row[*target], clock);
             }
             Self::Calculate {
                 target,
                 expression,
                 scalars,
             } => {
-                row[*target] = match expression.eval(row, scalars) {
+                let value = match clock.filter(|_| reads_datetimes(expression)) {
+                    // Datetimes as instants, so durations are real time.
+                    Some(clock) => {
+                        let mut instants = row.to_vec();
+                        for (slot, kind) in expression.slot_kinds() {
+                            if kind == FieldKind::Timestamp {
+                                instants[slot] = clock.instant(slot, row);
+                            }
+                        }
+                        clock.shown(expression.eval(&instants, scalars))
+                    }
+                    None => expression.eval(row, scalars),
+                };
+                row[*target] = match value {
                     Value::Record(integer) => Value::Number(integer as f64),
                     value => value,
                 };
@@ -638,7 +653,68 @@ impl Transform {
     }
 }
 
-fn cast_value(to: &ColumnCast, value: &Value) -> Value {
+/// Whether an expression reads datetimes, and so needs their instants.
+fn reads_datetimes(expression: &expression::Expr) -> bool {
+    expression
+        .slot_kinds()
+        .values()
+        .any(|kind| *kind == FieldKind::Timestamp)
+}
+
+/// Source-local time for one source's rows: datetimes in calculations are
+/// instants, from the same fields in UTC where there are some, and results
+/// that are datetimes are shown on the source's clock again.
+struct Clock<'a> {
+    zone: crate::model::SourceTimeZone,
+    /// Slots of datetime fields, with the slots of the same fields in UTC.
+    utc: &'a [(usize, usize)],
+}
+
+impl Clock<'_> {
+    fn instant(&self, slot: usize, row: &[Value]) -> Value {
+        if let Some(&(_, utc)) = self.utc.iter().find(|(shown, _)| *shown == slot) {
+            return row[utc].clone();
+        }
+        match row[slot] {
+            Value::Timestamp(wall) => self
+                .zone
+                .utc_from_wall(wall)
+                .map_or(Value::Missing, Value::Timestamp),
+            ref value => value.clone(),
+        }
+    }
+
+    fn instants(&self, slot: usize, slots: &[Column]) -> Result<Column> {
+        if let Some(&(_, utc)) = self.utc.iter().find(|(shown, _)| *shown == slot) {
+            return Ok(slots[utc].clone());
+        }
+        Ok(slots[slot]
+            .cast(&DataType::Int64)?
+            .i64()?
+            .into_iter()
+            .map(|wall| self.zone.utc_from_wall(wall?))
+            .collect::<polars::prelude::Int64Chunked>()
+            .into_column())
+    }
+
+    fn shown(&self, value: Value) -> Value {
+        match value {
+            Value::Timestamp(utc) => Value::Timestamp(self.zone.wall_time(utc)),
+            value => value,
+        }
+    }
+
+    fn shown_column(&self, column: Column) -> Result<Column> {
+        Ok(column
+            .i64()?
+            .into_iter()
+            .map(|utc| Some(self.zone.wall_time(utc?)))
+            .collect::<polars::prelude::Int64Chunked>()
+            .into_column())
+    }
+}
+
+fn cast_value(to: &ColumnCast, value: &Value, clock: Option<&Clock>) -> Value {
     match (to, value) {
         (ColumnCast::Text, Value::Number(number)) => Value::Text(number.to_string()),
         // Durations and numbers of hours.
@@ -648,9 +724,12 @@ fn cast_value(to: &ColumnCast, value: &Value) -> Value {
         // Times as written, on the table's clock; with an offset, in UTC.
         (ColumnCast::Datetime, Value::Text(text)) => {
             match crate::model::parse_metadata_time(text) {
-                Ok(
-                    crate::model::MetadataTime::Wall(time) | crate::model::MetadataTime::Utc(time),
-                ) => Value::Timestamp(time),
+                Ok(crate::model::MetadataTime::Wall(time)) => Value::Timestamp(time),
+                // Text with an offset is that instant, shown on the table's clock.
+                Ok(crate::model::MetadataTime::Utc(time)) => clock
+                    .map_or(Value::Timestamp(time), |clock| {
+                        clock.shown(Value::Timestamp(time))
+                    }),
                 Err(_) => Value::Missing,
             }
         }
@@ -670,6 +749,12 @@ fn cast_value(to: &ColumnCast, value: &Value) -> Value {
 
 /// A narrow projection for a single computation (visible cells, a filter, a sort key,
 /// or a whole-column statistic). Work backwards to keep only the transforms it needs.
+/// What evaluating one source's rows needs besides the rows.
+struct SourceContext<'a> {
+    kinds: Vec<FieldKind>,
+    clock: Option<Clock<'a>>,
+}
+
 struct Evaluation<'a> {
     time_basis: TimeBasis,
     fields: Vec<String>,
@@ -678,9 +763,25 @@ struct Evaluation<'a> {
     unset_slots: Vec<usize>,
     width: usize,
     output: Vec<usize>,
+    /// Datetime input slots read by calculations, with the slots of the
+    /// same fields in UTC.
+    utc: Vec<(usize, usize)>,
 }
 
 impl Evaluation<'_> {
+    /// The input kinds, and source-local time for `source`'s rows if the
+    /// table shows it.
+    fn context(&self, columns: &DatasetColumns, source: &Source) -> Result<SourceContext<'_>> {
+        let zone = source.time_zone();
+        Ok(SourceContext {
+            kinds: self.kinds(columns)?,
+            clock: (self.time_basis == TimeBasis::SourceLocal && !zone.is_utc()).then_some(Clock {
+                zone,
+                utc: &self.utc,
+            }),
+        })
+    }
+
     /// The kind of `slot`'s values after the first `applied` transforms:
     /// the last of them to write it, or else the input column's kind.
     fn slot_kind(&self, slot: usize, kinds: &[FieldKind], applied: usize) -> FieldKind {
@@ -712,8 +813,9 @@ impl Evaluation<'_> {
         selection: &Selection,
         range: Range<usize>,
         start: usize,
-        kinds: &[FieldKind],
+        context: &SourceContext,
     ) -> Result<Option<Vec<Column>>> {
+        let (kinds, clock) = (&context.kinds[..], context.clock.as_ref());
         let len = range.len();
         let Some(inputs) = columnar::project(projection, frame, selection, range, start, kinds)?
         else {
@@ -733,7 +835,24 @@ impl Evaluation<'_> {
                     scalars,
                     ..
                 } => {
-                    let result = expression.eval_columns(&slots, scalars, len)?;
+                    let result = match clock.filter(|_| reads_datetimes(expression)) {
+                        // Datetimes as instants, so durations are real time.
+                        Some(clock) => {
+                            let mut instants = slots.clone();
+                            for (slot, kind) in expression.slot_kinds() {
+                                if kind == FieldKind::Timestamp {
+                                    instants[slot] = clock.instants(slot, &slots)?;
+                                }
+                            }
+                            let result = expression.eval_columns(&instants, scalars, len)?;
+                            if expression.kind()? == FieldKind::Timestamp {
+                                clock.shown_column(result)?
+                            } else {
+                                result
+                            }
+                        }
+                        None => expression.eval_columns(&slots, scalars, len)?,
+                    };
                     if expression.kind()? == FieldKind::Record {
                         result.cast(&columnar::dtype(FieldKind::Number))?
                     } else {
@@ -753,7 +872,7 @@ impl Evaluation<'_> {
                             let kind = self.slot_kind(slot, kinds, applied);
                             row[slot] = columnar::value(&slots[slot], index, kind)?;
                         }
-                        transform.apply(&mut row);
+                        transform.apply(&mut row, clock);
                         values.push(std::mem::replace(&mut row[target], Value::Missing));
                     }
                     columnar::from_values(values.into_iter(), *kind)
@@ -763,7 +882,7 @@ impl Evaluation<'_> {
                         .map(|index| {
                             let kind = self.slot_kind(target, kinds, applied);
                             let value = columnar::value(&slots[target], index, kind)?;
-                            Ok(cast_value(to, &value))
+                            Ok(cast_value(to, &value, clock))
                         })
                         .collect::<Result<Vec<_>>>()?
                         .into_iter(),
@@ -785,7 +904,7 @@ impl Evaluation<'_> {
         mut visit: impl FnMut(&[Column], usize) -> Result<()>,
     ) -> Result<()> {
         let projection = Projection::new(columns, source, shard, &self.fields, self.time_basis);
-        let kinds = self.kinds(columns)?;
+        let context = self.context(columns, source)?;
         visit_projection(
             workspace,
             shard,
@@ -797,7 +916,7 @@ impl Evaluation<'_> {
                 check_cancelled()?;
                 let len = range.len();
                 let slots = self
-                    .project(&projection, frame, selection, range, start, &kinds)?
+                    .project(&projection, frame, selection, range, start, &context)?
                     .ok_or(columnar::UnsupportedProjection)?;
                 visit(&slots, len)
             },
@@ -821,7 +940,7 @@ impl Evaluation<'_> {
             .transforms
             .iter()
             .any(|t| matches!(t, Transform::Calculate { .. }));
-        let kinds = self.kinds(columns)?;
+        let context = self.context(columns, source)?;
         visit_projection(
             workspace,
             shard,
@@ -831,14 +950,20 @@ impl Evaluation<'_> {
             cache,
             |frame, range, start| {
                 if vector {
-                    if let Some(slots) =
-                        self.project(&projection, frame, selection, range.clone(), start, &kinds)?
-                    {
+                    if let Some(slots) = self.project(
+                        &projection,
+                        frame,
+                        selection,
+                        range.clone(),
+                        start,
+                        &context,
+                    )? {
                         let active: Vec<_> = self
                             .output
                             .iter()
                             .map(|&slot| {
-                                (slot, self.slot_kind(slot, &kinds, self.transforms.len()))
+                                let kinds = &context.kinds;
+                                (slot, self.slot_kind(slot, kinds, self.transforms.len()))
                             })
                             .collect();
                         for (index, offset) in range.enumerate() {
@@ -870,7 +995,7 @@ impl Evaluation<'_> {
                         row[slot] = binding.value(physical - start)?;
                     }
                     for transform in &self.transforms {
-                        transform.apply(&mut row);
+                        transform.apply(&mut row, context.clock.as_ref());
                     }
                     visit(physical, &mut row)?;
                 }
@@ -902,7 +1027,7 @@ impl EditedTable {
         let mut slots = Vec::new();
         let mut fields = Vec::new();
         let mut unset_slots = Vec::new();
-        for slot in needed {
+        for &slot in &needed {
             if let Some(field) = self.input.get(slot) {
                 slots.push(slot);
                 fields.push(field.clone());
@@ -911,14 +1036,39 @@ impl EditedTable {
                 unset_slots.push(slot);
             }
         }
+        // In source-local time, calculations read the instants of datetime
+        // fields from the same fields in UTC, in slots after the table's.
+        let mut utc = Vec::new();
+        let mut width = self.width;
+        if self.time_basis == TimeBasis::SourceLocal {
+            let read: BTreeSet<usize> = transforms
+                .iter()
+                .filter_map(|transform| match transform {
+                    Transform::Calculate { expression, .. } => Some(expression.slot_kinds()),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|(slot, kind)| *kind == FieldKind::Timestamp && needed.contains(slot))
+                .map(|(slot, _)| slot)
+                .collect();
+            for slot in read {
+                if let Some(field) = self.input.get(slot) {
+                    utc.push((slot, width));
+                    slots.push(width);
+                    fields.push(format!("{}{field}", crate::dataset::UTC_COMPANION));
+                    width += 1;
+                }
+            }
+        }
         Evaluation {
             time_basis: self.time_basis,
             fields,
             slots,
             transforms,
             unset_slots,
-            width: self.width,
+            width,
             output,
+            utc,
         }
     }
 
