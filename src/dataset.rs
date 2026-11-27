@@ -468,18 +468,57 @@ fn check_metadata(
     Ok(())
 }
 
+/// What a source was read from, whatever the file is called: its contents,
+/// and the worksheet or SUMs mission within them.
+fn read_from(source: &Source) -> Option<(&str, Option<&str>)> {
+    Some((source.content_hash.as_deref()?, source.sheet.as_deref()))
+}
+
 /// Add an imported batch to the current workspace while keeping the existing
 /// revision and source identifiers available to saved views.
+///
+/// A file already in the dataset (the same contents, and worksheet or
+/// mission) is skipped and listed under Needs attention, unless
+/// `import_again`. A file imported before from the same place whose contents
+/// changed is imported and listed. Sources from datasets that predate
+/// content hashes count as present when their source key matches.
 pub fn append_scan(
     workspace: &Path,
     current: &Revision,
     scan_workspace: &Path,
     scan: &Revision,
+    import_again: bool,
     cancellation: &ScanCancellation,
 ) -> Result<Revision> {
     cancellation.check()?;
     ensure!(!scan.sources.is_empty(), "The scan has no imported sources");
     validate_tag_types(current.sources.iter().chain(&scan.sources))?;
+    let present: std::collections::BTreeMap<_, &Source> = current
+        .sources
+        .iter()
+        .filter_map(|source| Some((read_from(source)?, source)))
+        .collect();
+    // Older sources have no hash. A file's key covers its path and contents;
+    // a concatenated folder's covers only the folder, so it can't be used.
+    let legacy: std::collections::BTreeMap<&str, &Source> = current
+        .sources
+        .iter()
+        .filter(|source| {
+            source.content_hash.is_none() && source.shards.iter().all(|s| s.origin.is_none())
+        })
+        .map(|source| (source.key.as_str(), source))
+        .collect();
+    let places: std::collections::BTreeMap<_, &Source> = current
+        .sources
+        .iter()
+        .filter_map(|source| {
+            Some((
+                (source.imported_from.as_deref()?, source.sheet.as_deref()),
+                source,
+            ))
+        })
+        .collect();
+    let mut attention = Vec::new();
     let mut sources = current.sources.clone();
     let mut keys: BTreeSet<_> = sources.iter().map(|source| source.key.clone()).collect();
     let mut identifiers: BTreeSet<_> = sources
@@ -489,6 +528,41 @@ pub fn append_scan(
     let same_workspace = workspace == scan_workspace;
     for (index, original) in scan.sources.iter().enumerate() {
         cancellation.check()?;
+        let label = records::source_label(original);
+        let earlier = read_from(original)
+            .and_then(|read| present.get(&read))
+            .or_else(|| legacy.get(original.key.as_str()));
+        if let (Some(earlier), false) = (earlier, import_again) {
+            attention.push(Issue {
+                path: label,
+                detail: format!(
+                    "Already in the dataset as {}, so it was skipped. To import it again, check \
+                     Import files already in the dataset again when scanning.",
+                    records::source_label(earlier)
+                ),
+                input: None,
+                clock_unset: false,
+            });
+            continue;
+        }
+        let place = original
+            .imported_from
+            .as_deref()
+            .map(|path| (path, original.sheet.as_deref()));
+        if let (None, Some(before)) = (earlier, place.and_then(|place| places.get(&place))) {
+            if before.content_hash.is_some() {
+                attention.push(Issue {
+                    path: label,
+                    detail: format!(
+                        "This file changed since it was imported; the earlier version is still \
+                         in the dataset as {}.",
+                        records::source_label(before)
+                    ),
+                    input: None,
+                    clock_unset: false,
+                });
+            }
+        }
         let mut source = original.clone();
         let key = digest(&("append_scan", &current.id, &scan.id, index, &source.key))?;
         if !keys.insert(source.key.clone()) {
@@ -548,6 +622,7 @@ pub fn append_scan(
     let mut revision = derived_revision(sources);
     revision.issues.clone_from(&current.issues);
     revision.issues.extend(scan.issues.iter().cloned());
+    revision.issues.extend(attention);
     revision.issues.extend(unreadable);
     let mut columns = DatasetColumns::new(&revision);
     for field in DatasetColumns::new(current).schema.fields {
@@ -561,7 +636,13 @@ pub fn append_scan(
         }
     }
     revision.columns = Some(columns);
-    revision.id = digest(&("append_scan", &current.id, &scan.id, same_workspace))?;
+    revision.id = digest(&(
+        "append_scan",
+        &current.id,
+        &scan.id,
+        same_workspace,
+        import_again,
+    ))?;
     cancellation.check()?;
     catalog(workspace)?.execute(
         "INSERT OR IGNORE INTO revisions (id, payload) VALUES (?1, ?2)",

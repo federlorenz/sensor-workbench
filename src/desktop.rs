@@ -486,6 +486,8 @@ struct Desktop {
     all_variables: bool,
     median_gap_length: bool,
     verify_scan_contents: bool,
+    /// Import files the open dataset already has when appending a scan.
+    import_again: bool,
     document_path: String,
     project_path: String,
     project_workspace: Option<Arc<project::ProjectWorkspace>>,
@@ -936,6 +938,7 @@ impl Default for Desktop {
             all_variables: false,
             median_gap_length: false,
             verify_scan_contents: false,
+            import_again: false,
             document_path: "sensor-view.json".into(),
             project_path: "sensor-dataset.swb".into(),
             project_workspace: None,
@@ -1318,11 +1321,45 @@ impl Desktop {
                         .take()
                         .expect("append requires an open dataset");
                     doc.revision.clone_from(&revision.id);
-                    let added = scan.sources.len();
+                    let (before, earlier_issues) =
+                        self.revision.as_ref().map_or((0, 0), |current| {
+                            (current.sources.len(), current.issues.len())
+                        });
+                    // The scan report shows the sources added, and what the
+                    // append found too: files skipped or changed, and values
+                    // that can't be read.
+                    let mut scan = scan;
+                    let mut added = revision.sources.iter().skip(before).peekable();
+                    let scanned = scan.sources.len();
+                    scan.sources.retain(|source| {
+                        let kept = added.peek().is_some_and(|next| {
+                            next.path == source.path
+                                && next.sheet == source.sheet
+                                && next.content_hash == source.content_hash
+                        });
+                        if kept {
+                            added.next();
+                        }
+                        kept
+                    });
+                    let skipped = scanned - scan.sources.len();
+                    scan.issues.extend(
+                        revision
+                            .issues
+                            .iter()
+                            .skip(earlier_issues + scan.issues.len())
+                            .cloned(),
+                    );
+                    let added = revision.sources.len().saturating_sub(before);
                     self.start_document(doc, revision);
                     self.latest_scan = Some((workspace, Arc::new(scan)));
-                    self.status =
-                        format!("Added {added} sources. Save dataset to keep the changes.");
+                    self.status = match skipped {
+                        0 => format!("Added {added} sources. Save dataset to keep the changes."),
+                        _ => format!(
+                            "Added {added} sources; skipped {skipped} already in the dataset \
+                             (see Needs attention). Save dataset to keep the changes."
+                        ),
+                    };
                 } else if !scan.sources.is_empty() {
                     self.saved_form = None;
                     let doc = Document::new(workspace, scan.id.clone());
@@ -1500,6 +1537,17 @@ impl Desktop {
         );
         ui.checkbox(&mut self.verify_scan_contents, "Verify source contents")
             .on_hover_text("Hash every source file, including files whose size and timestamps match the scan cache.");
+        if self.document.is_some() {
+            ui.checkbox(
+                &mut self.import_again,
+                "Import files already in the dataset again",
+            )
+            .on_hover_text(
+                "When adding to the open dataset, files whose contents (and worksheet or \
+                 SUMs mission) are already in it are skipped and listed under Needs \
+                 attention. Check this to import them again as new sources.",
+            );
+        }
         if ui.button("Add metadata tag").clicked() {
             self.scan_metadata.push((String::new(), String::new()));
         }
@@ -1574,6 +1622,7 @@ impl Desktop {
         settings: impl FnOnce() -> Result<ScanSettings> + Send + 'static,
     ) {
         let verify_contents = self.verify_scan_contents;
+        let import_again = self.import_again;
         let active = if repair.is_none() && self.document.is_some() {
             self.revision.clone().map(|revision| {
                 (
@@ -1594,6 +1643,7 @@ impl Desktop {
         // Missions already in the dataset are skipped when appending.
         let known_missions: BTreeSet<String> = active
             .as_ref()
+            .filter(|_| !import_again)
             .map(|(_, revision, _)| {
                 revision
                     .sources
@@ -1665,6 +1715,7 @@ impl Desktop {
                         &current,
                         &workspace,
                         &scan,
+                        import_again,
                         &cancellation,
                     )?)
                 }
@@ -4091,6 +4142,21 @@ mod table_tests {
         let doc = app.document.as_mut().unwrap();
         doc.add_view(ViewPane::Table)?;
         let views = doc.views();
+        // The same file again: skipped unless asked to import it again.
+        scan(&mut app, "second", "building, floor", Some("particles.csv"))?;
+        assert_eq!(imported_row_count(app.revision.as_ref().unwrap()), 1);
+        assert!(app.revision.as_ref().unwrap().issues[0]
+            .detail
+            .contains("Already in the dataset"));
+        let report = &app.latest_scan.as_ref().unwrap().1;
+        assert!(report.sources.is_empty());
+        assert!(report.issues[0].detail.contains("Already in the dataset"));
+        assert!(
+            app.status.contains("Added 0 sources; skipped 1"),
+            "{}",
+            app.status
+        );
+        app.import_again = true;
         scan(&mut app, "second", "building, floor", Some("particles.csv"))?;
         assert!(!app.error, "{}", app.status);
         assert!(app.tab == Tab::Sources && app.sources_open);

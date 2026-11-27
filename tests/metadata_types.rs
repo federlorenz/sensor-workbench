@@ -212,7 +212,7 @@ fn appended_sources_take_the_datasets_column_types() -> anyhow::Result<()> {
     )?;
     assert!(second.sources[0].tag_types.is_empty());
     let cancellation = ingest::ScanCancellation::default();
-    let appended = append_scan(&workspace, &first, &cache, &second, &cancellation)?;
+    let appended = append_scan(&workspace, &first, &cache, &second, false, &cancellation)?;
     let added = &appended.sources[1];
     assert_eq!(added.tags["weight"], "heavy");
     assert_eq!(added.tag_types["weight"].kind, Kind::Number);

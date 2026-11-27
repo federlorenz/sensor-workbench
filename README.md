@@ -53,6 +53,17 @@ cargo run --locked
    timestamps has no observed median gap.
    With a dataset open, **Scan folder** adds sources to it and returns to
    **Sources**. Each scan can use different folder levels and metadata tags.
+   A file already in the dataset is skipped and listed under **Needs
+   attention**, wherever it is now and whatever it is called: each source
+   keeps a hash of its file's contents, and a file with the same contents
+   (and the same worksheet, or SUMs mission) is the same source. A
+   concatenated folder is the same source when its files' contents are the
+   same. Check **Import files already in the dataset again** in the scan
+   dialog to import them anyway, as new sources. A file scanned from the
+   same place as before whose contents changed is imported and listed:
+   "changed since it was imported; the earlier version is still in the
+   dataset". Datasets saved before content hashes were kept recognise a
+   file only by its source key (the same file at the same relative path).
    Enter an IANA zone such as `Africa/Dar_es_Salaam` in **Sources time zone**
    to save the analysis zone for the new sources. A blank entry uses the source
    schema's time zone or UTC offset. This field does not change how the schema
@@ -1279,7 +1290,12 @@ backend that supports file selection, with Zenity available as a fallback.
   The scan assigns a
   stable `identifier` tag and a `sensor` tag. PurpleAir files belonging
   to the same folder share an identifier, and their original paths are
-  shown in the table.
+  shown in the table. Such a folder (`concatenate_by_folder`) becomes one
+  source: tags its files agree on are kept, and where they disagree the
+  first file's value is kept and the disagreement is listed under **Needs
+  attention**, such as `operator: a.csv "bof", b.csv "Bof"`. Metadata
+  types and units are merged, and the readings left out for local times
+  the clock skipped are counted across all its files.
 - **All variables** also imports named columns outside the schema.
   Schema-defined fields retain their types. Extra fields are stored as
   text to preserve values such as serial numbers with leading zeroes.
