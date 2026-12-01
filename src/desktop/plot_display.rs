@@ -107,6 +107,45 @@ impl Appearance {
     }
 }
 
+/// Draw a view's plot at `dpi`, at its canvas size, as the plot view would:
+/// for the help pages' figures.
+#[cfg(test)]
+pub(super) fn draw_view(
+    workspace: &std::path::Path,
+    revision: &sensor_workbench::model::Revision,
+    history: &sensor_workbench::table_view::TableHistory,
+    dpi: f64,
+) -> Result<egui::ColorImage> {
+    use anyhow::Context;
+    let table = history.settings()?;
+    let settings = history.plot_settings();
+    let series = prepare_plot(workspace, revision, &table, &settings)?;
+    anyhow::ensure!(!series.is_empty(), "The view's plot has nothing to draw");
+    let y_units = settings
+        .general
+        .y
+        .iter()
+        .map(|field| column_unit(revision, &table, field))
+        .collect();
+    let data = Arc::new(PreparedPlot::new(series, settings.general.clone(), y_units));
+    let appearance = Appearance {
+        legend: settings.legend.clone(),
+        canvas: settings.canvas.clone(),
+        panel_variables: settings.panel_variables().cloned().collect(),
+        panel_columns: settings.panel.columns,
+        panel_order: settings.panel.order.clone(),
+        components: settings.components.clone(),
+        axes: settings.axes.clone(),
+        references: settings.references.clone(),
+        style: settings.style.clone(),
+        visual: settings.visual.clone(),
+    };
+    appearance
+        .draw(data, SeriesColors::default(), dpi)?
+        .context("The view has no plot")?
+        .image
+}
+
 struct Pending {
     cancel: Arc<ReadCancellation>,
     appearance: Appearance,
