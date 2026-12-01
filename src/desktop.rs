@@ -310,6 +310,8 @@ enum Unsaved {
     Close,
     Dialog(DatasetDialog),
     Quit,
+    /// Open the built-in demo dataset (at `Desktop::demo_view`, if set).
+    OpenDemo,
 }
 
 #[derive(Clone, Copy)]
@@ -385,6 +387,7 @@ mod app_settings;
 mod background;
 mod combined_view;
 mod coverage_view;
+mod help;
 mod plot_controls;
 mod plot_display;
 mod plot_fonts;
@@ -492,6 +495,10 @@ struct Desktop {
     verify_scan_contents: bool,
     /// Import files the open dataset already has when appending a scan.
     import_again: bool,
+    /// The help page shown, while the help window is open.
+    help_page: Option<usize>,
+    /// The demo view to show once the demo dataset has opened.
+    demo_view: Option<String>,
     document_path: String,
     project_path: String,
     project_workspace: Option<Arc<project::ProjectWorkspace>>,
@@ -956,6 +963,8 @@ impl Default for Desktop {
             median_gap_length: false,
             verify_scan_contents: false,
             import_again: false,
+            help_page: None,
+            demo_view: None,
             document_path: "sensor-view.json".into(),
             project_path: "sensor-dataset.swb".into(),
             project_workspace: None,
@@ -1109,6 +1118,71 @@ impl Desktop {
                 self.quit_confirmed = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            Unsaved::OpenDemo => {
+                let folder = sensor_workbench::demo::folder();
+                self.run(ctx, "Opening the demo dataset…", move || {
+                    let (doc, revision) = sensor_workbench::demo::open(&folder)?;
+                    Ok(Finished::Opened(doc, Box::new(revision), None))
+                });
+            }
+        }
+    }
+
+    /// Whether the open dataset is the built-in demo.
+    fn demo_is_open(&self) -> bool {
+        let cache = sensor_workbench::demo::folder().join("cache");
+        self.document
+            .as_ref()
+            .zip(cache.canonicalize().ok())
+            .is_some_and(|(doc, cache)| doc.workspace == cache)
+    }
+
+    /// Open the demo dataset, at one of its saved views if `view` is given.
+    /// If the demo is open, show the view: its tab if one is open, else a
+    /// new one.
+    fn open_demo(&mut self, ctx: &egui::Context, view: Option<String>) {
+        if self.demo_is_open() {
+            if let Some(view) = view {
+                self.show_demo_view(&view);
+            }
+            return;
+        }
+        self.demo_view = view;
+        self.unless_unsaved(ctx, Unsaved::OpenDemo);
+    }
+
+    fn show_demo_view(&mut self, view: &str) {
+        let Some(doc) = self.document.as_mut() else {
+            return;
+        };
+        let open = doc
+            .views()
+            .into_iter()
+            .find(|(_, name, _)| name == view)
+            .map(|(id, _, _)| id);
+        let shown = match open {
+            Some(id) => {
+                self.hidden_views.remove(&id);
+                doc.select_view(id);
+                Ok(())
+            }
+            // A view with a plot shows it, as the help page that opens it does.
+            None => doc.load_view(view).map(|id| {
+                let plotted = doc
+                    .table_history(id)
+                    .is_some_and(|history| !history.plot_settings().general.y.is_empty());
+                if plotted {
+                    self.view_displays.insert(id, ViewDisplay::Plot);
+                }
+            }),
+        };
+        match shown {
+            Ok(()) => {
+                self.activate_view();
+                self.status = format!("Demo dataset · {view}");
+                self.error = false;
+            }
+            Err(error) => self.show_error(error),
         }
     }
 
@@ -1410,6 +1484,14 @@ impl Desktop {
                     .as_ref()
                     .zip(self.revision.as_ref())
                     .and_then(|(doc, revision)| project::saved_form(doc, revision).ok());
+                if self.demo_is_open() {
+                    self.project_path = "demo-dataset.swb".into();
+                    self.status =
+                        "Opened the demo dataset. Load view lists its saved views.".into();
+                    if let Some(view) = self.demo_view.take() {
+                        self.show_demo_view(&view);
+                    }
+                }
             }
             Ok(Finished::Merged(dataset)) => {
                 let (doc, revision, workspace) = dataset.into_parts();
@@ -3741,6 +3823,21 @@ impl eframe::App for Desktop {
                         });
                     });
                     ui.menu_button("Help", |ui| {
+                        if ui.button("Help…").clicked() {
+                            self.help_page.get_or_insert(0);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(self.job.is_none(), egui::Button::new("Open demo dataset"))
+                            .on_hover_text(
+                                "A small built-in dataset, with saved views the help pages use.",
+                            )
+                            .clicked()
+                        {
+                            self.open_demo(ctx, None);
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if ui.button("About Sensor Workbench").clicked() {
                             self.show_about = true;
                             ui.close_menu();
@@ -3934,6 +4031,7 @@ impl eframe::App for Desktop {
         self.show_attention_dialog(ctx);
         self.processor_dialog(ctx);
         self.memory_settings(ctx);
+        self.help_window(ctx);
         if self.show_about {
             let modal = egui::Modal::new(egui::Id::new("about")).show(ctx, |ui| {
                 ui.heading("Sensor Workbench");
@@ -3948,6 +4046,62 @@ impl eframe::App for Desktop {
 }
 
 impl Desktop {
+    /// Help → Help…: the help pages, beside the window's work.
+    fn help_window(&mut self, ctx: &egui::Context) {
+        let Some(mut page) = self.help_page else {
+            return;
+        };
+        let mut open = true;
+        let mut action = None;
+        let busy = self.job.is_some();
+        egui::Window::new("Help")
+            .open(&mut open)
+            .default_size([780.0, 560.0])
+            .min_size([520.0, 300.0])
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(170.0);
+                        for (index, help_page) in help::PAGES.iter().enumerate() {
+                            if ui
+                                .selectable_label(page == index, help_page.title)
+                                .clicked()
+                            {
+                                page = index;
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Open demo dataset"))
+                            .clicked()
+                        {
+                            action = Some(help::Action::OpenDemo(String::new()));
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt(("help_page", page))
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    if let Some(chosen) = help::show(ui, help::PAGES[page].text) {
+                                        action = Some(chosen);
+                                    }
+                                });
+                            });
+                        });
+                });
+            });
+        self.help_page = open.then_some(page);
+        if let Some(help::Action::OpenDemo(view)) = action {
+            self.open_demo(ctx, (!view.is_empty()).then_some(view));
+        }
+    }
+
     /// Settings → Background memory: the cap on what views not on screen
     /// keep, saved with the app's settings when the window closes.
     fn memory_settings(&mut self, ctx: &egui::Context) {
@@ -4123,6 +4277,61 @@ mod table_tests {
         );
         let doc = app.document.as_ref().unwrap();
         assert!(doc.saved_view_names().any(|name| name == "Daily means"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_demo_opens_at_a_help_view_and_shows_others_without_reopening() -> Result<()> {
+        use sensor_workbench::demo;
+        let ctx = egui::Context::default();
+        let mut app = Desktop::default();
+        let wait = |app: &mut Desktop| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while app.job.is_some() && std::time::Instant::now() < deadline {
+                app.poll();
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(app.job.is_none(), "The demo did not open");
+        };
+        app.open_demo(&ctx, Some(demo::HOURLY_VIEW.into()));
+        wait(&mut app);
+        assert!(app.demo_is_open(), "{}", app.status);
+        assert_eq!(app.revision.as_ref().unwrap().sources.len(), 3);
+        assert!(app.tab == Tab::Table && app.view_name == demo::HOURLY_VIEW);
+        assert!(app.table_display() == ViewDisplay::Plot);
+        assert_eq!(app.project_path, "demo-dataset.swb");
+        // Another view opens beside it, at once; one already open is shown.
+        let tabs = app.visible_views().len();
+        app.open_demo(&ctx, Some(demo::LINE_VIEW.into()));
+        assert!(app.job.is_none() && app.view_name == demo::LINE_VIEW);
+        app.open_demo(&ctx, Some(demo::HOURLY_VIEW.into()));
+        assert!(app.job.is_none() && app.view_name == demo::HOURLY_VIEW);
+        assert_eq!(app.visible_views().len(), tabs + 1);
+        // A view without a plot shows its table.
+        app.open_demo(&ctx, Some(demo::TABLE_VIEW.into()));
+        assert!(app.table_display() == ViewDisplay::Table);
+        assert!(!app.has_unsaved_changes());
+        // With changes to another dataset, it asks first.
+        app.close_dataset();
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(
+            root.join("p.csv"),
+            "timestamp,pm25\n2026-01-05T07:00:00Z,10\n",
+        )?;
+        let cache = temp.path().join("cache");
+        let revision = ingest::scan(
+            &root,
+            &cache,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        app.start_document(
+            Document::new(cache.canonicalize()?, revision.id.clone()),
+            revision,
+        );
+        app.open_demo(&ctx, None);
+        assert!(matches!(app.unsaved_prompt, Some(Unsaved::OpenDemo)) && app.job.is_none());
         Ok(())
     }
 

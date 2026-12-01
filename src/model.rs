@@ -2178,6 +2178,22 @@ impl Document {
         Ok(())
     }
 
+    /// Keep `history` as a saved table view named `name`, replacing any
+    /// saved view of that name.
+    pub fn add_saved_table(
+        &mut self,
+        name: &str,
+        history: crate::table_view::TableHistory,
+    ) -> Result<()> {
+        let name = name.trim();
+        ensure!(!name.is_empty(), "Enter a table name");
+        self.saved_coverages.remove(name);
+        self.saved_coverage_settings.remove(name);
+        self.saved_figures.remove(name);
+        self.saved_tables.insert(name.to_owned(), history);
+        Ok(())
+    }
+
     pub fn delete_table(&mut self, name: &str) -> Result<()> {
         self.saved_tables
             .remove(name)

@@ -13,6 +13,23 @@ or Wayland and OpenGL support. From the project directory run:
 cargo run --locked
 ```
 
+**Help → Help…** opens short guides to scanning, sources and metadata,
+tables, plots, aggregation, and exports and saving, beside your work.
+**Help → Open demo dataset** opens a small dataset built into the app:
+particle monitors logging PM2.5 every 3 minutes at two sites for a day,
+and a climate logger in an Excel workbook, with saved views (named
+"Help: …") that the guides open from their **Open in the demo** buttons
+and draw their figures from. The demo is unpacked into a folder of its
+own under the system's temporary folder and scanned there, so it opens
+the same wherever the app runs; it never needs saving, and **Save
+dataset** keeps a copy. It replaces the open dataset, after asking
+whether to save changes; while it is open, a guide's button shows its
+view at once. The guides are Markdown files in `help/`, compiled into the
+app; their figures in `help/figures/` are the demo's views as the app
+draws them, and a test checks that they still are. After changing the
+demo's views or how plots are drawn, draw them again with
+`HELP_FIGURES_WRITE=1 cargo test --release help_figures`.
+
 1. Choose **Dataset → Scan folder**. The defaults use the bundled CSV and
    Excel demo and its schema folder. The scan opens **Sources**, showing each
    imported source’s identifier, sensor filter value, row count, tags, UTC

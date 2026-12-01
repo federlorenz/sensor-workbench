@@ -4,6 +4,7 @@ pub mod colormap;
 pub mod combined;
 pub mod coverage;
 pub mod dataset;
+pub mod demo;
 pub mod duration;
 pub use dataset::Dataset;
 pub mod ingest;
