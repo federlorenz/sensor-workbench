@@ -2,17 +2,35 @@
 
 ## Saving your work
 
-- **Dataset → Save dataset** writes one `.swb` file holding the imported readings, the metadata, your edits and your saved views. It opens on any computer with **Dataset → Open dataset**, without the original logfiles.
-- **Save view as…** keeps a view's steps in the dataset; save the dataset to keep them on disk.
-- **Dataset → Merge datasets…** joins saved datasets into one.
+- **Dataset → Save dataset** writes one `.swb` file holding the imported readings, the metadata, your edits and your saved views and figures. It opens on any computer with **Dataset → Open dataset**, without the original logfiles or the cache.
+- **Save view as…** keeps a view's steps in the dataset, under a name; **Save tab** keeps it under its tab name. Save the dataset to keep them on disk.
+- **Dataset → Merge datasets…** joins saved datasets into one, such as two field campaigns. A metadata column's type applies to the whole result.
+- **Dataset → Close dataset** closes it.
 
-The app asks before closing a dataset with unsaved changes.
+The app asks before closing a dataset, opening another or quitting with unsaved changes.
 
-## Exporting
+## Exporting tables
 
-- **Tools → Export table…** writes the current view as CSV, as filtered, calculated and aggregated, in its **Table time**. Durations are written as hours past 24, such as `26:15:00`, which pandas and spreadsheets read.
-- **Export** in a plot's sidebar saves the plot as **PNG…**, at the DPI set under **Visual**, or **SVG…** for editing in a drawing program. Combined figures export the same way.
-- **Dataset → Export metadata columns…** writes the sources' metadata as CSV.
-- **Export steps…** under **History** writes a view's steps, to apply to another dataset with **Import steps…**.
+**Tools → Export table…** writes the current view as CSV, as filtered, calculated and aggregated:
+
+- Datetimes are written in the view's **Table time**.
+- Durations are written as hours past 24, such as `26:15:00`, which spreadsheets and pandas read.
+- Large tables are written in the background, with **Activity** showing progress.
+
+To analyse further in R or Python, export the aggregated view rather than every reading.
+
+## Exporting plots and figures
+
+- **Export** in a plot's right sidebar saves it as applied: **PNG…** at the DPI set under **Visual** (recorded in the file), or **SVG…** at the canvas size, for editing in a drawing program. Text in an SVG is set in the chosen font, which the viewer needs installed.
+- A combined figure exports the same way from its own **Export** section, once it has finished drawing.
+- The canvas and text sizes are in pixels at 96 DPI, so a higher DPI gives a larger PNG with the same proportions. For a journal, set the canvas to the figure's width and the DPI to what the journal asks, such as 300.
+
+## Exporting metadata
+
+**Dataset → Export metadata columns…** writes a CSV with a row per source: identifier, start, end and every metadata column. Edit it and read it back with **Dataset → Import metadata columns…**.
+
+## Exporting and importing steps
+
+**Export steps…** under a view's **History** writes its table and plot steps to a JSON file. **Import steps…** applies them to a new view of the open dataset, such as next month's data or another site's: each step is checked against the dataset's columns, and if one doesn't fit, the steps before it are kept and the status bar says which step and why. Combined figures have their own **Export steps…** and **Import steps…**.
 
 > Exports use the settings as applied: press **Apply** first if you have changed a section.

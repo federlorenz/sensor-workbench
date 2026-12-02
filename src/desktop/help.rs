@@ -34,8 +34,24 @@ pub(super) const PAGES: &[Page] = &[
         text: include_str!("../../help/tables.md"),
     },
     Page {
+        title: "Calculated columns",
+        text: include_str!("../../help/calculations.md"),
+    },
+    Page {
+        title: "Time and time zones",
+        text: include_str!("../../help/time.md"),
+    },
+    Page {
         title: "Plots",
         text: include_str!("../../help/plots.md"),
+    },
+    Page {
+        title: "Plot types",
+        text: include_str!("../../help/plot-types.md"),
+    },
+    Page {
+        title: "Panels and combined figures",
+        text: include_str!("../../help/panels-and-figures.md"),
     },
     Page {
         title: "Aggregation",
@@ -47,7 +63,8 @@ pub(super) const PAGES: &[Page] = &[
     },
 ];
 
-/// The figures, by file name: plots of the demo's saved views.
+/// The figures, by file name: the demo's saved views and combined figures
+/// as the app draws them.
 pub(super) const FIGURES: &[(&str, &str, &[u8])] = &[
     (
         "pm25-by-site.png",
@@ -60,9 +77,54 @@ pub(super) const FIGURES: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../help/figures/hourly-means.png"),
     ),
     (
+        "scatter.png",
+        sensor_workbench::demo::SCATTER_VIEW,
+        include_bytes!("../../help/figures/scatter.png"),
+    ),
+    (
         "pm25-distribution.png",
         sensor_workbench::demo::BOX_VIEW,
         include_bytes!("../../help/figures/pm25-distribution.png"),
+    ),
+    (
+        "bar.png",
+        sensor_workbench::demo::BAR_VIEW,
+        include_bytes!("../../help/figures/bar.png"),
+    ),
+    (
+        "histogram.png",
+        sensor_workbench::demo::HISTOGRAM_VIEW,
+        include_bytes!("../../help/figures/histogram.png"),
+    ),
+    (
+        "heatmap.png",
+        sensor_workbench::demo::HEATMAP_VIEW,
+        include_bytes!("../../help/figures/heatmap.png"),
+    ),
+    (
+        "paired.png",
+        sensor_workbench::demo::PAIRED_VIEW,
+        include_bytes!("../../help/figures/paired.png"),
+    ),
+    (
+        "events.png",
+        sensor_workbench::demo::EVENTS_VIEW,
+        include_bytes!("../../help/figures/events.png"),
+    ),
+    (
+        "panels.png",
+        sensor_workbench::demo::PANEL_VIEW,
+        include_bytes!("../../help/figures/panels.png"),
+    ),
+    (
+        "figure-grid.png",
+        sensor_workbench::demo::GRID_FIGURE,
+        include_bytes!("../../help/figures/figure-grid.png"),
+    ),
+    (
+        "figure-overlay.png",
+        sensor_workbench::demo::OVERLAY_FIGURE,
+        include_bytes!("../../help/figures/figure-overlay.png"),
     ),
 ];
 
@@ -250,13 +312,17 @@ pub(super) fn show(ui: &mut egui::Ui, text: &str) -> Option<Action> {
                 ui.add_space(6.0);
             }
             Block::Figure { caption, file } => {
-                match FIGURES.iter().find(|(name, ..)| *name == file) {
-                    Some((name, _, bytes)) => {
-                        ui.add(
-                            egui::Image::from_bytes(format!("bytes://help/{name}"), *bytes)
-                                .max_width(width.min(640.0))
-                                .corner_radius(4.0),
-                        );
+                match FIGURES
+                    .iter()
+                    .find(|(name, ..)| *name == file)
+                    .and_then(|(name, _, bytes)| figure_texture(ui.ctx(), name, bytes))
+                {
+                    Some(texture) => {
+                        // Large figures, such as combined ones, may take the
+                        // page's width; plots are kept to their own.
+                        let size = texture.size_vec2();
+                        let shown = size * (width.min(size.x) / size.x);
+                        ui.add(egui::Image::new((texture.id(), shown)).corner_radius(4.0));
                     }
                     None => {
                         ui.colored_label(ui.visuals().error_fg_color, format!("No figure {file}"));
@@ -287,6 +353,34 @@ pub(super) fn show(ui: &mut egui::Ui, text: &str) -> Option<Action> {
         }
     }
     action
+}
+
+/// A figure's texture, decoded once and kept for the session.
+fn figure_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new(("help_figure", name));
+    if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
+        return Some(texture);
+    }
+    let image = decode_png(bytes)?;
+    let texture = ctx.load_texture(format!("help/{name}"), image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    Some(texture)
+}
+
+/// An 8-bit RGB or RGBA PNG, as the help figures are written.
+fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    let pixels = &buffer[..info.buffer_size()];
+    let size = [info.width as usize, info.height as usize];
+    match info.color_type {
+        png::ColorType::Rgb => Some(egui::ColorImage::from_rgb(size, pixels)),
+        png::ColorType::Rgba => Some(egui::ColorImage::from_rgba_unmultiplied(size, pixels)),
+        _ => None,
+    }
 }
 
 fn item(ui: &mut egui::Ui, marker: &str, text: &str) {
@@ -360,12 +454,25 @@ mod tests {
         });
     }
 
+    #[test]
+    fn every_figure_decodes() {
+        for (name, _, bytes) in FIGURES {
+            let image = decode_png(bytes).unwrap_or_else(|| panic!("{name} decodes"));
+            assert!(image.size[0] > 100 && image.size[1] > 100, "{name}");
+        }
+    }
+
     /// Every page's figures exist and every demo button names a demo view.
     #[test]
     fn pages_refer_only_to_figures_and_views_that_exist() -> anyhow::Result<()> {
         let views: Vec<_> = sensor_workbench::demo::views()?
             .into_iter()
             .map(|(name, _)| name)
+            .chain(
+                sensor_workbench::demo::figures()?
+                    .into_iter()
+                    .map(|(name, _)| name),
+            )
             .collect();
         let mut used = std::collections::BTreeSet::new();
         for page in PAGES {
@@ -406,13 +513,20 @@ mod tests {
         let write = std::env::var_os("HELP_FIGURES_WRITE").is_some();
         for (file, view, bytes) in FIGURES {
             let id = document.load_view(view)?;
-            let history = document.table_history(id).expect("a table view").clone();
-            let image = super::super::plot_display::draw_view(
-                &document.workspace,
-                &revision,
-                &history,
-                96.0,
-            )?;
+            let image = match document.figure_history(id) {
+                Some(figure) => super::super::combined_view::draw_figure(
+                    &document.workspace,
+                    &revision,
+                    &figure.settings(),
+                    96.0,
+                )?,
+                None => super::super::plot_display::draw_view(
+                    &document.workspace,
+                    &revision,
+                    document.table_history(id).expect("a table view"),
+                    96.0,
+                )?,
+            };
             let [width, height] = image.size;
             let rgb: Vec<u8> = image
                 .pixels

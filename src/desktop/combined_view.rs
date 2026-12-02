@@ -322,6 +322,38 @@ fn draw_job(
     Ok((prepared, cells, image, space.get(), problems.into_inner()))
 }
 
+/// Draw a combined figure at `dpi`, at its canvas size, as its tab would:
+/// for the help pages' figures.
+#[cfg(test)]
+pub(in crate::desktop) fn draw_figure(
+    workspace: &Path,
+    revision: &Revision,
+    settings: &FigureSettings,
+    dpi: f64,
+) -> Result<egui::ColorImage> {
+    let shared = SharedPlots::default();
+    let cells: Vec<PartCell> = settings
+        .parts
+        .cells
+        .iter()
+        .map(|cell| match cell {
+            None => Ok(PartCell::Blank),
+            Some(part) => prepare_part(workspace, revision, part, &shared)
+                .map(PartCell::Ready)
+                .map_err(|message| anyhow::anyhow!(message)),
+        })
+        .collect::<Result<_>>()?;
+    render_bitmap(
+        &CombinedFigure {
+            settings,
+            cells: &cells,
+            space: None,
+            problems: None,
+        },
+        dpi,
+    )
+}
+
 /// Prepare a part's plot: its table from its steps, then its series, or the
 /// series a view tab or another figure already prepared for the same data.
 pub(in crate::desktop) fn prepare_part(

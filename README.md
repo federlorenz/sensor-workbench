@@ -13,13 +13,17 @@ or Wayland and OpenGL support. From the project directory run:
 cargo run --locked
 ```
 
-**Help → Help…** opens short guides to scanning, sources and metadata,
-tables, plots, aggregation, and exports and saving, beside your work.
+**Help → Help…** opens guides beside your work: getting started,
+scanning files, sources and metadata, tables, calculated columns, time
+and time zones, plots, plot types, panels and combined figures,
+aggregation, and exports and saving.
 **Help → Open demo dataset** opens a small dataset built into the app:
 particle monitors logging PM2.5 every 3 minutes at two sites for a day,
 and a climate logger in an Excel workbook, with saved views (named
-"Help: …") that the guides open from their **Open in the demo** buttons
-and draw their figures from. The demo is unpacked into a folder of its
+"Help: …"), one for each plot type, a panel plot and an edited table, and
+two combined figures (a grid and an overlay with a second Y axis), which
+the guides open from their **Open in the demo** buttons and draw their
+figures from. The demo is unpacked into a folder of its
 own under the system's temporary folder and scanned there, so it opens
 the same wherever the app runs; it never needs saving, and **Save
 dataset** keeps a copy. It replaces the open dataset, after asking

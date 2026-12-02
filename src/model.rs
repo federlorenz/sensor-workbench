@@ -2194,6 +2194,23 @@ impl Document {
         Ok(())
     }
 
+    /// Keep `history` as a saved combined figure named `name`, replacing
+    /// any saved view of that name.
+    pub fn add_saved_figure(
+        &mut self,
+        name: &str,
+        history: crate::combined::FigureHistory,
+    ) -> Result<()> {
+        let name = name.trim();
+        ensure!(!name.is_empty(), "Enter a figure name");
+        history.validate()?;
+        self.saved_tables.remove(name);
+        self.saved_coverages.remove(name);
+        self.saved_coverage_settings.remove(name);
+        self.saved_figures.insert(name.to_owned(), history);
+        Ok(())
+    }
+
     pub fn delete_table(&mut self, name: &str) -> Result<()> {
         self.saved_tables
             .remove(name)

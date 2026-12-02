@@ -4063,7 +4063,7 @@ impl Desktop {
             .show(ctx, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_width(170.0);
+                        ui.set_width(200.0);
                         for (index, help_page) in help::PAGES.iter().enumerate() {
                             if ui
                                 .selectable_label(page == index, help_page.title)
@@ -4310,6 +4310,14 @@ mod table_tests {
         // A view without a plot shows its table.
         app.open_demo(&ctx, Some(demo::TABLE_VIEW.into()));
         assert!(app.table_display() == ViewDisplay::Table);
+        // A combined figure opens as a figure tab.
+        app.open_demo(&ctx, Some(demo::GRID_FIGURE.into()));
+        let doc = app.document.as_ref().unwrap();
+        assert!(
+            doc.figure_history(doc.active_view()).is_some(),
+            "{}",
+            app.status
+        );
         assert!(!app.has_unsaved_changes());
         // With changes to another dataset, it asks first.
         app.close_dataset();

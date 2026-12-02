@@ -1,35 +1,50 @@
 # Plots
 
-Every view can also be shown as a plot: use the display icon beside **Undo** and **Redo** to switch between **Table** and **Plot**. The plot draws the table as it is after its filters, calculations and aggregation.
+Every view can also be shown as a plot: use the display icon beside **Undo** and **Redo** to switch between **Table** and **Plot**. The plot draws the table as it is after its filters, calculations and aggregation, so to plot hourly means, aggregate first and plot the result.
 
 ## Making a plot
 
-In the right sidebar, **General** sets the plot type and its axes, and **Grouping** gives each group, such as each site, its own colour. Press **Apply** in a section to draw it.
+The right sidebar sets up the plot, one section at a time. Each section has its own **Apply**, and each applied section is a step, so **Undo** reaches it and a saved view keeps it.
+
+1. **General**: the plot type, and its axes: the X and Y columns, or the columns each type asks for. A section that can't draw says what is missing, such as "Select a datetime X column".
+2. **Grouping**: columns whose values give each group its own colour and legend entry, such as `site`. Several columns give one group per combination.
+3. Everything else is optional, and has sensible defaults.
 
 ![PM2.5 at the demo's two sites: a line plot grouped by site.](pm25-by-site.png)
 
 [[demo: Help: PM2.5 by site]]
 
-## Plot types
+## The sections
 
-- **Line**: readings over time, or over numbers such as the hour of day. A line breaks where a reading is missing or comes later than expected, and a reading with no neighbour is drawn as a dot.
-- **Scatter**: one column against another, with an optional 1:1 line, fitted line, or Bland–Altman agreement plot.
-- **Box**: the spread of readings in each category.
-- **Bar**: a statistic for each category, with optional error bars.
-- **Histogram**: how often values occur, or an exceedance curve.
-- **Heatmap**: a statistic in a grid, such as hour of day against weekday.
-- **Paired** and **Events**: lines per pair across conditions, and readings around events such as cooking starting.
+- **General**: plot type and axes. See **Plot types** for what each type takes.
+- **Grouping**: colour by one or more columns.
+- **Axes**: axis limits (empty keeps them automatic), **Log X** and **Log Y**, and, with panels, **Share X range** and **Share Y range**.
+- **Reference lines**: lines at fixed values, such as a guideline of 15 µg/m³: horizontal at a Y value, vertical at an X value (a date and time on a time axis), or a shaded range when **To** is filled in. Each has a colour, dash and optional label.
+- **Legend**: its position, inside or outside the plot, and columns.
+- **Visual**: the canvas width and height, the PNG export DPI, and date labelling on time axes.
+- **Canvas**: major and minor gridlines.
+- **Components**: what the plot type draws beyond its basic marks: bands around lines, fitted lines, histogram bins, error bars, box outliers, event windows and more.
+- **Panel**: split the plot into panels. See **Panels and combined figures**.
+- **Style**: how every part looks: fonts, sizes and colours of text, axis titles and tick labels, number and date formats, the palette, each series' colour, line, marker and legend name, and the parts of each plot type.
+- **History**: the view's steps, shared with the left sidebar.
 
-![PM2.5 at each demo site as a box plot.](pm25-distribution.png)
+## Lines and gaps
 
-[[demo: Help: PM2.5 distribution]]
+A line plot joins each group's readings in time order. It breaks where a reading is missing, or where the next reading comes later than expected: more than the column's usual interval (the commonest spacing between its readings in each source), plus a quarter. A reading with no neighbour within that is drawn as a dot, so gaps in the logging show. **Components → Hide isolated values** leaves those out instead, as Matplotlib's plain line style does.
 
-## Appearance
+Long logs draw quickly: each line keeps only the readings that change what a pixel shows.
 
-- **Axes**: limits and log scales. **Reference lines**: lines or shaded ranges at fixed values, such as a guideline.
-- **Legend**, **Visual** (size and export resolution), **Canvas** (gridlines), **Components** (bands, markers, bins) and **Style** (fonts, colours, palettes, line widths).
-- **Panel**: split the plot into panels by a grouping column. **Design panels…** arranges them.
+## Style
 
-To put several views' plots into one figure, right-click a view tab and choose **Combine with…**.
+**Style** has a list of the plot's parts, grouped as **Canvas**, **Text and axes**, **Series**, **Legend**, **Plot parts** and **Panels**, showing only what the plot draws. Pick a part to set its look:
 
-> Plot settings are steps too, so **Undo** reaches them, and a saved view keeps its plot.
+- **All text** sets the font and colour every other text starts from.
+- **X axis** and **Y axis** set the axis titles (empty for the automatic title), ticks, number format and date format (`%H:%M`, `%d %b`).
+- **All series** sets the palette (**Default**, **Okabe–Ito** for colour vision deficiency, **Greyscale**, **Viridis**) and the line width, marker and opacity every series starts from; **Each series** sets one series' colour and legend name.
+- Typed text takes `\n` for a new line and `²` for a character by its code, so `PM₂.₅` gives PM₂.₅.
+
+## Exporting
+
+**Export** in the right sidebar saves the plot as applied: **PNG…** at the DPI set under **Visual**, or **SVG…** for editing in a drawing program. The default is 640 × 480 at 100 DPI, in DejaVu Sans with Matplotlib's colours. The preview on screen fits the pane; exports use the canvas size.
+
+> Changing appearance (legend, style, axes, components) redraws without reading the table again, so it is quick even for large datasets.
