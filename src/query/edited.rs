@@ -746,6 +746,18 @@ fn cast_value(to: &ColumnCast, value: &Value, clock: Option<&Clock>) -> Value {
             .ok()
             .filter(|number| number.is_finite())
             .map_or(Value::Missing, Value::Number),
+        (ColumnCast::Number, Value::Bool(value)) => Value::Number(f64::from(u8::from(*value))),
+        (ColumnCast::Text, Value::Bool(value)) => Value::Text(value.to_string()),
+        (ColumnCast::Text, Value::Duration(millis)) => {
+            Value::Text(crate::duration::display(*millis))
+        }
+        (ColumnCast::Duration, Value::Text(text)) => {
+            crate::duration::parse(text).map_or(Value::Missing, Value::Duration)
+        }
+        (ColumnCast::Boolean, Value::Text(text)) => {
+            crate::dataset::parse_bool(text).map_or(Value::Missing, Value::Bool)
+        }
+        (ColumnCast::Boolean, Value::Number(number)) => Value::Bool(*number != 0.0),
         _ => Value::Missing,
     }
 }
@@ -1462,5 +1474,46 @@ impl EditedTable {
             Ok(())
         })?;
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn casts_read_true_false_and_durations_and_write_them_as_text() {
+        let text = |text: &str| Value::Text(text.into());
+        let cast = |to, value: &Value| cast_value(&to, value, None);
+        for (written, read) in [("Yes", true), (" off ", false), ("1", true), ("F", false)] {
+            assert_eq!(cast(ColumnCast::Boolean, &text(written)), Value::Bool(read));
+        }
+        assert_eq!(cast(ColumnCast::Boolean, &text("maybe")), Value::Missing);
+        assert_eq!(
+            cast(ColumnCast::Boolean, &Value::Number(0.0)),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            cast(ColumnCast::Boolean, &Value::Number(2.5)),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            cast(ColumnCast::Number, &Value::Bool(true)),
+            Value::Number(1.0)
+        );
+        assert_eq!(cast(ColumnCast::Text, &Value::Bool(false)), text("false"));
+        let ninety_minutes = Value::Duration(90 * crate::duration::MINUTE_MS);
+        for written in ["1:30:00", "0d 01:30:00", "90m", "1.5h"] {
+            assert_eq!(cast(ColumnCast::Duration, &text(written)), ninety_minutes);
+        }
+        assert_eq!(cast(ColumnCast::Duration, &text("later")), Value::Missing);
+        assert_eq!(cast(ColumnCast::Text, &ninety_minutes), text("0d 01:30:00"));
+        assert_eq!(
+            cast(
+                ColumnCast::Duration,
+                &cast(ColumnCast::Text, &ninety_minutes)
+            ),
+            ninety_minutes
+        );
     }
 }

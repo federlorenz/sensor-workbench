@@ -317,6 +317,7 @@ enum Unsaved {
 #[derive(Clone, Copy)]
 enum DatasetDialog {
     Scan,
+    Import,
     Open,
     Save,
     OpenDataset,
@@ -328,6 +329,7 @@ impl DatasetDialog {
     fn label(self) -> &'static str {
         match self {
             Self::Scan => "Scan folder",
+            Self::Import => "Import CSV or Excel…",
             Self::Open => "Open view",
             Self::Save => "Save view",
             Self::OpenDataset => "Open dataset",
@@ -355,6 +357,12 @@ enum Finished {
     Inspected(Vec<Vec<String>>),
     SchemasChecked(Vec<ingest::SchemaCheck>),
     ImportDraft(String),
+    /// The file read for the import screen, with the first choices, or
+    /// without when only the grouping changed.
+    ImportRead(
+        Box<ingest::table_import::Inspection>,
+        Option<Box<ingest::table_import::ImportPlan>>,
+    ),
     Opened(Document, Box<Revision>, Option<project::ProjectWorkspace>),
     Merged(Dataset),
     DatasetSaved(PathBuf),
@@ -388,6 +396,7 @@ mod background;
 mod combined_view;
 mod coverage_view;
 mod help;
+mod import_form;
 mod plot_controls;
 mod plot_display;
 mod plot_fonts;
@@ -497,6 +506,7 @@ struct Desktop {
     import_again: bool,
     /// The help page shown, while the help window is open.
     help_page: Option<usize>,
+    import_form: import_form::ImportForm,
     /// The demo view to show once the demo dataset has opened.
     demo_view: Option<String>,
     document_path: String,
@@ -964,6 +974,7 @@ impl Default for Desktop {
             verify_scan_contents: false,
             import_again: false,
             help_page: None,
+            import_form: Default::default(),
             demo_view: None,
             document_path: "sensor-view.json".into(),
             project_path: "sensor-dataset.swb".into(),
@@ -1393,6 +1404,9 @@ impl Desktop {
                 appended,
             }) => {
                 let (scan, appended) = (*scan, appended.map(|revision| *revision));
+                if matches!(self.dataset_dialog, Some(DatasetDialog::Import)) {
+                    self.dataset_dialog = None;
+                }
                 self.attention = None;
                 self.sources_open = true;
                 if repaired && self.document.is_some() {
@@ -1522,6 +1536,10 @@ impl Desktop {
                     attention.checks = checks;
                 }
                 self.status = "Schema checks complete.".into();
+            }
+            Ok(Finished::ImportRead(inspection, plan)) => {
+                self.import_form.read(*inspection, plan.map(|plan| *plan));
+                self.status = "Read the file. Check each column, then import it.".into();
             }
             Ok(Finished::Proposed(proposal)) => {
                 self.proposal = proposal;
@@ -1722,8 +1740,99 @@ impl Desktop {
         settings: impl FnOnce() -> Result<ScanSettings> + Send + 'static,
     ) {
         let verify_contents = self.verify_scan_contents;
+        // Missions already in the dataset are skipped when appending.
+        let known_missions: BTreeSet<String> = self
+            .revision
+            .as_ref()
+            .filter(|_| repair.is_none() && self.document.is_some() && !self.import_again)
+            .map(|revision| {
+                revision
+                    .sources
+                    .iter()
+                    .filter(|source| source.schema.sums_export.is_some())
+                    .filter_map(|source| source.tags.get("mission_id"))
+                    .map(|id| id.to_uppercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pending = Arc::clone(&self.processor_choice);
+        let ask_repaint = ctx.clone();
+        let repaired = repair.is_some();
+        let scan_cache = cache.clone();
+        self.run_scan_job(
+            ctx,
+            cache,
+            repaired,
+            "Scanning source logs…",
+            move |cancellation, progress| {
+                let asking = Arc::clone(cancellation);
+                // Runs on the scan thread: show the question and wait for the answer.
+                let choose_processors =
+                    move |question: &ingest::ProcessorQuestion| -> Result<Vec<String>> {
+                        let (reply, answer) = mpsc::channel();
+                        *pending.lock().expect("processor choice") = Some(ProcessorChoice {
+                            selected: vec![true; question.processors.len()],
+                            question: question.clone(),
+                            reply,
+                        });
+                        ask_repaint.request_repaint();
+                        loop {
+                            match answer.recv_timeout(std::time::Duration::from_millis(200)) {
+                                Ok(Some(chosen)) => return Ok(chosen),
+                                Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    asking.cancel()
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) if !asking.requested() => {
+                                    continue
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                            pending.lock().expect("processor choice").take();
+                            ask_repaint.request_repaint();
+                            anyhow::bail!(ingest::ScanCancelled);
+                        }
+                    };
+                let settings = settings()?;
+                ingest::scan_with_options(
+                    &settings.root,
+                    &scan_cache,
+                    &settings.config,
+                    ingest::ScanOptions {
+                        metadata: &settings.metadata,
+                        all_variables: settings.all_variables,
+                        source_time_zone: settings.source_time_zone,
+                        median_gap_length: settings.median_gap_length,
+                        repair: repair.as_ref(),
+                        verify_contents,
+                        choose_processors: Some(&choose_processors),
+                        known_missions: Some(&known_missions),
+                        mission_progress: Some(progress),
+                    },
+                    cancellation,
+                    progress,
+                )
+            },
+        );
+    }
+
+    /// Run a scan, or an import (`produce`) into the scan cache `cache`,
+    /// with its progress and cancellation; then add the sources to the open
+    /// dataset, unless `repaired`.
+    fn run_scan_job(
+        &mut self,
+        ctx: &egui::Context,
+        cache: PathBuf,
+        repaired: bool,
+        status: &str,
+        produce: impl FnOnce(
+                &Arc<ingest::ScanCancellation>,
+                &(dyn Fn(ingest::ScanProgress) + Sync),
+            ) -> Result<Revision>
+            + Send
+            + 'static,
+    ) {
         let import_again = self.import_again;
-        let active = if repair.is_none() && self.document.is_some() {
+        let active = if !repaired && self.document.is_some() {
             self.revision.clone().map(|revision| {
                 (
                     self.revision_cache.clone(),
@@ -1740,73 +1849,13 @@ impl Desktop {
         let cancellation = Arc::new(ingest::ScanCancellation::default());
         self.scan_cancellation = Some(Arc::clone(&cancellation));
         let repaint = ctx.clone();
-        // Missions already in the dataset are skipped when appending.
-        let known_missions: BTreeSet<String> = active
-            .as_ref()
-            .filter(|_| !import_again)
-            .map(|(_, revision, _)| {
-                revision
-                    .sources
-                    .iter()
-                    .filter(|source| source.schema.sums_export.is_some())
-                    .filter_map(|source| source.tags.get("mission_id"))
-                    .map(|id| id.to_uppercase())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let pending = Arc::clone(&self.processor_choice);
-        let asking = Arc::clone(&cancellation);
-        let ask_repaint = ctx.clone();
-        // Runs on the scan thread: show the question and wait for the answer.
-        let choose_processors = move |question: &ingest::ProcessorQuestion| -> Result<Vec<String>> {
-            let (reply, answer) = mpsc::channel();
-            *pending.lock().expect("processor choice") = Some(ProcessorChoice {
-                selected: vec![true; question.processors.len()],
-                question: question.clone(),
-                reply,
-            });
-            ask_repaint.request_repaint();
-            loop {
-                match answer.recv_timeout(std::time::Duration::from_millis(200)) {
-                    Ok(Some(chosen)) => return Ok(chosen),
-                    Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => asking.cancel(),
-                    Err(mpsc::RecvTimeoutError::Timeout) if !asking.requested() => continue,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                }
-                pending.lock().expect("processor choice").take();
-                ask_repaint.request_repaint();
-                anyhow::bail!(ingest::ScanCancelled);
-            }
+        let send = std::sync::Mutex::new(send);
+        let progress = move |event: ingest::ScanProgress| {
+            let _ = send.lock().expect("scan progress").send(event);
+            repaint.request_repaint();
         };
-        let mission_send = send.clone();
-        let mission_repaint = ctx.clone();
-        let mission_progress = move |event: ingest::ScanProgress| {
-            let _ = mission_send.send(event);
-            mission_repaint.request_repaint();
-        };
-        self.run(ctx, "Scanning source logs…", move || {
-            let settings = settings()?;
-            let scan = ingest::scan_with_options(
-                &settings.root,
-                &cache,
-                &settings.config,
-                ingest::ScanOptions {
-                    metadata: &settings.metadata,
-                    all_variables: settings.all_variables,
-                    source_time_zone: settings.source_time_zone,
-                    median_gap_length: settings.median_gap_length,
-                    repair: repair.as_ref(),
-                    verify_contents,
-                    choose_processors: Some(&choose_processors),
-                    known_missions: Some(&known_missions),
-                    mission_progress: Some(&mission_progress),
-                },
-                &cancellation,
-                |event| {
-                    let _ = send.send(event);
-                    repaint.request_repaint();
-                },
-            )?;
+        self.run(ctx, status, move || {
+            let scan = produce(&cancellation, &progress)?;
             let workspace = cache.canonicalize()?;
             let appended = match active {
                 Some((target, current, _keep_alive)) if !scan.sources.is_empty() => {
@@ -1824,7 +1873,7 @@ impl Desktop {
             Ok(Finished::Scanned {
                 workspace,
                 scan: Box::new(scan),
-                repaired: repair.is_some(),
+                repaired,
                 appended: appended.map(Box::new),
             })
         });
@@ -1927,6 +1976,10 @@ impl Desktop {
             self.save_dataset(ctx, parent);
             return;
         }
+        if matches!(dialog, DatasetDialog::Import) {
+            self.import_dialog(ctx, parent);
+            return;
+        }
         let response = egui::Modal::new(egui::Id::new("dataset_dialog")).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 40.0).clamp(280.0, 620.0));
             ui.heading(dialog.label());
@@ -1956,6 +2009,7 @@ impl Desktop {
                                 PathDialog::Save("json"),
                             ),
                             DatasetDialog::Scan
+                            | DatasetDialog::Import
                             | DatasetDialog::Merge
                             | DatasetDialog::SaveDataset => unreachable!(),
                         };
@@ -1980,7 +2034,7 @@ impl Desktop {
                         DatasetDialog::OpenDataset => {
                             project::is_project_path(Path::new(self.project_path.trim()))
                         }
-                        DatasetDialog::SaveDataset => unreachable!(),
+                        DatasetDialog::SaveDataset | DatasetDialog::Import => unreachable!(),
                         DatasetDialog::Save => {
                             self.document.is_some()
                                 && !self.document_path.trim().is_empty()
@@ -2043,7 +2097,7 @@ impl Desktop {
                         Ok(Finished::Opened(doc, Box::new(revision), Some(workspace)))
                     });
                 }
-                DatasetDialog::SaveDataset => unreachable!(),
+                DatasetDialog::SaveDataset | DatasetDialog::Import => unreachable!(),
                 DatasetDialog::Save => {
                     if let Some(doc) = self.document.clone() {
                         self.saving_form = self
@@ -3714,6 +3768,7 @@ impl eframe::App for Desktop {
                     ui.menu_button("Dataset", |ui| {
                         for dialog in [
                             DatasetDialog::Scan,
+                            DatasetDialog::Import,
                             DatasetDialog::OpenDataset,
                             DatasetDialog::SaveDataset,
                             DatasetDialog::Merge,
@@ -3966,7 +4021,7 @@ impl eframe::App for Desktop {
                                 ui.weak(if self.document.is_some() {
                                     "Use the New icon in the left sidebar to open a view."
                                 } else {
-                                    "Scan sensor logs or open a saved dataset."
+                                    "Scan sensor logs, import a CSV or Excel file, or open a saved dataset."
                                 });
                             });
                             return;
@@ -4097,8 +4152,22 @@ impl Desktop {
                 });
             });
         self.help_page = open.then_some(page);
-        if let Some(help::Action::OpenDemo(view)) = action {
-            self.open_demo(ctx, (!view.is_empty()).then_some(view));
+        match action {
+            Some(help::Action::OpenDemo(view)) => {
+                self.open_demo(ctx, (!view.is_empty()).then_some(view));
+            }
+            Some(help::Action::ImportDemo(file)) => {
+                match sensor_workbench::demo::import_file(&sensor_workbench::demo::folder(), &file)
+                {
+                    Ok(path) => {
+                        self.import_form.path = path.to_string_lossy().into_owned();
+                        self.dataset_dialog = Some(DatasetDialog::Import);
+                        self.read_import_file(ctx, None, false);
+                    }
+                    Err(error) => self.show_error(error),
+                }
+            }
+            None => {}
         }
     }
 

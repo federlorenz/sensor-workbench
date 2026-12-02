@@ -5,8 +5,9 @@
 //! The subset: `#`, `##` and `###` headings; paragraphs; `- ` bullets and
 //! `1. ` numbered items (indented lines continue them); `> ` tips; a figure
 //! on a line of its own, `![Caption](name.png)`; a button that opens the
-//! demo at a view, `[[demo: View name]]`; and, within text, `**strong**`
-//! and `` `code` ``.
+//! demo at a view, `[[demo: View name]]`; a button that opens **Import CSV
+//! or Excel…** with one of the demo's files, `[[import: file.csv]]`; and,
+//! within text, `**strong**` and `` `code` ``.
 
 use eframe::egui;
 
@@ -24,6 +25,10 @@ pub(super) const PAGES: &[Page] = &[
     Page {
         title: "Scanning files",
         text: include_str!("../../help/scanning.md"),
+    },
+    Page {
+        title: "Importing a CSV or Excel file",
+        text: include_str!("../../help/importing.md"),
     },
     Page {
         title: "Sources and metadata",
@@ -135,8 +140,13 @@ pub(super) enum Block {
     Bullet(String),
     Numbered(String, String),
     Tip(String),
-    Figure { caption: String, file: String },
+    Figure {
+        caption: String,
+        file: String,
+    },
     Demo(String),
+    /// A button opening **Import CSV or Excel…** with a demo file.
+    Import(String),
 }
 
 /// The blocks of a page's text.
@@ -188,6 +198,8 @@ pub(super) fn parse(text: &str) -> Vec<Block> {
             }
         } else if let Some(view) = demo(trimmed) {
             Block::Demo(view.into())
+        } else if let Some(file) = import(trimmed) {
+            Block::Import(file.into())
         } else {
             Block::Paragraph(continued(trimmed.into(), false))
         };
@@ -203,6 +215,7 @@ fn is_block_start(line: &str) -> bool {
         || numbered(line).is_some()
         || figure(line).is_some()
         || demo(line).is_some()
+        || import(line).is_some()
 }
 
 fn numbered(line: &str) -> Option<(&str, &str)> {
@@ -220,6 +233,10 @@ fn figure(line: &str) -> Option<(&str, &str)> {
 
 fn demo(line: &str) -> Option<&str> {
     Some(line.strip_prefix("[[demo:")?.strip_suffix("]]")?.trim())
+}
+
+fn import(line: &str) -> Option<&str> {
+    Some(line.strip_prefix("[[import:")?.strip_suffix("]]")?.trim())
 }
 
 /// Text with `**strong**` and `` `code` `` runs, laid out to wrap. The
@@ -278,6 +295,8 @@ fn rich(ui: &egui::Ui, text: &str, style: egui::TextStyle) -> egui::text::Layout
 /// What a page asks the app to do.
 pub(super) enum Action {
     OpenDemo(String),
+    /// Open **Import CSV or Excel…** with one of the demo's files.
+    ImportDemo(String),
 }
 
 /// Draw a page's blocks.
@@ -347,6 +366,19 @@ pub(super) fn show(ui: &mut egui::Ui, text: &str) -> Option<Action> {
                     .clicked()
                 {
                     action = Some(Action::OpenDemo(view));
+                }
+                ui.add_space(6.0);
+            }
+            Block::Import(file) => {
+                if ui
+                    .button(format!("▶ Import the demo's {file}"))
+                    .on_hover_text(format!(
+                        "Opens Import CSV or Excel… with the demo's file {file}, read and ready \
+                         to check."
+                    ))
+                    .clicked()
+                {
+                    action = Some(Action::ImportDemo(file));
                 }
                 ui.add_space(6.0);
             }
@@ -462,7 +494,8 @@ mod tests {
         }
     }
 
-    /// Every page's figures exist and every demo button names a demo view.
+    /// Every page's figures exist, every demo button names a demo view and
+    /// every import button a demo file.
     #[test]
     fn pages_refer_only_to_figures_and_views_that_exist() -> anyhow::Result<()> {
         let views: Vec<_> = sensor_workbench::demo::views()?
@@ -495,6 +528,13 @@ mod tests {
                     Block::Demo(view) => {
                         assert!(views.contains(&view.as_str()), "{}: {view}", page.title)
                     }
+                    Block::Import(file) => assert!(
+                        sensor_workbench::demo::IMPORTS
+                            .iter()
+                            .any(|(name, _)| *name == file),
+                        "{}: {file}",
+                        page.title
+                    ),
                     _ => {}
                 }
             }

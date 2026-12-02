@@ -40,15 +40,19 @@ pub enum ColumnCast {
     Duration,
     /// Text such as `2026-05-12 12:00:12` to datetimes, on the table's clock.
     Datetime,
+    /// Text such as `true`, `no` or `1`, and numbers (zero is false), to
+    /// true/false.
+    Boolean,
 }
 
 impl ColumnCast {
     /// The datatypes a column of `kind` can be cast to.
     pub fn for_source(kind: FieldKind) -> &'static [Self] {
         match kind {
-            FieldKind::Number => &[Self::Text, Self::Duration],
-            FieldKind::Text => &[Self::Number, Self::Datetime],
-            FieldKind::Duration => &[Self::Number],
+            FieldKind::Number => &[Self::Text, Self::Duration, Self::Boolean],
+            FieldKind::Text => &[Self::Number, Self::Datetime, Self::Duration, Self::Boolean],
+            FieldKind::Duration => &[Self::Number, Self::Text],
+            FieldKind::Boolean => &[Self::Text, Self::Number],
             _ => &[],
         }
     }
@@ -59,6 +63,7 @@ impl ColumnCast {
             Self::Number => "Number",
             Self::Duration => "Duration",
             Self::Datetime => "Datetime",
+            Self::Boolean => "True/false",
         }
     }
 
@@ -68,6 +73,7 @@ impl ColumnCast {
             Self::Number => FieldKind::Number,
             Self::Duration => FieldKind::Duration,
             Self::Datetime => FieldKind::Timestamp,
+            Self::Boolean => FieldKind::Boolean,
         }
     }
 }

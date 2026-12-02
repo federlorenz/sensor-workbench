@@ -15,7 +15,7 @@ The left sidebar's sections each change the table and record a step when you pre
 - **Add column**: an empty text, number, true/false, datetime or duration column, to fill with **Map column values**.
 - **Map column values**: set a column's values where conditions hold, such as `period = evening` where the hour is from 17 to 22.
 - **Calculate column values**: a new column from an expression over the others. See **Calculated columns**.
-- **Cast column values**: change a column's type, such as text to numbers or datetimes, or durations to numbers of hours.
+- **Cast column values**: change a column's type, such as text to numbers, datetimes, true/false or durations (an imported file's true/false, duration and datetime measurements are text until cast), numbers to true/false, or durations to numbers of hours.
 - **Aggregate**: summaries by group and time window. See **Aggregation**.
 - **Filters**: keep or remove rows.
 - **Sort**: by one column, rising or falling.

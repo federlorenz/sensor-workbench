@@ -97,6 +97,9 @@ demo's views or how plots are drawn, draw them again with
    contents** to hash every candidate source file. A verification scan still
    reuses valid Parquet imports. Up to four files are processed concurrently,
    and sources and issues are published in discovery order.
+   To import a single CSV or Excel file without a schema, choose
+   **Dataset → Import CSV or Excel…** instead (see
+   [Import CSV or Excel](#import-csv-or-excel)).
 2. Select **Main view** to browse the imported records. Choose **New → Full View**
    to start with all measurements and metadata, or **New → Simplified View**
    to start with identifier, timestamp, elapsed, start, end, length, scan tags, user-added
@@ -777,12 +780,17 @@ demo's views or how plots are drawn, draw them again with
    Use **Tools → Export table…** to export the current table as CSV.
    **Add column** inserts an empty text, numeric, boolean or datetime column. **Map column
    values** sets a column from typed conditions, with AND evaluated before OR.
-   **Cast column values** turns numbers into text or into durations (read as
-   hours), text into numbers or into datetimes (written as for datetime
+   **Cast column values** turns numbers into text, into durations (read as
+   hours) or into true/false (zero is false), text into true/false (`true`,
+   `yes`, `y`, `t`, `on` or `1`, and `false`, `no`, `n`, `f`, `off` or `0`,
+   ignoring case), into durations (`2:30:00`, `1d 02:00:00`, `90m`, `2.5h`),
+   into numbers or into datetimes (written as for datetime
    metadata and read on the table's clock; text with an offset is that
    instant, shown on the table's clock, so in a Dar es Salaam table
    `2026-05-12T09:00Z` and `2026-05-12 12:00` are the same),
-   and durations into numbers of hours. As for datetime metadata, in a
+   durations into numbers of hours or into text (`0d 02:30:00`), and
+   true/false into text or into 1 and 0. Text that can't be read as the
+   chosen type casts to a blank. As for datetime metadata, in a
    **Source local time** table a clock time the source's clocks skipped or
    repeated, such as `2026-10-25 01:30` in London, names no single instant
    and casts to a blank; write the offset (`+01:00` or `+00:00`) to say
@@ -1068,6 +1076,69 @@ times sorted.
 Browse buttons open system folder, open-file, or save-file dialogs. You can
 also type a path directly. On Linux, the dialogs use an XDG Desktop Portal
 backend that supports file selection, with Zenity available as a fallback.
+
+## Import CSV or Excel
+
+**Dataset → Import CSV or Excel…** imports one `.csv`, `.txt`, `.tsv` or
+`.xlsx` file (one worksheet) without a schema. **Read file** reads the whole
+file and shows an import screen:
+
+- The layout, detected from the first rows and corrected here before
+  **Read again**: the **Delimiter** (comma, semicolon, tab or bar), the
+  one-based **Header row** (rows above it are skipped), **Decimal comma**,
+  the **Blank values** besides empty cells (`NA`, `N/A`, `NaN`, `null` and
+  `None` to start with, ignoring case) and a **Datetime format** to try
+  first, in chrono's notation. ISO 8601, day-first and month-first dates
+  with `/`, `-` or `.`, and a few other layouts are tried; when every date
+  could be either, day-first wins.
+- A row per column: sample values and blanks, the **Type** (**Datetime**,
+  **Number**, **True/false**, **Duration** or **Text**, the strictest that
+  reads all but one in a hundred values, with the datetime layout shown),
+  the **Role**, the dataset **Name** and **Unit** (a unit in brackets in the
+  column name, as in `PM2.5 (µg/m³)`, is split off), and **Problems** in
+  red, with the first rows affected on hover.
+- Roles: one **Timestamp**; an **Identifier**, one source per value; a
+  **Sensor**, one sensor type per value; **Measurement**; **Metadata**, each
+  source's first value; or **Ignore**. Columns named `identifier` and
+  `sensor` take those roles, a column named like a timestamp (or else the
+  first datetime column) is the timestamp, columns whose value never changes
+  within a source are suggested as metadata, and empty columns are ignored.
+  Choosing another identifier or sensor column reads the file again to
+  count the sources.
+- Without an identifier column the file is one source, named after the
+  file; without a sensor column every source has the **Sensor type**
+  entered. With both, each identifier and sensor pair is a source, and an
+  identifier with several sensor types is named with it, as in
+  `H01 · particle`. Each sensor type is a generated schema with only the
+  measurement columns that have values in its rows; its columns are named
+  `particle_PM2.5` and so on, and merge with a sensor type of the same name
+  already in the dataset.
+- **Timestamps without an offset are in** (an IANA zone, UTC when blank),
+  **Sources time zone**, metadata tags, the **Cache folder** and, with a
+  dataset open, **Import files already in the dataset again**.
+- A line saying what the import will make, such as "Will create 8 sources
+  of 2 sensor types (climate: 4 sources, 2 columns; particle: 4 sources,
+  3 columns) from 1,536 rows."
+
+**Import** stores the readings in the cache as Parquet, as a scan does,
+with each source's rows in time order, and opens **Sources** (or adds the
+sources to the open dataset, with the same duplicate, type and identifier
+rules as adding a scan). **Needs attention** lists rows left out (no
+readable timestamp, a local time the clock skipped, no identifier or
+sensor), measurement values left blank because they don't fit their type,
+and metadata that changes within a source. Measurements are numbers or
+text: datetime, true/false and duration columns are checked, written as
+`2026-11-02 06:00:00+03:00`, `true` or `0d 01:30:00` and stored as text for
+**Cast column values** to turn into their type in a view. Metadata can be a
+number, a datetime or text; values that don't fit are kept and listed, as
+for a scan.
+
+**Save settings** writes the screen's choices to the **Settings file**
+(TOML); **Apply saved settings** reads it, reads the file again with its
+layout and applies each column's choices by its name in the file. The demo
+includes `households.csv`, long-format readings from four households with
+`particle` and `climate` sensors; **Help → Importing a CSV or Excel file**
+opens the import screen with it.
 
 ## Import options
 
