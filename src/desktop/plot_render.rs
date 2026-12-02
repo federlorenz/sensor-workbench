@@ -4826,14 +4826,15 @@ mod tests {
                 2,
             )?;
         }
-        assert!(pixels
-            .chunks_exact(3)
+        let (colors, _) = pixels.as_chunks::<3>();
+        assert!(colors
+            .iter()
             .enumerate()
-            .any(|(i, color)| i / 80 == 50 && color == [255, 0, 0]));
-        assert!(pixels
-            .chunks_exact(3)
+            .any(|(i, color)| i / 80 == 50 && *color == [255, 0, 0]));
+        assert!(colors
+            .iter()
             .enumerate()
-            .all(|(i, color)| (23..=77).contains(&(i / 80)) || color == [255, 255, 255]));
+            .all(|(i, color)| (23..=77).contains(&(i / 80)) || *color == [255, 255, 255]));
         Ok(())
     }
 
