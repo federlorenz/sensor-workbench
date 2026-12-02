@@ -1478,7 +1478,8 @@ cargo packager --profile dist --formats deb,appimage   # or app,dmg / nsis
 The installers land in `target/packages`. The `dist` profile is `release`
 with whole-program optimisation and stripped symbols: a smaller, faster
 app, but a much slower build, so tests keep using `release`. The icon is
-`assets/icon/icon.png` (1024 px); the window uses `assets/icon/icon-256.png`.
+`assets/icon/icon.png` (1024 px), with `icon.icns` made from it for macOS;
+the window uses `assets/icon/icon-256.png`.
 
 `.github/workflows/release.yml` does this on GitHub Actions. Pushing a tag
 such as `v0.2.0` runs the tests (on Linux, which a release needs, and on

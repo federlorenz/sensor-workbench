@@ -61,7 +61,7 @@ Sensor Workbench reads folders of sensor logfiles (CSV and Excel files from \
 loggers, and SUMs export zips) or a single CSV or Excel file, imports the \
 readings into a fast local cache, and keeps metadata, tables, plots and \
 figures in one dataset file."""
-icons = ["assets/icon/icon.png", "assets/icon/icon-256.png"]
+icons = ["assets/icon/icon.png", "assets/icon/icon-256.png", "assets/icon/icon.icns"]
 binaries = [{ path = "sensor-workbench", main = true }]
 out-dir = "target/packages"
 
