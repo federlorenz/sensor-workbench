@@ -26,7 +26,8 @@ schema drafts are saved in `Documents` (the home folder without one), and
 **Scan folder** starts at the demo's logfiles and schemas, unpacked into
 the demo's folder when first scanned.
 
-**Help → Help…** opens guides beside your work: getting started,
+**Help → Help…** opens guides as a tab beside your views, which stays
+open until closed with its ×: getting started,
 scanning files, sources and metadata, tables, calculated columns, time
 and time zones, plots, plot types, panels and combined figures,
 aggregation, and exports and saving.
