@@ -1410,7 +1410,7 @@ impl ScanFiles<'_> {
                 (name.clone(), tag)
             })
             .collect();
-        let path_label = relative.to_string_lossy().into_owned();
+        let path_label = portable(relative);
         let repair_input = ScanInput {
             file: relative.to_owned(),
             sheet: None,
@@ -1655,7 +1655,7 @@ pub fn scan_with_options(
             }
             let chosen = match options.choose_processors {
                 Some(choose) => choose(&ProcessorQuestion {
-                    path: path.strip_prefix(&root)?.display().to_string(),
+                    path: portable(path.strip_prefix(&root)?),
                     processors: found,
                 })?,
                 None => found.into_iter().map(|processor| processor.name).collect(),
@@ -1687,7 +1687,7 @@ pub fn scan_with_options(
         for (path, _) in batch {
             cancellation.check()?;
             progress(ScanProgress::Started {
-                path: path.strip_prefix(&root)?.display().to_string(),
+                path: portable(path.strip_prefix(&root)?),
             });
         }
         cancellation.check()?;
@@ -1712,7 +1712,7 @@ pub fn scan_with_options(
             cancellation.check()?;
             let (file_sources, file_issues) = outcome?;
             progress(ScanProgress::Processed {
-                path: path.strip_prefix(&root)?.display().to_string(),
+                path: portable(path.strip_prefix(&root)?),
                 sources: file_sources.len(),
                 issues: file_issues.len(),
             });
@@ -2014,11 +2014,7 @@ fn concatenate_sources(sources: Vec<Source>) -> Result<(Vec<Source>, Vec<Issue>)
             output.push(source);
             continue;
         }
-        let folder = Path::new(&source.path)
-            .parent()
-            .unwrap_or(Path::new(""))
-            .to_string_lossy()
-            .into_owned();
+        let folder = portable(Path::new(&source.path).parent().unwrap_or(Path::new("")));
         let group = (source.schema.id.clone(), source.schema.version, folder);
         folders.entry(group).or_default().push(source);
     }
@@ -2271,6 +2267,15 @@ fn propose_with_layout(
     })?)
 }
 
+/// A path below the scanned folder, written with `/` on every system, so a
+/// dataset reads the same wherever it was made.
+fn portable(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2344,9 +2349,10 @@ mod tests {
         let (again, _) = concatenate_sources(reversed)?;
         assert!(source.content_hash.is_some());
         assert_eq!(again[0].content_hash, source.content_hash);
+        // Canonical: on macOS the temporary folder is behind a link.
         assert_eq!(
             source.imported_from.as_deref(),
-            Some(root.join("home/kitchen").as_path())
+            Some(root.canonicalize()?.join("home/kitchen").as_path())
         );
         Ok(())
     }
