@@ -1,0 +1,123 @@
+# Installers for Linux, macOS and Windows. Push a tag such as v0.2.0 to make
+# a draft GitHub release with them; run it by hand (Actions → Release → Run
+# workflow) to only build them, as downloadable artifacts.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    # The tests are developed on Linux; failures elsewhere are reported but
+    # don't hold back a release yet.
+    continue-on-error: ${{ matrix.os != 'ubuntu-22.04' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --release
+
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu built on is the oldest Linux the app runs on.
+          - { name: linux, os: ubuntu-22.04, formats: "deb,appimage" }
+          - { name: macos, os: macos-14, formats: "app,dmg" }
+          - { name: windows, os: windows-latest, formats: nsis }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.name == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dist
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+
+      - name: Build
+        if: matrix.name != 'macos'
+        run: cargo build --locked --profile dist
+      - name: Build a universal binary for Apple silicon and Intel
+        if: matrix.name == 'macos'
+        run: |
+          cargo build --locked --profile dist --target aarch64-apple-darwin
+          cargo build --locked --profile dist --target x86_64-apple-darwin
+          mkdir -p target/dist
+          lipo -create -output target/dist/sensor-workbench \
+            target/aarch64-apple-darwin/dist/sensor-workbench \
+            target/x86_64-apple-darwin/dist/sensor-workbench
+
+      # cargo-packager 0.11.8 saves AppRun without execute permission for
+      # others, which appimagetool now refuses: fetch the tools it would
+      # download, executable by all.
+      - name: AppImage tools
+        if: matrix.name == 'linux'
+        run: |
+          tools=~/.cache/.cargo-packager/AppImage
+          mkdir -p "$tools"
+          curl -fsSL -o "$tools/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          curl -fsSL -o "$tools/linuxdeploy-x86_64.AppImage" https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy/linuxdeploy-x86_64.AppImage
+          curl -fsSL -o "$tools/linuxdeploy-plugin-appimage.AppImage" https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage
+          chmod 755 "$tools"/*
+
+      - name: Package
+        shell: bash
+        env:
+          # The AppImage tools run without FUSE.
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          # macOS signing and notarization, used once these secrets are set.
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            sed -i.bak "s|^signing-identity = \"-\"|signing-identity = \"$APPLE_SIGNING_IDENTITY\"|" Cargo.toml
+          else
+            # Unset secrets would read as empty values.
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
+          cargo packager --profile dist --formats ${{ matrix.formats }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sensor-workbench-${{ matrix.name }}
+          path: |
+            target/packages/*.deb
+            target/packages/*.AppImage
+            target/packages/*.dmg
+            target/packages/*.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [test, package]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: packages/*

@@ -3,6 +3,8 @@ name = "sensor-workbench"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
+description = "Tables, plots and figures from folders of sensor logfiles"
+authors = ["bof"]
 
 [dependencies]
 anyhow = "1"
@@ -38,3 +40,50 @@ debug = 0
 
 [profile.test]
 debug = 0
+
+# The installers' build: smaller and faster than `release`, but slow to
+# build, so tests keep using `release`.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# Installers, made by cargo-packager after `cargo build --locked --profile
+# dist` (see README, "Packaging").
+[package.metadata.packager]
+product-name = "Sensor Workbench"
+identifier = "org.sensorworkbench.app"
+publisher = "bof"
+category = "Productivity"
+long-description = """
+Sensor Workbench reads folders of sensor logfiles (CSV and Excel files from \
+loggers, and SUMs export zips) or a single CSV or Excel file, imports the \
+readings into a fast local cache, and keeps metadata, tables, plots and \
+figures in one dataset file."""
+icons = ["assets/icon/icon.png", "assets/icon/icon-256.png"]
+binaries = [{ path = "sensor-workbench", main = true }]
+out-dir = "target/packages"
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+# "-" signs the app ad hoc: without a signature, macOS on Apple silicon calls
+# a downloaded app damaged. The release workflow puts the Developer ID here
+# when the APPLE_SIGNING_IDENTITY secret is set (see README, "Packaging").
+signing-identity = "-"
+
+[package.metadata.packager.nsis]
+installMode = "currentUser"
+
+[package.metadata.packager.deb]
+# X11, Wayland and OpenGL are loaded when the app starts, not linked.
+depends = [
+    "libgl1",
+    "libegl1",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+    "libxcursor1",
+    "libxi6",
+    "libxrandr2",
+    "libwayland-client0",
+]

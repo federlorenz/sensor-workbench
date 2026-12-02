@@ -13,6 +13,19 @@ or Wayland and OpenGL support. From the project directory run:
 cargo run --locked
 ```
 
+To install it instead, download an installer from the project's releases,
+or make one (see [Packaging](#packaging)).
+
+The app suggests the user's own folders, whatever folder it was started
+from: scans and imports cache their readings in `cache` in the app's data
+folder (`%LOCALAPPDATA%\Sensor Workbench` on Windows,
+`~/Library/Application Support/Sensor Workbench` on macOS,
+`$XDG_DATA_HOME/sensor-workbench` or `~/.local/share/sensor-workbench` on
+Linux; `SENSOR_WORKBENCH_DATA` overrides it), datasets, views, tables and
+schema drafts are saved in `Documents` (the home folder without one), and
+**Scan folder** starts at the demo's logfiles and schemas, unpacked into
+the demo's folder when first scanned.
+
 **Help → Help…** opens guides beside your work: getting started,
 scanning files, sources and metadata, tables, calculated columns, time
 and time zones, plots, plot types, panels and combined figures,
@@ -1447,6 +1460,59 @@ for rescans and import repairs.
 refer to a revision in the original cache. Keep that cache available at
 the path stored in the file. Older project and JSON files retain their
 saved analysis settings and history on round-trip.
+
+## Packaging
+
+Installers are made with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager),
+configured under `[package.metadata.packager]` in `Cargo.toml`: a `.deb`
+and an AppImage for Linux, an app in a `.dmg` for macOS, and an NSIS
+installer (`.exe`) for Windows that installs for the current user without
+administrator rights. Each is built on its own system:
+
+```bash
+cargo install cargo-packager --locked
+cargo build --locked --profile dist
+cargo packager --profile dist --formats deb,appimage   # or app,dmg / nsis
+```
+
+The installers land in `target/packages`. The `dist` profile is `release`
+with whole-program optimisation and stripped symbols: a smaller, faster
+app, but a much slower build, so tests keep using `release`. The icon is
+`assets/icon/icon.png` (1024 px); the window uses `assets/icon/icon-256.png`.
+
+`.github/workflows/release.yml` does this on GitHub Actions. Pushing a tag
+such as `v0.2.0` runs the tests (on Linux, which a release needs, and on
+macOS and Windows, reported only) and builds the installers on Ubuntu 22.04
+(so the Linux builds run on that and newer), macOS (one universal app for
+Apple silicon and Intel) and Windows, then makes a draft release with them
+to check and publish. Running the workflow by hand builds them as
+downloadable artifacts without a release. Set the version in `Cargo.toml`
+to match the tag first.
+
+Signing:
+
+- macOS: the app is signed ad hoc, so macOS runs it but, when it was
+  downloaded, asks the user to allow it once (Control-click → **Open**, or
+  **System Settings → Privacy & Security → Open Anyway**). To sign and
+  notarize it, join the Apple Developer Program and add the repository
+  secrets `APPLE_SIGNING_IDENTITY` (such as
+  `Developer ID Application: Name (TEAMID)`), `APPLE_CERTIFICATE` (the
+  base64 `.p12`), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD`
+  (an app-specific password) and `APPLE_TEAM_ID`; the workflow then signs
+  with that identity and notarizes.
+- Windows: the installer is unsigned, so SmartScreen warns about it until
+  it is better known. To sign it, set `sign-command` under
+  `[package.metadata.packager.windows]` to a signing tool such as Azure
+  Trusted Signing's.
+- Linux packages are not signed.
+
+`identifier` (`org.sensorworkbench.app`) is the app's identity to macOS
+(its bundle identifier, which signing and notarization use) and Linux;
+changing it after a release makes the system treat it as a different app,
+so choose it before the first release: a reversed domain you control.
+
+On Windows the app has no console window; the command line below prints to
+the console it is started from.
 
 ## Command line
 
