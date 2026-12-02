@@ -16,13 +16,37 @@ use std::{
     thread,
 };
 
+/// The window and taskbar icon; the installers' icon is `assets/icon/icon.png`.
+fn window_icon() -> Option<egui::IconData> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!(
+        "../assets/icon/icon-256.png"
+    )));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().ok()?;
+    let mut rgba = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut rgba).ok()?;
+    (info.color_type == png::ColorType::Rgba).then(|| {
+        rgba.truncate(info.buffer_size());
+        egui::IconData {
+            rgba,
+            width: info.width,
+            height: info.height,
+        }
+    })
+}
+
 pub fn launch() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1260.0, 800.0])
+        .with_min_inner_size([870.0, 560.0])
+        .with_app_id("sensor-workbench");
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     eframe::run_native(
         "Sensor Workbench",
         eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1260.0, 800.0])
-                .with_min_inner_size([870.0, 560.0]),
+            viewport,
             ..Default::default()
         },
         Box::new(|cc| {
@@ -31,11 +55,13 @@ pub fn launch() -> eframe::Result {
             cc.egui_ctx.set_style(workbench_style(true));
             cc.egui_ctx.set_zoom_factor(1.1);
             let settings = app_settings::AppSettings::load();
-            Ok(Box::new(Desktop {
+            let mut desktop = Desktop {
                 background: background::KeptViews::new(settings.background_limit()),
                 app_settings: settings,
                 ..Desktop::default()
-            }))
+            };
+            desktop.use_user_folders();
+            Ok(Box::new(desktop))
         }),
     )
 }
@@ -1701,6 +1727,30 @@ impl Desktop {
         }
     }
 
+    /// Point the default paths at the user's folders rather than the
+    /// working folder, which an app started from Finder, Explorer or a
+    /// desktop menu can't write to: the cache in the app's data folder,
+    /// saved files in Documents, and the scan form at the unpacked demo.
+    fn use_user_folders(&mut self) {
+        if let Some(data) = app_settings::AppSettings::data_folder() {
+            self.cache = data.join("cache").display().to_string();
+        }
+        if let Some(documents) = app_settings::AppSettings::documents_folder() {
+            for path in [
+                &mut self.project_path,
+                &mut self.document_path,
+                &mut self.table_path,
+                &mut self.proposal_path,
+            ] {
+                *path = documents.join(path.as_str()).display().to_string();
+            }
+        }
+        let demo = sensor_workbench::demo::folder();
+        self.root = demo.join("logs").display().to_string();
+        self.schemas = demo.join("schemas.toml").display().to_string();
+        self.schema_folder = false;
+    }
+
     fn start_scan(&mut self, ctx: &egui::Context) {
         let (root, schemas, cache) = (self.root.clone(), self.schemas.clone(), self.cache.clone());
         let metadata = self.scan_metadata.clone();
@@ -1711,6 +1761,11 @@ impl Desktop {
         let include_bundled = self.include_bundled_schemas;
         let use_custom = self.use_custom_schemas;
         self.run_scan(ctx, PathBuf::from(cache), None, move || {
+            // The scan form starts at the demo, unpacked when first scanned.
+            let demo = sensor_workbench::demo::folder();
+            if Path::new(&root).starts_with(&demo) || Path::new(&schemas).starts_with(&demo) {
+                sensor_workbench::demo::unpack(&demo)?;
+            }
             let source_time_zone = (!source_time_zone.is_empty())
                 .then(|| {
                     source_time_zone
@@ -4347,6 +4402,29 @@ mod table_tests {
         let doc = app.document.as_ref().unwrap();
         assert!(doc.saved_view_names().any(|name| name == "Daily means"));
         Ok(())
+    }
+
+    #[test]
+    fn an_installed_app_suggests_the_users_folders_not_the_working_folder() {
+        let data = tempfile::tempdir().unwrap();
+        std::env::set_var("SENSOR_WORKBENCH_DATA", data.path());
+        let mut app = Desktop::default();
+        app.use_user_folders();
+        std::env::remove_var("SENSOR_WORKBENCH_DATA");
+        assert_eq!(Path::new(&app.cache), data.path().join("cache"));
+        let demo = sensor_workbench::demo::folder();
+        assert_eq!(Path::new(&app.root), demo.join("logs"));
+        assert_eq!(Path::new(&app.schemas), demo.join("schemas.toml"));
+        assert!(!app.schema_folder);
+        for path in [
+            &app.project_path,
+            &app.document_path,
+            &app.table_path,
+            &app.proposal_path,
+        ] {
+            assert!(Path::new(path).is_absolute(), "{path}");
+        }
+        assert!(app.project_path.ends_with("sensor-dataset.swb"));
     }
 
     #[test]

@@ -106,10 +106,9 @@ pub fn import_file(folder: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Unpack the demo into `folder`, scan it, and return it with its saved
-/// views and figures. Files already there with the same contents are left
-/// alone, so a second opening reuses the scan cache.
-pub fn open(folder: &Path) -> Result<(Document, Revision)> {
+/// Write the demo's logfiles and `schemas.toml` into `folder`, unless they
+/// are there already.
+pub fn unpack(folder: &Path) -> Result<()> {
     for (path, bytes) in FILES {
         let path = folder.join(path);
         if std::fs::read(&path).ok().as_deref() != Some(*bytes) {
@@ -118,6 +117,14 @@ pub fn open(folder: &Path) -> Result<(Document, Revision)> {
                 .with_context(|| format!("Could not write the demo to {}", path.display()))?;
         }
     }
+    Ok(())
+}
+
+/// Unpack the demo into `folder`, scan it, and return it with its saved
+/// views and figures. Files already there with the same contents are left
+/// alone, so a second opening reuses the scan cache.
+pub fn open(folder: &Path) -> Result<(Document, Revision)> {
+    unpack(folder)?;
     let config = Config::load(&folder.join("schemas.toml"))?;
     let cache = folder.join("cache");
     let revision = ingest::scan(&folder.join("logs"), &cache, &config)?;

@@ -1,11 +1,37 @@
+// No console window beside the app on Windows. The command line attaches to
+// the console it was started from instead.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod desktop;
 
 use anyhow::{bail, ensure, Context, Result};
 use sensor_workbench::{ingest, model::*, project, records};
 use std::path::Path;
 
+/// Show the command line's output in the console it was started from: a
+/// Windows app without a console window has none of its own.
+#[cfg(windows)]
+fn attach_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+    }
+    // SAFETY: AttachConsole takes a process id and has no other effect than
+    // attaching this process to that process's console, if it has one.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_console() {}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        attach_console();
+    }
     match args.as_slice() {
         [] => desktop::launch().map_err(|error| anyhow::anyhow!("{error}")),
         [command, root, config, cache, document, flags @ ..]
