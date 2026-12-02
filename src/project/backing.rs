@@ -230,6 +230,50 @@ impl Backing {
     }
 }
 
+/// A read-only connection to the dataset file at `path`.
+fn connect(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("Could not open dataset {}", path.display()))?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    Ok(db)
+}
+
+/// Replace the dataset file at `path` with `replace`, closing every open
+/// dataset's connections to it first and opening them again on the file
+/// then there. Windows can't replace a file that is open; elsewhere the
+/// connections would go on reading the file that was replaced.
+pub(super) fn replacing(path: &Path, replace: impl FnOnce() -> Result<()>) -> Result<()> {
+    let Ok(path) = path.canonicalize() else {
+        return replace();
+    };
+    let backings: Vec<Arc<Backing>> = stores()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Dataset storage registry is unavailable"))?
+        .values()
+        .filter_map(Weak::upgrade)
+        .filter(|backing| backing.path == path)
+        .collect();
+    let mut held = Vec::new();
+    for backing in &backings {
+        let mut readers = backing
+            .readers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Dataset storage is unavailable"))?;
+        let count = readers.len();
+        readers.clear();
+        let mut state = backing.lock()?;
+        // Shards already read stay in memory; the rest wait for the lock.
+        state.db = Connection::open_in_memory()?;
+        held.push((readers, state, count));
+    }
+    let replaced = replace();
+    for (mut readers, mut state, count) in held {
+        state.db = connect(&path)?;
+        readers.extend((0..count).filter_map(|_| connect(&path).ok()));
+    }
+    replaced
+}
+
 pub(super) fn get(workspace: &Path) -> Result<Option<Arc<Backing>>> {
     let registry = stores()
         .lock()
@@ -308,4 +352,42 @@ fn copy_embedded(
         "Imported data file {name} is incomplete or damaged"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dataset's file replaced while it is open, as saving does: its
+    /// connections are opened again on the new file, and shards still read.
+    #[test]
+    fn a_replaced_dataset_file_is_read_again_by_the_open_dataset() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (document, revision) = crate::demo::open(&temp.path().join("demo"))?;
+        let opened = temp.path().join("opened.swb");
+        let replacement = temp.path().join("replacement.swb");
+        save(&opened, &document, &revision)?;
+        let (mut edited, _, workspace) = open(&opened)?;
+        let backing = get(workspace.path())?.expect("a portable dataset");
+        let shards = shard_names(&revision)?;
+        edited.add_saved_table(
+            "Replacement",
+            crate::table_view::TableHistory::new(crate::table_view::TableLayout::Full),
+        )?;
+        // Saved elsewhere, so this dataset's file stays as it was opened.
+        let mut copy = edited.clone();
+        copy.workspace = workspace.path().to_owned();
+        save(&replacement, &copy, &revision)?;
+        let before = stored_payload(&backing.lock()?.db)?;
+        replacing(&opened, || Ok(fs::rename(&replacement, &opened)?))?;
+        let after = stored_payload(&backing.lock()?.db)?;
+        assert_ne!(before, after);
+        assert!(after.0.contains("Replacement"));
+        for name in shards {
+            let mut bytes = Vec::new();
+            open_shard(workspace.path(), name)?.read_to_end(&mut bytes)?;
+            assert!(!bytes.is_empty());
+        }
+        Ok(())
+    }
 }

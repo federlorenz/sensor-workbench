@@ -208,7 +208,12 @@ pub fn save(path: &Path, document: &Document, revision: &Revision) -> Result<()>
             "The dataset file changed while saving. Reopen it or save under a new name."
         );
     }
-    staging.persist(path)?;
+    // Windows can't replace a file that is open, as an open dataset's file is.
+    if cfg!(windows) {
+        backing::replacing(path, || Ok(staging.persist(path).map(drop)?))?;
+    } else {
+        staging.persist(path)?;
+    }
     if let Some(source) = source {
         source.mark_saved(fingerprint(&payload))?;
     }
