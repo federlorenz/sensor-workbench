@@ -1,26 +1,45 @@
 # Getting started
 
-Sensor Workbench reads folders of sensor logfiles (CSV, Excel and SUMs export zips), checks each file against a **schema** that says what its columns are, and imports them as **sources**: one per file, worksheet or SUMs mission. You then browse the sources and their metadata, build tables and plots from the readings, and save everything as one dataset file.
+Sensor Workbench is for folders of sensor logfiles: CSV and Excel files from loggers, and SUMs export zips. It checks each file against a **schema** that says what its columns are, imports the readings once into a fast local cache, and keeps everything you do with them (metadata edits, tables, plots and figures) in one dataset file that opens on any computer.
+
+## How the app is laid out
+
+- **The menu bar**: **Dataset** (scan, open, save, merge, metadata import and export), **Tools** (**Export table…** and **Dataset tools…**), **Settings** and **Help**.
+- **Tabs** under the menu bar: **Sources**, one tab for each view or combined figure you open, and **Scan report** after a scan. Double-click a tab to rename it, right-click it for **Duplicate tab**, **Save tab** and **Combine with…**, and close it with its **×**.
+- **The left sidebar** of a view shapes its table: columns, filters, sorting, new columns and aggregation, with **History** at the bottom.
+- **The middle** shows the table or its plot. The display icon beside **Undo** and **Redo** switches between them.
+- **The right sidebar** sets up the plot, in sections from **General** to **Style**, with the plot's own history.
+- **The status bar** at the bottom says what the app is doing and reports problems.
 
 ## The main steps
 
 1. **Scan** a folder of logfiles: **Dataset → Scan folder**. Folder names become metadata tags, such as site and room. See **Scanning files**.
 2. **Check the sources** on the **Sources** tab: one row per source, with its time range, length and metadata, which you can edit. See **Sources and metadata**.
-3. **Explore the readings** in a view: **New → Full View** or **Simplified View**. Filter, sort, calculate new columns and aggregate. See **Tables** and **Aggregation**.
-4. **Plot** the view: switch it from **Table** to **Plot** with the display icon beside **Undo** and **Redo**. See **Plots**.
+3. **Explore the readings** in a view: **New → Full View** or **Simplified View**. Filter, sort, calculate new columns and aggregate. See **Tables**, **Calculated columns** and **Aggregation**.
+4. **Plot** the view: switch it from **Table** to **Plot** and choose a plot type under **General**. See **Plots**, **Plot types**, and **Panels and combined figures**.
 5. **Save** the dataset with **Dataset → Save dataset**. Views you save go with it. See **Exports and saving**.
 
 ## Try it on the demo
 
-The app has a small demo built in: particle monitors logging PM2.5 every 3 minutes at two sites for a day, and a climate logger in an Excel workbook. It comes with saved views, and the buttons on these pages open them.
+The app has a small demo built in: particle monitors logging PM2.5 and temperature every 3 minutes at two sites for a day, and a climate logger at the first site in an Excel workbook. The particle monitors show a daily rise and fall, a short evening peak at both sites, and site-b running a little higher. The demo comes with a saved view for each plot type and two combined figures, and the buttons on these pages open them.
 
 [[demo: Help: PM2.5 by site]]
 
-> Opening the demo replaces the open dataset, after asking whether to save any changes. The demo itself never needs saving; **Dataset → Save dataset** keeps a copy if you want one.
+> Opening the demo replaces the open dataset, after asking whether to save any changes. The demo itself never needs saving; **Dataset → Save dataset** keeps a copy if you want one. **Help → Open demo dataset** opens it without a particular view, and **Load view** lists all its views.
 
-## Undo, history and steps
+## Steps, undo and history
 
-Every change to a view, from a filter to a plot's legend, is a **step**. **Undo** and **Redo** move through them, and **History** lists them: click one to go back to just before it. Steps are kept when you save a view, and **Export steps…** under **History** writes them to a file that **Import steps…** applies to another dataset with the same columns.
+Every change to a view, from a filter to a plot's legend, is a **step**. Nothing changes the imported readings: a view is its steps applied to them, so you can always go back.
+
+- **Undo** and **Redo** move through the steps, in the left sidebar for table steps and the right sidebar for plot steps.
+- **History** lists the steps: click one to go back to just before it, or × to remove it. **Redo all** brings back every undone step.
+- After an **Undo**, a new step replaces the next one and keeps those after it, so you can change a step in the middle and keep the rest.
+- **Break history** makes the current state the first step, for a long history you no longer need.
+- **Export steps…** writes a view's steps to a file, and **Import steps…** applies them to another dataset with the same columns: a way to repeat an analysis on new data.
+
+## Saving and coming back
+
+**Dataset → Save dataset** writes one `.swb` file with the readings, the metadata, your edits and your saved views. **Dataset → Open dataset** opens it again, here or on another computer, without the original logfiles. The app asks before closing a dataset with unsaved changes.
 
 ## More detail
 

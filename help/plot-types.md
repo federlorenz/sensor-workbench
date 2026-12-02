@@ -1,0 +1,109 @@
+# Plot types
+
+Choose the type under **General**. Each type asks for its own columns there, and has its own options under **Components**. Each example below is a saved view in the demo: open it to see its steps under **History** and change them.
+
+## Line
+
+Readings over time, or over a number such as elapsed hours or the hour of day. **X axis** takes one or more datetime columns, or numeric ones; **Y axis** one or more numeric columns. Each group, and each Y column, gets its own line.
+
+![A line plot of every PM2.5 reading, a line for each site.](pm25-by-site.png)
+
+[[demo: Help: PM2.5 by site]]
+
+- After an aggregation, **Components → Band** shades a spread around each line of means: ± standard deviation, ± standard error or the confidence interval, from the columns the aggregation adds (`_std`, `_se`, `_ci95_low` and `_ci95_high`), or the interquartile range around medians (`_q1`, `_q3`).
+- Lines break at gaps in the logging, and readings with no neighbour show as dots (see **Plots**).
+- Over a datetime X, the axis labels dates concisely, as Matplotlib does, with the shared date under the right end.
+
+![Hourly mean PM2.5 at each site, with the 95% confidence interval as a band.](hourly-means.png)
+
+[[demo: Help: Hourly means]]
+
+## Scatter
+
+One numeric column against another, a marker per reading: for comparing a sensor with a reference (reference on X, sensor on Y), or one quantity with another.
+
+![PM2.5 against the monitors' temperature, with a least-squares line and its equation for each site: R² near zero shows PM2.5 hardly follows temperature here.](scatter.png)
+
+[[demo: Help: PM2.5 against temperature]]
+
+- **Fitted line**: a least-squares line through each group's points, `y = ax + b` or through zero (`y = ax`). **Write equation and R² in the plot** lists each group's equation, R² and point count.
+- **1:1 line (Y = X)**: a dashed line where the two agree.
+- **Show → Bland–Altman** plots each point's mean of X and Y against Y − X, with the mean difference (bias) and the limits of agreement (bias ± 1.96 standard deviations).
+- Markers' shape, size and opacity are set under **Style**; translucent markers darken where readings pile up.
+
+## Box
+
+The spread of readings in each category of an optional text X column (or one box per Y column without it): the quartiles as the box, the median as a line, and whiskers to the furthest reading within 1.5 times the box's height.
+
+![PM2.5 at each site as a box plot.](pm25-distribution.png)
+
+[[demo: Help: PM2.5 distribution]]
+
+- **Show outliers** draws the readings beyond the whiskers; **Show means** marks each box's mean.
+- With grouping, each category gets a box per group, side by side.
+
+## Bar
+
+A statistic for each category of a text X column: **Statistic** is the mean (the default), median, sum, count, minimum or maximum.
+
+![Mean PM2.5 at each site, with 95% confidence intervals as error bars.](bar.png)
+
+[[demo: Help: Mean PM2.5 by site]]
+
+- **Error bars** on means: standard deviation, standard error or a 95% confidence interval.
+- **Stack groups** stacks the groups' bars instead of setting them side by side.
+- **Style → Points** draws a point and its error bar for each category instead of a bar.
+- **Horizontal** lays the plot on its side, with categories down the Y axis.
+- **Order** sorts the categories by value, rising or falling.
+
+## Histogram
+
+How often values occur: each Y column's readings counted in equal bins (20 by default) shared by every group.
+
+![A histogram of PM2.5 for each site, overlaid.](histogram.png)
+
+[[demo: Help: PM2.5 histogram]]
+
+- **Layout**: groups overlaid, stacked or drawn as steps. **Scale**: counts, percentages or densities, and **Share of** what the percentages divide by.
+- **View → Exceedance curve** draws, for each group, the share of readings above each value, from 100% down to 0%. A vertical reference line at a guideline adds each group's share above it.
+
+## Heatmap
+
+A grid of cells, each coloured by a statistic of the readings with its column and row values. **Columns (X axis)** and **Rows (Y axis)** each take a text, number or datetime column, and **Colour by** a numeric one. Aggregating first gives the familiar patterns: hour of day against weekday, or a day's **Window start** against hour of day.
+
+![Mean PM2.5 by hour of day as a heatmap: hours across, sites down, after aggregating by the calendar part hour of day.](heatmap.png)
+
+[[demo: Help: Hourly heatmap]]
+
+- **Cell statistic**: mean, median, sum, count, minimum or maximum.
+- **Write values in cells**, and **Mark cells below** to outline cells under a value in red.
+- The colour bar replaces the legend; **Style → Heatmap cells** chooses the colour map (Viridis, Magma, Cividis, Greys or Coolwarm).
+
+## Paired
+
+One line for each pair, such as a household, across the values of a condition column, such as baseline and follow-up. **Conditions (X axis)** and **Pairs (one line each)** each take a text, number or datetime column, and **Y axis** a numeric one.
+
+![Each hour's mean PM2.5 at site-a and site-b, one faint line per hour, and their mean in bold.](paired.png)
+
+[[demo: Help: Hours at both sites]]
+
+- Each line runs through a statistic of the pair's readings at each condition (**Statistic of each pair**: mean by default).
+- **Summary line** draws a bold line through the mean or median of the pairs at each condition.
+- Each group, such as a trial arm, gets its own block of conditions, side by side.
+
+The demo has no households, so its example pairs each hour's mean at the two sites: every line rising from site-a to site-b shows that site-b was higher that hour.
+
+## Events
+
+The readings around events, such as cooking starting, over the minutes from each event's start. **Time (X axis)** takes a datetime column and **Y axis** numeric ones.
+
+![PM2.5 around the evening's rise above 20 µg/m³ at both sites: each event's trace, their mean and ± one standard deviation.](events.png)
+
+[[demo: Help: PM2.5 events]]
+
+- **Events from → Rise above a level**: an event starts where readings rise above **Level** after at least the **Quiet gap** (60 minutes by default) at or below it.
+- **Events from → Marker column changes**: an event starts where a **Marker column**, such as a SUMs cooking column or a status, changes to **Marker value** (or to any value that is set).
+- **Window before** and **Window after** (30 and 120 minutes) set the span drawn around each start; the time before is shaded and the start marked.
+- **Each event's trace** draws every event faintly, **Summary line** their mean or median, and **Band** a spread around it, which needs two events. A box gives each group's number of events.
+
+The demo's events start where PM2.5 first rises above 20 µg/m³ in the evening, once at each site. With only two events, its band is ± one standard deviation: a 95% confidence interval from two events would be very wide.

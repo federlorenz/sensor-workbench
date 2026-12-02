@@ -1,5 +1,5 @@
-//! The demo dataset built into the app opens from its embedded files, and
-//! each of its saved views prepares.
+//! The demo dataset built into the app opens from its embedded files, each
+//! of its saved views prepares, and its combined figures open.
 use sensor_workbench::{demo, query::ViewIndex};
 
 #[test]
@@ -25,6 +25,11 @@ fn the_built_in_demo_opens_with_views_that_prepare() -> anyhow::Result<()> {
         let index = ViewIndex::new(&document.workspace, &revision, &settings)?;
         assert!(index.row_count() > 0, "{name}");
         index.read(&document.workspace, &revision, 0..5)?;
+    }
+    for (name, _) in demo::figures()? {
+        let id = document.load_view(name)?;
+        let figure = document.figure_history(id).expect("a combined figure");
+        assert!(figure.settings().parts.part_count() >= 2, "{name}");
     }
     // Opening it again reuses what is there.
     let (_, again) = demo::open(temp.path())?;
