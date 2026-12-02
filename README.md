@@ -1482,8 +1482,13 @@ app, but a much slower build, so tests keep using `release`. The icon is
 `assets/icon/icon.png` (1024 px), with `icon.icns` made from it for macOS;
 the window uses `assets/icon/icon-256.png`.
 
-`.github/workflows/release.yml` does this on GitHub Actions. Pushing a tag
-such as `v0.2.0` runs the tests (on Linux, which a release needs, and on
+`.github/workflows/ci.yml` checks every pull request, and `main` after each
+merge: formatting (`cargo fmt --check`) and clippy with warnings as errors
+on Linux, and the tests on Linux, macOS and Windows. The pull request page
+shows the results before it is merged.
+
+`.github/workflows/release.yml` makes the installers. Pushing a tag such
+as `v0.2.0` runs the tests (on Linux, which a release needs, and on
 macOS and Windows, reported only) and builds the installers on Ubuntu 22.04
 (so the Linux builds run on that and newer), macOS (one universal app for
 Apple silicon and Intel) and Windows, then makes a draft release with them
