@@ -1,0 +1,66 @@
+id = "lcm"
+version = 1
+timestamp = "timestamp"
+sampling_seconds = 300
+
+[[fields]]
+name = "PM2.5"
+source = "PM2.5"
+kind = "number"
+unit = "µg/m³"
+simplified_view = true
+
+[[fields]]
+name = "date"
+source = "date"
+kind = "text"
+optional = true
+
+[[fields]]
+name = "sensorName"
+source = "sensorName"
+kind = "text"
+
+[[fields]]
+name = "deviceId"
+source = "deviceId"
+kind = "text"
+
+[[fields]]
+name = "resolution"
+source = "resolution"
+kind = "text"
+optional = true
+
+[[fields]]
+name = "PM10"
+source = "PM10"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[fields]]
+name = "CO2"
+source = "CO2"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "NO2"
+source = "NO2"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "Temperature"
+source = "Temperature"
+kind = "number"
+optional = true
+unit = "°C"
+
+[[fields]]
+name = "Humidity"
+source = "Humidity"
+kind = "number"
+optional = true
+unit = "%"

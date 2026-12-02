@@ -376,6 +376,19 @@ pub struct Config {
     pub schemas: Vec<Schema>,
 }
 
+/// The files of `schemas/`, built into the app. Add a monitor's schema by
+/// adding its file there and here.
+const BUNDLED_SCHEMAS: [(&str, &str); 8] = [
+    ("scan-tags.toml", include_str!("../schemas/scan-tags.toml")),
+    ("lascar.toml", include_str!("../schemas/lascar.toml")),
+    ("lcm.toml", include_str!("../schemas/lcm.toml")),
+    ("lcm-v2.toml", include_str!("../schemas/lcm-v2.toml")),
+    ("purpleair.toml", include_str!("../schemas/purpleair.toml")),
+    ("sums.toml", include_str!("../schemas/sums.toml")),
+    ("upas.toml", include_str!("../schemas/upas.toml")),
+    ("upas-v2.toml", include_str!("../schemas/upas-v2.toml")),
+];
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let cfg = if path.is_dir() {
@@ -390,14 +403,6 @@ impl Config {
     }
 
     fn load_folder(path: &Path) -> Result<Self> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct SchemaFile {
-            tag_levels: Option<Vec<String>>,
-            #[serde(default)]
-            schemas: Vec<Schema>,
-        }
-
         let mut files = Vec::new();
         for entry in
             fs::read_dir(path).with_context(|| format!("Read schema folder {}", path.display()))?
@@ -412,13 +417,40 @@ impl Config {
             }
         }
         files.sort();
+        let files = files
+            .into_iter()
+            .map(|file| {
+                let text = fs::read_to_string(&file)
+                    .with_context(|| format!("Read schema file {}", file.display()))?;
+                Ok((file, text))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Self::from_files(files).map_err(|error| {
+            if error.to_string().starts_with("No monitor schemas found") {
+                anyhow::anyhow!("No monitor schemas found in {}", path.display())
+            } else {
+                error
+            }
+        })
+    }
+
+    /// The schemas of a folder's files, each named and read: one schema per
+    /// file, or `[[schemas]]` and `tag_levels` as in a combined file.
+    fn from_files(files: Vec<(PathBuf, String)>) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SchemaFile {
+            tag_levels: Option<Vec<String>>,
+            #[serde(default)]
+            schemas: Vec<Schema>,
+        }
 
         let mut schemas = Vec::new();
         let mut ids = std::collections::BTreeMap::new();
         let mut tag_levels = None;
-        for file in files {
+        for (file, text) in files {
             let (file_schemas, file_tags) = (|| -> Result<_> {
-                let value: toml::Table = toml::from_str(&fs::read_to_string(&file)?)?;
+                let value: toml::Table = toml::from_str(&text)?;
                 if value.contains_key("schemas")
                     || value.contains_key("tag_levels") && !value.contains_key("id")
                 {
@@ -474,23 +506,30 @@ impl Config {
                 schemas.push(schema);
             }
         }
-        ensure!(
-            !schemas.is_empty(),
-            "No monitor schemas found in {}",
-            path.display()
-        );
+        ensure!(!schemas.is_empty(), "No monitor schemas found");
         Ok(Self {
             tag_levels: tag_levels.map_or_else(Vec::new, |(levels, _)| levels),
             schemas,
         })
     }
 
+    /// The schemas built into the app: the files in `schemas/`, one per
+    /// monitor and version, with the folder tag levels in `scan-tags.toml`.
+    pub fn bundled() -> Result<Self> {
+        Self::from_files(
+            BUNDLED_SCHEMAS
+                .iter()
+                .map(|(name, text)| (PathBuf::from(name), (*text).to_owned()))
+                .collect(),
+        )
+        .context("Read bundled monitor schemas")
+    }
+
     /// A custom file or folder, when supplied, defines the default folder tag levels.
     pub fn for_scan(custom: Option<&Path>, include_bundled: bool) -> Result<Self> {
         let mut config = custom.map(Self::load).transpose()?;
         if include_bundled {
-            let bundled: Self = toml::from_str(include_str!("../schemas/sensor-logs.toml"))
-                .context("Read bundled monitor schemas")?;
+            let bundled = Self::bundled()?;
             if let Some(config) = &mut config {
                 for schema in bundled.schemas {
                     if let Some(custom) = config

@@ -1,0 +1,3 @@
+# Folder tag levels for the bundled schemas: the names of the folders below
+# the scanned folder become these metadata tags, in order.
+tag_levels = ["setting", "stand", "monitor"]

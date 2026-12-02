@@ -747,7 +747,7 @@ fn schema_folder_matches_single_file_import_and_keeps_folder_tags() -> anyhow::R
         .all(|source| source.tags.contains_key("site")));
     // The demo SUMs schema is the bundled one, so it is used once.
     let combined = Config::for_scan(Some(Path::new("demo/schemas")), true)?;
-    assert_eq!(combined.schemas.len(), 6);
+    assert_eq!(combined.schemas.len(), 2 + 7);
     Ok(())
 }
 
