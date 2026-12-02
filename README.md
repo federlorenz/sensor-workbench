@@ -1157,8 +1157,13 @@ opens the import screen with it.
 ## Import options
 
 - Use **Browse…** beside **Source folder** to choose a directory. The scan
-  visits nested folders. Enable **Bundled monitor schemas** for UPAS,
-  PurpleAir, LCM, and stove use monitor (SUMs) export zips. Enable **Custom schemas** and choose **Folder** to load your own TOML
+  visits nested folders. Enable **Bundled monitor schemas** for UPAS (`upas`
+  v1, and v2 for the layout with its header on row 115), PurpleAir, LCM
+  (`lcm` v1, and v2 for the OES1 CSV export), Lascar CO loggers and stove use
+  monitor (SUMs) export zips. They are the files in `schemas/`, one per
+  monitor and version, with the folder tag levels in `scan-tags.toml`; to
+  bundle another, add its file there and to `BUNDLED_SCHEMAS` in
+  `src/model.rs`. Enable **Custom schemas** and choose **Folder** to load your own TOML
   schemas. Choose **TOML file** to use an existing combined configuration. Use **Tools → Dataset tools… → Propose a schema from a sample**
   to draft a custom schema.
 - A schema folder is scanned at its top level for `.toml` files. Each

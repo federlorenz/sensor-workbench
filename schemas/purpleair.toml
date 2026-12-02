@@ -1,0 +1,281 @@
+id = "purpleair"
+version = 1
+timestamp = "UTCDateTime"
+sampling_seconds = 120
+timestamp_format = "%Y/%m/%dT%H:%M:%Sz"
+missing = ["nan", "NaN"]
+[csv]
+concatenate_by_folder = true
+blank_header_from_sibling = true
+trim_substitute = true
+allow_short_rows = true
+
+[[fields]]
+name = "pm2_5_atm"
+source = "pm2_5_atm"
+kind = "number"
+unit = "µg/m³"
+
+[[fields]]
+name = "mac_address"
+source = "mac_address"
+kind = "text"
+
+[[fields]]
+name = "firmware_ver"
+source = "firmware_ver"
+kind = "text"
+optional = true
+
+[[fields]]
+name = "hardware"
+source = "hardware"
+kind = "text"
+
+[[fields]]
+name = "current_temp_f"
+source = "current_temp_f"
+kind = "number"
+optional = true
+unit = "°F"
+
+[[fields]]
+name = "current_humidity"
+source = "current_humidity"
+kind = "number"
+optional = true
+unit = "%"
+
+[[fields]]
+name = "current_dewpoint_f"
+source = "current_dewpoint_f"
+kind = "number"
+optional = true
+unit = "°F"
+
+[[fields]]
+name = "pressure"
+source = "pressure"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "adc"
+source = "adc"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "mem"
+source = "mem"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "rssi"
+source = "rssi"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "uptime"
+source = "uptime"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm1_0_cf_1"
+source = "pm1_0_cf_1"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[fields]]
+name = "pm2_5_cf_1"
+source = "pm2_5_cf_1"
+kind = "number"
+optional = true
+unit = "µg/m³"
+simplified_view = true
+
+[[fields]]
+name = "pm10_0_cf_1"
+source = "pm10_0_cf_1"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[fields]]
+name = "pm1_0_atm"
+source = "pm1_0_atm"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[fields]]
+name = "pm10_0_atm"
+source = "pm10_0_atm"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[fields]]
+name = "pm2.5_aqi_cf_1"
+source = "pm2.5_aqi_cf_1"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm2.5_aqi_atm"
+source = "pm2.5_aqi_atm"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "p_0_3_um"
+source = "p_0_3_um"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "p_0_5_um"
+source = "p_0_5_um"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "p_1_0_um"
+source = "p_1_0_um"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "p_2_5_um"
+source = "p_2_5_um"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "p_5_0_um"
+source = "p_5_0_um"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "p_10_0_um"
+source = "p_10_0_um"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm1_0_cf_1_b"
+source = "pm1_0_cf_1_b"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[fields]]
+name = "pm2_5_cf_1_b"
+source = "pm2_5_cf_1_b"
+kind = "number"
+optional = true
+unit = "µg/m³"
+simplified_view = true
+
+[[fields]]
+name = "pm10_0_cf_1_b"
+source = "pm10_0_cf_1_b"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[fields]]
+name = "pm1_0_atm_b"
+source = "pm1_0_atm_b"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[fields]]
+name = "pm2_5_atm_b"
+source = "pm2_5_atm_b"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[fields]]
+name = "pm10_0_atm_b"
+source = "pm10_0_atm_b"
+kind = "number"
+optional = true
+unit = "µg/m³"
+
+[[fields]]
+name = "pm2.5_aqi_cf_1_b"
+source = "pm2.5_aqi_cf_1_b"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm2.5_aqi_atm_b"
+source = "pm2.5_aqi_atm_b"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "p_0_3_um_b"
+source = "p_0_3_um_b"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "p_0_5_um_b"
+source = "p_0_5_um_b"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "p_1_0_um_b"
+source = "p_1_0_um_b"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "p_2_5_um_b"
+source = "p_2_5_um_b"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "p_5_0_um_b"
+source = "p_5_0_um_b"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "p_10_0_um_b"
+source = "p_10_0_um_b"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "gas"
+source = "gas"
+kind = "number"
+optional = true
+
+
+[[calculated_columns]]
+name = "PM2_5"
+expression = "((col('pm2_5_cf_1') + col('pm2_5_cf_1_b'))/2)"
+unit = "ug*m^-3"
+simplified_view = true
+
+[[calculated_columns]]
+name = "PM2_5_rhcorrected"
+expression = "(0.524 * ((col('pm2_5_cf_1') + col('pm2_5_cf_1_b'))/2))-(0.0862 * col('current_humidity'))+(5.75)"
+unit = "ug*m^-3"
+simplified_view = true
+
+
+

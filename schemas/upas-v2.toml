@@ -1,0 +1,833 @@
+# UPAS layout with the sample header on row 115 and a units row at 116.
+id = "upas"
+version = 2
+timestamp = "DateTimeUTC"
+timestamp_format = "%Y-%m-%dT%H:%M:%S"
+sampling_seconds = 30
+missing = ["-9999", "-9999.0", "-9999.000000"]
+metadata_columns = [
+["filterid","text"],
+["pre_weight [mg]",
+"number","mg"],
+["pre_weightsd [mg]","number","mg"],
+["post_weight [mg]","number","mg"],
+["post_weightsd [mg]","number","mg"],
+["blank weight [mg]","number","mg"],
+["sampled volume [m3]","number","m3"],
+]
+
+[csv]
+header_row = 115
+data_row = 117
+
+# Header rows are `name,value,unit/info`. Capture a short list as source metadata. Remove
+# `include` to capture every header row, or add `prefix = "upas_"` to namespace the tags.
+[csv.header_metadata]
+first_row = 1
+last_row = 114
+prefix = ""
+include = [
+    "UPASserial",
+    "SampleName",
+    "CartridgeID",
+    "ShutdownMode",
+    "SampledVolume",
+    "PercentTimeWorn",
+]
+
+columns = [
+    ["SampledVolume", "number"],
+    ["PercentTimeWorn", "number"],
+]
+
+[[fields]]
+name = "SampleTime"
+source = "SampleTime"
+kind = "text"
+unit = "HH:MM:SS"
+
+[[fields]]
+name = "UnixTime"
+source = "UnixTime"
+kind = "number"
+unit = "s"
+
+[[fields]]
+name = "UnixTimeMCU"
+source = "UnixTimeMCU"
+kind = "number"
+unit = "s"
+
+[[fields]]
+name = "DateTimeLocal"
+source = "DateTimeLocal"
+kind = "text"
+unit = "(YYYY-MM-DDTHH:MM:SS) (Local date time format)"
+optional = true
+
+[[fields]]
+name = "PumpingFlowRate"
+source = "PumpingFlowRate"
+kind = "number"
+unit = "L*min^-1"
+
+[[fields]]
+name = "OverallFlowRate"
+source = "OverallFlowRate"
+kind = "number"
+unit = "L*min^-1"
+
+[[fields]]
+name = "SampledVolume"
+source = "SampledVolume"
+kind = "number"
+unit = "L"
+
+[[fields]]
+name = "FilterDP"
+source = "FilterDP"
+kind = "number"
+unit = "Pa"
+optional = true
+
+[[fields]]
+name = "BatteryCharge"
+source = "BatteryCharge"
+kind = "number"
+unit = "%"
+optional = true
+
+[[fields]]
+name = "AtmoT"
+source = "AtmoT"
+kind = "number"
+unit = "C"
+optional = true
+
+[[fields]]
+name = "AtmoP"
+source = "AtmoP"
+kind = "number"
+unit = "hPa"
+optional = true
+
+[[fields]]
+name = "AtmoRH"
+source = "AtmoRH"
+kind = "number"
+unit = "%RH"
+optional = true
+
+[[fields]]
+name = "AtmoDensity"
+source = "AtmoDensity"
+kind = "number"
+unit = "g*L^-1"
+optional = true
+
+[[fields]]
+name = "AtmoAlt"
+source = "AtmoAlt"
+kind = "number"
+unit = "m ASL"
+optional = true
+
+[[fields]]
+name = "GPSQual"
+source = "GPSQual"
+kind = "number"
+unit = "-"
+optional = true
+
+[[fields]]
+name = "GPSlat"
+source = "GPSlat"
+kind = "number"
+unit = "decimalDegree"
+optional = true
+
+[[fields]]
+name = "GPSlon"
+source = "GPSlon"
+kind = "number"
+unit = "decimalDegree"
+optional = true
+
+[[fields]]
+name = "GPSalt"
+source = "GPSalt"
+kind = "number"
+unit = "m"
+optional = true
+
+[[fields]]
+name = "GPSsat"
+source = "GPSsat"
+kind = "number"
+unit = "integer"
+optional = true
+
+[[fields]]
+name = "GPSspeed"
+source = "GPSspeed"
+kind = "number"
+unit = "m*s^-1"
+optional = true
+
+[[fields]]
+name = "GPShDOP"
+source = "GPShDOP"
+kind = "number"
+unit = "-"
+optional = true
+
+[[fields]]
+name = "AccelX"
+source = "AccelX"
+kind = "number"
+unit = "mg"
+optional = true
+
+[[fields]]
+name = "AccelXVar"
+source = "AccelXVar"
+kind = "number"
+unit = "mg"
+optional = true
+
+[[fields]]
+name = "AccelXMin"
+source = "AccelXMin"
+kind = "number"
+unit = "mg"
+optional = true
+
+[[fields]]
+name = "AccelXMax"
+source = "AccelXMax"
+kind = "number"
+unit = "mg"
+optional = true
+
+[[fields]]
+name = "AccelY"
+source = "AccelY"
+kind = "number"
+unit = "mg"
+optional = true
+
+[[fields]]
+name = "AccelYVar"
+source = "AccelYVar"
+kind = "number"
+unit = "mg"
+optional = true
+
+[[fields]]
+name = "AccelYMin"
+source = "AccelYMin"
+kind = "number"
+unit = "mg"
+optional = true
+
+[[fields]]
+name = "AccelYMax"
+source = "AccelYMax"
+kind = "number"
+unit = "mg"
+optional = true
+
+[[fields]]
+name = "AccelZ"
+source = "AccelZ"
+kind = "number"
+unit = "mg"
+optional = true
+
+[[fields]]
+name = "AccelZVar"
+source = "AccelZVar"
+kind = "number"
+unit = "mg"
+optional = true
+
+[[fields]]
+name = "AccelZMin"
+source = "AccelZMin"
+kind = "number"
+unit = "mg"
+optional = true
+
+[[fields]]
+name = "AccelZMax"
+source = "AccelZMax"
+kind = "number"
+unit = "mg"
+optional = true
+
+[[fields]]
+name = "RotX"
+source = "RotX"
+kind = "number"
+unit = "mdeg*s^-1"
+
+[[fields]]
+name = "RotXVar"
+source = "RotXVar"
+kind = "number"
+unit = "mdeg*s^-1"
+
+[[fields]]
+name = "RotXMin"
+source = "RotXMin"
+kind = "number"
+unit = "mdeg*s^-1"
+
+[[fields]]
+name = "RotXMax"
+source = "RotXMax"
+kind = "number"
+unit = "mdeg*s^-1"
+
+[[fields]]
+name = "RotY"
+source = "RotY"
+kind = "number"
+unit = "mdeg*s^-1"
+
+[[fields]]
+name = "RotYVar"
+source = "RotYVar"
+kind = "number"
+unit = "mdeg*s^-1"
+
+[[fields]]
+name = "RotYMin"
+source = "RotYMin"
+kind = "number"
+unit = "mdeg*s^-1"
+
+[[fields]]
+name = "RotYMax"
+source = "RotYMax"
+kind = "number"
+unit = "mdeg*s^-1"
+
+[[fields]]
+name = "RotZ"
+source = "RotZ"
+kind = "number"
+unit = "mdeg*s^-1"
+
+[[fields]]
+name = "RotZVar"
+source = "RotZVar"
+kind = "number"
+unit = "mdeg*s^-1"
+
+[[fields]]
+name = "RotZMin"
+source = "RotZMin"
+kind = "number"
+unit = "mdeg*s^-1"
+
+[[fields]]
+name = "RotZMax"
+source = "RotZMax"
+kind = "number"
+unit = "mdeg*s^-1"
+
+[[fields]]
+name = "AccelComplianceCnt"
+source = "AccelComplianceCnt"
+kind = "number"
+unit = "#"
+optional = true
+
+[[fields]]
+name = "AccelComplianceHrs"
+source = "AccelComplianceHrs"
+kind = "number"
+unit = "hrs"
+optional = true
+
+[[fields]]
+name = "Xup"
+source = "Xup"
+kind = "number"
+unit = "%"
+optional = true
+
+[[fields]]
+name = "XDown"
+source = "XDown"
+kind = "number"
+unit = "%"
+optional = true
+
+[[fields]]
+name = "Yup"
+source = "Yup"
+kind = "number"
+unit = "%"
+optional = true
+
+[[fields]]
+name = "Ydown"
+source = "Ydown"
+kind = "number"
+unit = "%"
+optional = true
+
+[[fields]]
+name = "Zup"
+source = "Zup"
+kind = "number"
+unit = "%"
+optional = true
+
+[[fields]]
+name = "Zdown"
+source = "Zdown"
+kind = "number"
+unit = "%"
+optional = true
+
+[[fields]]
+name = "StepCount"
+source = "StepCount"
+kind = "number"
+unit = "#"
+optional = true
+
+[[fields]]
+name = "LUX"
+source = "LUX"
+kind = "number"
+unit = "lux"
+optional = true
+
+[[fields]]
+name = "UVindex"
+source = "UVindex"
+kind = "number"
+unit = "-"
+optional = true
+
+[[fields]]
+name = "HighVisRaw"
+source = "HighVisRaw"
+kind = "number"
+unit = "-"
+optional = true
+
+[[fields]]
+name = "LowVisRaw"
+source = "LowVisRaw"
+kind = "number"
+unit = "-"
+optional = true
+
+[[fields]]
+name = "IRRaw"
+source = "IRRaw"
+kind = "number"
+unit = "-"
+optional = true
+
+[[fields]]
+name = "UVRaw"
+source = "UVRaw"
+kind = "number"
+unit = "-"
+optional = true
+
+[[fields]]
+name = "PMMeasCnt"
+source = "PMMeasCnt"
+kind = "number"
+unit = "#"
+optional = true
+
+[[fields]]
+name = "PM1MC"
+source = "PM1MC"
+kind = "number"
+unit = "ug*m^-3"
+optional = true
+
+[[fields]]
+name = "PM1MCVar"
+source = "PM1MCVar"
+kind = "number"
+unit = "ug*m^-3"
+optional = true
+
+[[fields]]
+name = "PM2_5"
+source = "PM2_5MC"
+kind = "number"
+unit = "ug*m^-3"
+simplified_view = true
+sampling_seconds = 900
+
+[[fields]]
+name = "PM2_5MCVar"
+source = "PM2_5MCVar"
+kind = "number"
+unit = "ug*m^-3"
+optional = true
+
+[[fields]]
+name = "PM4MC"
+source = "PM4MC"
+kind = "number"
+unit = "ug*m^-3"
+
+[[fields]]
+name = "PM4MCVar"
+source = "PM4MCVar"
+kind = "number"
+unit = "ug*m^-3"
+
+[[fields]]
+name = "PM10MC"
+source = "PM10MC"
+kind = "number"
+unit = "ug*m^-3"
+
+[[fields]]
+name = "PM10MCVar"
+source = "PM10MCVar"
+kind = "number"
+unit = "ug*m^-3"
+
+[[fields]]
+name = "PM0_5NC"
+source = "PM0_5NC"
+kind = "number"
+unit = "#*cm^-3"
+optional = true
+
+[[fields]]
+name = "PM0_5NCVar"
+source = "PM0_5NCVar"
+kind = "number"
+unit = "#*cm^-3"
+
+[[fields]]
+name = "PM1NC"
+source = "PM1NC"
+kind = "number"
+unit = "#*cm^-3"
+optional = true
+
+[[fields]]
+name = "PM1NCVar"
+source = "PM1NCVar"
+kind = "number"
+unit = "#*cm^-3"
+
+[[fields]]
+name = "PM2_5NC"
+source = "PM2_5NC"
+kind = "number"
+unit = "#*cm^-3"
+optional = true
+
+[[fields]]
+name = "PM2_5NCVar"
+source = "PM2_5NCVar"
+kind = "number"
+unit = "#*cm^-3"
+
+[[fields]]
+name = "PM4NC"
+source = "PM4NC"
+kind = "number"
+unit = "#*cm^-3"
+
+[[fields]]
+name = "PM4NCVar"
+source = "PM4NCVar"
+kind = "number"
+unit = "#*cm^-3"
+
+[[fields]]
+name = "PM10NC"
+source = "PM10NC"
+kind = "number"
+unit = "#*cm^-3"
+
+[[fields]]
+name = "PM10NCVar"
+source = "PM10NCVar"
+kind = "number"
+unit = "#*cm^-3"
+
+[[fields]]
+name = "PMtypicalParticleSize"
+source = "PMtypicalParticleSize"
+kind = "number"
+unit = "um"
+optional = true
+
+[[fields]]
+name = "PMtypicalParticleSizeVar"
+source = "PMtypicalParticleSizeVar"
+kind = "number"
+unit = "um"
+
+[[fields]]
+name = "PM2_5SampledMass"
+source = "PM2_5SampledMass"
+kind = "number"
+unit = "ug"
+
+[[fields]]
+name = "PMReadingErrorCnt"
+source = "PMReadingErrorCnt"
+kind = "number"
+unit = "#"
+
+[[fields]]
+name = "PMFanErrorCnt"
+source = "PMFanErrorCnt"
+kind = "number"
+unit = "#"
+
+[[fields]]
+name = "PMLaserErrorCnt"
+source = "PMLaserErrorCnt"
+kind = "number"
+unit = "#"
+
+[[fields]]
+name = "PMFanSpeedWarn"
+source = "PMFanSpeedWarn"
+kind = "number"
+unit = "#"
+
+[[fields]]
+name = "PCB1T"
+source = "PCB1T"
+kind = "number"
+unit = "C"
+
+[[fields]]
+name = "PCB2T"
+source = "PCB2T"
+kind = "number"
+unit = "C"
+
+[[fields]]
+name = "FdpT"
+source = "FdpT"
+kind = "number"
+unit = "C"
+optional = true
+
+[[fields]]
+name = "AccelT"
+source = "AccelT"
+kind = "number"
+unit = "C"
+optional = true
+
+[[fields]]
+name = "PT100R"
+source = "PT100R"
+kind = "number"
+unit = "ohm"
+
+[[fields]]
+name = "PCB2P"
+source = "PCB2P"
+kind = "number"
+unit = "hPa"
+
+[[fields]]
+name = "PumpPow1"
+source = "PumpPow1"
+kind = "number"
+unit = "integer"
+optional = true
+
+[[fields]]
+name = "PumpPow2"
+source = "PumpPow2"
+kind = "number"
+unit = "integer"
+
+[[fields]]
+name = "PumpV"
+source = "PumpV"
+kind = "number"
+unit = "V"
+optional = true
+
+[[fields]]
+name = "MassFlow"
+source = "MassFlow"
+kind = "number"
+unit = "g*min^-1"
+
+[[fields]]
+name = "MFSVout"
+source = "MFSVout"
+kind = "number"
+unit = "V"
+optional = true
+
+[[fields]]
+name = "BFGenergy"
+source = "BFGenergy"
+kind = "number"
+unit = "integer"
+
+[[fields]]
+name = "BattVolt"
+source = "BattVolt"
+kind = "number"
+unit = "V"
+optional = true
+
+[[fields]]
+name = "v3_3"
+source = "v3_3"
+kind = "number"
+unit = "V"
+optional = true
+
+[[fields]]
+name = "v5"
+source = "v5"
+kind = "number"
+unit = "V"
+optional = true
+
+[[fields]]
+name = "PumpsON"
+source = "PumpsON"
+kind = "number"
+unit = "bool"
+
+[[fields]]
+name = "Dead"
+source = "Dead"
+kind = "number"
+unit = "bool"
+
+[[fields]]
+name = "BCS1"
+source = "BCS1"
+kind = "number"
+unit = "bool"
+
+[[fields]]
+name = "BCS2"
+source = "BCS2"
+kind = "number"
+unit = "bool"
+
+[[fields]]
+name = "BC_NPG"
+source = "BC_NPG"
+kind = "number"
+unit = "bool"
+
+[[fields]]
+name = "FLOWCTL"
+source = "FLOWCTL"
+kind = "number"
+unit = "s"
+optional = true
+
+[[fields]]
+name = "GPSRT"
+source = "GPSRT"
+kind = "number"
+unit = "s"
+optional = true
+
+[[fields]]
+name = "SD_DATAW"
+source = "SD_DATAW"
+kind = "number"
+unit = "s"
+optional = true
+
+[[fields]]
+name = "SD_HEADW"
+source = "SD_HEADW"
+kind = "number"
+unit = "s"
+optional = true
+
+[[fields]]
+name = "TPumpsOFF"
+source = "TPumpsOFF"
+kind = "number"
+unit = "s"
+
+[[fields]]
+name = "TPumpsON"
+source = "TPumpsON"
+kind = "number"
+unit = "s"
+
+[[fields]]
+name = "CO2"
+source = "CO2"
+kind = "number"
+unit = "ppm"
+optional = true
+
+[[fields]]
+name = "SCDT"
+source = "SCDT"
+kind = "number"
+unit = "C"
+optional = true
+
+[[fields]]
+name = "SCDRH"
+source = "SCDRH"
+kind = "number"
+unit = "%"
+optional = true
+
+[[fields]]
+name = "VOCRaw"
+source = "VOCRaw"
+kind = "number"
+unit = "-"
+optional = true
+
+[[fields]]
+name = "NOXRaw"
+source = "NOXRaw"
+kind = "number"
+unit = "-"
+optional = true
+
+[[calculated_columns]]
+name = "gravimetric"
+expression = "((col('post_weight [mg]') - col('pre_weight [mg]')) / (col('SampledVolume')/1000)) * 1000"
+unit = "ug*m^-3"
+simplified_view = true
+
+[[calculated_columns]]
+name = "gravimetric_corrected"
+expression = "(((col('post_weight [mg]') - col('pre_weight [mg]')) / (col('SampledVolume')/1000))-col('blank weight [mg]')) * 1000"
+unit = "ug*m^-3"
+simplified_view = true
+
+[[calculated_columns]]
+name = "PM2_5_rhcorrected"
+expression = "(0.524 * col('PM2_5'))-(0.0862 * col('AtmoRH'))+(5.75)"
+unit = "ug*m^-3"
+simplified_view = true
+
+
+

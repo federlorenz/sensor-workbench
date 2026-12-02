@@ -190,7 +190,7 @@ fn combined_scan_imports_bundled_and_custom_signatures_in_one_pass() -> anyhow::
         .all(|source| source.tags["site"] == "east"));
     assert_eq!(Config::for_scan(Some(custom), false)?.schemas.len(), 2);
     assert!(Config::for_scan(None, false).is_err());
-    let duplicate = Config::for_scan(Some("schemas/sensor-logs.toml".as_ref()), true).unwrap_err();
+    let duplicate = Config::for_scan(Some("schemas".as_ref()), true).unwrap_err();
     assert!(duplicate
         .to_string()
         .contains("duplicates a bundled schema"));

@@ -1,0 +1,225 @@
+# Sensor Workbench schema for the OES1 CSV export.
+# Cadence is based on the observed 300-second median interval.
+id = "lcm"
+version = 2
+timestamp = "sample_timestamp"
+timestamp_format = "%Y-%m-%d %H:%M:%S%:z"
+sampling_seconds = 300
+
+[[fields]]
+name = "id"
+source = "id"
+kind = "text"
+optional = true
+
+[[fields]]
+name = "device_id"
+source = "device_id"
+kind = "text"
+
+[[fields]]
+name = "ip_address"
+source = "ip_address"
+kind = "text"
+optional = true
+
+[[fields]]
+name = "comm_type"
+source = "comm_type"
+kind = "text"
+optional = true
+
+[[fields]]
+name = "created_at"
+source = "created_at"
+kind = "text"
+optional = true
+
+[[fields]]
+name = "device_name"
+source = "device_name"
+kind = "text"
+optional = true
+
+[[fields]]
+name = "type"
+source = "type"
+kind = "text"
+
+[[fields]]
+name = "pm1_tps"
+source = "pm1_tps"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "latitude"
+source = "latitude"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "longitude"
+source = "longitude"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "battery_soc"
+source = "battery_soc"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm1_matter1"
+source = "pm1_matter1"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm1_matter4"
+source = "pm1_matter4"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm1_number1"
+source = "pm1_number1"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm1_number4"
+source = "pm1_number4"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm2_matter1"
+source = "pm2_matter1"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm2_matter4"
+source = "pm2_matter4"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm2_number1"
+source = "pm2_number1"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm2_number4"
+source = "pm2_number4"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "s1_humidity"
+source = "s1_humidity"
+kind = "number"
+optional = true
+simplified_view = true
+
+[[fields]]
+name = "s1_pressure"
+source = "s1_pressure"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "s2_humidity"
+source = "s2_humidity"
+kind = "number"
+optional = true
+simplified_view = true
+
+[[fields]]
+name = "s2_pressure"
+source = "s2_pressure"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm1_matter10"
+source = "pm1_matter10"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm1_number10"
+source = "pm1_number10"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm2_matter10"
+source = "pm2_matter10"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm2_number10"
+source = "pm2_number10"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm1_matter2p5"
+source = "pm1_matter2p5"
+kind = "number"
+simplified_view = true
+
+[[fields]]
+name = "pm1_number0p5"
+source = "pm1_number0p5"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm1_number2p5"
+source = "pm1_number2p5"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm2_matter2p5"
+source = "pm2_matter2p5"
+kind = "number"
+simplified_view = true
+
+[[fields]]
+name = "pm2_number0p5"
+source = "pm2_number0p5"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "pm2_number2p5"
+source = "pm2_number2p5"
+kind = "number"
+optional = true
+
+[[fields]]
+name = "s1_temperature"
+source = "s1_temperature"
+kind = "number"
+optional = true
+simplified_view = true
+
+[[fields]]
+name = "s2_temperature"
+source = "s2_temperature"
+kind = "number"
+optional = true
+simplified_view = true
+
+[[fields]]
+name = "battery_voltage"
+source = "battery_voltage"
+kind = "number"
+optional = true

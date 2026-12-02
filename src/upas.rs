@@ -175,7 +175,11 @@ fn upas_filter_values(
         .schema
         .fields
         .iter()
-        .find(|field| field.name == "PM2_5MC" && field.kind == Kind::Number);
+        // The logger's PM2_5MC column, whatever the schema names it (the
+        // bundled UPAS schemas call it PM2_5).
+        .find(|field| {
+            (field.source == "PM2_5MC" || field.name == "PM2_5MC") && field.kind == Kind::Number
+        });
     let volumes: Vec<_> = [
         "SampledVolumeOffset",
         "SampledVolume",
