@@ -279,6 +279,8 @@ enum Tab {
     Coverage,
     Sources,
     ScanReport,
+    /// The help pages, while Help → Help… has them open.
+    Help,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -531,7 +533,9 @@ struct Desktop {
     /// Import files the open dataset already has when appending a scan.
     import_again: bool,
     /// The help page shown, while the help window is open.
-    help_page: Option<usize>,
+    /// The help pages are open as a tab, at `help_page`.
+    help_open: bool,
+    help_page: usize,
     import_form: import_form::ImportForm,
     /// The demo view to show once the demo dataset has opened.
     demo_view: Option<String>,
@@ -999,7 +1003,8 @@ impl Default for Desktop {
             median_gap_length: false,
             verify_scan_contents: false,
             import_again: false,
-            help_page: None,
+            help_open: false,
+            help_page: 0,
             import_form: Default::default(),
             demo_view: None,
             document_path: "sensor-view.json".into(),
@@ -2715,6 +2720,14 @@ impl Desktop {
                     }
                 });
             }
+            if self.help_open {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.tab, Tab::Help, "Help");
+                    if ui.small_button("×").on_hover_text("Close Help").clicked() {
+                        changed |= self.close_help();
+                    }
+                });
+            }
 
             egui::ScrollArea::horizontal()
                 .id_salt("view_tabs")
@@ -3934,7 +3947,7 @@ impl eframe::App for Desktop {
                     });
                     ui.menu_button("Help", |ui| {
                         if ui.button("Help…").clicked() {
-                            self.help_page.get_or_insert(0);
+                            self.open_help();
                             ui.close_menu();
                         }
                         if ui
@@ -4035,13 +4048,16 @@ impl eframe::App for Desktop {
             self.left_sidebar_open = !self.left_sidebar_open;
         }
         let display = self.table_display();
-        if show_sidebar(ctx, false, self.right_sidebar_open, modal_open, |ui| {
-            if display == ViewDisplay::Plot {
-                ui.add_enabled_ui(!modal_open, |ui| self.plot_sidebar(ui));
-            } else if self.tab == Tab::Combined {
-                ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, true));
-            }
-        }) {
+        // Help has nothing to set up, so its pages take the room.
+        if self.tab != Tab::Help
+            && show_sidebar(ctx, false, self.right_sidebar_open, modal_open, |ui| {
+                if display == ViewDisplay::Plot {
+                    ui.add_enabled_ui(!modal_open, |ui| self.plot_sidebar(ui));
+                } else if self.tab == Tab::Combined {
+                    ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, true));
+                }
+            })
+        {
             self.right_sidebar_open = !self.right_sidebar_open;
         }
         // A hidden plot keeps its prepared series and bitmap, and one still
@@ -4060,14 +4076,14 @@ impl eframe::App for Desktop {
             )
             .show(ctx, |ui| {
                 ui.add_enabled_ui(
-                    (self.job.is_none() || self.tab == Tab::Table)
+                    (self.job.is_none() || matches!(self.tab, Tab::Table | Tab::Help))
                         && !modal_open
                         && self.dataset_dialog.is_none()
                         && !self.show_about,
                     |ui| {
                         if self.tab == Tab::Empty
                             || (self.document.is_none()
-                                && !matches!(self.tab, Tab::Sources | Tab::ScanReport))
+                                && !matches!(self.tab, Tab::Sources | Tab::ScanReport | Tab::Help))
                         {
                             let top = (ui.available_height() * 0.25).min(120.0);
                             ui.add_space(top);
@@ -4087,6 +4103,7 @@ impl eframe::App for Desktop {
                         let title = match self.tab {
                             Tab::Sources => "Sources",
                             Tab::ScanReport => "Scan report",
+                            Tab::Help => "Help",
                             _ => self.view_name.as_str(),
                         };
                         if !title.is_empty() {
@@ -4107,6 +4124,7 @@ impl eframe::App for Desktop {
                             Tab::Coverage => self.show_coverage(ui),
                             Tab::Sources => self.sources(ui),
                             Tab::ScanReport => self.report(ui),
+                            Tab::Help => self.help_tab(ui, ctx),
                         }
                     },
                 );
@@ -4141,7 +4159,6 @@ impl eframe::App for Desktop {
         self.show_attention_dialog(ctx);
         self.processor_dialog(ctx);
         self.memory_settings(ctx);
-        self.help_window(ctx);
         if self.show_about {
             let modal = egui::Modal::new(egui::Id::new("about")).show(ctx, |ui| {
                 ui.heading("Sensor Workbench");
@@ -4156,57 +4173,73 @@ impl eframe::App for Desktop {
 }
 
 impl Desktop {
-    /// Help → Help…: the help pages, beside the window's work.
-    fn help_window(&mut self, ctx: &egui::Context) {
-        let Some(mut page) = self.help_page else {
-            return;
+    /// Help → Help…: open the help pages as a tab, beside the views.
+    fn open_help(&mut self) {
+        self.help_open = true;
+        self.tab = Tab::Help;
+    }
+
+    /// Close the Help tab. Returns whether a view should be shown in its
+    /// place.
+    fn close_help(&mut self) -> bool {
+        self.help_open = false;
+        if self.tab != Tab::Help {
+            return false;
+        }
+        if self.document.is_some() {
+            return true;
+        }
+        self.tab = if self.sources_open {
+            Tab::Sources
+        } else if self.revision.is_some() || self.repaired_revision.is_some() {
+            Tab::ScanReport
+        } else {
+            Tab::Empty
         };
-        let mut open = true;
+        false
+    }
+
+    /// The Help tab: the list of pages, and the page chosen.
+    fn help_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut page = self.help_page.min(help::PAGES.len() - 1);
         let mut action = None;
         let busy = self.job.is_some();
-        egui::Window::new("Help")
-            .open(&mut open)
-            .default_size([780.0, 560.0])
-            .min_size([520.0, 300.0])
-            .resizable(true)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(200.0);
-                        for (index, help_page) in help::PAGES.iter().enumerate() {
-                            if ui
-                                .selectable_label(page == index, help_page.title)
-                                .clicked()
-                            {
-                                page = index;
-                            }
-                        }
-                        ui.separator();
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("Open demo dataset"))
-                            .clicked()
-                        {
-                            action = Some(help::Action::OpenDemo(String::new()));
-                        }
-                    });
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .id_salt(("help_page", page))
-                        .auto_shrink(false)
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_width(ui.available_width());
-                                ui.add_enabled_ui(!busy, |ui| {
-                                    if let Some(chosen) = help::show(ui, help::PAGES[page].text) {
-                                        action = Some(chosen);
-                                    }
-                                });
-                            });
-                        });
-                });
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(200.0);
+                for (index, help_page) in help::PAGES.iter().enumerate() {
+                    if ui
+                        .selectable_label(page == index, help_page.title)
+                        .clicked()
+                    {
+                        page = index;
+                    }
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Open demo dataset"))
+                    .clicked()
+                {
+                    action = Some(help::Action::OpenDemo(String::new()));
+                }
             });
-        self.help_page = open.then_some(page);
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt(("help_page", page))
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        // Clear of the scroll bar, and short enough lines to read.
+                        ui.set_width((ui.available_width() - 14.0).clamp(200.0, 860.0));
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if let Some(chosen) = help::show(ui, help::PAGES[page].text) {
+                                action = Some(chosen);
+                            }
+                        });
+                    });
+                });
+        });
+        self.help_page = page;
         match action {
             Some(help::Action::OpenDemo(view)) => {
                 self.open_demo(ctx, (!view.is_empty()).then_some(view));
@@ -4425,6 +4458,41 @@ mod table_tests {
             assert!(Path::new(path).is_absolute(), "{path}");
         }
         assert!(app.project_path.ends_with("sensor-dataset.swb"));
+    }
+
+    #[test]
+    fn help_opens_as_a_tab_that_stays_open_beside_the_views() {
+        let mut app = Desktop::default();
+        app.open_help();
+        assert!(app.help_open && app.tab == Tab::Help);
+        // Without a dataset, closing it goes back to the start.
+        assert!(!app.close_help());
+        assert!(!app.help_open && app.tab == Tab::Empty);
+
+        // A demo button leaves the tab open behind the view it opens.
+        use sensor_workbench::demo;
+        let ctx = egui::Context::default();
+        app.open_help();
+        app.help_page = 3;
+        app.open_demo(&ctx, Some(demo::HOURLY_VIEW.into()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.job.is_some() && std::time::Instant::now() < deadline {
+            app.poll();
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.demo_is_open(), "{}", app.status);
+        assert!(app.help_open && app.tab == Tab::Table && app.help_page == 3);
+        app.open_help();
+        assert_eq!(app.help_page, 3);
+        // With a dataset, closing it shows the active view again.
+        assert!(app.close_help());
+        app.activate_view();
+        assert!(app.tab == Tab::Table && app.view_name == demo::HOURLY_VIEW);
+        // Closing it from another tab leaves that tab.
+        app.open_help();
+        app.tab = Tab::Sources;
+        assert!(!app.close_help());
+        assert!(app.tab == Tab::Sources);
     }
 
     #[test]
