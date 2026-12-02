@@ -39,6 +39,13 @@ const FILES: &[(&str, &[u8])] = &[
     ),
 ];
 
+/// Files for **Import CSV or Excel…**, by name: kept outside the scanned
+/// logs.
+pub const IMPORTS: &[(&str, &[u8])] = &[(
+    "households.csv",
+    include_bytes!("../demo/imports/households.csv"),
+)];
+
 /// The particle monitors' PM2.5 column in a Full View.
 pub const PM25: &str = "particle-monitor_PM2.5";
 /// The particle monitors' temperature column in a Full View.
@@ -82,6 +89,21 @@ pub fn folder() -> PathBuf {
         "sensor-workbench-demo-{}",
         env!("CARGO_PKG_VERSION")
     ))
+}
+
+/// Unpack the demo's import file `name` into `folder`, and return its path.
+pub fn import_file(folder: &Path, name: &str) -> Result<PathBuf> {
+    let (_, bytes) = IMPORTS
+        .iter()
+        .find(|(file, _)| *file == name)
+        .with_context(|| format!("The demo has no file {name}"))?;
+    let path = folder.join("imports").join(name);
+    if std::fs::read(&path).ok().as_deref() != Some(*bytes) {
+        std::fs::create_dir_all(folder.join("imports"))?;
+        std::fs::write(&path, bytes)
+            .with_context(|| format!("Could not write the demo to {}", path.display()))?;
+    }
+    Ok(path)
 }
 
 /// Unpack the demo into `folder`, scan it, and return it with its saved

@@ -1,10 +1,10 @@
 # Getting started
 
-Sensor Workbench is for folders of sensor logfiles: CSV and Excel files from loggers, and SUMs export zips. It checks each file against a **schema** that says what its columns are, imports the readings once into a fast local cache, and keeps everything you do with them (metadata edits, tables, plots and figures) in one dataset file that opens on any computer.
+Sensor Workbench is for folders of sensor logfiles: CSV and Excel files from loggers, and SUMs export zips. It checks each file against a **schema** that says what its columns are, imports the readings once into a fast local cache (a single CSV or Excel file can also be imported without a schema), and keeps everything you do with them (metadata edits, tables, plots and figures) in one dataset file that opens on any computer.
 
 ## How the app is laid out
 
-- **The menu bar**: **Dataset** (scan, open, save, merge, metadata import and export), **Tools** (**Export table…** and **Dataset tools…**), **Settings** and **Help**.
+- **The menu bar**: **Dataset** (scan, import a file, open, save, merge, metadata import and export), **Tools** (**Export table…** and **Dataset tools…**), **Settings** and **Help**.
 - **Tabs** under the menu bar: **Sources**, one tab for each view or combined figure you open, and **Scan report** after a scan. Double-click a tab to rename it, right-click it for **Duplicate tab**, **Save tab** and **Combine with…**, and close it with its **×**.
 - **The left sidebar** of a view shapes its table: columns, filters, sorting, new columns and aggregation, with **History** at the bottom.
 - **The middle** shows the table or its plot. The display icon beside **Undo** and **Redo** switches between them.
@@ -13,7 +13,7 @@ Sensor Workbench is for folders of sensor logfiles: CSV and Excel files from log
 
 ## The main steps
 
-1. **Scan** a folder of logfiles: **Dataset → Scan folder**. Folder names become metadata tags, such as site and room. See **Scanning files**.
+1. **Scan** a folder of logfiles: **Dataset → Scan folder**. Folder names become metadata tags, such as site and room. See **Scanning files**. Or import one CSV or Excel file: **Dataset → Import CSV or Excel…**; see **Importing a CSV or Excel file**.
 2. **Check the sources** on the **Sources** tab: one row per source, with its time range, length and metadata, which you can edit. See **Sources and metadata**.
 3. **Explore the readings** in a view: **New → Full View** or **Simplified View**. Filter, sort, calculate new columns and aggregate. See **Tables**, **Calculated columns** and **Aggregation**.
 4. **Plot** the view: switch it from **Table** to **Plot** and choose a plot type under **General**. See **Plots**, **Plot types**, and **Panels and combined figures**.

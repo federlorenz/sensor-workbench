@@ -468,6 +468,16 @@ fn check_metadata(
     Ok(())
 }
 
+/// Read true/false written as `true`, `yes`, `y`, `t`, `on` or `1`, or
+/// `false`, `no`, `n`, `f`, `off` or `0`, ignoring case and surrounding space.
+pub fn parse_bool(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "y" | "t" | "on" | "1" => Some(true),
+        "false" | "no" | "n" | "f" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 /// What a source was read from, whatever the file is called: its contents,
 /// and the worksheet or SUMs mission within them.
 fn read_from(source: &Source) -> Option<(&str, Option<&str>)> {

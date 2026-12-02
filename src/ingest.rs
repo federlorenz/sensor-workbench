@@ -16,6 +16,7 @@ use walkdir::WalkDir;
 
 mod cache;
 mod sums;
+pub mod table_import;
 
 pub use sums::{ProcessorCount, ProcessorQuestion};
 

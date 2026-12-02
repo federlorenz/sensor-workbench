@@ -910,7 +910,7 @@ pub fn parse_utc_range_bound(input: &str, upper: bool, time_only: bool) -> Resul
     Ok(time + if upper && date_only { 86_399_999 } else { 0 })
 }
 
-fn parse_source_time(
+pub(crate) fn parse_source_time(
     value: &str,
     format: Option<&str>,
     offset: i32,

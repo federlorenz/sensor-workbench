@@ -182,7 +182,17 @@ impl ColumnControls {
                 "Text that cannot be parsed as a finite number becomes missing. Durations \
                  become numbers of hours.",
             ),
-            Some(ColumnCast::Duration) => ui.weak("Numbers are read as hours."),
+            Some(ColumnCast::Duration) => ui.weak(
+                "Numbers are read as hours. Text such as 2:30:00, 1d 02:00:00 or 90m is read \
+                 as written; other text becomes missing.",
+            ),
+            Some(ColumnCast::Boolean) => ui.weak(
+                "Text true, yes, y, t, on or 1 becomes true, and false, no, n, f, off or 0 \
+                 false; other text becomes missing. Numbers are false when zero.",
+            ),
+            Some(ColumnCast::Text) => {
+                ui.weak("Durations become text such as 0d 02:30:00; true/false as true or false.")
+            }
             Some(ColumnCast::Datetime) => ui.weak(
                 "Text such as 2026-05-12 12:00:12 is read on the table's clock; text that is \
                  not a datetime becomes missing.",
