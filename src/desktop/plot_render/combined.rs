@@ -1072,7 +1072,7 @@ mod tests {
             TableLayout,
         },
     };
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     fn part(title: &str, plot_type: PlotType, x: &str, y: &str, steps: &[TableEdit]) -> FigurePart {
         let mut history = TableHistory::new(TableLayout::Full);
@@ -1277,9 +1277,8 @@ mod tests {
                     "an axis lost its typed title"
                 );
             }
-            if let Some(out) = std::env::var_os("REVIEW_OUT") {
-                let out = PathBuf::from(out);
-                std::fs::create_dir_all(&out)?;
+            {
+                let path = temp.path().join(format!("{name}.png"));
                 super::super::export(
                     &CombinedFigure {
                         settings: &settings,
@@ -1288,8 +1287,9 @@ mod tests {
                         problems: None,
                     },
                     super::super::ExportFormat::Png,
-                    &out.join(format!("{name}.png")),
+                    &path,
                 )?;
+                crate::desktop::reference_renders::check_png_file(&format!("{name}.png"), &path)?;
             }
         }
         Ok(())
@@ -1380,22 +1380,11 @@ mod tests {
         style.legend.fill = Some(fill);
         style.series.palette = sensor_workbench::plot_style::Palette::OkabeIto;
         let styled = draw(&settings)?;
-        if let Some(out) = std::env::var_os("REVIEW_OUT") {
-            for (name, image) in [("default", &plain), ("styled", &styled)] {
-                let [width, height] = image.size;
-                let bytes: Vec<u8> = image
-                    .pixels
-                    .iter()
-                    .flat_map(|p| [p.r(), p.g(), p.b()])
-                    .collect();
-                let file = std::fs::File::create(
-                    PathBuf::from(&out).join(format!("figure-style-{name}.png")),
-                )?;
-                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-                encoder.set_color(png::ColorType::Rgb);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder.write_header()?.write_image_data(&bytes)?;
-            }
+        for (name, image) in [("default", &plain), ("styled", &styled)] {
+            crate::desktop::reference_renders::check_image(
+                &format!("figure-style-{name}.png"),
+                image,
+            )?;
         }
         // The first plot's own plot area shows until the figure sets one.
         assert!(count(&plain, yellow) > 10_000 && count(&styled, yellow) == 0);
@@ -1514,7 +1503,8 @@ mod tests {
                 },
                 96.0,
             )?;
-            if std::env::var_os("REVIEW_OUT").is_some() {
+            {
+                let path = temp.path().join(format!("aligned-{share_x}.png"));
                 super::super::export(
                     &CombinedFigure {
                         settings: &settings,
@@ -1523,8 +1513,11 @@ mod tests {
                         problems: None,
                     },
                     super::super::ExportFormat::Png,
-                    &PathBuf::from(std::env::var_os("REVIEW_OUT").unwrap())
-                        .join(format!("aligned-{share_x}.png")),
+                    &path,
+                )?;
+                crate::desktop::reference_renders::check_png_file(
+                    &format!("aligned-{share_x}.png"),
+                    &path,
                 )?;
             }
             let [width, height] = image.size;

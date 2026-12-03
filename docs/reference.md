@@ -1563,6 +1563,20 @@ whole-column statistics and sorting), plus viewport read timings. The **Activity
 total duration of table preparation.
 
 Run `cargo test --locked` for the scan, table, and persistence tests.
+
+The plot tests compare what they draw with the reference renders in
+`tests/renders`, pixel for pixel (SVGs byte for byte). A plot that no
+longer matches fails its test and is written to `target/render-diffs` for
+review; CI uploads that folder when a test fails. After a change meant to
+alter how plots look, draw them again with `RENDERS_WRITE=1 cargo test
+--release` and review the changed pictures before committing them.
+`REVIEW_OUT=DIR` also writes every render to DIR.
+
+`tests/compatibility.rs` opens the demo dataset as earlier releases saved
+it (`tests/fixtures/demo-RELEASE.swb`), with its saved views and figures.
+When a release changes the dataset format or the settings views keep, keep
+the old fixtures, set `CURRENT` in that file to the new release and add its
+fixture with `cargo test --release --test compatibility -- --ignored`.
 The supplied-sensor integration tests also run with
 `SENSOR_WORKBENCH_SAMPLE` set to the extracted sensor sample directory
 and the test argument `--ignored`.

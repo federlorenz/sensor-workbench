@@ -1,0 +1,62 @@
+<svg width="614" height="461" viewBox="0 0 2456 1844" xmlns="http://www.w3.org/2000/svg">
+<rect x="0" y="0" width="2456" height="1844" opacity="1" fill="#FFFFFF" stroke="none"/>
+<polyline fill="none" opacity="0.2" stroke="#000000" stroke-width="4" points="222,1606 1695,1606 "/>
+<polyline fill="none" opacity="0.2" stroke="#000000" stroke-width="4" points="222,1352 1695,1352 "/>
+<polyline fill="none" opacity="0.2" stroke="#000000" stroke-width="4" points="222,1015 1695,1015 "/>
+<polyline fill="none" opacity="0.2" stroke="#000000" stroke-width="4" points="222,761 1695,761 "/>
+<polyline fill="none" opacity="0.2" stroke="#000000" stroke-width="4" points="222,506 1695,506 "/>
+<polyline fill="none" opacity="0.2" stroke="#000000" stroke-width="4" points="222,169 1695,169 "/>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="221,71 1696,71 1696,1666 "/>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="222,1666 1696,1666 "/>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="221,72 221,1665 "/>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="590,1666 590,1686 "/>
+<text x="590" y="1706" dy="0.76em" text-anchor="middle" font-family="DejaVu Sans" font-size="41.935483870967744" opacity="1" fill="#000000">
+Bedroom
+</text>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="1326,1666 1326,1686 "/>
+<text x="1326" y="1706" dy="0.76em" text-anchor="middle" font-family="DejaVu Sans" font-size="41.935483870967744" opacity="1" fill="#000000">
+Kitchen
+</text>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="201,1606 221,1606 "/>
+<text x="182" y="1606" dy="0.5ex" text-anchor="end" font-family="DejaVu Sans" font-size="41.935483870967744" opacity="1" fill="#000000">
+10
+</text>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="201,1352 221,1352 "/>
+<text x="182" y="1352" dy="0.5ex" text-anchor="end" font-family="DejaVu Sans" font-size="41.935483870967744" opacity="1" fill="#000000">
+20
+</text>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="201,1015 221,1015 "/>
+<text x="182" y="1015" dy="0.5ex" text-anchor="end" font-family="DejaVu Sans" font-size="41.935483870967744" opacity="1" fill="#000000">
+50
+</text>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="201,761 221,761 "/>
+<text x="182" y="761" dy="0.5ex" text-anchor="end" font-family="DejaVu Sans" font-size="41.935483870967744" opacity="1" fill="#000000">
+100
+</text>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="201,506 221,506 "/>
+<text x="182" y="506" dy="0.5ex" text-anchor="end" font-family="DejaVu Sans" font-size="41.935483870967744" opacity="1" fill="#000000">
+200
+</text>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="201,169 221,169 "/>
+<text x="182" y="169" dy="0.5ex" text-anchor="end" font-family="DejaVu Sans" font-size="41.935483870967744" opacity="1" fill="#000000">
+500
+</text>
+<text x="959" y="1771" dy="0.76em" text-anchor="middle" font-family="DejaVu Sans" font-size="41.935483870967744" opacity="1" fill="#000000">
+room
+</text>
+<text x="53" y="869" dy="0.5ex" text-anchor="middle" font-family="DejaVu Sans" font-size="41.935483870967744" opacity="1" fill="#000000" transform="rotate(270, 53, 869)">
+Mean particle-monitor_PM2.5
+</text>
+<rect x="295" y="467" width="589" height="1198" opacity="1" fill="#1F77B4" stroke="none"/>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="590,1665 590,131 "/>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="574,131 606,131 "/>
+<rect x="1032" y="871" width="589" height="794" opacity="1" fill="#1F77B4" stroke="none"/>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="1326,1665 1326,535 "/>
+<polyline fill="none" opacity="1" stroke="#000000" stroke-width="4" points="1310,535 1342,535 "/>
+<rect x="1768" y="864" width="664" height="115" opacity="1" fill="#FFFFFF" stroke="none"/>
+<rect x="1768" y="864" width="664" height="115" opacity="0.3" fill="none" stroke="#000000"/>
+<rect x="1789" y="897" width="78" height="48" opacity="1" fill="#1F77B4" stroke="none"/>
+<text x="1893" y="921" dy="0.5ex" text-anchor="start" font-family="DejaVu Sans" font-size="41.935483870967744" opacity="1" fill="#000000">
+particle-monitor_PM2.5
+</text>
+</svg>

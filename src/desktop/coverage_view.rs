@@ -964,20 +964,7 @@ mod tests {
             },
             96.0,
         )?;
-        if let Some(out) = std::env::var_os("REVIEW_OUT") {
-            let [width, height] = image.size;
-            let bytes: Vec<u8> = image
-                .pixels
-                .iter()
-                .flat_map(|p| [p.r(), p.g(), p.b()])
-                .collect();
-            let file =
-                std::fs::File::create(std::path::PathBuf::from(out).join("coverage-map.png"))?;
-            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.write_header()?.write_image_data(&bytes)?;
-        }
+        crate::desktop::reference_renders::check_image("coverage-map.png", &image)?;
         let grid = grid.get().expect("the map reports its cells");
         assert_eq!((grid.columns, grid.rows), (3, 2));
         let [width, height] = image.size;

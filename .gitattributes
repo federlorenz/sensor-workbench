@@ -1,0 +1,4 @@
+# Reference renders and test fixtures are compared byte for byte: keep
+# Windows checkouts from changing their line endings.
+tests/renders/** -text
+tests/fixtures/** -text

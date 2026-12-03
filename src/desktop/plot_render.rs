@@ -5554,21 +5554,7 @@ mod tests {
             )
         };
         let save = |name: &str, image: &egui::ColorImage| -> Result<()> {
-            if let Some(out) = std::env::var_os("REVIEW_OUT") {
-                let [width, height] = image.size;
-                let bytes: Vec<u8> = image
-                    .pixels
-                    .iter()
-                    .flat_map(|p| [p.r(), p.g(), p.b()])
-                    .collect();
-                let file = std::fs::File::create(
-                    std::path::PathBuf::from(out).join(format!("style-{name}.png")),
-                )?;
-                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-                encoder.set_color(png::ColorType::Rgb);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder.write_header()?.write_image_data(&bytes)?;
-            }
+            crate::desktop::reference_renders::check_image(&format!("style-{name}.png"), image)?;
             Ok(())
         };
         let plain = draw(&PlotStyle::default())?;
@@ -5747,21 +5733,10 @@ mod tests {
                 )
             };
             let save = |label: &str, image: &egui::ColorImage| -> Result<()> {
-                if let Some(out) = std::env::var_os("REVIEW_OUT") {
-                    let [width, height] = image.size;
-                    let bytes: Vec<u8> = image
-                        .pixels
-                        .iter()
-                        .flat_map(|p| [p.r(), p.g(), p.b()])
-                        .collect();
-                    let file = std::fs::File::create(
-                        std::path::PathBuf::from(out).join(format!("series-{name}-{label}.png")),
-                    )?;
-                    let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-                    encoder.set_color(png::ColorType::Rgb);
-                    encoder.set_depth(png::BitDepth::Eight);
-                    encoder.write_header()?.write_image_data(&bytes)?;
-                }
+                crate::desktop::reference_renders::check_image(
+                    &format!("series-{name}-{label}.png"),
+                    image,
+                )?;
                 Ok(())
             };
             let plain = draw(&PlotStyle::default())?;
@@ -5900,21 +5875,7 @@ mod tests {
                 .count()
         };
         let save = |name: &str, image: &egui::ColorImage| -> Result<()> {
-            if let Some(out) = std::env::var_os("REVIEW_OUT") {
-                let [width, height] = image.size;
-                let bytes: Vec<u8> = image
-                    .pixels
-                    .iter()
-                    .flat_map(|p| [p.r(), p.g(), p.b()])
-                    .collect();
-                let file = std::fs::File::create(
-                    std::path::PathBuf::from(out).join(format!("parts-{name}.png")),
-                )?;
-                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-                encoder.set_color(png::ColorType::Rgb);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder.write_header()?.write_image_data(&bytes)?;
-            }
+            crate::desktop::reference_renders::check_image(&format!("parts-{name}.png"), image)?;
             Ok(())
         };
         let general = |plot_type, x: &str, rows: Vec<String>| PlotGeneral {
@@ -6185,28 +6146,9 @@ mod tests {
             };
             let path = temp.path().join(format!("{name}.svg"));
             export(&figure, ExportFormat::Svg, &path)?;
-            if let Some(out) = std::env::var_os("REVIEW_OUT") {
-                std::fs::copy(
-                    &path,
-                    std::path::PathBuf::from(out).join(format!("log-{name}.svg")),
-                )?;
-            }
-            if let Some(out) = std::env::var_os("REVIEW_OUT") {
-                let image = render_bitmap(&figure, 96.0)?;
-                let [width, height] = image.size;
-                let bytes: Vec<u8> = image
-                    .pixels
-                    .iter()
-                    .flat_map(|p| [p.r(), p.g(), p.b()])
-                    .collect();
-                let file = std::fs::File::create(
-                    std::path::PathBuf::from(out).join(format!("log-{name}.png")),
-                )?;
-                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-                encoder.set_color(png::ColorType::Rgb);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder.write_header()?.write_image_data(&bytes)?;
-            }
+            crate::desktop::reference_renders::check_svg_file(&format!("log-{name}.svg"), &path)?;
+            let image = render_bitmap(&figure, 96.0)?;
+            crate::desktop::reference_renders::check_image(&format!("log-{name}.png"), &image)?;
             Ok(std::fs::read_to_string(path)?)
         };
         // An SVG's text runs, such as tick labels.
@@ -6365,20 +6307,8 @@ mod tests {
             drawn.contains("% above 15"),
             "each group's share above the line"
         );
-        if let Some(out) = std::env::var_os("REVIEW_OUT") {
-            let image = render_bitmap(&figure, 96.0)?;
-            let [width, height] = image.size;
-            let bytes: Vec<u8> = image
-                .pixels
-                .iter()
-                .flat_map(|p| [p.r(), p.g(), p.b()])
-                .collect();
-            let file = std::fs::File::create(std::path::PathBuf::from(out).join("exceedance.png"))?;
-            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.write_header()?.write_image_data(&bytes)?;
-        }
+        let image = render_bitmap(&figure, 96.0)?;
+        crate::desktop::reference_renders::check_image("exceedance.png", &image)?;
         Ok(())
     }
 
@@ -6527,26 +6457,10 @@ mod tests {
         let path = temp.path().join("combinations.svg");
         export(&figure, ExportFormat::Svg, &path)?;
         let svg = std::fs::read_to_string(&path)?;
-        assert!(
-            svg.contains("Site · Room") || svg.contains("site · room"),
-            "axis title"
-        );
+        assert!(svg.contains("site · room"), "axis title");
         assert!(svg.contains("Intervention · HH-04") && !svg.contains("HH-02"));
-        if let Some(out) = std::env::var_os("REVIEW_OUT") {
-            let image = render_bitmap(&figure, 96.0)?;
-            let [width, height] = image.size;
-            let bytes: Vec<u8> = image
-                .pixels
-                .iter()
-                .flat_map(|p| [p.r(), p.g(), p.b()])
-                .collect();
-            let file =
-                std::fs::File::create(std::path::PathBuf::from(out).join("box-combinations.png"))?;
-            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.write_header()?.write_image_data(&bytes)?;
-        }
+        let image = render_bitmap(&figure, 96.0)?;
+        crate::desktop::reference_renders::check_image("box-combinations.png", &image)?;
         Ok(())
     }
 
@@ -6660,21 +6574,7 @@ mod tests {
             let path = temp.path().join(format!("{name}.svg"));
             export(&figure, ExportFormat::Svg, &path)?;
             let image = render_bitmap(&figure, 96.0)?;
-            if let Some(out) = std::env::var_os("REVIEW_OUT") {
-                let [width, height] = image.size;
-                let bytes: Vec<u8> = image
-                    .pixels
-                    .iter()
-                    .flat_map(|p| [p.r(), p.g(), p.b()])
-                    .collect();
-                let file = std::fs::File::create(
-                    std::path::PathBuf::from(out).join(format!("bars-{name}.png")),
-                )?;
-                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-                encoder.set_color(png::ColorType::Rgb);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder.write_header()?.write_image_data(&bytes)?;
-            }
+            crate::desktop::reference_renders::check_image(&format!("bars-{name}.png"), &image)?;
             Ok((image, std::fs::read_to_string(path)?))
         };
         let (image, svg) = render(&settings, "points-horizontal")?;
@@ -6918,34 +6818,22 @@ mod tests {
         assert!(x_title - tick > find(&plain, "Elapsed (h)").1 - plain_tick);
         // Still reported as drawn automatically, for rewording.
         assert_eq!(drawn(&style)?.x, automatic.x);
-        if let Some(out) = std::env::var_os("REVIEW_OUT") {
-            let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
-            let figure = Figure {
-                plot: &plot,
-                legend: &settings.legend,
-                visual: &settings.visual,
-                canvas: &settings.canvas,
-                panel_variables: &[],
-                panel_layout: PanelLayout::default(),
-                colors: &colors,
-                components: &settings.components,
-                axes: &settings.axes,
-                references: &settings.references,
-                style: &style,
-            };
-            let image = render_bitmap(&figure, 96.0)?;
-            let [width, height] = image.size;
-            let bytes: Vec<u8> = image
-                .pixels
-                .iter()
-                .flat_map(|p| [p.r(), p.g(), p.b()])
-                .collect();
-            let file = std::fs::File::create(std::path::PathBuf::from(out).join("typed-text.png"))?;
-            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.write_header()?.write_image_data(&bytes)?;
-        }
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+        let figure = Figure {
+            plot: &plot,
+            legend: &settings.legend,
+            visual: &settings.visual,
+            canvas: &settings.canvas,
+            panel_variables: &[],
+            panel_layout: PanelLayout::default(),
+            colors: &colors,
+            components: &settings.components,
+            axes: &settings.axes,
+            references: &settings.references,
+            style: &style,
+        };
+        let image = render_bitmap(&figure, 96.0)?;
+        crate::desktop::reference_renders::check_image("typed-text.png", &image)?;
         Ok(())
     }
 
@@ -7242,21 +7130,7 @@ mod tests {
                     .count();
                 assert!(count > 100, "{name}: summary in {r},{g},{b}");
             }
-            if let Some(out) = std::env::var_os("REVIEW_OUT") {
-                let [width, height] = image.size;
-                let bytes: Vec<u8> = image
-                    .pixels
-                    .iter()
-                    .flat_map(|p| [p.r(), p.g(), p.b()])
-                    .collect();
-                let file = std::fs::File::create(
-                    std::path::PathBuf::from(out).join(format!("events-{name}.png")),
-                )?;
-                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-                encoder.set_color(png::ColorType::Rgb);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder.write_header()?.write_image_data(&bytes)?;
-            }
+            crate::desktop::reference_renders::check_image(&format!("events-{name}.png"), &image)?;
         }
         Ok(())
     }
@@ -7396,21 +7270,7 @@ mod tests {
                     .count();
                 assert!(count > 100, "{name}: summary in {r},{g},{b}");
             }
-            if let Some(out) = std::env::var_os("REVIEW_OUT") {
-                let [width, height] = image.size;
-                let bytes: Vec<u8> = image
-                    .pixels
-                    .iter()
-                    .flat_map(|p| [p.r(), p.g(), p.b()])
-                    .collect();
-                let file = std::fs::File::create(
-                    std::path::PathBuf::from(out).join(format!("paired-{name}.png")),
-                )?;
-                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-                encoder.set_color(png::ColorType::Rgb);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder.write_header()?.write_image_data(&bytes)?;
-            }
+            crate::desktop::reference_renders::check_image(&format!("paired-{name}.png"), &image)?;
         }
         Ok(())
     }
