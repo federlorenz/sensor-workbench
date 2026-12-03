@@ -69,7 +69,7 @@ Schemas for these loggers are built in:
 | Lascar CO loggers | `lascar` v1 |
 | Stove use monitors (SUMs) export zips | `sums` v1 |
 
-For other loggers, write a schema: a short TOML file naming the timestamp column and the measurement columns. **Tools → Dataset tools… → Propose a schema from a sample** drafts one from an example file. The built-in schemas in [`schemas/`](schemas) and the demo's in [`demo/schemas/`](demo/schemas) are examples, and the [reference](docs/reference.md#import-options) lists every setting.
+For other loggers, write a schema: a short TOML file naming the timestamp column and the measurement columns. **Tools → Dataset tools… → Propose a schema from a sample** drafts one from an example file, and **Bundled schemas…** in the scan form shows the built-in ones and saves a copy to start from. The built-in schemas in [`schemas/`](schemas) and the demo's in [`demo/schemas/`](demo/schemas) are examples, and the [reference](docs/reference.md#import-options) lists every setting.
 
 ## Building from source
 

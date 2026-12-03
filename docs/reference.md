@@ -1171,7 +1171,7 @@ opens the import screen with it.
   monitor and version, with the folder tag levels in `scan-tags.toml`; to
   bundle another, add its file there and to `BUNDLED_SCHEMAS` in
   `src/model.rs`. Enable **Custom schemas** and choose **Folder** to load your own TOML
-  schemas. Choose **TOML file** to use an existing combined configuration. Use **Tools → Dataset tools… → Propose a schema from a sample**
+  schemas. Choose **TOML file** to use a combined configuration or a single schema file, such as a copy saved from **Bundled schemas…**. Use **Tools → Dataset tools… → Propose a schema from a sample**
   to draft a custom schema.
 - A schema folder is scanned at its top level for `.toml` files. Each
   monitor can have its own file with top-level `id`, `version`, and

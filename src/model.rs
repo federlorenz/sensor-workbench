@@ -394,8 +394,17 @@ impl Config {
         let cfg = if path.is_dir() {
             Self::load_folder(path)?
         } else {
-            toml::from_str(&fs::read_to_string(path)?)
-                .with_context(|| format!("Read schema configuration {}", path.display()))?
+            let text = fs::read_to_string(path)?;
+            // One monitor's schema, with a top-level `id`, as in a schema
+            // folder or a saved copy of a bundled schema.
+            let single = toml::from_str::<toml::Table>(&text)
+                .is_ok_and(|table| table.contains_key("id") && !table.contains_key("schemas"));
+            if single {
+                Self::from_files(vec![(path.to_path_buf(), text)])?
+            } else {
+                toml::from_str(&text)
+                    .with_context(|| format!("Read schema configuration {}", path.display()))?
+            }
         };
         cfg.validate()
             .with_context(|| format!("Validate schema configuration {}", path.display()))?;
@@ -523,6 +532,25 @@ impl Config {
                 .collect(),
         )
         .context("Read bundled monitor schemas")
+    }
+
+    /// Each bundled schema with the file it is written in and that file's
+    /// text, comments and all, in the order of the files.
+    pub fn bundled_files() -> Result<Vec<(Schema, &'static str, &'static str)>> {
+        let mut found = Vec::new();
+        for (name, text) in BUNDLED_SCHEMAS {
+            // scan-tags.toml holds only the folder tag levels.
+            let Ok(config) = Self::from_files(vec![(PathBuf::from(name), text.to_owned())]) else {
+                continue;
+            };
+            found.extend(
+                config
+                    .schemas
+                    .into_iter()
+                    .map(|schema| (schema, name, text)),
+            );
+        }
+        Ok(found)
     }
 
     /// A custom file or folder, when supplied, defines the default folder tag levels.

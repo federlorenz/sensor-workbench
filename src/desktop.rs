@@ -423,6 +423,7 @@ enum Finished {
 
 mod app_settings;
 mod background;
+mod bundled_schemas;
 mod combined_view;
 mod coverage_view;
 mod help;
@@ -604,6 +605,8 @@ struct Desktop {
     sources_sidebar: Option<SourcesSidebar>,
     show_dataset_tools: bool,
     show_table_export: bool,
+    /// The scan form's list of bundled schemas is open.
+    show_bundled_schemas: bool,
     /// The toolbar's export button was clicked: ask where, then export.
     export_table_requested: bool,
     /// Combined figure tabs: their sections, drawing and the Combine plots
@@ -1067,6 +1070,7 @@ impl Default for Desktop {
             sources_sidebar: Some(SourcesSidebar::Summary),
             show_dataset_tools: false,
             show_table_export: false,
+            show_bundled_schemas: false,
             export_table_requested: false,
             figures: combined_view::Figures::default(),
             coverage: coverage_view::CoverageViews::default(),
@@ -1641,7 +1645,17 @@ impl Desktop {
         }
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.include_bundled_schemas, "Bundled monitor schemas")
-                .on_hover_text("UPAS, PurpleAir and LCM");
+                .on_hover_text(format!(
+                    "The schemas built into the app: {}",
+                    bundled_schemas::summary()
+                ));
+            if ui
+                .small_button("Bundled schemas…")
+                .on_hover_text("List the built-in schemas and their columns, or save a copy")
+                .clicked()
+            {
+                self.show_bundled_schemas = true;
+            }
             ui.checkbox(&mut self.use_custom_schemas, "Custom schemas");
         });
         let source_width = (ui.available_width() - 220.0).clamp(100.0, 390.0);
@@ -4225,6 +4239,7 @@ impl eframe::App for Desktop {
         self.combine_dialog(ctx);
         self.source_table_modal(ctx);
         self.dataset_popup(ctx, parent);
+        self.bundled_schemas_dialog(ctx, parent);
         self.unsaved_popup(ctx, parent);
         self.show_attention_dialog(ctx);
         self.processor_dialog(ctx);

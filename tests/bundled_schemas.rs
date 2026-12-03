@@ -73,3 +73,38 @@ fn lascar_and_lcm_v2_logs_scan_with_their_bundled_schemas() -> anyhow::Result<()
     );
     Ok(())
 }
+
+#[test]
+fn each_bundled_schema_comes_with_its_file_to_copy() -> anyhow::Result<()> {
+    let files = Config::bundled_files()?;
+    let named: Vec<_> = files
+        .iter()
+        .map(|(schema, file, _)| (schema.id.as_str(), schema.version, *file))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("lascar", 1, "lascar.toml"),
+            ("lcm", 1, "lcm.toml"),
+            ("lcm", 2, "lcm-v2.toml"),
+            ("purpleair", 1, "purpleair.toml"),
+            ("sums", 1, "sums.toml"),
+            ("upas", 1, "upas.toml"),
+            ("upas", 2, "upas-v2.toml"),
+        ]
+    );
+    // A saved copy is a custom schema that loads as the bundled one.
+    let folder = tempfile::tempdir()?;
+    for (schema, file, text) in &files {
+        let path = folder.path().join(file);
+        std::fs::write(&path, text)?;
+        let copy = Config::load(&path)?;
+        assert_eq!(copy.schemas.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&copy.schemas[0])?,
+            serde_json::to_value(schema)?
+        );
+        std::fs::remove_file(&path)?;
+    }
+    Ok(())
+}
