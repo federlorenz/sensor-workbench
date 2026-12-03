@@ -396,6 +396,8 @@ enum Finished {
     DatasetSaved(PathBuf),
     Proposed(String),
     Saved,
+    /// A table exported to a CSV file.
+    Exported(PathBuf),
     TablePrepared(
         table_controls::TableVersion,
         Result<sensor_workbench::query::ViewIndex>,
@@ -602,6 +604,8 @@ struct Desktop {
     sources_sidebar: Option<SourcesSidebar>,
     show_dataset_tools: bool,
     show_table_export: bool,
+    /// The toolbar's export button was clicked: ask where, then export.
+    export_table_requested: bool,
     /// Combined figure tabs: their sections, drawing and the Combine plots
     /// window.
     figures: combined_view::Figures,
@@ -1063,6 +1067,7 @@ impl Default for Desktop {
             sources_sidebar: Some(SourcesSidebar::Summary),
             show_dataset_tools: false,
             show_table_export: false,
+            export_table_requested: false,
             figures: combined_view::Figures::default(),
             coverage: coverage_view::CoverageViews::default(),
             shared_plots: shared_plots::SharedPlots::default(),
@@ -1586,6 +1591,9 @@ impl Desktop {
             Ok(Finished::Saved) => {
                 self.saved_form = self.saving_form.take();
                 self.status = "Saved.".into();
+            }
+            Ok(Finished::Exported(path)) => {
+                self.status = format!("Exported the table to {}.", path.display());
             }
             Ok(Finished::DatasetSaved(path)) => {
                 self.saved_form = self.saving_form.take();
@@ -2957,9 +2965,9 @@ impl Desktop {
         let configured = self
             .active_table_state()
             .filter(|state| local_time || state.settings != Default::default());
-        let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
+        if self.document.is_none() || self.revision.is_none() {
             return;
-        };
+        }
         let label = if configured.is_some() {
             "Export table view"
         } else {
@@ -2975,32 +2983,89 @@ impl Desktop {
         );
         if ui.button(label).clicked() {
             let path = PathBuf::from(self.table_path.trim());
-            let doc = doc.clone();
-            let revision = Arc::clone(revision);
-            let prepared = self
-                .prepared_for_current_view()
-                .and_then(|prepared| prepared.result.as_ref().ok())
-                .map(|table| Arc::clone(&table.index));
-            let workspace = self.project_workspace.clone();
-            self.run_query(ctx, "Exporting table…", move || {
-                let _workspace = workspace;
-                if let Some(state) = configured {
-                    if let Some(TableRows::View(index)) = prepared.as_deref() {
-                        index.export_csv(&doc.workspace, &revision, &path)?;
-                    } else {
-                        sensor_workbench::query::ViewIndex::new(
-                            &doc.workspace,
-                            &revision,
-                            &state.settings,
-                        )?
-                        .export_csv(&doc.workspace, &revision, &path)?;
-                    }
-                } else {
-                    records::export_csv(&doc, &revision, &path)?;
-                }
-                Ok(Finished::Saved)
-            });
+            self.export_table(ctx, path);
         }
+    }
+
+    /// The current table view as a CSV file: its rows and columns as set
+    /// up, or the imported records when the table is as imported.
+    fn export_table(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let local_time = self
+            .revision
+            .as_ref()
+            .is_some_and(|revision| revision.has_local_time());
+        let configured = self
+            .active_table_state()
+            .filter(|state| local_time || state.settings != Default::default());
+        let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
+            return;
+        };
+        let doc = doc.clone();
+        let revision = Arc::clone(revision);
+        let prepared = self
+            .prepared_for_current_view()
+            .and_then(|prepared| prepared.result.as_ref().ok())
+            .map(|table| Arc::clone(&table.index));
+        let workspace = self.project_workspace.clone();
+        self.run_query(ctx, "Exporting table…", move || {
+            let _workspace = workspace;
+            if let Some(state) = configured {
+                if let Some(TableRows::View(index)) = prepared.as_deref() {
+                    index.export_csv(&doc.workspace, &revision, &path)?;
+                } else {
+                    sensor_workbench::query::ViewIndex::new(
+                        &doc.workspace,
+                        &revision,
+                        &state.settings,
+                    )?
+                    .export_csv(&doc.workspace, &revision, &path)?;
+                }
+            } else {
+                records::export_csv(&doc, &revision, &path)?;
+            }
+            Ok(Finished::Exported(path))
+        });
+    }
+
+    /// The toolbar's export button: ask for the file's name and folder,
+    /// suggesting the view's name in the folder last exported to, then
+    /// export the table there.
+    fn export_table_with_dialog(&mut self, ctx: &egui::Context, parent: &eframe::Frame) {
+        let name: String = self
+            .view_name
+            .chars()
+            .map(|c| {
+                if r#"\/:*?"<>|"#.contains(c) || c.is_control() {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let name = if name.trim().is_empty() {
+            "table".to_owned()
+        } else {
+            name.trim().to_owned()
+        };
+        let folder = Path::new(self.table_path.trim())
+            .parent()
+            .filter(|folder| folder.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let suggested = folder.join(format!("{name}.csv"));
+        let Some(mut path) = choose_path(
+            parent,
+            &suggested.to_string_lossy(),
+            "Export table as CSV",
+            PathDialog::Save("csv"),
+        ) else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("csv");
+        }
+        self.table_path = path.to_string_lossy().into_owned();
+        self.export_table(ctx, path);
     }
 
     fn selectable_display_view(&self) -> Option<u64> {
@@ -4051,7 +4116,9 @@ impl eframe::App for Desktop {
         // Help has nothing to set up, so its pages take the room.
         if self.tab != Tab::Help
             && show_sidebar(ctx, false, self.right_sidebar_open, modal_open, |ui| {
-                if display == ViewDisplay::Plot {
+                // Plot settings beside the table too, to set up a plot
+                // before showing it.
+                if matches!(display, ViewDisplay::Plot | ViewDisplay::Table) {
                     ui.add_enabled_ui(!modal_open, |ui| self.plot_sidebar(ui));
                 } else if self.tab == Tab::Combined {
                     ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, true));
@@ -4142,6 +4209,9 @@ impl eframe::App for Desktop {
                 ui.button("Close").clicked()
             });
             self.show_dataset_tools = !(modal.inner || modal.should_close());
+        }
+        if std::mem::take(&mut self.export_table_requested) && self.job.is_none() {
+            self.export_table_with_dialog(ctx, parent);
         }
         if self.show_table_export {
             let modal = egui::Modal::new(egui::Id::new("table_export")).show(ctx, |ui| {
@@ -4458,6 +4528,48 @@ mod table_tests {
             assert!(Path::new(path).is_absolute(), "{path}");
         }
         assert!(app.project_path.ends_with("sensor-dataset.swb"));
+    }
+
+    #[test]
+    fn a_table_exports_to_csv_and_shows_plot_settings_beside_it() {
+        use sensor_workbench::demo;
+        let ctx = egui::Context::default();
+        let mut app = Desktop::default();
+        app.open_demo(&ctx, Some(demo::TABLE_VIEW.into()));
+        let wait = |app: &mut Desktop| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while app.job.is_some() && std::time::Instant::now() < deadline {
+                app.poll();
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait(&mut app);
+        assert!(app.demo_is_open(), "{}", app.status);
+        assert_eq!(app.table_display(), ViewDisplay::Table);
+
+        // The toolbar's export writes the view as set up.
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("table.csv");
+        app.export_table(&ctx, path.clone());
+        wait(&mut app);
+        assert_eq!(
+            app.status,
+            format!("Exported the table to {}.", path.display())
+        );
+        let csv = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            csv.starts_with("identifier,timestamp,Hours,site,particle-monitor_PM2.5\n"),
+            "{csv}"
+        );
+        assert!(csv.lines().count() > 2);
+
+        // With the table shown, the right sidebar has the plot settings.
+        let view = app.selectable_display_view().unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.plot_sidebar(ui));
+        });
+        assert!(app.plot_controls.contains_key(&view));
+        assert_eq!(app.table_display(), ViewDisplay::Table);
     }
 
     #[test]
