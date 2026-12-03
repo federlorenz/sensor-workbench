@@ -1053,6 +1053,17 @@ impl Desktop {
         };
         let idle = self.job.is_none();
         let blocked = self.redo_block(view);
+        let mut show_plot = false;
+        if self.table_display() == super::ViewDisplay::Table {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Plot");
+                ui.weak("The table is shown.");
+                show_plot = ui
+                    .add_enabled(idle || self.preparing_table, egui::Button::new("Show plot"))
+                    .on_hover_text("Show the plot of these settings in place of the table")
+                    .clicked();
+            });
+        }
         let mut action = ui
             .horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -1476,6 +1487,9 @@ impl Desktop {
             if let Err(error) = self.apply_table_action(view, action) {
                 self.show_error(error);
             }
+        }
+        if show_plot {
+            self.cycle_view_display(view);
         }
     }
 }

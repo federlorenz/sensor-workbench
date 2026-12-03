@@ -937,6 +937,14 @@ impl Desktop {
                     name: self.view_name.clone(),
                 });
             }
+            if toolbar_icon(
+                ui,
+                idle && doc.is_some() && self.revision.is_some() && self.tab == Tab::Table,
+                egui::include_image!("../../assets/phosphor/file-csv.png"),
+                "Export table as CSV…",
+            ) {
+                self.export_table_requested = true;
+            }
             if self.tab == Tab::Combined {
                 let figure = active.and_then(|view| doc?.figure_history(view));
                 if toolbar_icon(

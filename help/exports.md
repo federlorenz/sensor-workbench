@@ -11,7 +11,7 @@ The app asks before closing a dataset, opening another or quitting with unsaved 
 
 ## Exporting tables
 
-**Tools → Export table…** writes the current view as CSV, as filtered, calculated and aggregated:
+The **Export table as CSV…** icon at the top of the left sidebar asks for the file's name and folder, suggesting the view's name, and writes the current view as CSV. **Tools → Export table…** does the same with a path you type. Both write the view as filtered, calculated and aggregated:
 
 - Datetimes are written in the view's **Table time**.
 - Durations are written as hours past 24, such as `26:15:00`, which spreadsheets and pandas read.

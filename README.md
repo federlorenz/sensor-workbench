@@ -183,9 +183,10 @@ demo's views or how plots are drawn, draw them again with
    in the user's configuration folder (`~/.config/sensor-workbench` on
    Linux, `~/Library/Application Support/Sensor Workbench` on macOS,
    `%APPDATA%\Sensor Workbench` on Windows, or the file named by
-   `SENSOR_WORKBENCH_SETTINGS`). **Plot** mode shows the
+   `SENSOR_WORKBENCH_SETTINGS`). The right sidebar shows the
    **General**, **Grouping**, **Axes**, **Reference lines**, **Legend**, **Visual**, **Canvas**, **Components**, **Panel**, **Style**, and **History**
-   sections in the right sidebar. Use **General** to choose a plot type and
+   sections, in **Table** mode as well as **Plot** mode; with the table shown,
+   **Show plot** at its top switches to the plot. Use **General** to choose a plot type and
    axes from the active view's columns. Use **Grouping** to select any of
    those columns. Use **Apply** in each plot section to commit its settings.
    Both sidebars show the same **History** and share **Undo** and **Redo**.
@@ -791,7 +792,10 @@ demo's views or how plots are drawn, draw them again with
    to delete a saved view. **Dataset → Save dataset** writes these changes to
    the dataset file. A saved table runs against the current dataset,
    including newly scanned sources.
-   Use **Tools → Export table…** to export the current table as CSV.
+   Use the **Export table as CSV…** icon at the top of the left sidebar to
+   choose a file name and folder in the system's save dialog (the view's name
+   is suggested) and export the current table as CSV, or **Tools → Export
+   table…** to type a path.
    **Add column** inserts an empty text, numeric, boolean or datetime column. **Map column
    values** sets a column from typed conditions, with AND evaluated before OR.
    **Cast column values** turns numbers into text, into durations (read as
