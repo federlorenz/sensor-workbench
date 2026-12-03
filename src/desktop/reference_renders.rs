@@ -52,7 +52,9 @@ impl Picture {
         let rgb = match info.color_type {
             png::ColorType::Rgb => samples.to_vec(),
             png::ColorType::Rgba => samples
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|p| [p[0], p[1], p[2]])
                 .collect(),
             other => bail!("Unexpected PNG colour type {other:?}"),
@@ -143,7 +145,11 @@ fn compare_pictures(actual: &Picture, expected: &Picture) -> Result<Option<Strin
         )));
     }
     let (mut pixels, mut largest) = (0usize, 0u8);
-    for (a, e) in actual.rgb.chunks_exact(3).zip(expected.rgb.chunks_exact(3)) {
+    let (actual, expected) = (
+        actual.rgb.as_chunks::<3>().0,
+        expected.rgb.as_chunks::<3>().0,
+    );
+    for (a, e) in actual.iter().zip(expected) {
         let difference = a
             .iter()
             .zip(e)
