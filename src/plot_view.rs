@@ -64,13 +64,14 @@ impl PlotType {
         matches!(self, Self::Box | Self::Bar | Self::Heatmap | Self::Paired)
     }
 
-    /// Box and bar plots take at most one category column, which may be left
-    /// out to draw one box or bar per Y column; histograms take none.
+    /// Box and bar plots take any number of category columns, with one box
+    /// or bar per combination of their values; they may be left out to draw
+    /// one box or bar per Y column. Histograms take none.
     pub fn x_columns(self) -> std::ops::RangeInclusive<usize> {
         match self {
             Self::Line | Self::Scatter => 1..=usize::MAX,
+            Self::Box | Self::Bar => 0..=usize::MAX,
             Self::Heatmap | Self::Paired | Self::Events => 1..=1,
-            Self::Box | Self::Bar => 0..=1,
             Self::Histogram => 0..=0,
         }
     }
@@ -392,6 +393,14 @@ pub struct PlotComponents {
     /// Outline the heatmap cells whose value is below this; empty for none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cell_below: String,
+    /// Box and bar categories, by the name the axis shows, in the order
+    /// they are drawn; categories not listed follow in their own order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub category_order: Vec<String>,
+    /// Box and bar categories left out of the plot, by the name the axis
+    /// shows.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden_categories: BTreeSet<String>,
 }
 
 impl Default for PlotComponents {
@@ -427,6 +436,8 @@ impl Default for PlotComponents {
             color_max: String::new(),
             cell_below: String::new(),
             cell_values: false,
+            category_order: Vec::new(),
+            hidden_categories: BTreeSet::new(),
         }
     }
 }
@@ -1205,7 +1216,7 @@ pub enum PlotEdit {
         settings: PlotPanel,
     },
     Components {
-        settings: PlotComponents,
+        settings: Box<PlotComponents>,
     },
     Axes {
         settings: PlotAxes,
@@ -1496,6 +1507,18 @@ mod tests {
         };
         assert_eq!(settings.fit, ScatterFit::None);
         assert!(settings.fit_summary && !settings.identity_line);
+        assert!(settings.category_order.is_empty() && settings.hidden_categories.is_empty());
+        // Categories are saved only once chosen, and read back.
+        assert!(!serde_json::to_string(&settings)?.contains("categories"));
+        let chosen = PlotComponents {
+            category_order: vec!["b · 2".into(), "a · 1".into()],
+            hidden_categories: ["c · 3".to_owned()].into(),
+            ..*settings
+        };
+        assert_eq!(
+            serde_json::from_str::<PlotComponents>(&serde_json::to_string(&chosen)?)?,
+            chosen
+        );
         let round_trip: PlotEdit =
             serde_json::from_str(&serde_json::to_string(&PlotEdit::References {
                 settings: references.clone(),

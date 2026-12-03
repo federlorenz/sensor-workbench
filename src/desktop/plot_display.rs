@@ -387,6 +387,18 @@ impl PlotDisplay {
         }
     }
 
+    /// The X columns `view`'s shown plot was prepared with and the names of
+    /// its box or bar categories, in their own order; `None` while it is
+    /// not shown.
+    pub(super) fn plot_categories(&self, view: u64) -> Option<(Vec<String>, Vec<String>)> {
+        match (&self.key, &self.data) {
+            (Some(key), Some(data)) if key.view == view => {
+                Some(super::plot_render::plot_categories(data))
+            }
+            _ => None,
+        }
+    }
+
     /// The legend's series of `view`'s shown plot, in their automatic order,
     /// with the colour each takes from `palette`; empty while it is not
     /// shown.

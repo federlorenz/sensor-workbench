@@ -26,7 +26,7 @@ use plotters::{
 };
 use sensor_workbench::{
     dataset::Value,
-    line_plot::{LineIdentity, PlotSeries as PreparedSeries, SeriesData},
+    line_plot::{LineIdentity, PlotSeries as PreparedSeries, SeriesData, CATEGORY_SEPARATOR},
     plot_style::{
         unescape, Dash, LineLook, Marker, Over, Palette, PlotStyle, Rotation, SeriesStyle,
     },
@@ -1538,6 +1538,68 @@ impl PreparedPlot {
     }
 }
 
+/// The distinct box or bar categories across every series, in order.
+fn category_values(plot: &PreparedPlot) -> Vec<&Value> {
+    let distinct: BTreeSet<&Value> = plot
+        .series
+        .iter()
+        .flat_map(|line| match &line.data {
+            SeriesData::Values(categories) => categories.as_slice(),
+            _ => &[],
+        })
+        .map(|(category, _)| category)
+        .collect();
+    distinct.into_iter().collect()
+}
+
+/// The names the category axis shows for `values`; a combination of
+/// several X columns' values shows them joined with a dot.
+fn category_names(plot: &PreparedPlot, values: &[&Value]) -> Vec<String> {
+    let fields = &plot.general.x;
+    values
+        .iter()
+        .map(|value| match (fields.as_slice(), value) {
+            ([], _) => String::new(),
+            (_, Value::Missing) => "Missing".into(),
+            ([field], value) => display_view_cell(field, (*value).clone()),
+            (_, Value::Text(text)) => text.replace(CATEGORY_SEPARATOR, " · "),
+            (fields, value) => display_view_cell(&fields[0], (*value).clone()),
+        })
+        .collect()
+}
+
+/// The X columns a plot was prepared with, and its box or bar categories by
+/// name in their own order; no names for a plot without category columns.
+pub(super) fn plot_categories(plot: &PreparedPlot) -> (Vec<String>, Vec<String>) {
+    let x = plot.general.x.clone();
+    if x.is_empty() || !matches!(plot.general.plot_type, PlotType::Box | PlotType::Bar) {
+        return (x, Vec::new());
+    }
+    let names = category_names(plot, &category_values(plot));
+    (x, names)
+}
+
+/// The positions in `names` in the order `order` puts them: the names it
+/// lists first, then the rest in their own order.
+pub(super) fn ordered_categories(names: &[String], order: &[String]) -> Vec<usize> {
+    let mut seen = BTreeSet::new();
+    let mut positions: Vec<usize> = order
+        .iter()
+        .filter_map(|name| names.iter().position(|candidate| candidate == name))
+        .filter(|index| seen.insert(*index))
+        .collect();
+    positions.extend((0..names.len()).filter(|index| !seen.contains(index)));
+    positions
+}
+
+/// The positions in `names` of the categories drawn, in the order drawn,
+/// leaving out hidden ones.
+fn shown_categories(names: &[String], components: &PlotComponents) -> Vec<usize> {
+    let mut shown = ordered_categories(names, &components.category_order);
+    shown.retain(|&index| !components.hidden_categories.contains(&names[index]));
+    shown
+}
+
 fn geometry(
     plot: &PreparedPlot,
     components: &PlotComponents,
@@ -1550,25 +1612,24 @@ fn geometry(
             _ => &[],
         }
     }
-    // Categories in order across every series, for box and bar plots.
-    let category_values: BTreeSet<&Value> = series
-        .iter()
-        .flat_map(|line| values(line).iter().map(|(category, _)| category))
-        .collect();
+    // Categories in order across every series, for box and bar plots, as
+    // the plot's settings show and order them.
+    let category_values = category_values(plot);
+    let all_names = category_names(plot, &category_values);
+    let shown = shown_categories(&all_names, components);
+    let mut place = vec![None; category_values.len()];
+    for (position, &index) in shown.iter().enumerate() {
+        place[index] = Some(position);
+    }
     let category_index = |value: &Value| {
         category_values
             .iter()
             .position(|category| *category == value)
-            .unwrap_or_default()
+            .and_then(|index| place[index])
     };
-    let category_field = plot.general.x.first();
-    let category_names: Vec<String> = category_values
+    let category_names: Vec<String> = shown
         .iter()
-        .map(|value| match (category_field, value) {
-            (None, _) => String::new(),
-            (Some(_), Value::Missing) => "Missing".into(),
-            (Some(field), value) => display_view_cell(field, (*value).clone()),
-        })
+        .map(|&index| all_names[index].clone())
         .collect();
     let categories = (-0.5, category_names.len() as f64 - 0.5);
     // Side-by-side slots within each category, among a panel's series.
@@ -1989,6 +2050,9 @@ fn geometry(
                 let mut extend = |value: f64| y = (y.0.min(value), y.1.max(value));
                 for (category, readings) in values(line) {
                     records::check_cancelled()?;
+                    let Some(category) = category_index(category) else {
+                        continue;
+                    };
                     if let Some(stats) = BoxStats::new(readings) {
                         extend(stats.low_whisker);
                         extend(stats.high_whisker);
@@ -1998,7 +2062,7 @@ fn geometry(
                         if components.means {
                             extend(stats.mean);
                         }
-                        boxes.push((category_index(category), stats));
+                        boxes.push((category, stats));
                     }
                 }
                 extents.push((categories, y));
@@ -2013,6 +2077,7 @@ fn geometry(
                     values(line)
                         .iter()
                         .filter_map(|(category, readings)| {
+                            let category = category_index(category)?;
                             let value = bar_value(readings, components.statistic)?;
                             let error = components
                                 .shows_error_bars()
@@ -2020,7 +2085,7 @@ fn geometry(
                                 .flatten()
                                 .map(|spread| (spread, spread));
                             Some(Bar {
-                                category: category_index(category),
+                                category,
                                 bottom: 0.0,
                                 top: value,
                                 error,
@@ -2749,7 +2814,17 @@ fn draw_plot<DB: DrawingBackend>(
         PlotType::Scatter => {
             calendar(&plot.general.x).unwrap_or_else(|| single(&plot.general.x, "Value"))
         }
-        PlotType::Box | PlotType::Bar => single(&plot.general.x, ""),
+        // Several category columns are titled together, as their names are.
+        PlotType::Box | PlotType::Bar => single(
+            &plot.general.x,
+            &plot
+                .general
+                .x
+                .iter()
+                .map(|field| heading(field))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        ),
         PlotType::Heatmap | PlotType::Paired => {
             calendar(&plot.general.x).unwrap_or_else(|| single(&plot.general.x, ""))
         }
@@ -6299,6 +6374,174 @@ mod tests {
                 .flat_map(|p| [p.r(), p.g(), p.b()])
                 .collect();
             let file = std::fs::File::create(std::path::PathBuf::from(out).join("exceedance.png"))?;
+            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header()?.write_image_data(&bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Several category columns give one box or bar per combination of
+    /// their values, sorted by the first column and then the next, named
+    /// with their values joined and titled with the columns' names. The
+    /// settings leave out categories and put others first.
+    #[test]
+    fn categories_combine_several_columns_and_may_be_hidden_or_moved() -> Result<()> {
+        use sensor_workbench::plot_view::BarOrder;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        let households = [
+            ("Intervention", "HH-04", 40.0),
+            ("Control", "HH-02", 130.0),
+            ("Control", "HH-01", 80.0),
+            ("Intervention", "HH-03", 95.0),
+        ];
+        for (site, household, level) in households {
+            let folder = root.join(site).join(household);
+            std::fs::create_dir_all(&folder)?;
+            let mut body = String::from("timestamp,pm25\n");
+            for minute in 0..60u32 {
+                let value = level * (0.7 + f64::from(minute % 7) * 0.1);
+                body.push_str(&format!("2026-10-01T00:{minute:02}:00Z,{value:.2}\n"));
+            }
+            std::fs::write(folder.join("measure.csv"), body)?;
+        }
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            &root,
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let mut settings = PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Box,
+                x: vec!["site".into(), "room".into()],
+                y: vec!["particle-monitor_PM2.5".into()],
+                rows: Vec::new(),
+                marker: Vec::new(),
+            },
+            ..PlotSettings::default()
+        };
+        let all = [
+            "Control · HH-01",
+            "Control · HH-02",
+            "Intervention · HH-03",
+            "Intervention · HH-04",
+        ];
+        let prepare = |settings: &PlotSettings| -> Result<PreparedPlot> {
+            Ok(PreparedPlot::new(
+                prepare_plot(&workspace, &revision, &table, settings)?,
+                settings.general.clone(),
+                vec![None],
+            ))
+        };
+        let names = |plot: &PreparedPlot, settings: &PlotSettings| -> Result<Vec<String>> {
+            let panels = plot_panels(plot, &[]);
+            let shape = plot.geometry(&settings.components, &panels, &[], false)?;
+            let XAxis::Categories(names) = &shape.x_axis else {
+                panic!("categories")
+            };
+            // Every mark sits on a shown category.
+            for marks in &shape.marks {
+                match marks {
+                    Marks::Boxes(boxes) => {
+                        assert_eq!(boxes.len(), names.len());
+                        assert!(boxes.iter().all(|(category, _)| *category < names.len()));
+                    }
+                    Marks::Bars(bars) => {
+                        assert_eq!(bars.len(), names.len());
+                        assert!(bars.iter().all(|bar| bar.category < names.len()));
+                    }
+                    _ => panic!("boxes or bars"),
+                }
+            }
+            Ok(names.clone())
+        };
+        let plot = prepare(&settings)?;
+        assert_eq!(
+            plot_categories(&plot),
+            (settings.general.x.clone(), all.map(String::from).to_vec())
+        );
+        assert_eq!(names(&plot, &settings)?, all);
+
+        // Hidden categories are left out; ordered ones come first.
+        settings.components.hidden_categories = ["Control · HH-02".to_owned()].into();
+        settings.components.category_order =
+            vec!["Intervention · HH-04".into(), "Nowhere · HH-09".into()];
+        let order = [
+            "Intervention · HH-04",
+            "Control · HH-01",
+            "Intervention · HH-03",
+        ];
+        assert_eq!(names(&plot, &settings)?, order);
+        // The sidebar lists hidden ones too, in the settings' order.
+        let listed: Vec<_> = ordered_categories(
+            &plot_categories(&plot).1,
+            &settings.components.category_order,
+        )
+        .into_iter()
+        .map(|index| all[index])
+        .collect();
+        assert_eq!(
+            listed,
+            [
+                "Intervention · HH-04",
+                "Control · HH-01",
+                "Control · HH-02",
+                "Intervention · HH-03"
+            ]
+        );
+
+        // Bars take the same order, unless sorted by value.
+        settings.general.plot_type = PlotType::Bar;
+        let bars = prepare(&settings)?;
+        assert_eq!(names(&bars, &settings)?, order);
+        settings.components.bar_order = BarOrder::Falling;
+        assert_eq!(
+            names(&bars, &settings)?,
+            [
+                "Intervention · HH-03",
+                "Control · HH-01",
+                "Intervention · HH-04"
+            ]
+        );
+
+        // The axis is titled with both columns.
+        settings.general.plot_type = PlotType::Box;
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+        let figure = Figure {
+            plot: &plot,
+            legend: &settings.legend,
+            visual: &settings.visual,
+            canvas: &settings.canvas,
+            panel_variables: &[],
+            panel_layout: PanelLayout::default(),
+            colors: &colors,
+            components: &settings.components,
+            axes: &settings.axes,
+            references: &settings.references,
+            style: &PlotStyle::default(),
+        };
+        let path = temp.path().join("combinations.svg");
+        export(&figure, ExportFormat::Svg, &path)?;
+        let svg = std::fs::read_to_string(&path)?;
+        assert!(
+            svg.contains("Site · Room") || svg.contains("site · room"),
+            "axis title"
+        );
+        assert!(svg.contains("Intervention · HH-04") && !svg.contains("HH-02"));
+        if let Some(out) = std::env::var_os("REVIEW_OUT") {
+            let image = render_bitmap(&figure, 96.0)?;
+            let [width, height] = image.size;
+            let bytes: Vec<u8> = image
+                .pixels
+                .iter()
+                .flat_map(|p| [p.r(), p.g(), p.b()])
+                .collect();
+            let file =
+                std::fs::File::create(std::path::PathBuf::from(out).join("box-combinations.png"))?;
             let mut encoder = png::Encoder::new(file, width as u32, height as u32);
             encoder.set_color(png::ColorType::Rgb);
             encoder.set_depth(png::BitDepth::Eight);

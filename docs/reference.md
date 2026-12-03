@@ -275,10 +275,18 @@ demo's views or how plots are drawn, draw them again with
      the zero-difference line and fitted line (which shows proportional
      bias) are optional. The axis titles name the pair, such as "Mean of
      Sensor and Reference" and "Sensor − Reference".
-   - **Box** draws a box for each category of an optional text X column (or
-     one per Y column without it): the quartiles, the median, and whiskers to
+   - **Box** draws a box for each category of the text X columns (or one
+     per Y column without any): the quartiles, the median, and whiskers to
      the furthest reading within 1.5 times the interquartile range.
      Components show or hide the readings beyond the whiskers, and the means.
+   - **Box and bar categories**: with several X columns, each combination
+     of their values that occurs is a category, named with the values
+     joined, like `site-a · room-1`, sorted by the first column and then
+     the next, and the axis is titled `site · room`. Rows missing any of the
+     columns are left out. Once the plot is shown, **Categories shown** in
+     **General** lists the categories to untick (leaving them out) or move
+     up and down the axis, applied with **Apply categories** and saved with
+     the view by name. Bars sorted by value keep that order.
    - **Bar** shows a statistic for each category: mean (the default), median,
      sum, count, minimum or maximum. Groups sit side by side, or stacked.
      Bars of means can show error bars: standard deviation, standard error,

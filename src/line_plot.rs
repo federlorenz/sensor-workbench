@@ -447,7 +447,10 @@ impl LineIdentity {
 
     pub fn label(&self, general: &PlotGeneral) -> String {
         let mut parts = Vec::new();
-        match (general.x.len() > 1, general.y.len() > 1) {
+        // Several box or bar X columns combine into one category axis.
+        let several_x =
+            general.x.len() > 1 && matches!(general.plot_type, PlotType::Line | PlotType::Scatter);
+        match (several_x, general.y.len() > 1) {
             (true, true) => parts.push(format!(
                 "{} vs {}",
                 axis_label(&self.y),
@@ -813,8 +816,15 @@ fn number(value: &Value) -> Option<f64> {
     }
 }
 
+/// Between the values of a box or bar category made of several X columns.
+/// It sorts before any character a value shows, so categories sort by their
+/// first column's value and then the next.
+pub const CATEGORY_SEPARATOR: char = '\u{1}';
+
 /// Scatter points, or the readings in each category, for each group and pair
 /// of columns. Rows without a category are left out, as without a reading.
+/// Several box or bar X columns make one category of each combination of
+/// values.
 fn prepare_values(
     workspace: &Path,
     revision: &Revision,
@@ -897,10 +907,25 @@ fn prepare_values(
                     }
                 }
             } else {
-                let category = match x_slots.first() {
-                    Some(&slot) if row[slot] == Value::Missing => continue,
-                    Some(&slot) => row[slot].clone(),
-                    None => Value::Missing,
+                let category = match x_slots.as_slice() {
+                    [] => Value::Missing,
+                    [slot] if row[*slot] == Value::Missing => continue,
+                    [slot] => row[*slot].clone(),
+                    // A combination of several columns' values, which sorts
+                    // by the first column's value and then the next.
+                    slots => {
+                        if slots.iter().any(|&slot| row[slot] == Value::Missing) {
+                            continue;
+                        }
+                        Value::Text(
+                            slots
+                                .iter()
+                                .zip(x_fields)
+                                .map(|(&slot, field)| display_view_cell(field, row[slot].clone()))
+                                .collect::<Vec<_>>()
+                                .join(&CATEGORY_SEPARATOR.to_string()),
+                        )
+                    }
                 };
                 let series = values
                     .entry(key)
@@ -1661,11 +1686,28 @@ mod tests {
         assert!(issues(PlotType::Line, &["timestamp"]).is_empty());
         assert!(issues(PlotType::Scatter, &["pm"]).is_empty());
         assert!(issues(PlotType::Box, &["room"]).is_empty());
-        // Box and bar plots may leave out the category column, but take one at most.
+        // Box and bar plots may leave out the category column, or combine
+        // several.
         assert!(issues(PlotType::Bar, &[]).is_empty());
+        assert!(issues(PlotType::Bar, &["room", "site"]).is_empty());
+        // Their series are named as with one category column.
+        let identity = LineIdentity {
+            x: "room".into(),
+            y: "pm".into(),
+            groups: Vec::new(),
+        };
+        let general = |plot_type| PlotGeneral {
+            plot_type,
+            x: vec!["room".into(), "site".into()],
+            y: vec!["pm".into()],
+            rows: Vec::new(),
+            marker: Vec::new(),
+        };
+        assert_eq!(identity.label(&general(PlotType::Box)), "pm");
+        assert_eq!(identity.label(&general(PlotType::Scatter)), "room");
         assert_eq!(
-            issues(PlotType::Bar, &["room", "site"]),
-            ["Bar plots take at most one X-axis column."]
+            issues(PlotType::Box, &["room", "timestamp"]),
+            ["X axis: timestamp must be text."]
         );
         assert_eq!(
             issues(PlotType::Box, &["timestamp"]),
