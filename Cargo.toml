@@ -5,6 +5,8 @@ edition = "2021"
 rust-version = "1.88"
 description = "Tables, plots and figures from folders of sensor logfiles"
 authors = ["federlorenz"]
+license = "MIT"
+repository = "https://github.com/federlorenz/sensor-workbench"
 
 [dependencies]
 anyhow = "1"
@@ -53,7 +55,7 @@ codegen-units = 1
 strip = true
 
 # Installers, made by cargo-packager after `cargo build --locked --profile
-# dist` (see README, "Packaging").
+# dist` (see README.md and docs/reference.md, "Packaging").
 [package.metadata.packager]
 product-name = "Sensor Workbench"
 identifier = "org.sensorworkbench.app"
@@ -72,7 +74,7 @@ out-dir = "target/packages"
 minimum-system-version = "11.0"
 # "-" signs the app ad hoc: without a signature, macOS on Apple silicon calls
 # a downloaded app damaged. The release workflow puts the Developer ID here
-# when the APPLE_SIGNING_IDENTITY secret is set (see README, "Packaging").
+# when the APPLE_SIGNING_IDENTITY secret is set (see docs/reference.md, "Packaging").
 signing-identity = "-"
 
 [package.metadata.packager.nsis]
