@@ -307,12 +307,34 @@ impl Controls {
         }
         match plot_type {
             PlotType::Histogram | PlotType::Heatmap | PlotType::Paired | PlotType::Events => {}
-            PlotType::Box | PlotType::Bar => single_picker(
-                ui,
-                "Categories (X axis)",
-                columns.matching(move |kind| plot_type.allows_x(kind)),
-                &mut self.draft.general.x,
-            ),
+            PlotType::Box | PlotType::Bar => {
+                multi_picker(
+                    ui,
+                    "Categories (X axis)",
+                    columns.matching(move |kind| plot_type.allows_x(kind)),
+                    &mut self.draft.general.x,
+                );
+                let marks = if plot_type == PlotType::Box {
+                    "box"
+                } else {
+                    "bar"
+                };
+                match self.draft.general.x.as_slice() {
+                    [] => {
+                        ui.weak(format!("None: one {marks} per Y column."));
+                    }
+                    [_] => {}
+                    fields => {
+                        let names: Vec<_> = fields.iter().map(|field| heading(field)).collect();
+                        ui.weak(format!(
+                            "One {marks} per combination of {}, sorted by {} first. \
+                             Untick a column and tick it again to move it last.",
+                            names.join(" · "),
+                            names[0]
+                        ));
+                    }
+                }
+            }
             PlotType::Line | PlotType::Scatter => multi_picker(
                 ui,
                 "X axis",
@@ -328,6 +350,62 @@ impl Controls {
         );
     }
 
+    /// The shown box or bar plot's categories, to leave out and reorder;
+    /// `categories` holds the X columns the shown plot was prepared with and
+    /// its category names.
+    fn categories(
+        &mut self,
+        ui: &mut egui::Ui,
+        categories: Option<&(Vec<String>, Vec<String>)>,
+    ) -> Option<PlotEdit> {
+        let applied = &self.applied;
+        if !matches!(applied.general.plot_type, PlotType::Box | PlotType::Bar)
+            || applied.general.x.is_empty()
+            || self.draft.general != applied.general
+        {
+            return None;
+        }
+        ui.separator();
+        ui.strong("Categories shown");
+        let names = match categories {
+            Some((x, names)) if *x == applied.general.x => names,
+            _ => {
+                ui.weak("Show the plot to list its categories.");
+                return None;
+            }
+        };
+        if applied.general.plot_type == PlotType::Bar
+            && applied.components.bar_order != BarOrder::Categories
+        {
+            ui.weak(
+                "Bars are sorted by value under Components; this order applies with \
+                 Category order.",
+            );
+        }
+        let components = &mut self.draft.components;
+        category_list(ui, names, components);
+        let shown = names
+            .iter()
+            .filter(|name| !components.hidden_categories.contains(*name))
+            .count();
+        if shown == 0 {
+            ui.colored_label(ui.visuals().warn_fg_color, "Tick at least one category.");
+        }
+        let changed = components.category_order != applied.components.category_order
+            || components.hidden_categories != applied.components.hidden_categories;
+        ui.add_enabled(shown > 0 && changed, egui::Button::new("Apply categories"))
+            .clicked()
+            .then(|| PlotEdit::Components {
+                // Only the categories; other component drafts wait for
+                // their own Apply.
+                settings: Box::new(PlotComponents {
+                    category_order: components.category_order.clone(),
+                    hidden_categories: components.hidden_categories.clone(),
+                    ..applied.components.clone()
+                }),
+            })
+    }
+
     fn grouping(&mut self, ui: &mut egui::Ui, columns: &Columns<'_>) {
         multi_picker(
             ui,
@@ -340,15 +418,6 @@ impl Controls {
 
 /// One optional column: box and bar plots without one draw a box or bar for
 /// each Y column.
-fn single_picker<'a>(
-    ui: &mut egui::Ui,
-    label: &str,
-    choices: impl Iterator<Item = &'a String>,
-    selected: &mut Vec<String>,
-) {
-    optional_picker(ui, label, "None: one per Y column", choices, selected);
-}
-
 /// One optional column, captioned `none` while there is none.
 fn optional_picker<'a>(
     ui: &mut egui::Ui,
@@ -988,6 +1057,72 @@ fn multi_picker<'a, Selection>(
     );
 }
 
+/// A tick box for each category, to show or leave it out, with buttons to
+/// move it up or down the axis.
+fn category_list(ui: &mut egui::Ui, names: &[String], components: &mut PlotComponents) {
+    let mut order = super::plot_render::ordered_categories(names, &components.category_order);
+    let mut moved = None;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                !components.hidden_categories.is_empty(),
+                egui::Button::new("Show all"),
+            )
+            .clicked()
+        {
+            components.hidden_categories.clear();
+        }
+        if ui
+            .add_enabled(
+                !components.category_order.is_empty(),
+                egui::Button::new("Reset order"),
+            )
+            .on_hover_text("Sort the categories by their values again")
+            .clicked()
+        {
+            components.category_order.clear();
+        }
+    });
+    egui::ScrollArea::vertical()
+        .id_salt("plot_categories")
+        .max_height(220.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (position, &index) in order.iter().enumerate() {
+                let name = &names[index];
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if ui
+                        .add_enabled(position > 0, egui::Button::new("⬆").small())
+                        .on_hover_text("Move up")
+                        .clicked()
+                    {
+                        moved = Some((position, position - 1));
+                    }
+                    if ui
+                        .add_enabled(position + 1 < order.len(), egui::Button::new("⬇").small())
+                        .on_hover_text("Move down")
+                        .clicked()
+                    {
+                        moved = Some((position, position + 1));
+                    }
+                    let mut checked = !components.hidden_categories.contains(name);
+                    if ui.checkbox(&mut checked, name.as_str()).changed() {
+                        if checked {
+                            components.hidden_categories.remove(name);
+                        } else {
+                            components.hidden_categories.insert(name.clone());
+                        }
+                    }
+                });
+            }
+        });
+    if let Some((from, to)) = moved {
+        order.swap(from, to);
+        components.category_order = order.iter().map(|&index| names[index].clone()).collect();
+    }
+}
+
 trait ColumnSelection {
     fn fields(&self) -> Vec<&String>;
     fn contains_field(&self, field: &str) -> bool;
@@ -1082,6 +1217,7 @@ impl Desktop {
         let panel_space = display.panel_space(view);
         let legend_series = display.legend_series(view, controls.draft.style.series.palette);
         let drawn_ticks = display.drawn_ticks(view);
+        let categories = display.plot_categories(view);
         let plot_issues = state
             .selected_columns(revision)
             .ok()
@@ -1332,7 +1468,7 @@ impl Desktop {
                         )
                         .clicked()
                         .then(|| PlotEdit::Components {
-                            settings: components.clone(),
+                            settings: Box::new(components.clone()),
                         })
                     } else if section == Style {
                         let applied = &controls.applied;
@@ -1430,14 +1566,16 @@ impl Desktop {
                         if section == General {
                             ui.label("Plot type");
                             controls.general(ui, &columns);
-                            ui.add_enabled(
-                                controls.draft.general != controls.applied.general,
-                                egui::Button::new("Apply plot settings"),
-                            )
-                            .clicked()
-                            .then(|| PlotEdit::General {
-                                settings: controls.draft.general.clone(),
-                            })
+                            let general = ui
+                                .add_enabled(
+                                    controls.draft.general != controls.applied.general,
+                                    egui::Button::new("Apply plot settings"),
+                                )
+                                .clicked()
+                                .then(|| PlotEdit::General {
+                                    settings: controls.draft.general.clone(),
+                                });
+                            general.or_else(|| controls.categories(ui, categories.as_ref()))
                         } else {
                             controls.grouping(ui, &columns);
                             ui.add_enabled(

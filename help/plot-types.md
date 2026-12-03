@@ -33,7 +33,7 @@ One numeric column against another, a marker per reading: for comparing a sensor
 
 ## Box
 
-The spread of readings in each category of an optional text X column (or one box per Y column without it): the quartiles as the box, the median as a line, and whiskers to the furthest reading within 1.5 times the box's height.
+The spread of readings in each category of the text X columns (or one box per Y column without any): the quartiles as the box, the median as a line, and whiskers to the furthest reading within 1.5 times the box's height.
 
 ![PM2.5 at each site as a box plot.](pm25-distribution.png)
 
@@ -41,10 +41,11 @@ The spread of readings in each category of an optional text X column (or one box
 
 - **Show outliers** draws the readings beyond the whiskers; **Show means** marks each box's mean.
 - With grouping, each category gets a box per group, side by side.
+- See **Categories** below for several X columns, and for leaving out or reordering categories.
 
 ## Bar
 
-A statistic for each category of a text X column: **Statistic** is the mean (the default), median, sum, count, minimum or maximum.
+A statistic for each category of the text X columns: **Statistic** is the mean (the default), median, sum, count, minimum or maximum.
 
 ![Mean PM2.5 at each site, with 95% confidence intervals as error bars.](bar.png)
 
@@ -55,6 +56,21 @@ A statistic for each category of a text X column: **Statistic** is the mean (the
 - **Style → Points** draws a point and its error bar for each category instead of a bar.
 - **Horizontal** lays the plot on its side, with categories down the Y axis.
 - **Order** sorts the categories by value, rising or falling.
+
+## Categories
+
+Box and bar plots take any number of text X columns under **General → Categories (X axis)**.
+
+- With two or more, each combination of their values that occurs gets its own box or bar, named like `site-a · room-1`, and the axis is titled with the columns, like `site · room`.
+- Combinations are sorted by the first column ticked, then the next. To change which comes first, untick a column and tick it again: it moves last.
+- Rows missing any of the columns are left out.
+
+Once the plot is shown, **Categories shown** under the **Apply plot settings** button lists its categories:
+
+- Untick a category to leave it out of the plot; **Show all** brings them back.
+- **⬆** and **⬇** move a category along the axis; **Reset order** sorts them again.
+- Press **Apply categories**. The choice is saved with the view, and applies to box and bar plots alike.
+- Bars sorted by value under **Components → Order** keep that order; the order chosen here applies with **Category order**.
 
 ## Histogram
 

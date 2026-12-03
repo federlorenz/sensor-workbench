@@ -14,7 +14,7 @@ Point it at a folder of CSV and Excel files from your loggers. It recognises eac
 - **Import a single CSV or Excel file** without a schema. Column types are worked out for you, and identifier and sensor columns split the rows into sources.
 - **Edit source metadata** in a sortable, filterable table, or import and export it as CSV.
 - **Shape tables**: choose columns, filter, sort, calculate new columns, cast types, and aggregate by time window or calendar part.
-- **Plot**: line, scatter, box, bar, histogram, heatmap, paired and event plots, with grouping, panels and combined multi-plot figures. Export as PNG or SVG.
+- **Plot**: line, scatter, box, bar, histogram, heatmap, paired and event plots, with grouping, panels and combined multi-plot figures. Box and bar plots can combine several category columns, and leave out or reorder categories. Export as PNG or SVG.
 - **Handle time zones properly**: each source keeps its own clock, and tables can show source-local time or UTC.
 - **Keep everything in one portable dataset file** (`.swb`), with every step undoable and saved views reusable on new data.
 - **Built-in help and a demo dataset**, with an example of every plot type.

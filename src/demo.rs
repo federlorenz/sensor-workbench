@@ -160,7 +160,9 @@ fn grouping(columns: &[&str]) -> TableEdit {
 }
 
 fn components(settings: PlotComponents) -> TableEdit {
-    plot(PlotEdit::Components { settings })
+    plot(PlotEdit::Components {
+        settings: Box::new(settings),
+    })
 }
 
 fn history(edits: Vec<TableEdit>) -> Result<TableHistory> {
