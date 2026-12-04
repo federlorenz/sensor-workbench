@@ -812,8 +812,10 @@ pub fn view_columns(revision: &Revision, settings: &TableSettings) -> ViewColumn
 
 fn append_derived_fields(available: &mut Vec<String>, settings: &TableSettings) {
     for edit in &settings.column_edits {
-        if edit.adds_column() && !available.iter().any(|name| name == edit.target()) {
-            available.push(edit.target().into());
+        for added in edit.added_columns() {
+            if !available.iter().any(|name| name == added) {
+                available.push(added.into());
+            }
         }
     }
 }
@@ -827,6 +829,73 @@ pub fn table_field_kind(
 }
 
 /// Column types in the order requested by the table controls.
+/// How a table's keys match the values of a view's key column.
+#[derive(Debug, PartialEq, Eq)]
+pub struct JoinMatches {
+    /// The table's rows whose key is in the view, of all its rows.
+    pub matched: usize,
+    pub rows: usize,
+    /// The distinct values of the view's key column that have no row in the
+    /// table, of all of them that are set.
+    pub unmatched_values: usize,
+    pub values: usize,
+    /// A few of the table's keys found nowhere in the view, and of the
+    /// view's values without a row, to show what differs.
+    pub table_examples: Vec<String>,
+    pub view_examples: Vec<String>,
+}
+
+/// How the keys of `table` match column `key` of the table `settings`
+/// make, before a join step is added.
+pub fn join_matches(
+    workspace: &Path,
+    revision: &Revision,
+    settings: &TableSettings,
+    key: &str,
+    table: &crate::table_view::JoinTable,
+) -> Result<JoinMatches> {
+    const EXAMPLES: usize = 5;
+    let kind = table_field_kind(revision, settings, key)?;
+    let lookup = edited::Lookup::new(table, kind)?;
+    let mut narrow = settings.clone();
+    narrow.fields = Some(vec![key.to_owned()]);
+    let index = ViewIndex::new(workspace, revision, &narrow)?;
+    let values: BTreeSet<Value> = index
+        .set_variable(workspace, revision, key)?
+        .into_iter()
+        .filter(|value| !matches!(value, Value::Missing))
+        .map(|value| match value {
+            Value::Text(text) => Value::Text(text.trim().to_owned()),
+            value => value,
+        })
+        .collect();
+    let unmatched: Vec<&Value> = values
+        .iter()
+        .filter(|value| !lookup.matches(value))
+        .collect();
+    let mut table_examples = Vec::new();
+    let mut matched = 0;
+    for (key, row) in lookup.keys() {
+        if values.contains(key) {
+            matched += 1;
+        } else if table_examples.len() < EXAMPLES {
+            table_examples.push(table.rows[row][0].clone());
+        }
+    }
+    Ok(JoinMatches {
+        matched,
+        rows: table.rows.len(),
+        unmatched_values: unmatched.len(),
+        values: values.len(),
+        table_examples,
+        view_examples: unmatched
+            .iter()
+            .take(EXAMPLES)
+            .map(|value| display_view_cell(key, (*value).clone()))
+            .collect(),
+    })
+}
+
 /// The kind of values a window step gives from a column of kind `input`,
 /// or why it cannot work along one.
 pub fn window_output_kind(

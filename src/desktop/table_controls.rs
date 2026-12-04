@@ -25,7 +25,8 @@ use std::{
 
 mod aggregate;
 mod column_edits;
-use column_edits::CalculationTable;
+mod join_form;
+use column_edits::TableContext;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TableVersion {
@@ -86,6 +87,7 @@ enum Section {
     CalculateValues,
     CastValues,
     WindowValues,
+    JoinTable,
     Aggregate,
     Filters,
     Sort,
@@ -103,6 +105,7 @@ impl Section {
             StepSection::CastValues => Self::CastValues,
             StepSection::CalculateValues => Self::CalculateValues,
             StepSection::WindowValues => Self::WindowValues,
+            StepSection::JoinTable => Self::JoinTable,
             StepSection::Filters => Self::Filters,
             StepSection::Aggregate => Self::Aggregate,
             StepSection::Sort => Self::Sort,
@@ -110,7 +113,7 @@ impl Section {
         })
     }
 
-    const TABS: [(Self, &'static str, SidebarTabColor); 10] = [
+    const TABS: [(Self, &'static str, SidebarTabColor); 11] = [
         (Self::Columns, "Columns", SidebarTabColor::Green),
         (Self::AddColumn, "Add column", SidebarTabColor::Teal),
         (Self::MapValues, "Map column values", SidebarTabColor::Amber),
@@ -129,6 +132,7 @@ impl Section {
             "Values over time",
             SidebarTabColor::Purple,
         ),
+        (Self::JoinTable, "Join table", SidebarTabColor::Amber),
         (Self::Aggregate, "Aggregate", SidebarTabColor::Teal),
         (Self::Filters, "Filters", SidebarTabColor::Purple),
         (Self::Sort, "Sort", SidebarTabColor::Amber),
@@ -1341,7 +1345,7 @@ impl Desktop {
                             .map(ui, revision, settings, &column_options.selected);
                 }
                 Section::CalculateValues => {
-                    let table = CalculationTable {
+                    let table = TableContext {
                         revision,
                         settings,
                         version: state.version,
@@ -1356,6 +1360,17 @@ impl Desktop {
                         table_cast_options(revision, settings, &column_options.selected)
                     });
                     column_edit = controls.column_edits.cast(ui, options).map(Ok);
+                }
+                Section::JoinTable => {
+                    let table = TableContext {
+                        revision,
+                        settings,
+                        version: state.version,
+                        columns: &column_options.available,
+                        workspace: &doc.workspace,
+                        keep_alive: self.project_workspace.clone(),
+                    };
+                    column_edit = controls.column_edits.join.show(ui, idle, &table);
                 }
                 Section::WindowValues => {
                     let columns = state.window_columns.get_or_init(|| {

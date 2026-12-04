@@ -130,6 +130,33 @@ pub enum ColumnEdit {
         #[serde(default = "default_readings")]
         readings: u32,
     },
+    /// Columns brought in from a table, matching its key column to `key`.
+    /// Rows whose key the table lacks get blanks.
+    Join {
+        /// The view's column matched with the table's key.
+        key: String,
+        table: Box<JoinTable>,
+    },
+}
+
+/// A table joined into a view, kept whole in the step.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JoinTable {
+    /// The file it was read from, for the history.
+    pub file: String,
+    /// The file's key column.
+    pub key: String,
+    /// The columns brought in, with their types.
+    pub columns: Vec<JoinColumn>,
+    /// Each row's key, then its values in the order of `columns`, as
+    /// written in the file; empty for a blank.
+    pub rows: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JoinColumn {
+    pub name: String,
+    pub kind: ColumnKind,
 }
 
 fn default_readings() -> u32 {
@@ -214,15 +241,29 @@ impl ColumnEdit {
             | Self::Cast { target, .. }
             | Self::Calculate { target, .. }
             | Self::Window { target, .. } => target,
+            // A join changes no column of the view: it reads its key.
+            Self::Join { key, .. } => key,
         }
     }
 
     /// Whether this step makes a new column (rather than changing one).
     pub fn adds_column(&self) -> bool {
-        matches!(
-            self,
-            Self::Add { .. } | Self::Calculate { .. } | Self::Window { .. }
-        )
+        !self.added_columns().is_empty()
+    }
+
+    /// The columns this step makes.
+    pub fn added_columns(&self) -> Vec<&str> {
+        match self {
+            Self::Add { .. } | Self::Calculate { .. } | Self::Window { .. } => {
+                vec![self.target()]
+            }
+            Self::Join { table, .. } => table
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect(),
+            Self::Map { .. } | Self::Cast { .. } => Vec::new(),
+        }
     }
 
     fn label(&self) -> String {
@@ -237,6 +278,13 @@ impl ColumnEdit {
                 operation,
                 ..
             } => return format!("{} of {column} as {target}", operation.label()),
+            Self::Join { key, table } => {
+                let what = match table.columns.as_slice() {
+                    [column] => column.name.clone(),
+                    columns => format!("{} columns", columns.len()),
+                };
+                return format!("Join {what} from {} by {key}", table.file);
+            }
         };
         format!("{action} column {}", self.target())
     }
@@ -839,6 +887,7 @@ pub enum StepSection {
     CalculateValues,
     CastValues,
     WindowValues,
+    JoinTable,
     Aggregate,
     Filters,
     Sort,
@@ -867,6 +916,7 @@ impl StepSection {
                 ColumnEdit::Calculate { .. } => Self::CalculateValues,
                 ColumnEdit::Cast { .. } => Self::CastValues,
                 ColumnEdit::Window { .. } => Self::WindowValues,
+                ColumnEdit::Join { .. } => Self::JoinTable,
             },
             TableEdit::AddFilter { .. }
             | TableEdit::SetFilter { .. }
@@ -1191,10 +1241,10 @@ fn apply(settings: &mut TableSettings, edit: &TableEdit) -> Result<()> {
         TableEdit::ColumnValues { edit } => {
             let target = edit.target();
             ensure!(!target.trim().is_empty(), "Enter a column name");
-            if edit.adds_column() {
-                if let Some(fields) = &mut settings.fields {
-                    if !fields.iter().any(|field| field == target) {
-                        fields.push(target.into());
+            if let Some(fields) = &mut settings.fields {
+                for added in edit.added_columns() {
+                    if !fields.iter().any(|field| field == added) {
+                        fields.push(added.into());
                     }
                 }
             }

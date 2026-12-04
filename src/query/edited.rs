@@ -52,6 +52,11 @@ fn kind_after(
                 let input = kind_after(columns, settings, index, column)?;
                 return window::output_kind(*operation, input);
             }
+            ColumnEdit::Join { table, .. } => {
+                if let Some(joined) = table.columns.iter().find(|joined| joined.name == name) {
+                    return Ok(column_kind(joined.kind));
+                }
+            }
             _ => {}
         }
     }
@@ -133,6 +138,14 @@ enum Step {
     Calculate {
         target: usize,
         expression: Expression,
+    },
+    Lookup {
+        target: usize,
+        key: usize,
+        kind: FieldKind,
+        table: Arc<Lookup>,
+        /// Which of the table's columns this target takes.
+        column: usize,
     },
     Window {
         target: usize,
@@ -241,14 +254,21 @@ impl Plan {
                 break;
             };
             let name = edit.target();
-            ensure!(
-                name.trim() == name && !name.is_empty(),
-                "Enter a nonempty column name"
-            );
-            ensure!(
-                !crate::model::is_reserved_metadata_name(name),
-                "Column {name:?} is reserved"
-            );
+            let written = match edit {
+                // A join writes the columns it brings in, not its key.
+                ColumnEdit::Join { .. } => edit.added_columns(),
+                _ => vec![name],
+            };
+            for name in written {
+                ensure!(
+                    name.trim() == name && !name.is_empty(),
+                    "Enter a nonempty column name"
+                );
+                ensure!(
+                    !crate::model::is_reserved_metadata_name(name),
+                    "Column {name:?} is reserved"
+                );
+            }
             match edit {
                 ColumnEdit::Map {
                     rules,
@@ -340,6 +360,28 @@ impl Plan {
                         target: slots.indices[name],
                         expression,
                     });
+                }
+                ColumnEdit::Join { key, table } => {
+                    let (key, key_kind) = resolve(key)?;
+                    let lookup = Arc::new(Lookup::new(table, key_kind)?);
+                    for (column, joined) in table.columns.iter().enumerate() {
+                        let name = joined.name.as_str();
+                        ensure!(
+                            !known.contains_key(name),
+                            "The table's column {name:?} is already in the view; leave it out \
+                             or rename it in the file"
+                        );
+                        let kind = column_kind(joined.kind);
+                        slots.indices.insert(name.into(), slots.indices.len());
+                        known.insert(name.into(), kind);
+                        steps.push(Step::Lookup {
+                            target: slots.indices[name],
+                            key,
+                            kind,
+                            table: Arc::clone(&lookup),
+                            column,
+                        });
+                    }
                 }
                 ColumnEdit::Window {
                     column,
@@ -457,6 +499,10 @@ impl Plan {
                         *slot = remap[*slot];
                     }
                 }
+                Step::Lookup { target, key, .. } => {
+                    *target = remap[*target];
+                    *key = remap[*key];
+                }
             }
         }
         Ok(Self {
@@ -573,6 +619,19 @@ impl AggregateEdits {
                     otherwise,
                 },
                 Step::Cast { target, to } => Transform::Cast { target, to },
+                Step::Lookup {
+                    target,
+                    key,
+                    kind,
+                    table,
+                    column,
+                } => Transform::Lookup {
+                    target,
+                    key,
+                    kind,
+                    table,
+                    column,
+                },
                 Step::Calculate { target, expression } => {
                     let kinds = expression.slot_kinds();
                     let columns_for = |batch: &[Vec<Value>]| {
@@ -695,6 +754,13 @@ enum Transform {
         expression: expression::Expr,
         scalars: Vec<Value>,
     },
+    Lookup {
+        target: usize,
+        key: usize,
+        kind: FieldKind,
+        table: Arc<Lookup>,
+        column: usize,
+    },
     /// Values worked out along each source's timeline when the table was
     /// prepared, by shard and row.
     Window {
@@ -702,6 +768,156 @@ enum Transform {
         kind: FieldKind,
         values: HashMap<ShardKey, Arc<Vec<f64>>>,
     },
+}
+
+/// A joined table, ready to look rows up: its keys read as the view's key
+/// column reads them, and its columns' values by type.
+pub(super) struct Lookup {
+    rows: BTreeMap<Value, usize>,
+    /// By column, then row.
+    values: Vec<Vec<Joined>>,
+}
+
+/// A value brought in from a table. A datetime written without an offset
+/// is a clock time, read on the table's clock; one with an offset is an
+/// instant.
+#[derive(Clone)]
+struct Joined {
+    value: Value,
+    instant: bool,
+}
+
+impl Lookup {
+    pub(super) fn new(table: &crate::table_view::JoinTable, key: FieldKind) -> Result<Self> {
+        ensure!(
+            matches!(
+                key,
+                FieldKind::Text
+                    | FieldKind::Number
+                    | FieldKind::Record
+                    | FieldKind::Boolean
+                    | FieldKind::Timestamp
+                    | FieldKind::Duration
+            ),
+            "This column cannot be matched with a table's key"
+        );
+        let mut rows = BTreeMap::new();
+        for (index, row) in table.rows.iter().enumerate() {
+            let written = row.first().map_or("", |key| key.trim());
+            let value = match key {
+                FieldKind::Text => Value::Text(written.to_owned()),
+                // Whole numbers match numbers written either way.
+                FieldKind::Number | FieldKind::Record => {
+                    let number: f64 = written
+                        .parse()
+                        .ok()
+                        .filter(|n: &f64| n.is_finite())
+                        .with_context(|| {
+                            format!(
+                                "The table's key {written:?} is not a number, but the view's key \
+                             column holds numbers"
+                            )
+                        })?;
+                    if key == FieldKind::Record {
+                        ensure!(
+                            number.fract() == 0.0,
+                            "The table's key {written:?} is not a whole number"
+                        );
+                        Value::Record(number as i64)
+                    } else {
+                        Value::Number(number)
+                    }
+                }
+                FieldKind::Timestamp => Value::Timestamp(match crate::model::parse_metadata_time(
+                    written,
+                )
+                .with_context(|| format!("Read the table's key {written:?}"))?
+                {
+                    crate::model::MetadataTime::Wall(time)
+                    | crate::model::MetadataTime::Utc(time) => time,
+                }),
+                kind => parse_table_literal(kind, written)
+                    .with_context(|| format!("Read the table's key {written:?}"))?,
+            };
+            ensure!(
+                rows.insert(value, index).is_none(),
+                "The table's key {written:?} matches the same rows as another key"
+            );
+        }
+        let values = table
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(column, joined)| {
+                let kind = column_kind(joined.kind);
+                table
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let written = row.get(column + 1).map_or("", |value| value.trim());
+                        let context =
+                            || format!("Read {written:?} in the table's column {:?}", joined.name);
+                        Ok(match kind {
+                            _ if written.is_empty() => Joined {
+                                value: Value::Missing,
+                                instant: false,
+                            },
+                            FieldKind::Timestamp => {
+                                match crate::model::parse_metadata_time(written)
+                                    .with_context(context)?
+                                {
+                                    crate::model::MetadataTime::Wall(time) => Joined {
+                                        value: Value::Timestamp(time),
+                                        instant: false,
+                                    },
+                                    crate::model::MetadataTime::Utc(time) => Joined {
+                                        value: Value::Timestamp(time),
+                                        instant: true,
+                                    },
+                                }
+                            }
+                            kind => Joined {
+                                value: parse_table_literal(kind, written).with_context(context)?,
+                                instant: false,
+                            },
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { rows, values })
+    }
+
+    /// The table's keys, as the view's key column reads them, with their
+    /// rows.
+    pub(super) fn keys(&self) -> impl Iterator<Item = (&Value, usize)> {
+        self.rows.iter().map(|(key, &row)| (key, row))
+    }
+
+    /// Whether a value of the view's key column matches a row.
+    pub(super) fn matches(&self, key: &Value) -> bool {
+        !matches!(key, Value::Missing)
+            && match key {
+                Value::Text(text) => self.rows.contains_key(&Value::Text(text.trim().to_owned())),
+                key => self.rows.contains_key(key),
+            }
+    }
+
+    /// The value of `column` in the row matching `key`, or a blank.
+    fn get(&self, key: &Value, column: usize) -> &Joined {
+        const MISSING: Joined = Joined {
+            value: Value::Missing,
+            instant: false,
+        };
+        let found = match key {
+            Value::Text(text) if text.trim().len() != text.len() => {
+                self.rows.get(&Value::Text(text.trim().to_owned()))
+            }
+            Value::Missing => None,
+            key => self.rows.get(key),
+        };
+        found.map_or(&MISSING, |&row| &self.values[column][row])
+    }
 }
 
 /// A source's shard: its key and the shard's file.
@@ -729,7 +945,7 @@ impl Transform {
                 Ok(FieldKind::Record) | Err(_) => FieldKind::Number,
                 Ok(kind) => kind,
             },
-            Self::Window { kind, .. } => *kind,
+            Self::Window { kind, .. } | Self::Lookup { kind, .. } => *kind,
         }
     }
 
@@ -738,7 +954,8 @@ impl Transform {
             Self::Map { target, .. }
             | Self::Cast { target, .. }
             | Self::Calculate { target, .. }
-            | Self::Window { target, .. } => *target,
+            | Self::Window { target, .. }
+            | Self::Lookup { target, .. } => *target,
         }
     }
 
@@ -761,6 +978,9 @@ impl Transform {
             Self::Calculate { expression, .. } => expression.slots(needed),
             // Worked out already: it reads nothing more.
             Self::Window { .. } => {}
+            Self::Lookup { key, .. } => {
+                needed.insert(*key);
+            }
         }
     }
 
@@ -802,6 +1022,27 @@ impl Transform {
             }
             // Read by row position instead: see `Evaluation::for_each`.
             Self::Window { .. } => {}
+            Self::Lookup {
+                target,
+                key,
+                table,
+                column,
+                ..
+            } => {
+                // Keys compare as shown, on the table's clock; datetimes
+                // brought in are written on it, so they become instants.
+                let shown = match (clock, &row[*key]) {
+                    (Some(clock), value @ Value::Timestamp(_)) => {
+                        clock.shown_at(*key, value.clone())
+                    }
+                    (_, value) => value.clone(),
+                };
+                let joined = table.get(&shown, *column);
+                row[*target] = match clock {
+                    Some(clock) if !joined.instant => clock.instant(&joined.value),
+                    _ => joined.value.clone(),
+                };
+            }
         }
     }
 }
@@ -1053,7 +1294,7 @@ impl Evaluation<'_> {
                         result
                     }
                 }
-                Transform::Map { kind, .. } => {
+                Transform::Map { kind, .. } | Transform::Lookup { kind, .. } => {
                     let mut needed = BTreeSet::new();
                     transform.dependencies(&mut needed);
                     let mut row = vec![Value::Missing; self.width];
@@ -1447,6 +1688,19 @@ impl EditedTable {
                     });
                 }
                 Step::Cast { target, to } => table.transforms.push(Transform::Cast { target, to }),
+                Step::Lookup {
+                    target,
+                    key,
+                    kind,
+                    table: lookup,
+                    column,
+                } => table.transforms.push(Transform::Lookup {
+                    target,
+                    key,
+                    kind,
+                    table: lookup,
+                    column,
+                }),
                 Step::Calculate { target, expression } => {
                     let mut scalars = Vec::new();
                     if !expression.reductions.is_empty() {

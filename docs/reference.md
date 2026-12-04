@@ -878,6 +878,19 @@ demo's views or how plots are drawn, draw them again with
    every calculated datetime.
    After an aggregation, rows mix sources, so datetimes there are the clock
    times shown.
+   **Join table** brings columns into the view from a CSV file, matching
+   one of its columns (unique and set in every row) with a view column at
+   that step. It is a left join: every row stays, and rows whose key the file
+   lacks get blanks. Keys are read as the view column's type: text matches
+   exactly after trimming spaces, numbers by value, true/false, durations,
+   and datetimes as shown on the table's clock. Columns brought in are
+   numbers if every set value is a finite number, datetimes if every one
+   reads as datetime metadata does (a value without an offset is a clock
+   time on the table's clock; one with an offset is that instant), and text
+   otherwise. Their names must be new to the view. The whole file, up to
+   100,000 rows and 10 MB, is kept in the step. **Check matches** counts the
+   file's keys found among the view column's values at that step, and gives
+   examples of keys on either side without a match.
    **Values over time** adds a column worked out at each row from the rows
    around it in time, along a chosen datetime column (`timestamp` by
    default, `window_start` after an aggregation). Before an aggregation each

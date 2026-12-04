@@ -41,6 +41,21 @@ The demo view above adds `Hours = elapsed / hours(1)`, keeps site-a's readings a
 
 **Values over time** adds a column worked out from the rows around each one in time, within each source: a running mean over the last hours, the change since the previous reading, a cumulative sum or time integral. See **Values over time**.
 
+## Joining a table
+
+**Join table** brings columns into the view from a CSV file with one row per key, such as households with their stove type and number of members, devices with their calibration, or days with an outside temperature:
+
+1. Type the file's path or press **Browse…**, then **Load**.
+2. Choose the file's key column under **Match its column**, and the view's column it matches under **with the view's column**. A view column of the same name is chosen for you.
+3. Tick the columns to bring in. A column the view already has cannot be brought in; rename it in the file if you need both.
+4. Press **Check matches** to see how many of the file's keys are in the view, and examples of keys that match nothing on either side, such as `H07` against `h07`. Then press **Join**.
+
+Each key can have only one row in the file. Rows whose key the file lacks get blanks. Text keys match exactly, apart from spaces around them; numbers match however they are written (`7` and `7.0`). Datetime keys match datetimes as the table shows them.
+
+Each column brought in is numbers if all its values are, datetimes if all are dates or datetimes, and text otherwise; **Cast column values** can change it. A datetime without an offset is a clock time on the table's clock, as for datetime metadata.
+
+The file is kept in the step, so the view, the dataset file and exported steps work without it. A table can have up to 100,000 rows and be up to 10 MB. Join before an aggregation to group by the columns brought in, such as `stove`, or after one to add values per group, such as each day's outside temperature.
+
 ## Time columns
 
 Every view has **Datetime** (`timestamp` in expressions), shown on the table's clock (each source's own time zone by default), and **Elapsed** (`elapsed`), each reading's time since its source's first reading. When a source has a local zone, **Datetime (UTC)** (`timestamp_utc`) is offered too, always in UTC. **Table time** at the top of the sidebar switches the table between **Source local time** and **UTC**. See **Time and time zones**.
