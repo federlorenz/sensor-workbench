@@ -28,10 +28,17 @@ impl Desktop {
                                     DatasetDialog::SaveDataset => self.document.is_some(),
                                     _ => true,
                                 };
-                            if ui
-                                .add_enabled(enabled, egui::Button::new(dialog.label()))
-                                .clicked()
-                            {
+                            let shortcut = match dialog {
+                                DatasetDialog::OpenDataset => Some(&shortcuts::OPEN_DATASET),
+                                DatasetDialog::SaveDataset => Some(&shortcuts::SAVE_DATASET),
+                                _ => None,
+                            };
+                            let button = egui::Button::new(dialog.label()).shortcut_text(
+                                shortcut.map_or_else(String::new, |shortcut| {
+                                    ctx.format_shortcut(shortcut)
+                                }),
+                            );
+                            if ui.add_enabled(enabled, button).clicked() {
                                 self.dataset_dialog = Some(dialog);
                                 ui.close_menu();
                             }

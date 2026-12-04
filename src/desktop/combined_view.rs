@@ -1773,12 +1773,14 @@ fn figure_history(ui: &mut egui::Ui, history: &FigureHistory, idle: bool) -> Opt
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(idle && cursor > 0, egui::Button::new("Undo"))
+            .on_hover_text(ui.ctx().format_shortcut(&super::shortcuts::UNDO))
             .clicked()
         {
             action = Some(FigureAction::Undo);
         }
         if ui
             .add_enabled(idle && !at_end, egui::Button::new("Redo"))
+            .on_hover_text(ui.ctx().format_shortcut(&super::shortcuts::REDO))
             .clicked()
         {
             action = Some(FigureAction::Redo);
