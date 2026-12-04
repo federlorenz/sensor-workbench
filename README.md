@@ -97,6 +97,8 @@ See the [reference](docs/reference.md#command-line) for all commands.
 ## Development
 
 - **Tests:** `cargo test --release --locked`. CI runs formatting, clippy (warnings count as errors) and the tests on Linux, macOS and Windows for every pull request.
+- **Reference renders:** the plot tests compare what they draw with the pictures in `tests/renders`. A plot that changes fails its test and is written to `target/render-diffs`. After a change meant to alter how plots look, redraw them with `RENDERS_WRITE=1 cargo test --release` and review the pictures.
+- **Older datasets:** `tests/compatibility.rs` checks that datasets saved by earlier releases (`tests/fixtures`) still open with their saved views.
 - **Help figures:** the pictures in `help/figures/` are the demo's views as the app draws them, and a test checks they still match. After changing the demo or how plots are drawn, redraw them with `HELP_FIGURES_WRITE=1 cargo test --release help_figures`.
 - **Changes:** work on a branch and open a pull request into `main`.
 

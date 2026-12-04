@@ -1927,9 +1927,8 @@ mod tests {
             },
             96.0,
         )?;
-        if let Some(out) = std::env::var_os("REVIEW_OUT") {
-            let out = PathBuf::from(out);
-            std::fs::create_dir_all(&out)?;
+        {
+            let path = temp.path().join("figure-first.png");
             export(
                 &CombinedFigure {
                     settings: &settings,
@@ -1938,8 +1937,9 @@ mod tests {
                     problems: None,
                 },
                 ExportFormat::Png,
-                &out.join("figure-first.png"),
+                &path,
             )?;
+            crate::desktop::reference_renders::check_png_file("figure-first.png", &path)?;
         }
         assert_eq!(image.size, [1000, 700]);
         // The wide part spans the top row; two parts share the bottom one.
@@ -2014,9 +2014,7 @@ mod tests {
             );
             assert!(!target.exists());
         }
-        if let Some(out) = std::env::var_os("REVIEW_OUT") {
-            let out = PathBuf::from(out);
-            std::fs::create_dir_all(&out)?;
+        {
             settings.legend.per_part = false;
             for (name, settings) in [("grid", &settings), ("problem", &broken)] {
                 let cells = prepare(settings);
@@ -2028,7 +2026,11 @@ mod tests {
                         problems: None,
                     },
                     ExportFormat::Png,
-                    &out.join(format!("figure-{name}.png")),
+                    &temp.path().join(format!("figure-{name}.png")),
+                )?;
+                crate::desktop::reference_renders::check_png_file(
+                    &format!("figure-{name}.png"),
+                    &temp.path().join(format!("figure-{name}.png")),
                 )?;
             }
         }

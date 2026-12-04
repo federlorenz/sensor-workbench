@@ -1,5 +1,6 @@
 # Checks every pull request, and main after each merge: formatting and
-# clippy on Linux, and the tests on Linux, macOS and Windows.
+# clippy on Linux, and the tests on Linux, macOS and Windows. The tests
+# compare plots with the reference renders in tests/renders.
 name: CI
 
 on:
@@ -40,3 +41,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --release --no-fail-fast
+      # Plots that no longer match their reference renders, for review.
+      - name: Upload changed renders
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-diffs-${{ matrix.os }}
+          path: target/render-diffs
+          if-no-files-found: ignore
