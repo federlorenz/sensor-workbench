@@ -5,7 +5,9 @@ use plotters::{
     prelude::*,
     style::text_anchor::{HPos, Pos, VPos},
 };
-use sensor_workbench::plot_view::{LegendPosition, PlotLegend};
+use sensor_workbench::plot_view::{
+    BarStyle, HistogramView, LegendPosition, PlotComponents, PlotLegend, PlotType,
+};
 
 /// How a legend box and its text look.
 #[derive(Clone, Copy)]
@@ -25,6 +27,22 @@ pub(super) enum LegendKey {
     Marker,
     /// A filled patch, for boxes, bars and histograms.
     Patch,
+}
+
+impl LegendKey {
+    /// How a plot of `plot_type` shows its series in the legend.
+    pub fn for_plot(plot_type: PlotType, components: &PlotComponents) -> Self {
+        match plot_type {
+            PlotType::Line => Self::Line,
+            PlotType::Bar if components.bar_style == BarStyle::Points => Self::Marker,
+            PlotType::Histogram if components.histogram_view == HistogramView::Exceedance => {
+                Self::Line
+            }
+            PlotType::Scatter => Self::Marker,
+            PlotType::Paired | PlotType::Events => Self::Line,
+            PlotType::Box | PlotType::Bar | PlotType::Histogram | PlotType::Heatmap => Self::Patch,
+        }
+    }
 }
 
 pub(super) struct LegendLayout {

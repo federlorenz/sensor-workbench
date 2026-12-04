@@ -1,7 +1,9 @@
+mod axes;
 mod color_bar;
 pub(super) mod combined;
 mod events;
 mod geometry;
+mod layout;
 mod panel_painter;
 pub(super) mod styled;
 use geometry::geometry;
@@ -9,12 +11,9 @@ pub(super) use geometry::{ordered_categories, plot_categories};
 
 use super::{
     plot_legend::{self, LegendKey, LegendLayout},
-    plot_marks::{
-        block_ticks, category_ticks, format_number, log_ticks, log_value, numeric_ticks, BoxStats,
-    },
+    plot_marks::{format_number, log_ticks, log_value, BoxStats},
     plot_text,
     table_controls::heading,
-    time_ticks::TimeAxis,
 };
 use anyhow::{anyhow, Context, Result};
 use eframe::egui;
@@ -31,12 +30,11 @@ use plotters::{
 use sensor_workbench::{
     dataset::Value,
     line_plot::{LineIdentity, PlotSeries as PreparedSeries, SeriesData},
-    plot_style::{unescape, Dash, Marker, Over, Palette, PlotStyle, Rotation, SeriesStyle},
+    plot_style::{unescape, Dash, Marker, Palette, PlotStyle, SeriesStyle},
     plot_view::{
-        arrange_panels, typed_title, BarStatistic, BarStyle, HistogramView, LegendPosition,
-        LineStyle, PanelKey, PanelRef, PlotAxes, PlotCanvas, PlotComponents, PlotGeneral,
-        PlotLegend, PlotReferences, PlotType, PlotVisual, Reference, ReferenceAxis, ReferenceLine,
-        ScatterView,
+        arrange_panels, typed_title, BarStatistic, HistogramView, LegendPosition, LineStyle,
+        PanelKey, PanelRef, PlotAxes, PlotCanvas, PlotComponents, PlotGeneral, PlotLegend,
+        PlotReferences, PlotType, PlotVisual, Reference, ReferenceAxis, ReferenceLine, ScatterView,
     },
     query::display_view_cell,
     records,
@@ -2115,145 +2113,52 @@ fn draw_plot<DB: DrawingBackend>(
     } else {
         1.0
     };
-    let single = |fields: &[String], several: &str| match fields {
-        // Elapsed time is always in hours.
-        [field] if field == sensor_workbench::model::ELAPSED => format!("{} (h)", heading(field)),
-        [field] => heading(field).to_owned(),
-        _ => several.to_owned(),
-    };
-    // Calendar parts are titled by name, such as "Hour of day".
-    let calendar = |fields: &[String]| match fields {
-        [field] => sensor_workbench::line_plot::calendar_title(field).map(str::to_owned),
-        _ => None,
-    };
-    let automatic_x = match plot_type {
-        PlotType::Line => calendar(&plot.general.x).unwrap_or_else(|| {
-            let time = plot.series.iter().all(|line| line.time_x);
-            single(&plot.general.x, if time { "Datetime" } else { "Value" })
-        }),
-        PlotType::Scatter if components.scatter_view == ScatterView::Agreement => {
-            plot.agreement_labels().0
-        }
-        PlotType::Scatter => {
-            calendar(&plot.general.x).unwrap_or_else(|| single(&plot.general.x, "Value"))
-        }
-        // Several category columns are titled together, as their names are.
-        PlotType::Box | PlotType::Bar => single(
-            &plot.general.x,
-            &plot
-                .general
-                .x
-                .iter()
-                .map(|field| heading(field))
-                .collect::<Vec<_>>()
-                .join(" · "),
-        ),
-        PlotType::Heatmap | PlotType::Paired => {
-            calendar(&plot.general.x).unwrap_or_else(|| single(&plot.general.x, ""))
-        }
-        // A histogram's X axis holds the readings.
-        PlotType::Histogram => plot.y_label(),
-        PlotType::Events => "Minutes from event start".to_owned(),
-    };
-    // A heatmap's colour bar is titled with what the colours show.
-    let color_title = if components.cell_statistic == BarStatistic::Count {
-        "Count".to_owned()
-    } else if geometry.single_readings {
-        // The statistic of one reading is that reading.
-        plot.y_label()
-    } else {
-        format!("{} {}", components.cell_statistic.label(), plot.y_label())
-    };
-    let titled = |typed: &str, automatic: String| {
-        if typed.trim().is_empty() {
-            automatic
-        } else {
-            unescape(typed.trim())
-        }
-    };
-    let x_label = if panel_layout.hide_x_labels {
-        String::new()
-    } else {
-        titled(
-            style.x_axis.title_text.as_deref().unwrap_or(&axes.x_title),
-            automatic_x,
-        )
-    };
-    let y_label = y_axis_title(plot, components, axes, style);
-    // Titles go with what they name: on its side, a bar plot's values are
-    // titled along X and its categories up Y.
-    let (x_label, y_label) = if horizontal {
-        (y_label, x_label)
-    } else {
-        (x_label, y_label)
-    };
-    let legend_key = match plot_type {
-        PlotType::Line => LegendKey::Line,
-        PlotType::Bar if components.bar_style == BarStyle::Points => LegendKey::Marker,
-        PlotType::Histogram if components.histogram_view == HistogramView::Exceedance => {
-            LegendKey::Line
-        }
-        PlotType::Scatter => LegendKey::Marker,
-        PlotType::Paired | PlotType::Events => LegendKey::Line,
-        PlotType::Box | PlotType::Bar | PlotType::Histogram | PlotType::Heatmap => LegendKey::Patch,
-    };
+    let axes::AxisTitles {
+        x: x_label,
+        y: y_label,
+        color_bar: color_title,
+    } = axes::axis_titles(
+        plot,
+        components,
+        axes,
+        style,
+        &geometry,
+        panel_layout.hide_x_labels,
+        horizontal,
+    );
+    let legend_key = LegendKey::for_plot(plot_type, components);
 
     // Axis layout, measured from the text it holds. Plotters puts tick labels
     // two tick lengths from the axis; below the X tick labels comes the shared
     // date when it is shown, then the axis title, each a small gap apart.
     // Y tick labels; other small text, such as reference labels, follows them.
-    let (tick_font, tick_color) =
-        text_styles.resolve(&style.y_axis.labels, visual.tick_label_size)?;
-    let (x_tick_font, x_tick_color) =
-        text_styles.resolve(&style.x_axis.labels, visual.tick_label_size)?;
-    // The Y title; the colour bar's title follows it.
-    let (title_font, title_color) =
-        text_styles.resolve(&style.y_axis.title, visual.axis_label_size)?;
-    // Small text in the plot follows the Y tick labels, and the colour bar's
-    // title the Y axis title, unless styled itself.
     let color_bar_style = &style.heatmap.color_bar;
-    let (bar_font, bar_color) = text_styles.resolve(
-        &color_bar_style.labels.over(&style.y_axis.labels),
-        visual.tick_label_size,
-    )?;
-    let (bar_title_font, bar_title_color) = text_styles.resolve(
-        &color_bar_style.title.over(&style.y_axis.title),
-        visual.axis_label_size,
-    )?;
-    let (reference_font, _) = text_styles.resolve(
-        &style.references.labels.over(&style.y_axis.labels),
-        visual.tick_label_size,
-    )?;
-    let (value_font, _) = text_styles.resolve(
-        &style.heatmap.values.over(&style.y_axis.labels),
-        visual.tick_label_size,
-    )?;
-    let (x_title_font, x_title_color) =
-        text_styles.resolve(&style.x_axis.title, visual.axis_label_size)?;
-    let (offset_font, offset_color) =
-        text_styles.resolve(&style.date_offset, visual.tick_label_size)?;
-    let vertical_x = style.x_axis.rotation == Rotation::Vertical;
+    let axis_text = axes::AxisText::new(style, &text_styles, visual, pixel_scale)?;
+    let axes::AxisText {
+        tick_font,
+        x_tick_font,
+        title_font,
+        bar_font,
+        bar_title_font,
+        reference_font,
+        value_font,
+        x_title_font,
+        ..
+    } = &axis_text;
+    let &axes::AxisText {
+        bar_color,
+        bar_title_color,
+        vertical_x,
+        tick_mark,
+        x_label_distance,
+        label_distance,
+        title_gap,
+        row_gap,
+        tick_height,
+        offset_height,
+        ..
+    } = &axis_text;
     let text_size = |font: &FontDesc, text: &str| plot_text::measure(font, text);
-    let tick_mark = px(5);
-    let x_tick_mark = style.x_axis.tick_length.map_or(tick_mark, px);
-    let y_tick_mark = style.y_axis.tick_length.map_or(tick_mark, px);
-    // Labels stand as far beyond their ticks as the automatic ticks are long.
-    let x_label_distance = x_tick_mark + tick_mark;
-    let label_distance = y_tick_mark + tick_mark;
-    let title_gap = px(6);
-    let row_gap = px(3);
-    // Reworded X tick labels of several lines make their row taller.
-    let tick_height = style
-        .x_axis
-        .tick_labels
-        .values()
-        .filter(|text| text.contains("\\n"))
-        .map(|text| text_size(&x_tick_font, &unescape(text.trim())).map(|size| size.1))
-        .try_fold(
-            text_size(&x_tick_font, "0123456789:-")?.1,
-            |tallest, height| height.map(|height| tallest.max(height)),
-        )?;
-    let offset_height = text_size(&offset_font, "0123456789:-")?.1;
     let format_y = |value: f64| {
         let value = if axes.y_log {
             log_value(value)
@@ -2285,7 +2190,7 @@ fn draw_plot<DB: DrawingBackend>(
     };
     let widest_y_label = y_labels
         .iter()
-        .map(|label| text_size(&tick_font, &style.y_axis.tick_label(label)).map(|(width, _)| width))
+        .map(|label| text_size(tick_font, &style.y_axis.tick_label(label)).map(|(width, _)| width))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .max()
@@ -2293,9 +2198,9 @@ fn draw_plot<DB: DrawingBackend>(
     let x_title_height = if x_label.is_empty() {
         0
     } else {
-        text_size(&x_title_font, &x_label)?.1
+        text_size(x_title_font, &x_label)?.1
     };
-    let y_title_height = text_size(&title_font, &y_label)?.1;
+    let y_title_height = text_size(title_font, &y_label)?.1;
     // Where the X title starts below the axis, with or without the shared date.
     let tick_row = if panel_layout.hide_x_labels {
         0
@@ -2366,61 +2271,24 @@ fn draw_plot<DB: DrawingBackend>(
             style.legend.key_length,
         )?
     };
-    let mut chart_offset = (0, 0);
-    let mut chart_size = (width, height);
-    let mut reserved = None;
-    if let Some(legend) = &legend {
-        let (w, h) = legend.size();
-        // A legend sits a small margin in from the canvas edge. The charts
-        // keep a wider margin at the top and right, for the tick labels that
-        // overhang there, so a legend on the left or below adds its own gap.
-        let edge = px(6);
-        match settings.position {
-            Left | Right => {
-                let x = if settings.position == Left {
-                    chart_offset.0 = edge + w + edge;
-                    chart_size.0 -= edge + w + edge;
-                    edge
-                } else {
-                    chart_size.0 -= w + edge;
-                    chart_size.0
-                };
-                reserved = Some((x, gap, w, height - 2 * gap));
-            }
-            position => {
-                let y = if matches!(position, Top | TopLeft | TopRight) {
-                    chart_offset.1 = edge + h;
-                    chart_size.1 -= edge + h;
-                    edge
-                } else {
-                    chart_size.1 -= h + 2 * edge;
-                    chart_size.1 + edge
-                };
-                reserved = Some((gap, y, width - 2 * gap, h));
-            }
+    // The legend's place beside the charts, and the room left for them.
+    let (chart_offset, mut chart_size, reserved) = match &legend {
+        Some(legend) => {
+            let space = layout::beside_legend(
+                legend.size(),
+                settings.position,
+                (width, height),
+                gap,
+                px(6),
+            );
+            (space.chart_offset, space.chart_size, Some(space.legend))
         }
-    }
+        None => ((0, 0), (width, height), None),
+    };
     let count = cells.len();
     let panel_count = panels.len();
     // The colour bar's ticks, and the strip it takes at the right.
-    let color_range = match (geometry.cell_range, components.color_limits()) {
-        (Some((low, high)), Ok((typed_low, typed_high))) => {
-            let (low, high) = (typed_low.unwrap_or(low), typed_high.unwrap_or(high));
-            anyhow::ensure!(
-                low < high || (typed_low.is_none() && typed_high.is_none()),
-                "The colour limits leave no range: set the other limit too. Change it under \
-                 Components."
-            );
-            // Cells of one value take the middle of the scale.
-            Some(if low == high {
-                (low - 0.5, high + 0.5)
-            } else {
-                (low, high)
-            })
-        }
-        (Some(_), Err(error)) => return Err(anyhow!("{error}. Change it under Components.")),
-        (None, _) => None,
-    };
+    let color_range = layout::color_range(geometry.cell_range, components)?;
     let color_bar = color_range.filter(|_| settings.show).map(|(low, high)| {
         let ticks: Vec<f64> = RangedCoordf64::from(low..high).key_points(6);
         let labels: Vec<String> = ticks
@@ -2432,12 +2300,12 @@ fn draw_plot<DB: DrawingBackend>(
     if let Some((_, labels)) = &color_bar {
         let widest = labels
             .iter()
-            .map(|label| text_size(&bar_font, label).map(|(width, _)| width))
+            .map(|label| text_size(bar_font, label).map(|(width, _)| width))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .max()
             .unwrap_or(0);
-        let title_height = text_size(&bar_title_font, &color_title)?.1;
+        let title_height = text_size(bar_title_font, &color_title)?.1;
         chart_size.0 -=
             px(12) + px(15) + tick_mark + px(3) + widest + title_gap + title_height + px(8);
     }
@@ -2584,7 +2452,7 @@ fn draw_plot<DB: DrawingBackend>(
                 if vertical_x && !label.contains('\n') {
                     return tick_height;
                 }
-                plot_text::measure(&x_tick_font, &label).map_or(i32::MAX / 64, |(width, height)| {
+                plot_text::measure(x_tick_font, &label).map_or(i32::MAX / 64, |(width, height)| {
                     if vertical_x {
                         height
                     } else {
@@ -2614,107 +2482,15 @@ fn draw_plot<DB: DrawingBackend>(
                             >= f64::from((width[0] + width[1]) / 2 + px(4))
                     })
             };
-            let date_format = style.x_axis.date_format.trim();
-            let dated = |ticks: &[i64]| -> Vec<String> {
-                ticks
-                    .iter()
-                    .map(|tick| {
-                        chrono::DateTime::from_timestamp_millis(*tick)
-                            .map(|time| time.naive_utc().format(date_format).to_string())
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            };
-            let (x_ticks_at, x_minor, x_tick_labels, shared_offset) = match &geometry.x_axis {
-                // A date format of the style's own labels every tick with it,
-                // with no shared date.
-                XAxis::Time if !date_format.is_empty() => {
-                    let (first, last) = (x_min.round() as i64, x_max.round() as i64);
-                    let axis = TimeAxis::full(first, last, |ticks: &[i64], _: &[String]| {
-                        let at: Vec<_> = ticks.iter().map(|tick| *tick as f64).collect();
-                        fits(&at, &dated(ticks))
-                    });
-                    let labels = dated(&axis.ticks);
-                    (
-                        axis.ticks.iter().map(|tick| *tick as f64).collect(),
-                        axis.minor.iter().map(|tick| *tick as f64).collect(),
-                        labels,
-                        None,
-                    )
-                }
-                XAxis::Time => {
-                    let choose = if visual.concise_dates {
-                        TimeAxis::new
-                    } else {
-                        TimeAxis::full
-                    };
-                    let (first, last) = (x_min.round() as i64, x_max.round() as i64);
-                    let axis = choose(first, last, |ticks: &[i64], labels: &[String]| {
-                        let ticks: Vec<_> = ticks.iter().map(|tick| *tick as f64).collect();
-                        fits(&ticks, labels)
-                    });
-                    (
-                        axis.ticks.iter().map(|tick| *tick as f64).collect(),
-                        axis.minor.iter().map(|tick| *tick as f64).collect(),
-                        axis.labels,
-                        axis.offset,
-                    )
-                }
-                XAxis::Numeric if axes.x_log => {
-                    let label =
-                        |tick: &f64| style.x_axis.numbers.format(log_value(*tick), format_number);
-                    let (ticks, minor) = log_ticks(x_min, x_max, |ticks| {
-                        fits(ticks, &ticks.iter().map(label).collect::<Vec<_>>())
-                    });
-                    let labels = ticks.iter().map(label).collect();
-                    (ticks, minor, labels, None)
-                }
-                XAxis::Numeric => {
-                    let format_x = |value: f64| style.x_axis.numbers.format(value, format_number);
-                    let (ticks, minor, labels) = numeric_ticks(x_min, x_max, format_x, fits);
-                    (ticks, minor, labels, None)
-                }
-                XAxis::Named(names) => {
-                    // Every name that fits: every one, else every second…
-                    let shown: Vec<_> = names
-                        .iter()
-                        .filter(|(value, _)| (x_min..=x_max).contains(value))
-                        .collect();
-                    let pick = |step: usize| {
-                        let picked: Vec<_> = shown.iter().step_by(step).collect();
-                        (
-                            picked.iter().map(|(value, _)| *value).collect::<Vec<_>>(),
-                            picked
-                                .iter()
-                                .map(|(_, name)| (*name).to_owned())
-                                .collect::<Vec<_>>(),
-                        )
-                    };
-                    let (ticks, labels) = (1..=shown.len().max(1))
-                        .map(pick)
-                        .find(|(ticks, labels)| fits(ticks, labels))
-                        .unwrap_or_else(|| pick(shown.len().max(1)));
-                    (ticks, Vec::new(), labels, None)
-                }
-                XAxis::Categories(names) if plot_type == PlotType::Paired => {
-                    let (ticks, labels) = block_ticks(names, fits);
-                    (ticks, Vec::new(), labels, None)
-                }
-                XAxis::Categories(names) => {
-                    let (mut ticks, mut labels) = category_ticks(names, fits);
-                    if heatmap {
-                        // Many heatmap columns, such as days, tick only the
-                        // labelled ones.
-                        let kept: Vec<_> = ticks
-                            .into_iter()
-                            .zip(labels)
-                            .filter(|(_, label)| !label.is_empty())
-                            .collect();
-                        (ticks, labels) = kept.into_iter().unzip();
-                    }
-                    (ticks, Vec::new(), labels, None)
-                }
-            };
+            let (x_ticks_at, x_minor, x_tick_labels, shared_offset) = axes::x_ticks(
+                &geometry.x_axis,
+                (x_min, x_max),
+                &fits,
+                style,
+                visual,
+                axes,
+                plot_type,
+            );
             // Each label in its own wording, if it has one; the automatic
             // text is reported, for rewording.
             if let Some(drawn) = panel_layout.ticks.filter(|_| !panel_layout.hide_x_labels) {
@@ -2741,7 +2517,7 @@ fn draw_plot<DB: DrawingBackend>(
             } else if vertical_x {
                 x_tick_labels
                     .iter()
-                    .map(|label| text_size(&x_tick_font, label).map(|(width, _)| width))
+                    .map(|label| text_size(x_tick_font, label).map(|(width, _)| width))
                     .collect::<Result<Vec<_>>>()?
                     .into_iter()
                     .max()
@@ -2750,7 +2526,7 @@ fn draw_plot<DB: DrawingBackend>(
                 x_tick_labels
                     .iter()
                     .filter(|label| label.contains('\n'))
-                    .map(|label| text_size(&x_tick_font, label).map(|(_, height)| height))
+                    .map(|label| text_size(x_tick_font, label).map(|(_, height)| height))
                     .try_fold(tick_height, |tallest, height| {
                         height.map(|h| tallest.max(h))
                     })?
@@ -2842,7 +2618,7 @@ fn draw_plot<DB: DrawingBackend>(
                 colormap,
                 color_range,
                 legend_font: &font,
-                value_font: &value_font,
+                value_font,
                 x_pixels: &x_pixels,
                 y_pixels: &y_pixels,
                 base,
@@ -2885,149 +2661,44 @@ fn draw_plot<DB: DrawingBackend>(
                 )?;
             }
             if !panel_layout.marks_only {
-                // The frame's top and right edges, and the axes along the
-                // left and bottom, just outside the plotting area as Plotters
-                // draws them, so all four sides line up.
-                let automatic = Stroke::new(opaque(foreground), 1.0);
-                let frame = automatic.styled(&[&style.canvas.frame]);
-                let x_line = automatic.styled(&[&style.x_axis.line, &style.canvas.frame]);
-                let y_line = automatic.styled(&[&style.y_axis.line, &style.canvas.frame]);
-                let x_tick = automatic.styled(&[
-                    &style.x_axis.ticks,
-                    &style.x_axis.line,
-                    &style.canvas.frame,
-                ]);
-                let y_tick = automatic.styled(&[
-                    &style.y_axis.ticks,
-                    &style.y_axis.line,
-                    &style.canvas.frame,
-                ]);
-                let (left, right, top, bottom) = (
-                    x_pixels.start - 1,
-                    x_pixels.end,
-                    y_pixels.start - 1,
-                    y_pixels.end,
-                );
-                frame.draw(
-                    area,
-                    &[(left, top), (right, top), (right, bottom)],
-                    pixel_scale,
-                )?;
-                // The Y axis stops just short of the corner, as Plotters drew it.
-                x_line.draw(
-                    area,
-                    &[(x_pixels.start, bottom), (right, bottom)],
-                    pixel_scale,
-                )?;
-                y_line.draw(
-                    area,
-                    &[(left, y_pixels.start), (left, bottom - 1)],
-                    pixel_scale,
-                )?;
                 let plotting = chart.plotting_area();
                 let at = |x: f64, y: f64| local(plotting.map_coordinate(&(x, y)));
-                let x_text = TextStyle::from(x_tick_font.clone())
-                    .color(&x_tick_color)
-                    .pos(Pos::new(HPos::Center, VPos::Top));
-                let upright_font = x_tick_font.clone().transform(FontTransform::Rotate270);
-                let upright = TextStyle::from(upright_font)
-                    .color(&x_tick_color)
-                    .pos(Pos::new(HPos::Center, VPos::Center));
-                for (tick, label) in x_ticks_at.iter().zip(&x_tick_labels) {
-                    let x = at(*tick, y_range.start).0;
-                    if !(x_pixels.start..=x_pixels.end).contains(&x) {
-                        continue;
-                    }
-                    if x_tick_mark > 0 {
-                        x_tick.draw(
-                            area,
-                            &[(x, bottom), (x, bottom + x_tick_mark)],
-                            pixel_scale,
-                        )?;
-                    }
-                    if panel_layout.hide_x_labels || label.is_empty() {
-                        continue;
-                    }
-                    if vertical_x {
-                        // Reading upwards, its end just below the tick.
-                        let (width, _) = text_size(&x_tick_font, label)?;
-                        let at = (x, bottom + x_label_distance + width / 2);
-                        plot_text::draw(area, label, &upright, at).map_err(draw_error)?;
-                    } else {
-                        let at = (x, bottom + x_label_distance);
-                        plot_text::draw(area, label, &x_text, at).map_err(draw_error)?;
-                    }
-                }
-                let y_text = TextStyle::from(tick_font.clone())
-                    .color(&tick_color)
-                    .pos(Pos::new(HPos::Right, VPos::Center));
-                for value in &y_ticks_at {
-                    let y = at(x_min, *value).1;
-                    if !(y_pixels.start..=y_pixels.end).contains(&y) {
-                        continue;
-                    }
-                    if y_tick_mark > 0 {
-                        y_tick.draw(area, &[(left - y_tick_mark, y), (left, y)], pixel_scale)?;
-                    }
-                    let label = if rows_y {
+                let y_tick_label = |value: f64| {
+                    if rows_y {
                         geometry
                             .rows
                             .get(value.round() as usize)
                             .cloned()
                             .unwrap_or_default()
                     } else {
-                        format_y(*value)
-                    };
-                    if let Some(drawn) = panel_layout.ticks {
-                        DrawnTicks::add(&mut drawn.borrow_mut().y, &label);
+                        format_y(value)
                     }
-                    let label = style.y_axis.tick_label(&label);
-                    let at = (x_pixels.start - label_distance, y);
-                    plot_text::draw(area, &label, &y_text, at).map_err(draw_error)?;
+                };
+                axes::AxesDrawing {
+                    text: &axis_text,
+                    style,
+                    foreground,
+                    pixel_scale,
+                    x_pixels: &x_pixels,
+                    y_pixels: &y_pixels,
+                    at: &at,
+                    x_ticks: (&x_ticks_at, &x_tick_labels),
+                    y_ticks: &y_ticks_at,
+                    y_tick_label: &y_tick_label,
+                    corner: (x_min, y_range.start),
+                    hide_x_labels: panel_layout.hide_x_labels,
+                    drawn: panel_layout.ticks,
+                    shared_date: shared_date.map(String::as_str),
+                    label_row,
+                    titles: (&x_label, &y_label),
+                    x_title_top: x_title_top(shared_date.is_some(), label_row),
+                    y_title_left: x_pixels.start
+                        - label_distance
+                        - widest_y_label
+                        - title_gap
+                        - y_title_height / 2,
                 }
-                if let Some(shared_date) = shared_date {
-                    // The shared date, under the right end of the tick labels.
-                    let text = TextStyle::from(offset_font.clone())
-                        .color(&offset_color)
-                        .pos(Pos::new(HPos::Right, VPos::Top));
-                    let top = y_pixels.end + x_label_distance + label_row + row_gap;
-                    area.draw_text(shared_date, &text, (x_pixels.end, top))
-                        .map_err(draw_error)?;
-                }
-                // Axis titles sit just beyond the tick labels, centred on the box.
-                let x_title = TextStyle::from(x_title_font.clone())
-                    .color(&x_title_color)
-                    .pos(Pos::new(HPos::Center, VPos::Top));
-                if !x_label.is_empty() {
-                    plot_text::draw(
-                        area,
-                        &x_label,
-                        &x_title,
-                        (
-                            (x_pixels.start + x_pixels.end) / 2,
-                            y_pixels.end + x_title_top(shared_date.is_some(), label_row),
-                        ),
-                    )
-                    .map_err(draw_error)?;
-                }
-                let y_title =
-                    TextStyle::from(title_font.clone().transform(FontTransform::Rotate270))
-                        .color(&title_color)
-                        .pos(Pos::new(HPos::Center, VPos::Center));
-                plot_text::draw(
-                    area,
-                    &y_label,
-                    &y_title,
-                    (
-                        x_pixels.start
-                            - label_distance
-                            - widest_y_label
-                            - title_gap
-                            - y_title_height / 2,
-                        (y_pixels.start + y_pixels.end) / 2,
-                    ),
-                )
-                .map_err(draw_error)?;
+                .draw(area)?;
             }
             if plot_type == PlotType::Events {
                 painter.events_backdrop(&marks)?;
@@ -3038,7 +2709,7 @@ fn draw_plot<DB: DrawingBackend>(
             if plot_type == PlotType::Scatter {
                 painter.scatter_lines(&marks, axes)?;
             }
-            painter.references(&references, &reference_font)?;
+            painter.references(&references, reference_font)?;
             painter.summary(
                 &marks,
                 &references,
@@ -3099,9 +2770,9 @@ fn draw_plot<DB: DrawingBackend>(
                 hairline,
                 pixel_scale,
                 tick_mark,
-                labels_look: (&bar_font, bar_color),
+                labels_look: (bar_font, bar_color),
                 title: &color_title,
-                title_look: (&bar_title_font, bar_title_color),
+                title_look: (bar_title_font, bar_title_color),
                 title_gap,
             }
             .draw(area, chart_offset.0 + chart_size.0 + px(12), plotted_rows)?;
@@ -3130,7 +2801,7 @@ mod tests {
         ingest,
         line_plot::prepare_plot,
         model::Config,
-        plot_style::LineLook,
+        plot_style::{LineLook, Rotation},
         plot_view::{PlotFont, PlotGeneral, PlotSettings, ScatterFit},
         scatter_fit::agreement_point,
         table_view::{OwnedFilter, TableEdit, TableHistory, TableLayout},
