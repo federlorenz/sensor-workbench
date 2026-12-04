@@ -1,10 +1,10 @@
 //! Where a plot's parts go on its canvas: the legend beside the charts, and
 //! the range a heatmap's colours span.
+use crate::plot_view::{LegendPosition, PlotComponents};
 use anyhow::{anyhow, Result};
-use sensor_workbench::plot_view::{LegendPosition, PlotComponents};
 
 /// How a legend beside the charts shares the canvas with them, in pixels.
-pub(super) struct LegendSpace {
+pub struct LegendSpace {
     /// Where the charts start, and the room they keep.
     pub chart_offset: (i32, i32),
     pub chart_size: (i32, i32),
@@ -16,7 +16,7 @@ pub(super) struct LegendSpace {
 /// `width` by `height`. A legend sits `edge` in from the canvas edge. The
 /// charts keep a wider margin at the top and right, for the tick labels
 /// that overhang there, so a legend on the left or below adds its own gap.
-pub(super) fn beside_legend(
+pub fn beside_legend(
     (w, h): (i32, i32),
     position: LegendPosition,
     (width, height): (i32, i32),
@@ -59,7 +59,7 @@ pub(super) fn beside_legend(
 
 /// The values a heatmap's colours span: its cells' range, within the
 /// colour limits the settings give. `None` for a plot without cells.
-pub(super) fn color_range(
+pub fn color_range(
     cell_range: Option<(f64, f64)>,
     components: &PlotComponents,
 ) -> Result<Option<(f64, f64)>> {

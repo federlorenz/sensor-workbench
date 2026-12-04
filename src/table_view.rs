@@ -1,6 +1,7 @@
 //! Saved operations for a table view. The history contains settings, never records.
 use crate::dataset::{Condition, FieldKind, Value};
 use crate::plot_view::{PlotEdit, PlotSettings};
+use crate::render::SeriesColors;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -366,6 +367,21 @@ pub struct CompletenessScreen {
 }
 
 pub const WINDOW_START: &str = "window_start";
+
+/// The heading a column is shown under: built-in columns by name, others as
+/// they are called.
+pub fn heading(field: &str) -> &str {
+    match field {
+        "timestamp" => "Datetime",
+        "timestamp_utc" => "Datetime (UTC)",
+        "length" => "Length",
+        "elapsed" => "Elapsed",
+        WINDOW_START => "Window start",
+        "source" => "Source",
+        crate::model::IDENTIFIER => crate::model::IDENTIFIER,
+        _ => field,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -802,6 +818,10 @@ pub struct TableHistory {
     contexts: BTreeMap<usize, StepContext>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     restore_before: bool,
+    /// The colours the view's plot gave its groups, which it keeps through
+    /// edits and undo, as they are not part of the steps.
+    #[serde(default, skip_serializing_if = "SeriesColors::is_empty")]
+    series_colors: SeriesColors,
 }
 
 impl Default for TableHistory {
@@ -811,6 +831,16 @@ impl Default for TableHistory {
 }
 
 impl TableHistory {
+    /// The colours the view's plot gave its groups.
+    pub fn series_colors(&self) -> &SeriesColors {
+        &self.series_colors
+    }
+
+    /// Keep the colours the view's plot gave its groups.
+    pub fn set_series_colors(&mut self, colors: SeriesColors) {
+        self.series_colors = colors;
+    }
+
     pub fn new(layout: TableLayout) -> Self {
         Self {
             version: 1,
@@ -820,6 +850,7 @@ impl TableHistory {
             drafts: BTreeMap::new(),
             contexts: BTreeMap::new(),
             restore_before: false,
+            series_colors: SeriesColors::default(),
         }
     }
 

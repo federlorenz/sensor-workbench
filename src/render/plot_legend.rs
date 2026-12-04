@@ -1,17 +1,17 @@
-use super::plot_render::styled::{draw_marker, Stroke, Swatch};
+use super::styled::{draw_marker, Stroke, Swatch};
+use crate::plot_view::{
+    BarStyle, HistogramView, LegendPosition, PlotComponents, PlotLegend, PlotType,
+};
 use anyhow::{anyhow, Result};
 use plotters::{
     coord::Shift,
     prelude::*,
     style::text_anchor::{HPos, Pos, VPos},
 };
-use sensor_workbench::plot_view::{
-    BarStyle, HistogramView, LegendPosition, PlotComponents, PlotLegend, PlotType,
-};
 
 /// How a legend box and its text look.
 #[derive(Clone, Copy)]
-pub(super) struct LegendLook {
+pub struct LegendLook {
     pub fill: RGBAColor,
     pub border: Stroke,
     pub text: RGBAColor,
@@ -20,7 +20,7 @@ pub(super) struct LegendLook {
 
 /// How a legend entry shows its series.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LegendKey {
+pub enum LegendKey {
     /// A short line, for line plots.
     Line,
     /// A marker, for scatter plots.
@@ -45,7 +45,7 @@ impl LegendKey {
     }
 }
 
-pub(super) struct LegendLayout {
+pub struct LegendLayout {
     widths: Vec<i32>,
     /// Each row's height: a label of several lines makes its row taller.
     heights: Vec<i32>,
@@ -241,7 +241,7 @@ impl LegendLayout {
 }
 
 /// Align a legend within a reserved rectangle, relative to its chart.
-pub(super) fn align(
+pub fn align(
     position: LegendPosition,
     (x, y, w, h): (i32, i32, i32, i32),
     (width, height): (i32, i32),
@@ -262,7 +262,7 @@ pub(super) fn align(
 
 /// The label as it is, or cut short with "…" to fit `limit` pixels, or
 /// empty when even "…" does not fit.
-pub(super) fn fit_text(font: &FontDesc<'_>, label: String, limit: i32) -> Result<String> {
+pub fn fit_text(font: &FontDesc<'_>, label: String, limit: i32) -> Result<String> {
     let width_of = |label: &str| {
         font.box_size(label)
             .map(|(width, _)| width as i32)

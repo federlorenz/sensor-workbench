@@ -5,7 +5,7 @@
 mod desktop;
 
 use anyhow::{bail, ensure, Context, Result};
-use sensor_workbench::{ingest, model::*, project, records};
+use sensor_workbench::{ingest, model::*, project, records, render};
 use std::path::Path;
 
 /// Show the command line's output in the console it was started from: a
@@ -26,6 +26,50 @@ fn attach_console() {
 
 #[cfg(not(windows))]
 fn attach_console() {}
+
+/// The options `render` and `render-all` take after their arguments.
+struct RenderOptions {
+    /// Replaces each view's own PNG resolution.
+    dpi: Option<u32>,
+    /// `render-all`'s format: PNG unless `--svg`.
+    format: render::ExportFormat,
+}
+
+impl RenderOptions {
+    fn parse(flags: &[String], several: bool) -> Result<Self> {
+        let mut options = Self {
+            dpi: None,
+            format: render::ExportFormat::Png,
+        };
+        let mut flags = flags.iter();
+        while let Some(flag) = flags.next() {
+            match flag.as_str() {
+                "--dpi" => {
+                    let value = flags
+                        .next()
+                        .context("Give --dpi a number, such as --dpi 300")?;
+                    let range = sensor_workbench::plot_view::PlotVisual::DPI;
+                    let dpi = value
+                        .parse()
+                        .ok()
+                        .filter(|dpi| range.contains(dpi))
+                        .with_context(|| {
+                            format!(
+                                "--dpi takes a whole number from {} to {}, not {value}",
+                                range.start(),
+                                range.end()
+                            )
+                        })?;
+                    options.dpi = Some(dpi);
+                }
+                "--svg" if several => options.format = render::ExportFormat::Svg,
+                "--png" if several => options.format = render::ExportFormat::Png,
+                other => bail!("Unknown option {other}"),
+            }
+        }
+        Ok(options)
+    }
+}
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -91,6 +135,42 @@ fn main() -> Result<()> {
             println!("Wrote {} rows to {}", index.row_count(), output.display());
             Ok(())
         }
+        [command, dataset, view, output, flags @ ..] if command == "render" => {
+            let options = RenderOptions::parse(flags, false)?;
+            let (doc, revision, _workspace) = project::open_document(Path::new(dataset))?;
+            let output = Path::new(output);
+            render::saved::render_saved_view(&doc, &revision, view, output, options.dpi)?;
+            println!("Drew “{view}” to {}", output.display());
+            Ok(())
+        }
+        [command, dataset, folder, flags @ ..] if command == "render-all" => {
+            let options = RenderOptions::parse(flags, true)?;
+            let (doc, revision, _workspace) = project::open_document(Path::new(dataset))?;
+            let rendered = render::saved::render_saved_views(
+                &doc,
+                &revision,
+                Path::new(folder),
+                options.format,
+                options.dpi,
+            )?;
+            for path in &rendered.written {
+                println!("Wrote {}", path.display());
+            }
+            for (name, reason) in &rendered.skipped {
+                eprintln!("Skipped “{name}”: {reason}");
+            }
+            for (name, error) in &rendered.failed {
+                eprintln!("Could not draw “{name}”: {error}");
+            }
+            ensure!(
+                rendered.failed.is_empty(),
+                "{} of {} views could not be drawn",
+                rendered.failed.len(),
+                rendered.failed.len() + rendered.written.len()
+            );
+            println!("Drew {} views to {folder}", rendered.written.len());
+            Ok(())
+        }
         [command, path] if command == "verify-dataset" => {
             project::verify(Path::new(path))?;
             println!("Dataset integrity verified");
@@ -100,6 +180,6 @@ fn main() -> Result<()> {
             print!("{}", ingest::propose(Path::new(sample), timestamp, Vec::new(), None, ',')?);
             Ok(())
         }
-        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv | verify-dataset DATASET.swb | propose SAMPLE TIMESTAMP_HEADER]"),
+        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv | verify-dataset DATASET.swb | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER]"),
     }
 }

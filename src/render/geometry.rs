@@ -5,9 +5,8 @@ use super::{
     events, exceedance_curve, heatmap_names, union, Bar, Geometry, Marks, Panel, PreparedPlot,
     PreparedSeries, Scatter, XAxis,
 };
-use crate::desktop::plot_marks::{bar_value, bin_edges, error_bar, histogram, normalise, BoxStats};
-use anyhow::{anyhow, Result};
-use sensor_workbench::{
+use crate::render::plot_marks::{bar_value, bin_edges, error_bar, histogram, normalise, BoxStats};
+use crate::{
     dataset::Value,
     line_plot::{SeriesData, CATEGORY_SEPARATOR},
     plot_view::{
@@ -18,9 +17,10 @@ use sensor_workbench::{
     records,
     scatter_fit::{agreement_point, Agreement, LinearFit},
 };
+use anyhow::{anyhow, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn geometry(
+pub fn geometry(
     plot: &PreparedPlot,
     components: &PlotComponents,
     panels: &[Panel],
@@ -113,7 +113,7 @@ fn category_names(plot: &PreparedPlot, values: &[&Value]) -> Vec<String> {
 
 /// The X columns a plot was prepared with, and its box or bar categories by
 /// name in their own order; no names for a plot without category columns.
-pub(in crate::desktop) fn plot_categories(plot: &PreparedPlot) -> (Vec<String>, Vec<String>) {
+pub fn plot_categories(plot: &PreparedPlot) -> (Vec<String>, Vec<String>) {
     let x = plot.general.x.clone();
     if x.is_empty() || !matches!(plot.general.plot_type, PlotType::Box | PlotType::Bar) {
         return (x, Vec::new());
@@ -124,7 +124,7 @@ pub(in crate::desktop) fn plot_categories(plot: &PreparedPlot) -> (Vec<String>, 
 
 /// The positions in `names` in the order `order` puts them: the names it
 /// lists first, then the rest in their own order.
-pub(in crate::desktop) fn ordered_categories(names: &[String], order: &[String]) -> Vec<usize> {
+pub fn ordered_categories(names: &[String], order: &[String]) -> Vec<usize> {
     let mut seen = BTreeSet::new();
     let mut positions: Vec<usize> = order
         .iter()
@@ -435,9 +435,7 @@ fn lines(plot: &PreparedPlot, components: &PlotComponents) -> Result<Geometry> {
         XAxis::Time
     } else {
         match &plot.general.x[..] {
-            [x] => {
-                sensor_workbench::line_plot::calendar_names(x).map_or(XAxis::Numeric, XAxis::Named)
-            }
+            [x] => crate::line_plot::calendar_names(x).map_or(XAxis::Numeric, XAxis::Named),
             _ => XAxis::Numeric,
         }
     };

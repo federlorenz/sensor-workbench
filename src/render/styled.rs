@@ -1,16 +1,16 @@
 //! Drawing with a plot's style: its fonts, colours, line widths and dashes,
 //! each falling back to the automatic look when the style leaves it unset.
-use crate::desktop::plot_fonts;
-use anyhow::{anyhow, Result};
-use plotters::{coord::Shift, prelude::*};
-use sensor_workbench::{
+use crate::render::plot_fonts;
+use crate::{
     plot_style::{Color as StyleColor, Dash, LineLook, Marker, PointLook, TextLook},
     plot_view::PlotFont,
 };
+use anyhow::{anyhow, Result};
+use plotters::{coord::Shift, prelude::*};
 
 /// A resolved line: what a style's settings, or the automatic look, give.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::desktop) struct Stroke {
+pub struct Stroke {
     pub color: RGBAColor,
     /// In reference pixels.
     pub width: f64,
@@ -84,7 +84,7 @@ impl Stroke {
 /// How a legend entry shows its series: its colour, its line's width and
 /// dash, its marker, and the outline of a filled patch.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::desktop) struct Swatch {
+pub struct Swatch {
     pub color: RGBAColor,
     /// In reference pixels.
     pub width: f64,
@@ -95,7 +95,7 @@ pub(in crate::desktop) struct Swatch {
 
 /// Draw a marker of `radius` centred on `point`. The shapes other than the
 /// circle are sized to look about as heavy as it.
-pub(in crate::desktop) fn draw_marker<DB: DrawingBackend>(
+pub fn draw_marker<DB: DrawingBackend>(
     area: &DrawingArea<DB, Shift>,
     (x, y): (i32, i32),
     radius: i32,
@@ -217,7 +217,7 @@ fn draw_marker_outline<DB: DrawingBackend>(
 /// Draw a marker that is not a series' own, such as an outlier: filled, then
 /// outlined in its edge colour. `automatic` is its edge colour and fill when
 /// the look leaves them unset; a transparent fill leaves it hollow.
-pub(in crate::desktop) fn draw_point<DB: DrawingBackend>(
+pub fn draw_point<DB: DrawingBackend>(
     area: &DrawingArea<DB, Shift>,
     point: (i32, i32),
     look: &PointLook,
@@ -238,7 +238,7 @@ pub(in crate::desktop) fn draw_point<DB: DrawingBackend>(
 }
 
 /// Black on light colours and white on dark, for text on `color`.
-pub(in crate::desktop) fn contrast(color: RGBAColor) -> RGBAColor {
+pub fn contrast(color: RGBAColor) -> RGBAColor {
     let RGBAColor(r, g, b, _) = color;
     let luminance = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
     opaque(if luminance < 128_000 { WHITE } else { BLACK })
@@ -246,10 +246,7 @@ pub(in crate::desktop) fn contrast(color: RGBAColor) -> RGBAColor {
 
 /// The legend's text colour: its own or all text's, or else the one that
 /// reads on its fill.
-pub(in crate::desktop) fn legend_text(
-    style: &sensor_workbench::plot_style::PlotStyle,
-    fill: RGBAColor,
-) -> RGBAColor {
+pub fn legend_text(style: &crate::plot_style::PlotStyle, fill: RGBAColor) -> RGBAColor {
     style
         .legend
         .entries
@@ -258,24 +255,24 @@ pub(in crate::desktop) fn legend_text(
         .map_or_else(|| contrast(fill), rgba)
 }
 
-pub(in crate::desktop) fn rgba(color: StyleColor) -> RGBAColor {
+pub fn rgba(color: StyleColor) -> RGBAColor {
     let [r, g, b] = color.rgb;
     RGBAColor(r, g, b, color.opacity())
 }
 
-pub(in crate::desktop) fn opaque(color: RGBColor) -> RGBAColor {
+pub fn opaque(color: RGBColor) -> RGBAColor {
     RGBAColor(color.0, color.1, color.2, 1.0)
 }
 
 /// A colour faded towards transparent, as Plotters' `mix` does.
-pub(in crate::desktop) fn faded(color: RGBAColor, opacity: f64) -> RGBAColor {
+pub fn faded(color: RGBAColor, opacity: f64) -> RGBAColor {
     RGBAColor(color.0, color.1, color.2, color.3 * opacity)
 }
 
 /// Fonts and text colours: each piece of text's own settings, then those of
 /// all text, then the automatic ones.
 #[derive(Clone, Copy)]
-pub(in crate::desktop) struct TextStyles {
+pub struct TextStyles {
     pub font: PlotFont,
     pub color: RGBAColor,
     pub pixel_scale: f64,
@@ -299,7 +296,7 @@ impl TextStyles {
 
 /// Draw a line through `points`, solid or in a dash pattern that runs on
 /// across the corners, scaled to the line's width.
-pub(in crate::desktop) fn draw_polyline<DB: DrawingBackend>(
+pub fn draw_polyline<DB: DrawingBackend>(
     area: &DrawingArea<DB, Shift>,
     points: &[(i32, i32)],
     style: ShapeStyle,
@@ -368,7 +365,7 @@ pub(in crate::desktop) fn draw_polyline<DB: DrawingBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sensor_workbench::plot_style::Width;
+    use crate::plot_style::Width;
 
     #[test]
     fn strokes_take_the_most_particular_setting() {

@@ -1,10 +1,10 @@
 //! Statistics and tick positions for box, bar, histogram and scatter plots,
 //! following Matplotlib's defaults where it has them.
+use crate::plot_view::{BarStatistic, ErrorBars, HistogramScale};
 use plotters::coord::{ranged1d::Ranged, types::RangedCoordf64};
-use sensor_workbench::plot_view::{BarStatistic, ErrorBars, HistogramScale};
 
 /// A quantile of sorted values with linear interpolation, as NumPy's default.
-pub(super) fn quantile(sorted: &[f64], q: f64) -> f64 {
+pub fn quantile(sorted: &[f64], q: f64) -> f64 {
     let position = q * (sorted.len() - 1) as f64;
     let (low, high) = (position.floor() as usize, position.ceil() as usize);
     sorted[low] + (sorted[high] - sorted[low]) * (position - low as f64)
@@ -12,7 +12,7 @@ pub(super) fn quantile(sorted: &[f64], q: f64) -> f64 {
 
 /// What one box shows, as Matplotlib's `boxplot` computes it.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct BoxStats {
+pub struct BoxStats {
     pub q1: f64,
     pub median: f64,
     pub q3: f64,
@@ -67,7 +67,7 @@ impl BoxStats {
 }
 
 /// The statistic a bar shows, or None for no readings.
-pub(super) fn bar_value(values: &[f64], statistic: BarStatistic) -> Option<f64> {
+pub fn bar_value(values: &[f64], statistic: BarStatistic) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
@@ -89,7 +89,7 @@ pub(super) fn bar_value(values: &[f64], statistic: BarStatistic) -> Option<f64> 
 /// Half the length of an error bar around a mean: the sample standard
 /// deviation, the standard error, or a 95% confidence interval from the normal
 /// approximation (1.96 standard errors). None below two readings.
-pub(super) fn error_bar(values: &[f64], kind: ErrorBars) -> Option<f64> {
+pub fn error_bar(values: &[f64], kind: ErrorBars) -> Option<f64> {
     let count = values.len() as f64;
     if values.len() < 2 || kind == ErrorBars::None {
         return None;
@@ -111,7 +111,7 @@ pub(super) fn error_bar(values: &[f64], kind: ErrorBars) -> Option<f64> {
 
 /// Equal-width bin edges spanning the readings, as NumPy's `histogram`: a
 /// single value gets a bin of width one around it.
-pub(super) fn bin_edges(low: f64, high: f64, bins: usize) -> Vec<f64> {
+pub fn bin_edges(low: f64, high: f64, bins: usize) -> Vec<f64> {
     let (low, high) = if low == high {
         (low - 0.5, high + 0.5)
     } else {
@@ -130,7 +130,7 @@ pub(super) fn bin_edges(low: f64, high: f64, bins: usize) -> Vec<f64> {
 }
 
 /// Counts of readings in each bin. The last bin includes its right edge.
-pub(super) fn histogram(values: &[f64], edges: &[f64]) -> Vec<f64> {
+pub fn histogram(values: &[f64], edges: &[f64]) -> Vec<f64> {
     let bins = edges.len() - 1;
     let (low, high) = (edges[0], edges[bins]);
     let mut counts = vec![0.0; bins];
@@ -145,12 +145,7 @@ pub(super) fn histogram(values: &[f64], edges: &[f64]) -> Vec<f64> {
 
 /// Bar heights from counts: as they are, as percentages of `total`, or as
 /// densities whose area over `total` readings is one.
-pub(super) fn normalise(
-    counts: &[f64],
-    total: f64,
-    edges: &[f64],
-    scale: HistogramScale,
-) -> Vec<f64> {
+pub fn normalise(counts: &[f64], total: f64, edges: &[f64], scale: HistogramScale) -> Vec<f64> {
     if total == 0.0 {
         return vec![0.0; counts.len()];
     }
@@ -167,7 +162,7 @@ pub(super) fn normalise(
 
 /// A tick label for a number: up to three decimals, without trailing zeros,
 /// or scientific notation for very small or large values.
-pub(super) fn format_number(value: f64) -> String {
+pub fn format_number(value: f64) -> String {
     if value != 0.0 && (value.abs() < 0.01 || value.abs() >= 1e5) {
         format!("{value:.2e}")
     } else {
@@ -181,7 +176,7 @@ pub(super) fn format_number(value: f64) -> String {
 /// Ticks for a numeric axis: the most round values, up to ten, whose labels
 /// `fit`, and minor ticks dividing each step in four or five, as Matplotlib's
 /// `AutoMinorLocator` does.
-pub(super) fn numeric_ticks(
+pub fn numeric_ticks(
     low: f64,
     high: f64,
     format: impl Fn(f64) -> String,
@@ -227,11 +222,7 @@ pub(super) fn numeric_ticks(
 /// power of ten, or every few powers where the labels of all would not
 /// `fit`, with minor ticks between; or, where fewer than three powers show,
 /// at 1, 2 and 5 times each power, which Matplotlib labels there too.
-pub(super) fn log_ticks(
-    low: f64,
-    high: f64,
-    fits: impl Fn(&[f64]) -> bool,
-) -> (Vec<f64>, Vec<f64>) {
+pub fn log_ticks(low: f64, high: f64, fits: impl Fn(&[f64]) -> bool) -> (Vec<f64>, Vec<f64>) {
     let within = |tick: &f64| (low - 1e-9..=high + 1e-9).contains(tick);
     let at = |power: i64, multiple: u32| power as f64 + f64::from(multiple).log10();
     let (first, last) = (low.floor() as i64, high.ceil() as i64);
@@ -298,7 +289,7 @@ pub(super) fn log_ticks(
 
 /// The value at a position along a log axis: exactly a whole multiple of a
 /// power of ten where the position is one, so labels read 0.2 or 5000.
-pub(super) fn log_value(position: f64) -> f64 {
+pub fn log_value(position: f64) -> f64 {
     let power = position.floor();
     let multiple = 10f64.powf(position - power);
     let whole = multiple.round();
@@ -315,7 +306,7 @@ pub(super) fn log_value(position: f64) -> f64 {
 
 /// Ticks at each category, labelled every n-th category where the labels of
 /// all would not `fit`.
-pub(super) fn category_ticks(
+pub fn category_ticks(
     names: &[String],
     fits: impl Fn(&[f64], &[String]) -> bool,
 ) -> (Vec<f64>, Vec<String>) {
@@ -351,7 +342,7 @@ pub(super) fn category_ticks(
 /// Ticks for blocks of the same categories separated by blank spacers, as
 /// in a paired plot: when not every name fits, every block keeps the same
 /// names (every second within a block, and so on), and spacers get none.
-pub(super) fn block_ticks(
+pub fn block_ticks(
     names: &[String],
     fits: impl Fn(&[f64], &[String]) -> bool,
 ) -> (Vec<f64>, Vec<String>) {

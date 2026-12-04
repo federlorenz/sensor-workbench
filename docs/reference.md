@@ -1550,12 +1550,31 @@ cargo run --locked -- export demo.swb imported-records.csv
 cargo run --locked -- save-dataset sensor-view.json dataset.swb
 cargo run --locked -- verify-dataset dataset.swb
 cargo run --locked -- apply-steps dataset.swb steps.json table.csv
+cargo run --locked -- render dataset.swb "PM2.5 by site" figure.png --dpi 200
+cargo run --locked -- render-all dataset.swb figures --svg
 cargo run --locked -- propose demo/logs/site-a/room-1/particles.csv timestamp
 ```
 
 `apply-steps` applies a steps file exported from a view to a dataset (a
 `.swb` or a JSON view file) and writes the resulting table to CSV. It stops
 with the failing step and the reason if the steps do not fit the dataset.
+
+`render` draws a saved view to a PNG or SVG file, chosen by the file's
+extension, exactly as the app's **Export** draws it: a table view's plot
+or a combined figure, at its canvas size, style and resolution.
+
+- `--dpi N` draws PNGs at N DPI instead of the view's own resolution,
+  from 72 to 240.
+- `render-all DATASET FOLDER` draws every saved table view with a plot and
+  every combined figure into FOLDER (made if needed), each named after its
+  view, with characters file systems refuse replaced by `_`. PNG unless
+  `--svg`. Views without a plot, and coverage views, are skipped. A view
+  that cannot be drawn is reported, the rest are still drawn, and the
+  command then fails.
+- A view keeps the colours its plot gave each group, so `render` colours
+  them as the app showed them when the view was saved. A view saved before
+  views kept colours gets them in the plot's own order, as when it is
+  first opened in the app.
 
 Set `SENSOR_WORKBENCH_PROFILE_TABLE=1` when launching the app to log the
 query phases for an edited table (raw filters, filters on edited values,

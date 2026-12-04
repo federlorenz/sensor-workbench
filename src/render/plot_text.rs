@@ -10,14 +10,14 @@ use plotters::{
 
 /// The distance from one line to the next: 1.2 times the font size, as
 /// Matplotlib spaces lines by default.
-pub(super) fn line_step(font: &FontDesc) -> i32 {
+pub fn line_step(font: &FontDesc) -> i32 {
     (font.get_size() * 1.2).round() as i32
 }
 
 /// The text's width and height, as Plotters measures one line: the widest
 /// line by the lines stacked. A rotated font gives its size on the page, as
 /// Plotters' own measure does.
-pub(super) fn measure(font: &FontDesc, text: &str) -> Result<(i32, i32)> {
+pub fn measure(font: &FontDesc, text: &str) -> Result<(i32, i32)> {
     let size = |font: &FontDesc, text: &str| {
         font.box_size(text)
             .map(|(width, height)| (width as i32, height as i32))
@@ -47,7 +47,7 @@ pub(super) fn measure(font: &FontDesc, text: &str) -> Result<(i32, i32)> {
 /// the block of lines stands below, around or above the anchor for a top,
 /// centre or bottom anchor, each line aligned on its own. Rotated text
 /// stacks its lines as the rotation turns them.
-pub(super) fn draw<DB: DrawingBackend>(
+pub fn draw<DB: DrawingBackend>(
     area: &DrawingArea<DB, Shift>,
     text: &str,
     style: &TextStyle,
@@ -81,7 +81,7 @@ pub(super) fn draw<DB: DrawingBackend>(
 
 /// The text on one line, for places a line break does not fit, such as a
 /// row of a summary box.
-pub(super) fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     text.split('\n')
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -96,9 +96,8 @@ mod tests {
 
     #[test]
     fn lines_stack_by_their_step() -> Result<()> {
-        let family = super::super::plot_fonts::render_family(
-            sensor_workbench::plot_view::PlotFont::DejaVuSans,
-        )?;
+        let family =
+            super::super::plot_fonts::render_family(crate::plot_view::PlotFont::DejaVuSans)?;
         let font = (family, 20).into_font();
         let one = measure(&font, "Kitchen")?;
         assert_eq!(one, {

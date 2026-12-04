@@ -1,7 +1,7 @@
 //! Events in an events plot: where they start along each path, the readings
 //! around each start, and the line and band through them.
-use crate::desktop::plot_marks::quantile;
-use sensor_workbench::{
+use crate::render::plot_marks::quantile;
+use crate::{
     dataset::Value,
     plot_view::{ErrorBand, PairSummary},
     query::{display_view_cell, student_t},
@@ -15,7 +15,7 @@ const MAX_MOMENTS: usize = 2_000;
 
 /// One event's readings around its start, as (minutes from the start,
 /// reading), in pieces broken where readings are missing.
-pub(super) type Trace = Vec<Vec<(f64, f64)>>;
+pub type Trace = Vec<Vec<(f64, f64)>>;
 
 /// The summary line at each moment, None where no event has a reading, and
 /// its band there, None where it has none.
@@ -25,7 +25,7 @@ type Summary = (Vec<(f64, Option<f64>)>, Vec<Option<(f64, f64)>>);
 /// below it, when no reading was above it in the `gap_ms` before. The quiet
 /// gap must lie within the readings, so a rise sooner than the gap after the
 /// first reading is not an event, as what came before it is unknown.
-pub(super) fn level_starts(path: &[(f64, Option<f64>)], level: f64, gap_ms: f64) -> Vec<f64> {
+pub fn level_starts(path: &[(f64, Option<f64>)], level: f64, gap_ms: f64) -> Vec<f64> {
     let mut starts = Vec::new();
     let mut first = None;
     let mut was_above = None;
@@ -61,7 +61,7 @@ fn is_set(value: &Value) -> bool {
 
 /// Where a marker column changes to `wanted`, as written or as a number;
 /// with nothing wanted, where it changes to any value that is set.
-pub(super) fn marker_starts(changes: &[(f64, Value)], field: &str, wanted: &str) -> Vec<f64> {
+pub fn marker_starts(changes: &[(f64, Value)], field: &str, wanted: &str) -> Vec<f64> {
     let wanted = wanted.trim();
     let number: Option<f64> = wanted.parse().ok();
     let matches = |value: &Value| {
@@ -71,7 +71,7 @@ pub(super) fn marker_starts(changes: &[(f64, Value)], field: &str, wanted: &str)
         let as_number = match value {
             Value::Number(value) => Some(*value),
             Value::Record(value) => Some(*value as f64),
-            Value::Duration(millis) => Some(sensor_workbench::duration::hours(*millis)),
+            Value::Duration(millis) => Some(crate::duration::hours(*millis)),
             _ => None,
         };
         match (number, as_number) {
@@ -90,7 +90,7 @@ pub(super) fn marker_starts(changes: &[(f64, Value)], field: &str, wanted: &str)
 
 /// Each event's readings from `before_ms` before its start to `after_ms`
 /// after, in minutes from the start. The path is in time order.
-pub(super) fn traces(
+pub fn traces(
     path: &[(f64, Option<f64>)],
     starts: &[f64],
     before_ms: f64,
@@ -128,7 +128,7 @@ pub(super) fn traces(
 /// band needs two events, and goes with its statistic: SD, SE or a 95%
 /// confidence interval (Student's t) around a mean, the interquartile range
 /// around a median.
-pub(super) fn summary(
+pub fn summary(
     events: &[Trace],
     (before, after): (f64, f64),
     line: PairSummary,

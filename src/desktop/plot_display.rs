@@ -1,8 +1,8 @@
 use super::{
     background::{Kept, Part, Prepared},
     plot_render::{
-        export, render_bitmap, series_colors, DrawnTicks, ExportFormat, Figure, LayoutSpace,
-        PanelLayout, PreparedPlot, SeriesColors,
+        combined::prepare_view_plot, export, render_bitmap, series_colors, DrawnTicks,
+        ExportFormat, Figure, LayoutSpace, PanelLayout, PreparedPlot, SeriesColors,
     },
     shared_plots::PlotData,
     Desktop,
@@ -10,7 +10,7 @@ use super::{
 use anyhow::Result;
 use eframe::egui;
 use sensor_workbench::{
-    line_plot::{column_unit, prepare_plot, validate_plot},
+    line_plot::validate_plot,
     plot_view::{
         PlotAxes, PlotCanvas, PlotComponents, PlotLegend, PlotReferences, PlotSettings, PlotVisual,
     },
@@ -116,34 +116,8 @@ pub(super) fn draw_view(
     history: &sensor_workbench::table_view::TableHistory,
     dpi: f64,
 ) -> Result<egui::ColorImage> {
-    use anyhow::Context;
-    let table = history.settings()?;
-    let settings = history.plot_settings();
-    let series = prepare_plot(workspace, revision, &table, &settings)?;
-    anyhow::ensure!(!series.is_empty(), "The view's plot has nothing to draw");
-    let y_units = settings
-        .general
-        .y
-        .iter()
-        .map(|field| column_unit(revision, &table, field))
-        .collect();
-    let data = Arc::new(PreparedPlot::new(series, settings.general.clone(), y_units));
-    let appearance = Appearance {
-        legend: settings.legend.clone(),
-        canvas: settings.canvas.clone(),
-        panel_variables: settings.panel_variables().cloned().collect(),
-        panel_columns: settings.panel.columns,
-        panel_order: settings.panel.order.clone(),
-        components: settings.components.clone(),
-        axes: settings.axes.clone(),
-        references: settings.references.clone(),
-        style: settings.style.clone(),
-        visual: settings.visual.clone(),
-    };
-    appearance
-        .draw(data, SeriesColors::default(), dpi)?
-        .context("The view has no plot")?
-        .image
+    let view = sensor_workbench::render::ViewPlot::prepare(workspace, revision, history)?;
+    super::plot_render::render_bitmap(&view.figure(), dpi)
 }
 
 struct Pending {
@@ -591,8 +565,9 @@ impl Desktop {
                 self.plot_display.message = format!("{error:#}");
             }
         }
+        self.plot_display.poll(ui.ctx(), view);
+        self.keep_series_colors(view);
         let plot = &mut self.plot_display;
-        plot.poll(ui.ctx(), view);
         plot.poll_export();
         let dpi = plot.preview_dpi(available, pixels_per_point);
         plot.redraw_appearance(ui.ctx(), dpi);
@@ -620,6 +595,20 @@ impl Desktop {
             });
         } else {
             ui.weak(&plot.message);
+        }
+    }
+
+    /// Keep the colours `view`'s plot gave its groups with the view, so it
+    /// opens again, and the command line draws it, with the same colours.
+    fn keep_series_colors(&mut self, view: u64) {
+        let (Some(colors), Some(doc)) = (self.plot_display.colors.get(&view), &mut self.document)
+        else {
+            return;
+        };
+        if let Ok(history) = doc.table_history_mut(view) {
+            if history.series_colors() != colors {
+                history.set_series_colors(colors.clone());
+            }
         }
     }
 
@@ -667,12 +656,14 @@ impl Desktop {
         let workspace = doc.workspace.clone();
         let keep_alive = self.project_workspace.clone();
         let revision = Arc::clone(revision);
+        // The colours the view's groups already have, this session or as
+        // the view was saved.
         let colors = self
             .plot_display
             .colors
             .get(&view)
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_else(|| history.series_colors().clone());
         let dpi = self
             .plot_display
             .preview_dpi(available, ctx.pixels_per_point());
@@ -686,21 +677,7 @@ impl Desktop {
                 // A figure, or another tab, may have prepared this already.
                 let data = PlotData::new(&revision.id, &table.settings, &settings);
                 let prepared = shared.get_or_prepare(data, || {
-                    let series = prepare_plot(&workspace, &revision, &table.settings, &settings)?;
-                    if series.is_empty() {
-                        return Ok(None);
-                    }
-                    let y_units = settings
-                        .general
-                        .y
-                        .iter()
-                        .map(|field| column_unit(&revision, &table.settings, field))
-                        .collect();
-                    Ok(Some(PreparedPlot::new(
-                        series,
-                        settings.general.clone(),
-                        y_units,
-                    )))
+                    prepare_view_plot(&workspace, &revision, &table.settings, &settings)
                 })?;
                 match prepared {
                     Some(data) => style.draw(data, colors, dpi),
@@ -750,5 +727,45 @@ mod tests {
         display.restore(kept_from, kept);
         assert!(display.data.is_some() && display.prepared.is_some());
         assert_eq!(display.chart_dpi, 120.0);
+    }
+
+    /// The colours a view's plot gives its groups are kept with the view,
+    /// and only written when they change.
+    #[test]
+    fn views_keep_the_colours_their_plot_gave() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut document, revision) = sensor_workbench::demo::open(temp.path())?;
+        let view = document.load_view("Help: PM2.5 by site")?;
+        let history = document.table_history(view).unwrap();
+        assert!(history.series_colors().is_empty());
+        let picked =
+            sensor_workbench::render::ViewPlot::prepare(&document.workspace, &revision, history)?
+                .series_colors()
+                .clone();
+        assert!(!picked.is_empty());
+        let mut app = Desktop {
+            document: Some(document),
+            ..Desktop::default()
+        };
+        // Nothing drawn yet: nothing to keep.
+        app.keep_series_colors(view);
+        let kept = |app: &Desktop| {
+            app.document
+                .as_ref()
+                .unwrap()
+                .table_history(view)
+                .unwrap()
+                .series_colors()
+                .clone()
+        };
+        assert!(kept(&app).is_empty());
+        // Drawn: the view keeps them, and saving it keeps them too.
+        app.plot_display.colors.insert(view, picked.clone());
+        app.keep_series_colors(view);
+        assert_eq!(kept(&app), picked);
+        let doc = app.document.as_mut().unwrap();
+        doc.save_view(view, "Kept", false)?;
+        assert_eq!(doc.saved_table("Kept").unwrap().series_colors(), &picked);
+        Ok(())
     }
 }

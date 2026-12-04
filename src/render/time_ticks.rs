@@ -390,7 +390,7 @@ fn full_label(time: i64, frequency: Frequency) -> String {
 }
 
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct TimeAxis {
+pub struct TimeAxis {
     pub ticks: Vec<i64>,
     pub minor: Vec<i64>,
     pub labels: Vec<String>,

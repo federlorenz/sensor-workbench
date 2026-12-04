@@ -23,6 +23,7 @@ To analyse further in R or Python, export the aggregated view rather than every 
 
 - **Export** in a plot's right sidebar saves it as applied: **PNG…** at the DPI set under **Visual** (recorded in the file), or **SVG…** at the canvas size, for editing in a drawing program. Text in an SVG is set in the chosen font, which the viewer needs installed.
 - A combined figure exports the same way from its own **Export** section, once it has finished drawing.
+- Saved views can also be drawn without opening the app: `sensor-workbench render dataset.swb "View name" figure.png` draws one, and `sensor-workbench render-all dataset.swb figures` draws every saved plot and figure into a folder. They come out exactly as **Export** draws them, with each group in the colours it had when the view was saved, so a script can redraw a paper's figures after the data changes.
 - The canvas and text sizes are in pixels at 96 DPI, so a higher DPI gives a larger PNG with the same proportions. For a journal, set the canvas to the figure's width and the DPI to what the journal asks, such as 300.
 
 ## Exporting metadata
