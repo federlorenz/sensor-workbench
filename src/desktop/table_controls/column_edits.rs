@@ -6,7 +6,10 @@ use sensor_workbench::{
     dataset::{Condition, FieldKind, Value},
     model::{is_reserved_metadata_name, Revision},
     query::{parse_table_literal, table_field_kind},
-    table_view::{ColumnCast, ColumnEdit, ColumnKind, MapRule, StepSection, TableSettings},
+    table_view::{
+        ColumnCast, ColumnEdit, ColumnKind, MapRule, StepSection, TableSettings, TimeUnit,
+        WindowOperation, WINDOW_START,
+    },
 };
 use sensor_workbench::{
     query::{preview_calculation, table_calculation_kind, CalculationPreview},
@@ -25,8 +28,46 @@ pub(super) struct ColumnControls {
     expression: String,
     cast_field: String,
     cast_to: Option<ColumnCast>,
+    window: WindowForm,
     #[serde(skip)]
     assist: CalculationAssist,
+}
+
+/// The window step's form.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct WindowForm {
+    name: String,
+    column: String,
+    operation: WindowOperation,
+    time: String,
+    /// The window's length, or the longest gap to bridge, in `unit`s.
+    amount: String,
+    unit: TimeUnit,
+    centred: bool,
+    readings: u32,
+}
+
+impl Default for WindowForm {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            column: String::new(),
+            operation: WindowOperation::default(),
+            time: String::new(),
+            amount: String::new(),
+            unit: TimeUnit::Hour,
+            centred: false,
+            readings: 1,
+        }
+    }
+}
+
+/// What the window form offers: the table's columns with their types, and
+/// the aggregation's grouping columns if the table is aggregated.
+pub(super) struct WindowOptions<'a> {
+    pub columns: &'a [(String, FieldKind)],
+    pub groups: Option<&'a [String]>,
 }
 
 /// What the calculation form works out as you type: whether the
@@ -153,6 +194,7 @@ impl ColumnControls {
                 self.cast_field.clear();
                 self.cast_to = None;
             }
+            ColumnEdit::Window { .. } => self.window = WindowForm::default(),
         }
     }
 
@@ -446,6 +488,117 @@ impl ColumnControls {
                 });
             }
         }
+    }
+
+    pub fn window(
+        &mut self,
+        ui: &mut egui::Ui,
+        options: &WindowOptions<'_>,
+    ) -> Option<Result<ColumnEdit>> {
+        let form = &mut self.window;
+        let times: Vec<&String> = options
+            .columns
+            .iter()
+            .filter(|(_, kind)| *kind == FieldKind::Timestamp)
+            .map(|(name, _)| name)
+            .collect();
+        if times.is_empty() {
+            ui.weak("This table has no datetime column to put its rows in time order.");
+            return None;
+        }
+        if !times.iter().any(|name| **name == form.time) {
+            let preferred = if options.groups.is_some() {
+                WINDOW_START
+            } else {
+                "timestamp"
+            };
+            form.time = times
+                .iter()
+                .find(|name| name.as_str() == preferred)
+                .unwrap_or(&times[0])
+                .to_string();
+        }
+        ui.label("Output column name");
+        ui.text_edit_singleline(&mut form.name);
+        ui.label("Work out");
+        egui::ComboBox::from_id_salt("window_operation")
+            .selected_text(form.operation.label())
+            .width(ui.available_width().min(220.0))
+            .show_ui(ui, |ui| {
+                for operation in WindowOperation::ALL {
+                    ui.selectable_value(&mut form.operation, operation, operation.label());
+                }
+            });
+        ui.label("Of column");
+        let readable: Vec<&String> = options
+            .columns
+            .iter()
+            .filter(|(_, kind)| {
+                sensor_workbench::query::window_output_kind(form.operation, *kind).is_ok()
+            })
+            .map(|(name, _)| name)
+            .collect();
+        if !form.column.is_empty() && !readable.iter().any(|name| **name == form.column) {
+            form.column.clear();
+        }
+        column_picker(ui, "window_column", &mut form.column, readable);
+        ui.label("In time order by");
+        column_picker(ui, "window_time", &mut form.time, times);
+        let running = form.operation.is_running();
+        match form.operation {
+            WindowOperation::CumulativeSum => {}
+            _ => {
+                ui.label(if running {
+                    "Over the last"
+                } else {
+                    "Bridging gaps up to"
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.amount)
+                            .desired_width(60.0)
+                            .hint_text(if running { "8" } else { "any" }),
+                    );
+                    egui::ComboBox::from_id_salt("window_unit")
+                        .selected_text(form.unit.label().to_lowercase())
+                        .width(90.0)
+                        .show_ui(ui, |ui| {
+                            for unit in TimeUnit::ALL {
+                                ui.selectable_value(
+                                    &mut form.unit,
+                                    unit,
+                                    unit.label().to_lowercase(),
+                                );
+                            }
+                        });
+                });
+            }
+        }
+        if running {
+            ui.checkbox(&mut form.centred, "Centre the window on each row")
+                .on_hover_text(
+                    "Take the window from half its length before each row to half after, \
+                     rather than ending it at the row",
+                );
+        }
+        if matches!(
+            form.operation,
+            WindowOperation::Previous | WindowOperation::Next
+        ) {
+            ui.horizontal(|ui| {
+                ui.label(if form.operation == WindowOperation::Previous {
+                    "Rows back"
+                } else {
+                    "Rows ahead"
+                });
+                ui.add(egui::DragValue::new(&mut form.readings).range(1..=10_000));
+            });
+        }
+        ui.weak(window_explanation(form.operation, options.groups));
+        if !ui.button("Add column").clicked() {
+            return None;
+        }
+        Some(form.edit())
     }
 
     pub fn cast(
@@ -742,6 +895,63 @@ impl Operator {
     }
 }
 
+impl WindowForm {
+    fn edit(&self) -> Result<ColumnEdit> {
+        let name = self.name.trim();
+        ensure!(!name.is_empty(), "Enter a name for the new column");
+        ensure!(!self.column.is_empty(), "Choose the column to work along");
+        let amount = self.amount.trim();
+        let span_ms = if amount.is_empty() || self.operation == WindowOperation::CumulativeSum {
+            0
+        } else {
+            let amount: f64 = amount
+                .parse()
+                .ok()
+                .filter(|amount: &f64| amount.is_finite() && *amount > 0.0)
+                .context("Enter the length of time as a number above zero")?;
+            (amount * self.unit.milliseconds() as f64).round() as i64
+        };
+        Ok(ColumnEdit::Window {
+            target: name.to_owned(),
+            column: self.column.clone(),
+            operation: self.operation,
+            time: self.time.clone(),
+            span_ms,
+            centred: self.operation.is_running() && self.centred,
+            readings: self.readings.max(1),
+        })
+    }
+}
+
+/// What the chosen step works out, and along which rows.
+fn window_explanation(operation: WindowOperation, groups: Option<&[String]>) -> String {
+    use WindowOperation as W;
+    let what = match operation {
+        W::Mean | W::Median | W::Min | W::Max | W::Sum | W::Std => {
+            "At each row, the statistic of the values in the window, leaving out missing ones."
+        }
+        W::Count => "At each row, how many values in the window are set.",
+        W::Difference => {
+            "At each row, the change from the previous value; for a datetime column, the time \
+             since the previous reading."
+        }
+        W::Rate => "At each row, the change from the previous value, per hour.",
+        W::CumulativeSum => "At each row, the sum of the values so far.",
+        W::Integral => {
+            "At each row, the area under the values so far, in value-hours (such as µg/m³·h), \
+             joining readings with straight lines."
+        }
+        W::Previous => "At each row, the value that many rows earlier.",
+        W::Next => "At each row, the value that many rows later.",
+    };
+    let along = match groups {
+        Some([]) => "All rows form one timeline.".to_owned(),
+        Some(groups) => format!("Each {} is a timeline of its own.", groups.join(" and ")),
+        None => "Each source is a timeline of its own.".to_owned(),
+    };
+    format!("{what} {along}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,5 +989,36 @@ mod tests {
         controls.assist.cursor = Some(1);
         controls.insert_at_cursor(&ctx, "z");
         assert_eq!(controls.expression, "µzg + y");
+    }
+
+    #[test]
+    fn the_window_form_reads_lengths_of_time() {
+        let mut form = WindowForm {
+            name: " pm_8h ".into(),
+            column: "PM2.5".into(),
+            time: "timestamp".into(),
+            amount: "1.5".into(),
+            ..WindowForm::default()
+        };
+        let ColumnEdit::Window {
+            target, span_ms, ..
+        } = form.edit().unwrap()
+        else {
+            panic!("not a window step");
+        };
+        assert_eq!((target.as_str(), span_ms), ("pm_8h", 5_400_000));
+        // An empty gap bridges any; a cumulative sum takes no length.
+        form.operation = WindowOperation::Difference;
+        form.amount.clear();
+        assert!(matches!(
+            form.edit().unwrap(),
+            ColumnEdit::Window { span_ms: 0, .. }
+        ));
+        form.amount = "-2".into();
+        assert!(form.edit().is_err());
+        form.operation = WindowOperation::CumulativeSum;
+        assert!(form.edit().is_ok());
+        form.name.clear();
+        assert!(form.edit().is_err());
     }
 }

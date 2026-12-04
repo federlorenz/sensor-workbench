@@ -878,6 +878,36 @@ demo's views or how plots are drawn, draw them again with
    every calculated datetime.
    After an aggregation, rows mix sources, so datetimes there are the clock
    times shown.
+   **Values over time** adds a column worked out at each row from the rows
+   around it in time, along a chosen datetime column (`timestamp` by
+   default, `window_start` after an aggregation). Before an aggregation each
+   source is a timeline; after one, each combination of the aggregation's
+   **Group by** columns is, or all rows when it has none. Rows are taken in
+   time order regardless of the table's sort, and rows without a time get a
+   blank. Filters above the step decide the readings it sees; filters after
+   it only hide rows. The value of each row is worked out once when the table
+   is prepared.
+   - **Running mean, median, minimum, maximum, sum, count, standard
+     deviation**: over the readings in (t − length, t], or
+     (t − length/2, t + length/2] with **Centre the window on each row**,
+     leaving out missing values. An empty window is blank, or a count of 0.
+     The standard deviation is the sample one, blank for fewer than two
+     values.
+   - **Change from previous reading** and **Change per hour**: from the
+     previous reading in time that has a value, per hour of the time between
+     them for the rate. A datetime column's change is a duration.
+   - **Cumulative sum**, and **Time integral** by the trapezoidal rule in
+     value-hours.
+   - **Previous reading** and **Next reading**: the value a number of rows
+     back or ahead in time order.
+   - **Bridging gaps up to** (all but the running statistics): the longest
+     gap between two readings to span; longer gaps leave the change, the
+     previous or next value blank and add nothing to an integral. Empty
+     spans any gap.
+   In **Source local time** tables lengths of time are between instants,
+   and datetimes a step gives are shown on the table's clock. Running
+   statistics, cumulative sums, changes and earlier or later values keep
+   durations as durations; the rate and integral need numbers.
    Comparisons take durations too, such as `elapsed > minutes(30)`, and
    `abs`, a minus sign, `mean`, `sum`, `min` and `max` of durations are
    durations (`count` is a number). Other combinations, such as a duration

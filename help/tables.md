@@ -37,6 +37,10 @@ Choose a column in **Filters**, then how to match it. **Positive** keeps the row
 
 The demo view above adds `Hours = elapsed / hours(1)`, keeps site-a's readings and sorts them by PM2.5, highest first. Open **History** in its left sidebar to see its four steps.
 
+## Values over time in short
+
+**Values over time** adds a column worked out from the rows around each one in time, within each source: a running mean over the last hours, the change since the previous reading, a cumulative sum or time integral. See **Values over time**.
+
 ## Time columns
 
 Every view has **Datetime** (`timestamp` in expressions), shown on the table's clock (each source's own time zone by default), and **Elapsed** (`elapsed`), each reading's time since its source's first reading. When a source has a local zone, **Datetime (UTC)** (`timestamp_utc`) is offered too, always in UTC. **Table time** at the top of the sidebar switches the table between **Source local time** and **UTC**. See **Time and time zones**.
