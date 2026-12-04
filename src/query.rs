@@ -26,6 +26,7 @@ pub use aggregation::student_t;
 mod columnar;
 mod edited;
 mod expression;
+mod matching;
 mod page_cache;
 mod window;
 use page_cache::{visit_projection, PageCache};

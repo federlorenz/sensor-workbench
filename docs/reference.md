@@ -891,6 +891,20 @@ demo's views or how plots are drawn, draw them again with
    100,000 rows and 10 MB, is kept in the step. **Check matches** counts the
    file's keys found among the view column's values at that step, and gives
    examples of keys on either side without a match.
+   **Match readings** adds a column of readings from other sources at about
+   the same time as each row, before an aggregation. **Nearest reading**
+   takes the reading of the chosen column closest in time to the row's
+   (earlier on a tie) within the tolerance either side; **Mean of
+   readings** averages all those within it. Readings are never the row's
+   own source's, come from every reading in the dataset whatever the
+   filters above the step (with earlier column edits applied), and can be
+   limited to sources with the row's value of a column (**From sources with
+   the same**) or to sources whose column has a value (**Only from sources
+   where**; text compares after trimming spaces). Times are compared as
+   instants. Missing readings are left out; a row with none in reach gets a
+   blank. Nearest keeps the column's type (numbers, durations, datetimes,
+   true/false); a mean takes numbers or durations. The column is worked out
+   once when the table is prepared.
    **Values over time** adds a column worked out at each row from the rows
    around it in time, along a chosen datetime column (`timestamp` by
    default, `window_start` after an aggregation). Before an aggregation each
