@@ -59,6 +59,15 @@ fn datasets_from_earlier_releases_open_with_their_views() -> Result<()> {
             ],
             "{name}"
         );
+        // Its summary on Sources reads it as the current demo's.
+        let summary = sensor_workbench::summary::DatasetSummary::new(&revision);
+        assert_eq!(
+            (summary.readings, summary.measurements.len()),
+            (960, 5),
+            "{name}"
+        );
+        let disk = sensor_workbench::summary::DiskUsage::of(&document.workspace, &revision)?;
+        assert_eq!(disk.files, 3, "{name}");
         let views: Vec<String> = document.saved_view_names().map(String::from).collect();
         assert!(views.len() >= 8, "{name}: {views:?}");
         let (mut tables, mut plots, mut figures) = (0, 0, 0);

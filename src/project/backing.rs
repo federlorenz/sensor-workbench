@@ -281,6 +281,30 @@ pub(super) fn get(workspace: &Path) -> Result<Option<Arc<Backing>>> {
     Ok(registry.get(workspace).and_then(Weak::upgrade))
 }
 
+/// The stored size of the shards `names`, in bytes: their files in the
+/// workspace, else as embedded in the dataset file it was opened from.
+pub(crate) fn shard_sizes<'a>(
+    workspace: &Path,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<u64> {
+    let backing = get(workspace)?;
+    let mut total = 0;
+    for name in names {
+        total += match std::fs::metadata(workspace.join("parquet").join(name)) {
+            Ok(metadata) => metadata.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let backing = backing
+                    .as_ref()
+                    .with_context(|| format!("Missing imported data file {name}"))?;
+                let (_, bytes, _) = shard_header(&backing.lock()?.db, name)?;
+                bytes as u64
+            }
+            Err(e) => return Err(e.into()),
+        };
+    }
+    Ok(total)
+}
+
 pub(crate) fn open_shard(workspace: &Path, name: &str) -> Result<Box<dyn MmapBytesReader>> {
     crate::records::check_cancelled()?;
     let path = workspace.join("parquet").join(name);

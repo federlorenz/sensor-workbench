@@ -16,7 +16,20 @@ Click a column header to sort by it or filter it.
 - Text columns filter by ticking categories, with a search box for long lists.
 - Number, datetime and **Length** columns filter by a range: leave an end empty for no limit. Datetime ranges are UTC dates and times, such as `2026-05-12` or `2026-05-12 06:00`.
 - Numbers sort numerically (9 before 10), and datetimes by instant.
-- Filters combine, and affect only this table. **Summary** in the sidebar counts the sources and readings, and lists any metadata values that can't be read.
+- Filters combine, and affect only this table.
+
+## Summary
+
+**Summary** in the sidebar describes the whole dataset, whatever the filters:
+
+- How many sources and readings it has.
+- The **time span** from the first reading to the last, in UTC, and the time **logged without gaps**: the sources' lengths added up.
+- How much room the readings take **on disk**, as stored and compressed.
+- The **monitors** and **schemas** (with their versions) the sources came from, and the **time zones** they are shown in, each with its sources and readings.
+- The **measurements**: each column read from the files or calculated per reading, with its unit, how often it was logged (the most common interval among the sources that have it), and how many sources have it.
+- Any metadata values that can't be read, with the source and reason.
+
+**Copy summary** copies all of it as text, such as for a methods section. `sensor-workbench summary dataset.swb` prints the same text without opening the app.
 
 ## Editing metadata
 

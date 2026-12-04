@@ -171,6 +171,12 @@ fn main() -> Result<()> {
             println!("Drew {} views to {folder}", rendered.written.len());
             Ok(())
         }
+        [command, dataset] if command == "summary" => {
+            let (doc, revision, _workspace) = project::open_document(Path::new(dataset))?;
+            let disk = sensor_workbench::summary::DiskUsage::of(&doc.workspace, &revision)?;
+            print!("{}", sensor_workbench::summary::DatasetSummary::new(&revision).text(Some(disk)));
+            Ok(())
+        }
         [command, path] if command == "verify-dataset" => {
             project::verify(Path::new(path))?;
             println!("Dataset integrity verified");
@@ -180,6 +186,6 @@ fn main() -> Result<()> {
             print!("{}", ingest::propose(Path::new(sample), timestamp, Vec::new(), None, ',')?);
             Ok(())
         }
-        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv | verify-dataset DATASET.swb | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER]"),
+        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER]"),
     }
 }
