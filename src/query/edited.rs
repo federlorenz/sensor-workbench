@@ -3,7 +3,12 @@ use super::*;
 use crate::table_view::{ColumnCast, ColumnEdit, ColumnKind, OwnedFilter};
 use expression::{Expression, Summary};
 use polars::prelude::{DataType, IntoColumn};
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Instant,
+};
+use window::WindowRule;
 
 pub(super) fn column_kind(kind: ColumnKind) -> FieldKind {
     match kind {
@@ -20,26 +25,40 @@ pub(super) fn edited_kind(
     settings: &TableSettings,
     name: &str,
 ) -> Result<FieldKind> {
-    settings
-        .column_edits
-        .iter()
-        .rev()
-        .find_map(|edit| match edit {
+    kind_after(columns, settings, settings.column_edits.len(), name)
+}
+
+/// The kind of column `name` after the first `steps` column edits.
+fn kind_after(
+    columns: &DatasetColumns,
+    settings: &TableSettings,
+    steps: usize,
+    name: &str,
+) -> Result<FieldKind> {
+    for (index, edit) in settings.column_edits[..steps].iter().enumerate().rev() {
+        match edit {
             ColumnEdit::Add { name: target, kind } | ColumnEdit::Calculate { target, kind, .. }
                 if target == name =>
             {
-                Some(column_kind(*kind))
+                return Ok(column_kind(*kind));
             }
-            ColumnEdit::Cast { target, to } if target == name => Some(to.kind()),
-            _ => None,
-        })
-        .map_or_else(
-            || match &settings.aggregate {
-                Some(stage) => aggregation::field_kind(columns, stage, name),
-                None => field_kind(columns, name),
-            },
-            Ok,
-        )
+            ColumnEdit::Cast { target, to } if target == name => return Ok(to.kind()),
+            ColumnEdit::Window {
+                target,
+                column,
+                operation,
+                ..
+            } if target == name => {
+                let input = kind_after(columns, settings, index, column)?;
+                return window::output_kind(*operation, input);
+            }
+            _ => {}
+        }
+    }
+    match &settings.aggregate {
+        Some(stage) => aggregation::field_kind(columns, stage, name),
+        None => field_kind(columns, name),
+    }
 }
 
 struct Predicate {
@@ -114,6 +133,16 @@ enum Step {
     Calculate {
         target: usize,
         expression: Expression,
+    },
+    Window {
+        target: usize,
+        column: usize,
+        time: usize,
+        /// The columns that split rows into timelines after an aggregation;
+        /// before one, each source is a timeline.
+        groups: Vec<usize>,
+        rule: WindowRule,
+        kind: FieldKind,
     },
 }
 
@@ -312,6 +341,57 @@ impl Plan {
                         expression,
                     });
                 }
+                ColumnEdit::Window {
+                    column,
+                    operation,
+                    time,
+                    span_ms,
+                    centred,
+                    readings,
+                    ..
+                } => {
+                    ensure!(!known.contains_key(name), "Column {name:?} already exists");
+                    let (column, input) = resolve(column)?;
+                    let (time_slot, time_kind) = resolve(time)?;
+                    ensure!(
+                        time_kind == FieldKind::Timestamp,
+                        "Put rows in time order by a datetime column; {time:?} is not one"
+                    );
+                    let kind = window::output_kind(*operation, input)?;
+                    ensure!(*span_ms >= 0, "Lengths of time cannot be negative");
+                    ensure!(
+                        !operation.is_running() || *span_ms > 0,
+                        "Enter how long the window is"
+                    );
+                    ensure!(
+                        *readings > 0,
+                        "Enter how many readings back or ahead, one or more"
+                    );
+                    let groups = match &settings.aggregate {
+                        Some(stage) => stage
+                            .specification
+                            .group_by
+                            .iter()
+                            .map(|group| resolve(group).map(|(slot, _)| slot))
+                            .collect::<Result<_>>()?,
+                        None => Vec::new(),
+                    };
+                    slots.indices.insert(name.into(), slots.indices.len());
+                    known.insert(name.into(), kind);
+                    steps.push(Step::Window {
+                        target: slots.indices[name],
+                        column,
+                        time: time_slot,
+                        groups,
+                        rule: WindowRule {
+                            operation: *operation,
+                            span_ms: *span_ms,
+                            centred: *centred,
+                            readings: *readings,
+                        },
+                        kind,
+                    });
+                }
             }
         }
         let lookup = |name: &str| {
@@ -364,6 +444,17 @@ impl Plan {
                     expression.expr.remap(&remap);
                     for (_, expr) in &mut expression.reductions {
                         expr.remap(&remap);
+                    }
+                }
+                Step::Window {
+                    target,
+                    column,
+                    time,
+                    groups,
+                    ..
+                } => {
+                    for slot in [target, column, time].into_iter().chain(groups) {
+                        *slot = remap[*slot];
                     }
                 }
             }
@@ -533,6 +624,36 @@ impl AggregateEdits {
                     }
                     continue;
                 }
+                Step::Window {
+                    target,
+                    column,
+                    time,
+                    groups,
+                    rule,
+                    kind,
+                } => {
+                    let mut timelines = BTreeMap::<Vec<Value>, Vec<usize>>::new();
+                    for (index, row) in output.iter().enumerate() {
+                        let group = groups.iter().map(|&slot| row[slot].clone()).collect();
+                        timelines.entry(group).or_default().push(index);
+                    }
+                    for rows in timelines.values() {
+                        check_cancelled()?;
+                        let times: Vec<_> = rows
+                            .iter()
+                            .map(|&row| instant(&output[row][time]))
+                            .collect();
+                        let readings: Vec<_> = rows
+                            .iter()
+                            .map(|&row| window::reading(rule.operation, &output[row][column]))
+                            .collect();
+                        let results = window::compute(&rule, &times, &readings);
+                        for (&row, result) in rows.iter().zip(results) {
+                            output[row][target] = window::value(result, kind);
+                        }
+                    }
+                    continue;
+                }
             };
             for chunk in output.chunks_mut(1024) {
                 check_cancelled()?;
@@ -574,6 +695,28 @@ enum Transform {
         expression: expression::Expr,
         scalars: Vec<Value>,
     },
+    /// Values worked out along each source's timeline when the table was
+    /// prepared, by shard and row.
+    Window {
+        target: usize,
+        kind: FieldKind,
+        values: HashMap<ShardKey, Arc<Vec<f64>>>,
+    },
+}
+
+/// A source's shard: its key and the shard's file.
+type ShardKey = (String, String);
+
+fn shard_key(source: &Source, shard: &crate::model::Shard) -> ShardKey {
+    (source.key.clone(), shard.file.clone())
+}
+
+/// A datetime as an instant in milliseconds, or None.
+fn instant(value: &Value) -> Option<i64> {
+    match *value {
+        Value::Timestamp(millis) => Some(millis),
+        _ => None,
+    }
 }
 
 impl Transform {
@@ -586,6 +729,7 @@ impl Transform {
                 Ok(FieldKind::Record) | Err(_) => FieldKind::Number,
                 Ok(kind) => kind,
             },
+            Self::Window { kind, .. } => *kind,
         }
     }
 
@@ -593,7 +737,8 @@ impl Transform {
         match self {
             Self::Map { target, .. }
             | Self::Cast { target, .. }
-            | Self::Calculate { target, .. } => *target,
+            | Self::Calculate { target, .. }
+            | Self::Window { target, .. } => *target,
         }
     }
 
@@ -614,6 +759,8 @@ impl Transform {
                 needed.insert(*target);
             }
             Self::Calculate { expression, .. } => expression.slots(needed),
+            // Worked out already: it reads nothing more.
+            Self::Window { .. } => {}
         }
     }
 
@@ -653,6 +800,8 @@ impl Transform {
                     value => value,
                 };
             }
+            // Read by row position instead: see `Evaluation::for_each`.
+            Self::Window { .. } => {}
         }
     }
 }
@@ -768,6 +917,8 @@ fn cast_value(to: &ColumnCast, value: &Value, clock: Option<&Clock>) -> Value {
 struct SourceContext {
     kinds: Vec<FieldKind>,
     clock: Option<Clock>,
+    /// For each transform, the window values worked out for this shard.
+    windows: Vec<Option<Arc<Vec<f64>>>>,
 }
 
 struct Evaluation<'a> {
@@ -788,9 +939,23 @@ struct Evaluation<'a> {
 impl Evaluation<'_> {
     /// The input kinds, and source-local time for `source`'s rows if the
     /// table shows it.
-    fn context(&self, columns: &DatasetColumns, source: &Source) -> Result<SourceContext> {
+    fn context(
+        &self,
+        columns: &DatasetColumns,
+        source: &Source,
+        shard: &crate::model::Shard,
+    ) -> Result<SourceContext> {
         let zone = source.time_zone();
+        let key = shard_key(source, shard);
         Ok(SourceContext {
+            windows: self
+                .transforms
+                .iter()
+                .map(|transform| match transform {
+                    Transform::Window { values, .. } => values.get(&key).cloned(),
+                    _ => None,
+                })
+                .collect(),
             kinds: self.kinds(columns)?,
             clock: (self.time_basis == TimeBasis::SourceLocal && !zone.is_utc()).then_some(Clock {
                 zone,
@@ -861,6 +1026,7 @@ impl Evaluation<'_> {
     ) -> Result<Option<Vec<Column>>> {
         let (kinds, clock) = (&context.kinds[..], context.clock.as_ref());
         let len = range.len();
+        let rows = range.clone();
         let Some(inputs) = columnar::project(projection, frame, selection, range, start, kinds)?
         else {
             return Ok(None);
@@ -905,6 +1071,17 @@ impl Evaluation<'_> {
                     }
                     columnar::from_values(values.into_iter(), *kind)
                 }
+                Transform::Window { kind, .. } => {
+                    let values = context.windows[applied].as_deref();
+                    columnar::from_values(
+                        rows.clone().map(|index| {
+                            values
+                                .and_then(|values| values.get(selection.offset(index)))
+                                .map_or(Value::Missing, |&value| window::value(value, *kind))
+                        }),
+                        *kind,
+                    )
+                }
                 Transform::Cast { to, .. } => columnar::from_values(
                     (0..len)
                         .map(|index| {
@@ -943,7 +1120,7 @@ impl Evaluation<'_> {
             shard,
             selection,
         } = read;
-        let context = self.context(columns, source)?;
+        let context = self.context(columns, source, shard)?;
         let fields = self.read_fields(&context);
         let projection = Projection::new(columns, source, shard, &fields, self.time_basis);
         visit_projection(
@@ -978,7 +1155,7 @@ impl Evaluation<'_> {
             shard,
             selection,
         } = read;
-        let context = self.context(columns, source)?;
+        let context = self.context(columns, source, shard)?;
         let fields = self.read_fields(&context);
         let projection = Projection::new(columns, source, shard, &fields, self.time_basis);
         let mut row = vec![Value::Missing; self.width];
@@ -1039,8 +1216,15 @@ impl Evaluation<'_> {
                     for (&slot, binding) in self.slots.iter().zip(&bindings) {
                         row[slot] = binding.value(physical - start)?;
                     }
-                    for transform in &self.transforms {
-                        transform.apply(&mut row, context.clock.as_ref());
+                    for (index, transform) in self.transforms.iter().enumerate() {
+                        if let Transform::Window { target, kind, .. } = transform {
+                            row[*target] = context.windows[index]
+                                .as_deref()
+                                .and_then(|values| values.get(physical))
+                                .map_or(Value::Missing, |&value| window::value(value, *kind));
+                        } else {
+                            transform.apply(&mut row, context.clock.as_ref());
+                        }
                     }
                     self.show_row(&mut row, context.clock.as_ref());
                     visit(physical, &mut row)?;
@@ -1357,6 +1541,80 @@ impl EditedTable {
                         target,
                         expression: expression.expr,
                         scalars,
+                    });
+                }
+                Step::Window {
+                    target,
+                    column,
+                    time,
+                    rule,
+                    kind,
+                    ..
+                } => {
+                    let begin = Instant::now();
+                    // Times as instants, so windows are real lengths of time.
+                    let mut evaluation = table.evaluation([column, time].into());
+                    evaluation.shown = false;
+                    let mut by_source = BTreeMap::<usize, Vec<usize>>::new();
+                    for (index, block) in blocks.iter().enumerate() {
+                        by_source.entry(block.source).or_default().push(index);
+                    }
+                    let mut values = HashMap::new();
+                    for (source, indices) in by_source {
+                        let source = &revision.sources[source];
+                        let mut times = Vec::new();
+                        let mut readings = Vec::new();
+                        let mut places = Vec::new();
+                        for &index in &indices {
+                            let block = &blocks[index];
+                            let shard = &source.shards[block.shard];
+                            evaluation.for_each(
+                                ShardRead {
+                                    workspace,
+                                    columns,
+                                    source,
+                                    shard,
+                                    selection: &block.selection,
+                                },
+                                0..block.selection.len(shard),
+                                None,
+                                |physical, row| {
+                                    times.push(instant(&row[time]));
+                                    readings.push(window::reading(rule.operation, &row[column]));
+                                    places.push((index, physical));
+                                    Ok(())
+                                },
+                            )?;
+                        }
+                        check_cancelled()?;
+                        let results = window::compute(&rule, &times, &readings);
+                        let mut shards: BTreeMap<usize, Vec<f64>> = indices
+                            .iter()
+                            .map(|&index| {
+                                let rows = source.shards[blocks[index].shard].rows;
+                                (index, vec![f64::NAN; rows])
+                            })
+                            .collect();
+                        for ((index, physical), result) in places.into_iter().zip(results) {
+                            if let Some(slot) = shards
+                                .get_mut(&index)
+                                .and_then(|values| values.get_mut(physical))
+                            {
+                                *slot = result;
+                            }
+                        }
+                        for (index, shard_values) in shards {
+                            let shard = &source.shards[blocks[index].shard];
+                            values.insert(shard_key(source, shard), Arc::new(shard_values));
+                        }
+                    }
+                    if profile {
+                        eprintln!("Table window values: {:.3}s", begin.elapsed().as_secs_f64());
+                    }
+                    table.transforms.push(Transform::Window {
+                        target,
+                        kind,
+                        values,
                     });
                 }
             }

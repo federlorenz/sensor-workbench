@@ -764,7 +764,7 @@ pub struct Filter<'a> {
     pub condition: Condition,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldKind {
     Text,
     Boolean,

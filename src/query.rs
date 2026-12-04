@@ -27,6 +27,7 @@ mod columnar;
 mod edited;
 mod expression;
 mod page_cache;
+mod window;
 use page_cache::{visit_projection, PageCache};
 
 /// Rows are in dataset order and values are in the requested field order.
@@ -811,9 +812,7 @@ pub fn view_columns(revision: &Revision, settings: &TableSettings) -> ViewColumn
 
 fn append_derived_fields(available: &mut Vec<String>, settings: &TableSettings) {
     for edit in &settings.column_edits {
-        if matches!(edit, ColumnEdit::Add { .. } | ColumnEdit::Calculate { .. })
-            && !available.iter().any(|name| name == edit.target())
-        {
+        if edit.adds_column() && !available.iter().any(|name| name == edit.target()) {
             available.push(edit.target().into());
         }
     }
@@ -828,6 +827,15 @@ pub fn table_field_kind(
 }
 
 /// Column types in the order requested by the table controls.
+/// The kind of values a window step gives from a column of kind `input`,
+/// or why it cannot work along one.
+pub fn window_output_kind(
+    operation: crate::table_view::WindowOperation,
+    input: FieldKind,
+) -> Result<FieldKind> {
+    window::output_kind(operation, input)
+}
+
 pub fn table_field_kinds(
     revision: &Revision,
     settings: &TableSettings,

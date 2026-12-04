@@ -43,6 +43,10 @@ pub(super) const PAGES: &[Page] = &[
         text: include_str!("../../help/calculations.md"),
     },
     Page {
+        title: "Values over time",
+        text: include_str!("../../help/values-over-time.md"),
+    },
+    Page {
         title: "Time and time zones",
         text: include_str!("../../help/time.md"),
     },

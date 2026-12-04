@@ -7,8 +7,9 @@ use sensor_workbench::{
     dataset::{Condition, FieldKind, Value},
     model::{Revision, ViewPane},
     query::{
-        table_calculation_kind, table_cast_options, table_field_kinds, table_filter_kind,
-        table_range_condition, validate_view, view_columns, ViewColumns, ViewIndex,
+        table_calculation_kind, table_cast_options, table_field_kind, table_field_kinds,
+        table_filter_kind, table_range_condition, validate_view, view_columns, ViewColumns,
+        ViewIndex,
     },
     records,
     table_view::{
@@ -37,6 +38,8 @@ pub(super) struct TableState {
     pub(super) settings: TableSettings,
     columns: OnceLock<ViewColumns>,
     casts: OnceLock<Vec<(String, &'static [ColumnCast])>>,
+    /// Every column the table can read, with its type, for window steps.
+    window_columns: OnceLock<Vec<(String, FieldKind)>>,
     field_kinds: OnceLock<Result<Vec<FieldKind>, String>>,
 }
 
@@ -82,6 +85,7 @@ enum Section {
     MapValues,
     CalculateValues,
     CastValues,
+    WindowValues,
     Aggregate,
     Filters,
     Sort,
@@ -98,6 +102,7 @@ impl Section {
             StepSection::MapValues => Self::MapValues,
             StepSection::CastValues => Self::CastValues,
             StepSection::CalculateValues => Self::CalculateValues,
+            StepSection::WindowValues => Self::WindowValues,
             StepSection::Filters => Self::Filters,
             StepSection::Aggregate => Self::Aggregate,
             StepSection::Sort => Self::Sort,
@@ -105,7 +110,7 @@ impl Section {
         })
     }
 
-    const TABS: [(Self, &'static str, SidebarTabColor); 9] = [
+    const TABS: [(Self, &'static str, SidebarTabColor); 10] = [
         (Self::Columns, "Columns", SidebarTabColor::Green),
         (Self::AddColumn, "Add column", SidebarTabColor::Teal),
         (Self::MapValues, "Map column values", SidebarTabColor::Amber),
@@ -118,6 +123,11 @@ impl Section {
             Self::CastValues,
             "Cast column values",
             SidebarTabColor::Green,
+        ),
+        (
+            Self::WindowValues,
+            "Values over time",
+            SidebarTabColor::Purple,
         ),
         (Self::Aggregate, "Aggregate", SidebarTabColor::Teal),
         (Self::Filters, "Filters", SidebarTabColor::Purple),
@@ -691,6 +701,7 @@ impl Desktop {
             settings,
             columns: OnceLock::new(),
             casts: OnceLock::new(),
+            window_columns: OnceLock::new(),
             field_kinds: OnceLock::new(),
         });
         self.table_state = Some(Arc::clone(&state));
@@ -1345,6 +1356,28 @@ impl Desktop {
                         table_cast_options(revision, settings, &column_options.selected)
                     });
                     column_edit = controls.column_edits.cast(ui, options).map(Ok);
+                }
+                Section::WindowValues => {
+                    let columns = state.window_columns.get_or_init(|| {
+                        let available = &column_options.available;
+                        table_field_kinds(revision, settings, available)
+                            .map(|kinds| available.iter().cloned().zip(kinds).collect())
+                            .unwrap_or_else(|_| {
+                                available
+                                    .iter()
+                                    .filter_map(|name| {
+                                        let kind = table_field_kind(revision, settings, name);
+                                        kind.ok().map(|kind| (name.clone(), kind))
+                                    })
+                                    .collect()
+                            })
+                    });
+                    let groups = settings
+                        .aggregation()
+                        .map(|stage| stage.group_by.as_slice());
+                    column_edit = controls
+                        .column_edits
+                        .window(ui, &column_edits::WindowOptions { columns, groups });
                 }
                 Section::Aggregate => match state.selected_columns(revision) {
                     Ok((fields, kinds)) => {

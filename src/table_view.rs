@@ -107,6 +107,103 @@ pub enum ColumnEdit {
         expression: String,
         kind: ColumnKind,
     },
+    /// A new column worked out at each row from the rows around it in
+    /// time: within each source before an aggregation, within each group
+    /// after one.
+    Window {
+        target: String,
+        /// The column read.
+        column: String,
+        operation: WindowOperation,
+        /// The datetime column that puts rows in time order.
+        time: String,
+        /// For running statistics, the window's length in milliseconds. For
+        /// the others, the longest gap between readings to bridge, or 0 for
+        /// any.
+        #[serde(default)]
+        span_ms: i64,
+        /// Running statistics: centre the window on each row rather than
+        /// ending it there.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        centred: bool,
+        /// Previous and next: how many rows back or ahead.
+        #[serde(default = "default_readings")]
+        readings: u32,
+    },
+}
+
+fn default_readings() -> u32 {
+    1
+}
+
+/// What a window step works out at each row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowOperation {
+    /// Running statistics over a window of time.
+    #[default]
+    Mean,
+    Median,
+    Min,
+    Max,
+    Sum,
+    Count,
+    Std,
+    /// The change from the previous reading.
+    Difference,
+    /// The change from the previous reading, per hour.
+    Rate,
+    /// The sum of the readings so far.
+    CumulativeSum,
+    /// The area under the readings so far, in value-hours, by trapezoids.
+    Integral,
+    /// The reading some rows back or ahead.
+    Previous,
+    Next,
+}
+
+impl WindowOperation {
+    pub const ALL: [Self; 13] = [
+        Self::Mean,
+        Self::Median,
+        Self::Min,
+        Self::Max,
+        Self::Sum,
+        Self::Count,
+        Self::Std,
+        Self::Difference,
+        Self::Rate,
+        Self::CumulativeSum,
+        Self::Integral,
+        Self::Previous,
+        Self::Next,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mean => "Running mean",
+            Self::Median => "Running median",
+            Self::Min => "Running minimum",
+            Self::Max => "Running maximum",
+            Self::Sum => "Running sum",
+            Self::Count => "Running count",
+            Self::Std => "Running standard deviation",
+            Self::Difference => "Change from previous reading",
+            Self::Rate => "Change per hour",
+            Self::CumulativeSum => "Cumulative sum",
+            Self::Integral => "Time integral",
+            Self::Previous => "Previous reading",
+            Self::Next => "Next reading",
+        }
+    }
+
+    /// Whether this is a statistic over a window of time.
+    pub fn is_running(self) -> bool {
+        matches!(
+            self,
+            Self::Mean | Self::Median | Self::Min | Self::Max | Self::Sum | Self::Count | Self::Std
+        )
+    }
 }
 
 impl ColumnEdit {
@@ -115,8 +212,17 @@ impl ColumnEdit {
             Self::Add { name, .. } => name,
             Self::Map { target, .. }
             | Self::Cast { target, .. }
-            | Self::Calculate { target, .. } => target,
+            | Self::Calculate { target, .. }
+            | Self::Window { target, .. } => target,
         }
+    }
+
+    /// Whether this step makes a new column (rather than changing one).
+    pub fn adds_column(&self) -> bool {
+        matches!(
+            self,
+            Self::Add { .. } | Self::Calculate { .. } | Self::Window { .. }
+        )
     }
 
     fn label(&self) -> String {
@@ -125,6 +231,12 @@ impl ColumnEdit {
             Self::Map { .. } => "Map",
             Self::Calculate { .. } => "Calculate",
             Self::Cast { target, to } => return format!("Cast column {target} to {}", to.label()),
+            Self::Window {
+                target,
+                column,
+                operation,
+                ..
+            } => return format!("{} of {column} as {target}", operation.label()),
         };
         format!("{action} column {}", self.target())
     }
@@ -232,7 +344,7 @@ impl TimeUnit {
         }
     }
 
-    fn milliseconds(self) -> i64 {
+    pub fn milliseconds(self) -> i64 {
         match self {
             Self::Second => 1_000,
             Self::Minute => 60_000,
@@ -673,6 +785,11 @@ impl TableSettings {
         self.aggregate.is_some()
     }
 
+    /// The latest aggregation, if the table is aggregated.
+    pub fn aggregation(&self) -> Option<&Aggregation> {
+        self.aggregate.as_ref().map(|stage| &stage.specification)
+    }
+
     /// Frequency of the current window column, including a window carried
     /// forward as a grouping key by a later summary.
     pub fn aggregation_time_bin(&self) -> Option<&TimeBin> {
@@ -721,6 +838,7 @@ pub enum StepSection {
     MapValues,
     CalculateValues,
     CastValues,
+    WindowValues,
     Aggregate,
     Filters,
     Sort,
@@ -748,6 +866,7 @@ impl StepSection {
                 ColumnEdit::Map { .. } => Self::MapValues,
                 ColumnEdit::Calculate { .. } => Self::CalculateValues,
                 ColumnEdit::Cast { .. } => Self::CastValues,
+                ColumnEdit::Window { .. } => Self::WindowValues,
             },
             TableEdit::AddFilter { .. }
             | TableEdit::SetFilter { .. }
@@ -1072,7 +1191,7 @@ fn apply(settings: &mut TableSettings, edit: &TableEdit) -> Result<()> {
         TableEdit::ColumnValues { edit } => {
             let target = edit.target();
             ensure!(!target.trim().is_empty(), "Enter a column name");
-            if matches!(edit, ColumnEdit::Add { .. } | ColumnEdit::Calculate { .. }) {
+            if edit.adds_column() {
                 if let Some(fields) = &mut settings.fields {
                     if !fields.iter().any(|field| field == target) {
                         fields.push(target.into());
