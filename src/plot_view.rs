@@ -691,7 +691,7 @@ impl Default for PlotVisual {
 impl PlotVisual {
     pub const WIDTH: std::ops::RangeInclusive<u32> = 480..=2400;
     pub const HEIGHT: std::ops::RangeInclusive<u32> = 320..=1600;
-    pub const DPI: std::ops::RangeInclusive<u32> = 72..=240;
+    pub const DPI: std::ops::RangeInclusive<u32> = 72..=300;
     pub const TEXT_SIZE: std::ops::RangeInclusive<u32> = 8..=40;
     pub const REFERENCE_DPI: u32 = 96;
     pub const MAX_BITMAP_SIDE: u32 = 4096;
@@ -1530,5 +1530,22 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    /// PNGs export at up to 300 DPI, as journals ask, while the bitmap
+    /// stays within 4096 pixels a side.
+    #[test]
+    fn png_exports_reach_300_dpi() {
+        let visual = |width, dpi| PlotVisual {
+            width,
+            dpi,
+            ..PlotVisual::default()
+        };
+        // A double-column figure, 7 inches wide.
+        assert!(visual(672, 300).validate().is_ok());
+        assert!(visual(672, 301).validate().is_err());
+        assert!(visual(672, 71).validate().is_err());
+        let wide = visual(1400, 300).validate().unwrap_err().to_string();
+        assert!(wide.contains("4096 pixels per side"), "{wide}");
     }
 }
