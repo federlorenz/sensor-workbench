@@ -1,6 +1,8 @@
 //! Compile edited views into row selections and expressions over the imported shards.
+use super::matching;
 use super::*;
 use crate::table_view::{ColumnCast, ColumnEdit, ColumnKind, OwnedFilter};
+use anyhow::bail;
 use expression::{Expression, Summary};
 use polars::prelude::{DataType, IntoColumn};
 use std::{
@@ -51,6 +53,15 @@ fn kind_after(
             } if target == name => {
                 let input = kind_after(columns, settings, index, column)?;
                 return window::output_kind(*operation, input);
+            }
+            ColumnEdit::Match {
+                target,
+                column,
+                mode,
+                ..
+            } if target == name => {
+                let input = kind_after(columns, settings, index, column)?;
+                return match_kind(*mode, input);
             }
             ColumnEdit::Join { table, .. } => {
                 if let Some(joined) = table.columns.iter().find(|joined| joined.name == name) {
@@ -146,6 +157,18 @@ enum Step {
         table: Arc<Lookup>,
         /// Which of the table's columns this target takes.
         column: usize,
+    },
+    Match {
+        target: usize,
+        column: usize,
+        time: usize,
+        /// Readings only from sources with the row's value of this column.
+        same: Option<usize>,
+        /// Readings only from sources whose column has this value.
+        from: Option<(usize, Value)>,
+        mode: crate::table_view::MatchMode,
+        tolerance_ms: i64,
+        kind: FieldKind,
     },
     Window {
         target: usize,
@@ -361,6 +384,67 @@ impl Plan {
                         expression,
                     });
                 }
+                ColumnEdit::Match {
+                    column,
+                    mode,
+                    tolerance_ms,
+                    time,
+                    same,
+                    from,
+                    ..
+                } => {
+                    ensure!(
+                        settings.aggregate.is_none(),
+                        "Match readings before an aggregation, on each reading; aggregate \
+                         afterwards to compare windows"
+                    );
+                    ensure!(!known.contains_key(name), "Column {name:?} already exists");
+                    let (column, input) = resolve(column)?;
+                    let kind = match_kind(*mode, input)?;
+                    let (time_slot, time_kind) = resolve(time)?;
+                    ensure!(
+                        time_kind == FieldKind::Timestamp,
+                        "Match by a datetime column; {time:?} is not one"
+                    );
+                    ensure!(
+                        *tolerance_ms > 0,
+                        "Enter how far from each row's time a reading may be"
+                    );
+                    let same = same
+                        .as_deref()
+                        .map(|same| resolve(same).map(|(slot, _)| slot))
+                        .transpose()?;
+                    let from = from
+                        .as_ref()
+                        .map(|from| -> Result<(usize, Value)> {
+                            let (slot, kind) = resolve(&from.column)?;
+                            let value = match kind {
+                                FieldKind::Text => Value::Text(from.value.trim().to_owned()),
+                                kind => {
+                                    parse_table_literal(kind, &from.value).with_context(|| {
+                                        format!(
+                                            "Read {:?} as a value of {}",
+                                            from.value, from.column
+                                        )
+                                    })?
+                                }
+                            };
+                            Ok((slot, value))
+                        })
+                        .transpose()?;
+                    slots.indices.insert(name.into(), slots.indices.len());
+                    known.insert(name.into(), kind);
+                    steps.push(Step::Match {
+                        target: slots.indices[name],
+                        column,
+                        time: time_slot,
+                        same,
+                        from,
+                        mode: *mode,
+                        tolerance_ms: *tolerance_ms,
+                        kind,
+                    });
+                }
                 ColumnEdit::Join { key, table } => {
                     let (key, key_kind) = resolve(key)?;
                     let lookup = Arc::new(Lookup::new(table, key_kind)?);
@@ -503,6 +587,22 @@ impl Plan {
                     *target = remap[*target];
                     *key = remap[*key];
                 }
+                Step::Match {
+                    target,
+                    column,
+                    time,
+                    same,
+                    from,
+                    ..
+                } => {
+                    for slot in [target, column, time]
+                        .into_iter()
+                        .chain(same.as_mut())
+                        .chain(from.as_mut().map(|(slot, _)| slot))
+                    {
+                        *slot = remap[*slot];
+                    }
+                }
             }
         }
         Ok(Self {
@@ -632,6 +732,7 @@ impl AggregateEdits {
                     table,
                     column,
                 },
+                Step::Match { .. } => bail!("Match readings before an aggregation"),
                 Step::Calculate { target, expression } => {
                     let kinds = expression.slot_kinds();
                     let columns_for = |batch: &[Vec<Value>]| {
@@ -918,6 +1019,20 @@ impl Lookup {
         };
         found.map_or(&MISSING, |&row| &self.values[column][row])
     }
+}
+
+/// The kind of the values a match step gives from a column of kind `input`.
+fn match_kind(mode: crate::table_view::MatchMode, input: FieldKind) -> Result<FieldKind> {
+    use crate::table_view::MatchMode;
+    Ok(match (mode, input) {
+        (_, FieldKind::Number | FieldKind::Record) => FieldKind::Number,
+        (_, FieldKind::Duration) => FieldKind::Duration,
+        (MatchMode::Nearest, FieldKind::Timestamp | FieldKind::Boolean) => input,
+        (MatchMode::Nearest, _) => {
+            bail!("Match readings of numbers, durations, datetimes or true/false values")
+        }
+        (MatchMode::Mean, _) => bail!("A mean of readings needs a column of numbers or durations"),
+    })
 }
 
 /// A source's shard: its key and the shard's file.
@@ -1795,6 +1910,120 @@ impl EditedTable {
                         target,
                         expression: expression.expr,
                         scalars,
+                    });
+                }
+                Step::Match {
+                    target,
+                    column,
+                    time,
+                    same,
+                    from,
+                    mode,
+                    tolerance_ms,
+                    kind,
+                } => {
+                    let begin = Instant::now();
+                    let mut needed: BTreeSet<usize> = [column, time].into();
+                    needed.extend(same);
+                    needed.extend(from.as_ref().map(|(slot, _)| *slot));
+                    // Times as instants, so tolerances are real lengths of time.
+                    let mut evaluation = table.evaluation(needed);
+                    evaluation.shown = false;
+                    let group = |row: &[Value]| {
+                        same.map_or(Value::Missing, |slot| match &row[slot] {
+                            Value::Text(text) => Value::Text(text.trim().to_owned()),
+                            value => value.clone(),
+                        })
+                    };
+                    // Readings come from the whole dataset, whatever the
+                    // filters above: rows matched need not be rows shown.
+                    let everything = prepare_shards(
+                        workspace,
+                        revision,
+                        columns,
+                        &[],
+                        None,
+                        settings.time_basis,
+                    )?;
+                    let mut readings = BTreeMap::<Value, Vec<(i64, f64, usize)>>::new();
+                    for (block, _) in &everything {
+                        let source = &revision.sources[block.source];
+                        let shard = &source.shards[block.shard];
+                        evaluation.for_each(
+                            ShardRead {
+                                workspace,
+                                columns,
+                                source,
+                                shard,
+                                selection: &block.selection,
+                            },
+                            0..block.selection.len(shard),
+                            None,
+                            |_, row| {
+                                if let Some((slot, value)) = &from {
+                                    let found = match &row[*slot] {
+                                        Value::Text(text) => Value::Text(text.trim().to_owned()),
+                                        found => found.clone(),
+                                    };
+                                    if found != *value {
+                                        return Ok(());
+                                    }
+                                }
+                                let value = window::number(&row[column]);
+                                if let (Some(at), true) = (instant(&row[time]), value.is_finite()) {
+                                    readings.entry(group(row)).or_default().push((
+                                        at,
+                                        value,
+                                        block.source,
+                                    ));
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    check_cancelled()?;
+                    let readings: BTreeMap<Value, matching::Readings> = readings
+                        .into_iter()
+                        .map(|(key, found)| (key, matching::Readings::new(found)))
+                        .collect();
+                    let mut values = HashMap::new();
+                    for block in &blocks {
+                        let source = &revision.sources[block.source];
+                        let shard = &source.shards[block.shard];
+                        let mut found = vec![f64::NAN; shard.rows];
+                        evaluation.for_each(
+                            ShardRead {
+                                workspace,
+                                columns,
+                                source,
+                                shard,
+                                selection: &block.selection,
+                            },
+                            0..block.selection.len(shard),
+                            None,
+                            |physical, row| {
+                                if let (Some(at), Some(readings), Some(slot)) = (
+                                    instant(&row[time]),
+                                    readings.get(&group(row)),
+                                    found.get_mut(physical),
+                                ) {
+                                    *slot = readings.find(mode, at, tolerance_ms, block.source);
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        values.insert(shard_key(source, shard), Arc::new(found));
+                    }
+                    if profile {
+                        eprintln!(
+                            "Table matched readings: {:.3}s",
+                            begin.elapsed().as_secs_f64()
+                        );
+                    }
+                    table.transforms.push(Transform::Window {
+                        target,
+                        kind,
+                        values,
                     });
                 }
                 Step::Window {

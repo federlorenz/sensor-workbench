@@ -130,6 +130,25 @@ pub enum ColumnEdit {
         #[serde(default = "default_readings")]
         readings: u32,
     },
+    /// A new column of readings from other sources at about the same time,
+    /// such as an outdoor monitor's PM2.5 beside each indoor reading.
+    Match {
+        target: String,
+        /// The column read from the other sources' readings.
+        column: String,
+        mode: MatchMode,
+        /// How far from each row's time a reading may be, in milliseconds.
+        tolerance_ms: i64,
+        /// The datetime column whose times are matched.
+        time: String,
+        /// Take readings only from sources with the row's value of this
+        /// column, such as the same site.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        same: Option<String>,
+        /// Take readings only from sources whose column has this value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<SourceValue>,
+    },
     /// Columns brought in from a table, matching its key column to `key`.
     /// Rows whose key the table lacks get blanks.
     Join {
@@ -137,6 +156,35 @@ pub enum ColumnEdit {
         key: String,
         table: Box<JoinTable>,
     },
+}
+
+/// How a match step combines the readings it finds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchMode {
+    /// The reading closest in time; the earlier of two equally close.
+    #[default]
+    Nearest,
+    /// The mean of the readings.
+    Mean,
+}
+
+impl MatchMode {
+    pub const ALL: [Self; 2] = [Self::Nearest, Self::Mean];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nearest => "Nearest reading",
+            Self::Mean => "Mean of readings",
+        }
+    }
+}
+
+/// A column and a value it must have, such as `location` is `outdoor`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceValue {
+    pub column: String,
+    pub value: String,
 }
 
 /// A table joined into a view, kept whole in the step.
@@ -240,7 +288,8 @@ impl ColumnEdit {
             Self::Map { target, .. }
             | Self::Cast { target, .. }
             | Self::Calculate { target, .. }
-            | Self::Window { target, .. } => target,
+            | Self::Window { target, .. }
+            | Self::Match { target, .. } => target,
             // A join changes no column of the view: it reads its key.
             Self::Join { key, .. } => key,
         }
@@ -254,9 +303,10 @@ impl ColumnEdit {
     /// The columns this step makes.
     pub fn added_columns(&self) -> Vec<&str> {
         match self {
-            Self::Add { .. } | Self::Calculate { .. } | Self::Window { .. } => {
-                vec![self.target()]
-            }
+            Self::Add { .. }
+            | Self::Calculate { .. }
+            | Self::Window { .. }
+            | Self::Match { .. } => vec![self.target()],
             Self::Join { table, .. } => table
                 .columns
                 .iter()
@@ -278,6 +328,18 @@ impl ColumnEdit {
                 operation,
                 ..
             } => return format!("{} of {column} as {target}", operation.label()),
+            Self::Match {
+                target,
+                column,
+                mode,
+                ..
+            } => {
+                let what = match mode {
+                    MatchMode::Nearest => "Nearest",
+                    MatchMode::Mean => "Mean",
+                };
+                return format!("{what} {column} of other sources as {target}");
+            }
             Self::Join { key, table } => {
                 let what = match table.columns.as_slice() {
                     [column] => column.name.clone(),
@@ -888,6 +950,7 @@ pub enum StepSection {
     CastValues,
     WindowValues,
     JoinTable,
+    MatchReadings,
     Aggregate,
     Filters,
     Sort,
@@ -917,6 +980,7 @@ impl StepSection {
                 ColumnEdit::Cast { .. } => Self::CastValues,
                 ColumnEdit::Window { .. } => Self::WindowValues,
                 ColumnEdit::Join { .. } => Self::JoinTable,
+                ColumnEdit::Match { .. } => Self::MatchReadings,
             },
             TableEdit::AddFilter { .. }
             | TableEdit::SetFilter { .. }

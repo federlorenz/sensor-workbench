@@ -56,6 +56,20 @@ Each column brought in is numbers if all its values are, datetimes if all are da
 
 The file is kept in the step, so the view, the dataset file and exported steps work without it. A table can have up to 100,000 rows and be up to 10 MB. Join before an aggregation to group by the columns brought in, such as `stove`, or after one to add values per group, such as each day's outside temperature.
 
+## Matching readings from other sources
+
+**Match readings** adds a column of another monitor's readings at about the same time as each row: an outdoor monitor's PM2.5 beside each indoor reading, a reference instrument's beside a low-cost sensor's, or the room temperature beside each particle reading.
+
+- **Take the** **Nearest reading** (the one closest in time; the earlier of two equally close) or the **Mean of readings**.
+- **Of column**: the column to take, such as the outdoor monitor's PM2.5.
+- **Within**: how far from each row's time a reading may be, either side. A row with no reading that close gets a blank. For a mean, every reading within that time either side counts.
+- **From sources with the same**: take readings only from sources with the row's value of a column, such as the same `site` when each site has its own reference monitor.
+- **Only from sources where**: take readings only from sources whose column has a value, such as `location` is `outdoor`.
+
+A row never takes its own source's readings. Readings come from the whole dataset, whatever the filters above the step, so you can filter to the indoor monitors first and still match the outdoor one. Times are matched as instants, so monitors in different time zones match the readings taken at the same moment.
+
+Match before aggregating, on each reading. To compare hourly means, match first and then aggregate both columns by the hour. With the two side by side, a scatter plot with a fitted line, or its Bland–Altman view, compares the instruments; a calculated column such as `PM - outdoor_PM` gives the difference, or `PM / outdoor_PM` the indoor/outdoor ratio.
+
 ## Time columns
 
 Every view has **Datetime** (`timestamp` in expressions), shown on the table's clock (each source's own time zone by default), and **Elapsed** (`elapsed`), each reading's time since its source's first reading. When a source has a local zone, **Datetime (UTC)** (`timestamp_utc`) is offered too, always in UTC. **Table time** at the top of the sidebar switches the table between **Source local time** and **UTC**. See **Time and time zones**.

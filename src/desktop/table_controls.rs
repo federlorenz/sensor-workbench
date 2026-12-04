@@ -26,6 +26,7 @@ use std::{
 mod aggregate;
 mod column_edits;
 mod join_form;
+mod match_form;
 use column_edits::TableContext;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,6 +89,7 @@ enum Section {
     CastValues,
     WindowValues,
     JoinTable,
+    MatchReadings,
     Aggregate,
     Filters,
     Sort,
@@ -106,6 +108,7 @@ impl Section {
             StepSection::CalculateValues => Self::CalculateValues,
             StepSection::WindowValues => Self::WindowValues,
             StepSection::JoinTable => Self::JoinTable,
+            StepSection::MatchReadings => Self::MatchReadings,
             StepSection::Filters => Self::Filters,
             StepSection::Aggregate => Self::Aggregate,
             StepSection::Sort => Self::Sort,
@@ -113,7 +116,7 @@ impl Section {
         })
     }
 
-    const TABS: [(Self, &'static str, SidebarTabColor); 11] = [
+    const TABS: [(Self, &'static str, SidebarTabColor); 12] = [
         (Self::Columns, "Columns", SidebarTabColor::Green),
         (Self::AddColumn, "Add column", SidebarTabColor::Teal),
         (Self::MapValues, "Map column values", SidebarTabColor::Amber),
@@ -133,6 +136,7 @@ impl Section {
             SidebarTabColor::Purple,
         ),
         (Self::JoinTable, "Join table", SidebarTabColor::Amber),
+        (Self::MatchReadings, "Match readings", SidebarTabColor::Teal),
         (Self::Aggregate, "Aggregate", SidebarTabColor::Teal),
         (Self::Filters, "Filters", SidebarTabColor::Purple),
         (Self::Sort, "Sort", SidebarTabColor::Amber),
@@ -1361,6 +1365,16 @@ impl Desktop {
                     });
                     column_edit = controls.column_edits.cast(ui, options).map(Ok);
                 }
+                Section::MatchReadings => {
+                    let columns = state.window_columns.get_or_init(|| {
+                        typed_columns(revision, settings, &column_options.available)
+                    });
+                    column_edit =
+                        controls
+                            .column_edits
+                            .matching
+                            .show(ui, columns, settings.is_aggregated());
+                }
                 Section::JoinTable => {
                     let table = TableContext {
                         revision,
@@ -1374,18 +1388,7 @@ impl Desktop {
                 }
                 Section::WindowValues => {
                     let columns = state.window_columns.get_or_init(|| {
-                        let available = &column_options.available;
-                        table_field_kinds(revision, settings, available)
-                            .map(|kinds| available.iter().cloned().zip(kinds).collect())
-                            .unwrap_or_else(|_| {
-                                available
-                                    .iter()
-                                    .filter_map(|name| {
-                                        let kind = table_field_kind(revision, settings, name);
-                                        kind.ok().map(|kind| (name.clone(), kind))
-                                    })
-                                    .collect()
-                            })
+                        typed_columns(revision, settings, &column_options.available)
                     });
                     let groups = settings
                         .aggregation()
@@ -2014,6 +2017,26 @@ fn appearance_only(edit: &sensor_workbench::plot_view::PlotEdit) -> bool {
 }
 
 pub(super) use sensor_workbench::table_view::heading;
+
+/// Columns with their types, leaving out any whose type cannot be worked
+/// out.
+fn typed_columns(
+    revision: &Revision,
+    settings: &TableSettings,
+    available: &[String],
+) -> Vec<(String, FieldKind)> {
+    table_field_kinds(revision, settings, available)
+        .map(|kinds| available.iter().cloned().zip(kinds).collect())
+        .unwrap_or_else(|_| {
+            available
+                .iter()
+                .filter_map(|name| {
+                    let kind = table_field_kind(revision, settings, name);
+                    kind.ok().map(|kind| (name.clone(), kind))
+                })
+                .collect()
+        })
+}
 
 fn column_picker<'a>(
     ui: &mut egui::Ui,
