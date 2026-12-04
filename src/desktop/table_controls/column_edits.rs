@@ -1,4 +1,5 @@
 use super::column_picker;
+use super::TableVersion;
 use anyhow::{ensure, Context, Result};
 use eframe::egui;
 use sensor_workbench::{
@@ -7,7 +8,12 @@ use sensor_workbench::{
     query::{parse_table_literal, table_field_kind},
     table_view::{ColumnCast, ColumnEdit, ColumnKind, MapRule, StepSection, TableSettings},
 };
+use sensor_workbench::{
+    query::{preview_calculation, table_calculation_kind, CalculationPreview},
+    records::ReadCancellation,
+};
 use serde::{Deserialize, Serialize};
+use std::sync::{mpsc, Arc};
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -19,6 +25,82 @@ pub(super) struct ColumnControls {
     expression: String,
     cast_field: String,
     cast_to: Option<ColumnCast>,
+    #[serde(skip)]
+    assist: CalculationAssist,
+}
+
+/// What the calculation form works out as you type: whether the
+/// expression can be worked out and what it gives, where the cursor was,
+/// and a preview being made or made.
+#[derive(Default)]
+struct CalculationAssist {
+    /// The expression and table checked, and what the check found.
+    checked: Option<(String, TableVersion, Result<ColumnKind, String>)>,
+    /// The expression's cursor, as a character index, to insert columns at.
+    cursor: Option<usize>,
+    /// The expression editor's id, to move its cursor and focus.
+    editor: Option<egui::Id>,
+    preview: Option<PreviewJob>,
+}
+
+/// A preview of the calculation, being made in the background or made.
+struct PreviewJob {
+    /// The name, expression and table it was made for.
+    made_for: (String, String, TableVersion),
+    cancel: Arc<ReadCancellation>,
+    result: PreviewState,
+}
+
+enum PreviewState {
+    Pending(mpsc::Receiver<Result<CalculationPreview>>),
+    Done(Result<CalculationPreview, String>),
+}
+
+impl Drop for PreviewJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// What the calculation form needs to check and preview an expression:
+/// the table it would apply to, and the dataset to read it from.
+pub(super) struct CalculationTable<'a> {
+    pub revision: &'a Arc<Revision>,
+    pub settings: &'a TableSettings,
+    /// Changes whenever the table does, so a check made for another table
+    /// is made again.
+    pub version: TableVersion,
+    /// The view's columns, to insert into the expression.
+    pub columns: &'a [String],
+    pub workspace: &'a std::path::Path,
+    /// Kept alive while a preview reads the dataset.
+    pub keep_alive: Option<Arc<sensor_workbench::project::ProjectWorkspace>>,
+}
+
+/// How an expression names a column: bare when it is a plain name the
+/// parser reads as a column, else `col('…')`.
+fn column_reference(name: &str) -> String {
+    let plain = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !matches!(name, "true" | "false" | "True" | "False");
+    if plain {
+        name.to_owned()
+    } else {
+        format!("col('{}')", name.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
+}
+
+fn kind_label(kind: ColumnKind) -> &'static str {
+    match kind {
+        ColumnKind::Text => "text",
+        ColumnKind::Number => "numbers",
+        ColumnKind::Boolean => "true or false",
+        ColumnKind::Duration => "durations",
+        ColumnKind::Datetime => "datetimes",
+    }
 }
 
 impl ColumnControls {
@@ -105,17 +187,59 @@ impl ColumnControls {
         })
     }
 
-    pub fn calculate(&mut self, ui: &mut egui::Ui, idle: bool) -> Option<(String, String)> {
+    /// The rows a preview shows.
+    const PREVIEW_ROWS: usize = 10;
+
+    pub fn calculate(
+        &mut self,
+        ui: &mut egui::Ui,
+        idle: bool,
+        table: &CalculationTable<'_>,
+    ) -> Option<(String, String)> {
         ui.label("Output column name");
         ui.text_edit_singleline(&mut self.calculation_name);
         ui.label("Expression");
-        ui.add(
-            egui::TextEdit::multiline(&mut self.expression)
-                .desired_rows(4)
-                .desired_width(f32::INFINITY)
-                .code_editor()
-                .hint_text("col('PM2.5') - mean(col('PM2.5'))"),
-        );
+        let editor = egui::TextEdit::multiline(&mut self.expression)
+            .id_salt("calculation_expression")
+            .desired_rows(4)
+            .desired_width(f32::INFINITY)
+            .code_editor()
+            .hint_text("col('PM2.5') - mean(col('PM2.5'))")
+            .show(ui);
+        self.assist.editor = Some(editor.response.id);
+        if let Some(range) = editor.cursor_range {
+            self.assist.cursor = Some(range.primary.ccursor.index);
+        }
+        let expression = self.expression.trim().to_owned();
+        let check = self.check(table, &expression);
+        if let Some(check) = &check {
+            match check {
+                Ok(kind) => {
+                    let green = if ui.visuals().dark_mode {
+                        egui::Color32::from_rgb(120, 200, 130)
+                    } else {
+                        egui::Color32::from_rgb(30, 120, 50)
+                    };
+                    ui.colored_label(green, format!("✔ Valid · gives {}", kind_label(*kind)))
+                }
+                Err(error) => ui.colored_label(ui.visuals().error_fg_color, error),
+            };
+        }
+        let mut inserted = None;
+        egui::ComboBox::from_id_salt("calculation_insert_column")
+            .selected_text("Insert column")
+            .show_ui(ui, |ui| {
+                for name in table.columns {
+                    if ui.selectable_label(false, name).clicked() {
+                        inserted = Some(column_reference(name));
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Add a column to the expression where the cursor is");
+        if let Some(text) = inserted {
+            self.insert_at_cursor(ui.ctx(), &text);
+        }
         ui.collapsing("Expression syntax", |ui| {
             ui.label("Use column names or col('column name'), numbers, true or false, and 'quoted text'.");
             ui.label("Arithmetic: + - * / % **. Comparisons: == != < <= > >=. Boolean: & | ~.");
@@ -126,17 +250,202 @@ impl ColumnControls {
             ui.label("Durations: days(n), hours(n), minutes(n), seconds(n). timestamp - col('start') is a duration; timestamp + hours(2) a datetime; elapsed / hours(1) a number of hours.");
             ui.label("Table statistics: mean, sum, min, max, count. They use the rows remaining at this step.");
         });
-        ui.add_enabled(
-            idle && !self.calculation_name.trim().is_empty() && !self.expression.trim().is_empty(),
-            egui::Button::new("Calculate column"),
-        )
-        .clicked()
-        .then(|| {
-            (
-                self.calculation_name.trim().into(),
-                self.expression.trim().into(),
+        let valid = matches!(check, Some(Ok(_)));
+        let name = self.calculation_name.trim().to_owned();
+        let made_for = (name.clone(), expression.clone(), table.version);
+        // A preview of another expression, name or table no longer applies.
+        if self
+            .assist
+            .preview
+            .as_ref()
+            .is_some_and(|job| job.made_for != made_for)
+        {
+            self.assist.preview = None;
+        }
+        if ui
+            .add_enabled(
+                valid && self.assist.preview.is_none(),
+                egui::Button::new("Preview"),
             )
-        })
+            .on_hover_text(format!(
+                "Work out the first {} values, and count the missing ones, without adding \
+                 the column",
+                Self::PREVIEW_ROWS
+            ))
+            .clicked()
+        {
+            self.start_preview(table, made_for);
+        }
+        self.show_preview(ui, &name);
+        let calculate = ui
+            .add_enabled(
+                idle && valid && !name.is_empty(),
+                egui::Button::new("Calculate column"),
+            )
+            .clicked();
+        calculate.then_some((name, expression))
+    }
+
+    /// Whether the expression can be worked out on this table, and what it
+    /// gives; checked again only when the expression or table changes.
+    fn check(
+        &mut self,
+        table: &CalculationTable<'_>,
+        expression: &str,
+    ) -> Option<Result<ColumnKind, String>> {
+        if expression.is_empty() {
+            self.assist.checked = None;
+            return None;
+        }
+        let current = self
+            .assist
+            .checked
+            .as_ref()
+            .is_some_and(|(checked, version, _)| {
+                checked == expression && *version == table.version
+            });
+        if !current {
+            let result = table_calculation_kind(table.revision, table.settings, expression)
+                .map_err(|error| format!("{error:#}"));
+            self.assist.checked = Some((expression.to_owned(), table.version, result));
+        }
+        self.assist
+            .checked
+            .as_ref()
+            .map(|(_, _, result)| result.clone())
+    }
+
+    /// Put `text` where the expression's cursor was, or at its end, and
+    /// leave the cursor after it.
+    fn insert_at_cursor(&mut self, ctx: &egui::Context, text: &str) {
+        let chars = self.expression.chars().count();
+        let at = self.assist.cursor.unwrap_or(chars).min(chars);
+        let byte = self
+            .expression
+            .char_indices()
+            .nth(at)
+            .map_or(self.expression.len(), |(index, _)| index);
+        self.expression.insert_str(byte, text);
+        let after = at + text.chars().count();
+        self.assist.cursor = Some(after);
+        let Some(id) = self.assist.editor else {
+            return;
+        };
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+            let cursor = egui::text::CCursor::new(after);
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+            state.store(ctx, id);
+        }
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        ctx.request_repaint();
+    }
+
+    fn start_preview(
+        &mut self,
+        table: &CalculationTable<'_>,
+        made_for: (String, String, TableVersion),
+    ) {
+        let (name, expression, _) = made_for.clone();
+        let target = if name.is_empty() {
+            "Calculated".to_owned()
+        } else {
+            name
+        };
+        let cancel = Arc::new(ReadCancellation::default());
+        let (send, receive) = mpsc::channel();
+        let revision = Arc::clone(table.revision);
+        let settings = table.settings.clone();
+        let workspace = table.workspace.to_path_buf();
+        let keep_alive = table.keep_alive.clone();
+        let token = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let _keep_alive = keep_alive;
+            let result = token.run(|| {
+                preview_calculation(
+                    &workspace,
+                    &revision,
+                    &settings,
+                    &target,
+                    &expression,
+                    Self::PREVIEW_ROWS,
+                )
+            });
+            let _ = send.send(result);
+        });
+        self.assist.preview = Some(PreviewJob {
+            made_for,
+            cancel,
+            result: PreviewState::Pending(receive),
+        });
+    }
+
+    fn show_preview(&mut self, ui: &mut egui::Ui, name: &str) {
+        let Some(job) = &mut self.assist.preview else {
+            return;
+        };
+        if let PreviewState::Pending(receive) = &job.result {
+            match receive.try_recv() {
+                Ok(result) => {
+                    job.result = PreviewState::Done(result.map_err(|error| format!("{error:#}")))
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Previewing…");
+                    });
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(100));
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    job.result = PreviewState::Done(Err("The preview stopped.".into()))
+                }
+            }
+        }
+        let PreviewState::Done(result) = &job.result else {
+            return;
+        };
+        match result {
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            Ok(preview) => {
+                let heading = if name.is_empty() { "Calculated" } else { name };
+                egui::ScrollArea::horizontal()
+                    .id_salt("calculation_preview_scroll")
+                    .show(ui, |ui| {
+                        egui::Grid::new("calculation_preview")
+                            .striped(true)
+                            .num_columns(2)
+                            .spacing([12.0, 2.0])
+                            .show(ui, |ui| {
+                                if let Some(context) = &preview.context {
+                                    ui.strong(context);
+                                }
+                                ui.strong(heading);
+                                ui.end_row();
+                                for (place, value) in &preview.rows {
+                                    if let Some(place) = place {
+                                        ui.label(place);
+                                    }
+                                    if value.is_empty() {
+                                        ui.weak("missing");
+                                    } else {
+                                        ui.label(value);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                let rows = preview.total;
+                ui.weak(match preview.missing {
+                    0 => format!("None of the {rows} rows is missing."),
+                    missing => format!("{missing} of the {rows} rows are missing."),
+                });
+            }
+        }
     }
 
     pub fn cast(
@@ -430,5 +739,45 @@ impl Operator {
             Self::Missing => Condition::IsMissing,
             Self::Present => Condition::IsPresent,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inserted_columns_are_named_as_the_parser_reads_them() {
+        assert_eq!(column_reference("timestamp"), "timestamp");
+        assert_eq!(column_reference("_PM25"), "_PM25");
+        assert_eq!(column_reference("PM2.5"), "col('PM2.5')");
+        assert_eq!(column_reference("2nd"), "col('2nd')");
+        assert_eq!(column_reference("true"), "col('true')");
+        assert_eq!(column_reference("O'Brien"), r"col('O\'Brien')");
+        assert_eq!(column_reference(r"a\b"), r"col('a\\b')");
+    }
+
+    #[test]
+    fn columns_go_where_the_cursor_was() {
+        let ctx = egui::Context::default();
+        let mut controls = ColumnControls {
+            expression: "abs() + 1".into(),
+            ..ColumnControls::default()
+        };
+        controls.assist.cursor = Some(4);
+        controls.insert_at_cursor(&ctx, "col('PM2.5')");
+        assert_eq!(controls.expression, "abs(col('PM2.5')) + 1");
+        assert_eq!(controls.assist.cursor, Some(16));
+        // With no cursor known, at the end; past the end, at the end.
+        controls.assist.cursor = None;
+        controls.insert_at_cursor(&ctx, " * x");
+        assert_eq!(controls.expression, "abs(col('PM2.5')) + 1 * x");
+        controls.expression = "µg + ".into();
+        controls.assist.cursor = Some(99);
+        controls.insert_at_cursor(&ctx, "y");
+        assert_eq!(controls.expression, "µg + y");
+        controls.assist.cursor = Some(1);
+        controls.insert_at_cursor(&ctx, "z");
+        assert_eq!(controls.expression, "µzg + y");
     }
 }

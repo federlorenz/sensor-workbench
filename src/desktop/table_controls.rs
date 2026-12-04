@@ -24,6 +24,7 @@ use std::{
 
 mod aggregate;
 mod column_edits;
+use column_edits::CalculationTable;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TableVersion {
@@ -1329,7 +1330,15 @@ impl Desktop {
                             .map(ui, revision, settings, &column_options.selected);
                 }
                 Section::CalculateValues => {
-                    calculation = controls.column_edits.calculate(ui, idle);
+                    let table = CalculationTable {
+                        revision,
+                        settings,
+                        version: state.version,
+                        columns: &column_options.selected,
+                        workspace: &doc.workspace,
+                        keep_alive: self.project_workspace.clone(),
+                    };
+                    calculation = controls.column_edits.calculate(ui, idle, &table);
                 }
                 Section::CastValues => {
                     let options = state.casts.get_or_init(|| {

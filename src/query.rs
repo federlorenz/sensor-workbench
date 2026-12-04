@@ -1041,6 +1041,98 @@ pub fn table_calculation_kind(
     }
 }
 
+/// A calculation tried on a view before it is added as a step: what it
+/// gives, its value in the view's first rows, and how many rows it leaves
+/// missing.
+#[derive(Debug)]
+pub struct CalculationPreview {
+    pub kind: ColumnKind,
+    /// The view's first datetime column, else its first column, shown
+    /// beside the values to place them; never the calculated column itself.
+    pub context: Option<String>,
+    /// The first rows' context value, if any, and calculated value, as the
+    /// table shows them.
+    pub rows: Vec<(Option<String>, String)>,
+    /// The rows in the view, and how many of them the calculation leaves
+    /// missing.
+    pub total: usize,
+    pub missing: usize,
+}
+
+/// Try the calculation `expression` into `target` on the view `settings`
+/// make, as its next step would, without adding it: its kind, its values in
+/// the first `rows` rows and the missing values among all rows.
+pub fn preview_calculation(
+    workspace: &Path,
+    revision: &Revision,
+    settings: &TableSettings,
+    target: &str,
+    expression: &str,
+    rows: usize,
+) -> Result<CalculationPreview> {
+    let kind = table_calculation_kind(revision, settings, expression)?;
+    let edit = crate::table_view::TableEdit::ColumnValues {
+        edit: ColumnEdit::Calculate {
+            target: target.to_owned(),
+            expression: expression.to_owned(),
+            kind,
+        },
+    };
+    let after = settings.after(&edit)?;
+    let index = ViewIndex::new(workspace, revision, &after)?;
+    let fields = index.fields();
+    let column = fields
+        .iter()
+        .position(|field| field == target)
+        .context("The calculated column is not in the view")?;
+    // The rows are placed by the view's first datetime column, else by its
+    // first column, unless that is the calculated one.
+    let columns = DatasetColumns::new(revision);
+    let place = fields
+        .iter()
+        .position(|field| {
+            field != target
+                && matches!(
+                    edited::edited_kind(&columns, &after, field),
+                    Ok(FieldKind::Timestamp)
+                )
+        })
+        .or((column != 0).then_some(0));
+    let context = place.map(|place| fields[place].clone());
+    let shown = index.read(workspace, revision, 0..rows)?;
+    let rows = shown
+        .into_iter()
+        .map(|row| {
+            let value = display_view_cell(target, row[column].clone());
+            let place = place.map(|place| display_view_cell(&fields[place], row[place].clone()));
+            (place, value)
+        })
+        .collect();
+    // Counted in blocks, so a large view is not read into memory at once.
+    let total = index.row_count();
+    let mut missing = 0;
+    for start in (0..total).step_by(65_536) {
+        check_cancelled()?;
+        let block = index.read_columns(
+            workspace,
+            revision,
+            start..(start + 65_536).min(total),
+            column..column + 1,
+        )?;
+        missing += block
+            .iter()
+            .filter(|row| matches!(row[0], Value::Missing))
+            .count();
+    }
+    Ok(CalculationPreview {
+        kind,
+        context,
+        rows,
+        total,
+        missing,
+    })
+}
+
 pub fn parse_table_literal(kind: FieldKind, input: &str) -> Result<Value> {
     Ok(match kind {
         FieldKind::Text => Value::Text(input.to_owned()),

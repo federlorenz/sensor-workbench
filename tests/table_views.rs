@@ -2843,3 +2843,65 @@ fn completeness_compares_readings_with_each_monitors_cadence() -> anyhow::Result
     assert!(error.to_string().contains("calendar parts"), "{error}");
     Ok(())
 }
+
+/// A calculation tried before it is added: its kind, its first values beside
+/// the view's first column, and how many rows it leaves missing, here the
+/// climate monitor's rows, which have no PM2.5 reading.
+#[test]
+fn calculations_are_previewed_before_they_are_added() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        demo,
+        query::preview_calculation,
+        table_view::{ColumnKind, TableHistory, TableLayout},
+    };
+    let temp = tempfile::tempdir()?;
+    let (document, revision) = demo::open(temp.path())?;
+    let settings = TableHistory::new(TableLayout::Full).settings()?;
+    let preview = preview_calculation(
+        &document.workspace,
+        &revision,
+        &settings,
+        "double",
+        "col('particle-monitor_PM2.5') * 2",
+        5,
+    )?;
+    assert_eq!(preview.kind, ColumnKind::Number);
+    assert_eq!(preview.rows.len(), 5);
+    assert!(preview.context.is_some());
+    let climate_rows = revision
+        .sources
+        .iter()
+        .filter(|source| source.schema.id == "climate-monitor")
+        .flat_map(|source| &source.shards)
+        .map(|shard| shard.rows)
+        .sum::<usize>();
+    assert_eq!(preview.total, 960);
+    assert_eq!(preview.missing, climate_rows);
+    // The first value is the first reading doubled.
+    let (_, first) = &preview.rows[0];
+    assert!(first.parse::<f64>().is_ok(), "{first}");
+
+    // A duration, and an expression that cannot be worked out, which says
+    // why.
+    let hours = preview_calculation(
+        &document.workspace,
+        &revision,
+        &settings,
+        "since",
+        "timestamp - timestamp",
+        3,
+    )?;
+    assert_eq!(hours.kind, ColumnKind::Duration);
+    assert_eq!(hours.missing, 0);
+    let error = preview_calculation(
+        &document.workspace,
+        &revision,
+        &settings,
+        "bad",
+        "col('nowhere') + 1",
+        3,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("nowhere"), "{error:#}");
+    Ok(())
+}

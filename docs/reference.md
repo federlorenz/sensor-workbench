@@ -883,6 +883,14 @@ demo's views or how plots are drawn, draw them again with
    operands and non-finite results produce missing values. Calculations return
    a number, boolean, duration or datetime and preserve the type when updating
    an existing column.
+   The form checks the expression as it is typed against the view's columns,
+   showing the type it gives or why it cannot be worked out, and enables
+   **Calculate column** only for a valid one. **Insert column** puts a column
+   at the cursor, bare when its name is a plain identifier and as
+   `col('name')` otherwise. **Preview** works out the calculation on the view
+   in the background without adding a step: the first ten values beside the
+   view's first datetime column (else its first column), and the number of
+   rows, out of all of them, left missing.
    Edits replay from the saved table history over the imported dataset. Row-wise
    transformations are evaluated when a page is read. Filtering and sorting
    scan just the columns they need. Whole-table statistics scan their input
