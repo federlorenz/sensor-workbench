@@ -42,7 +42,7 @@ A figure has its own sections in the right sidebar:
 - **Plots and layout**: **Columns** (automatic or fixed), the plots in the order they fill the grid, each with a title and a **span** of one or more columns (a wide time series can run across the top), ◀ ▶ to move them, **Add blank cell** and **Add plot**, and **Row heights** in any proportion. A sketch shows the grid as it will be drawn.
 - **Options**: **Grid** or **Overlay**, **Labels** ((a), (b), (c), optionally with each plot's title), and **Share X range**, which gives time series one time range with dates only along the bottom.
 - **Legend**: one legend for the figure, or a legend for each plot.
-- **Visual**, **Canvas** and **Style**: the figure's size, DPI, gridlines, title and part labels, and settings laid over every plot's own style, such as one font for the whole figure.
+- **Visual**, **Canvas** and **Style**: the figure's size, DPI, gridlines, title and part labels, and settings laid over every plot's own style, such as one font for the whole figure. **Style presets** at the top of **Style** save the figure's look, or give it one saved from a plot or another figure.
 - **Export**: PNG or SVG of the whole figure.
 - **History**: the figure's own steps, with **Export steps…** and **Import steps…**.
 

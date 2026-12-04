@@ -726,6 +726,17 @@ demo's views or how plots are drawn, draw them again with
    the plot. Anything left automatic draws as before, so a view saved
    before **Style** existed opens unchanged: its font, text sizes,
    background and axis titles show here as the automatic values.
+   **Style presets**, at the top of **Style** for plots and combined
+   figures, keep a look under a name: the style without the words that
+   belong to one plot (its title, axis titles, tick label wording, and each
+   series' own settings and order), the canvas, and the visual settings
+   (fonts, text sizes, date labelling, canvas size and DPI). **Apply** lays
+   a preset over the plot or figure as one step (**Apply a style preset**
+   in **History**), keeping its own words and, with **Canvas size and DPI
+   too** unticked, its size and DPI; whether the preview resizes stays its
+   own. Presets are saved in `style-presets.json` beside `settings.toml`,
+   for every dataset; a saved view keeps the look itself, so it opens the
+   same after a preset is changed or deleted.
    Only visible rows are rendered, using 18-point rows.
    Use **Columns**, **Filters**, and **Sort** in the table's left sidebar to configure
    the view. The column selector in a Simplified Table lists only columns in

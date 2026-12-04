@@ -733,6 +733,33 @@ pub struct PlotStyle {
     pub part_labels: TextLook,
 }
 
+impl PlotStyle {
+    /// The style's look alone, without the words that belong to one plot:
+    /// its title, axis titles, tick label wording, and each series' own
+    /// settings and order, which name its series.
+    pub fn without_words(&self) -> Self {
+        Self::default().with_words_of_into(self.clone())
+    }
+
+    /// This style's look with `words`'s words: title, axis titles, tick
+    /// label wording, and each series' own settings and order.
+    pub fn with_words_of(&self, words: &Self) -> Self {
+        words.clone().with_words_of_into(self.clone())
+    }
+
+    /// `look` with this style's words.
+    fn with_words_of_into(self, mut look: Self) -> Self {
+        look.title.text = self.title.text;
+        look.x_axis.title_text = self.x_axis.title_text;
+        look.x_axis.tick_labels = self.x_axis.tick_labels;
+        look.y_axis.title_text = self.y_axis.title_text;
+        look.y_axis.tick_labels = self.y_axis.tick_labels;
+        look.series.each = self.series.each;
+        look.series.order = self.series.order;
+        look
+    }
+}
+
 /// Settings laid over others, as a figure's style over each of its plots':
 /// each setting made here wins, and each left unset takes the other's.
 pub trait Over {

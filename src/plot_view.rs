@@ -1194,6 +1194,58 @@ impl PlotSettings {
     }
 }
 
+/// A plot's look, kept under a name to give other plots and figures the
+/// same look: its style, without the words that belong to one plot, its
+/// canvas, and its size, resolution and text sizes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StylePreset {
+    pub style: crate::plot_style::PlotStyle,
+    pub visual: PlotVisual,
+    pub canvas: PlotCanvas,
+}
+
+impl StylePreset {
+    /// The look of a plot or figure with this style, visual and canvas.
+    pub fn new(
+        style: &crate::plot_style::PlotStyle,
+        visual: &PlotVisual,
+        canvas: &PlotCanvas,
+    ) -> Self {
+        Self {
+            style: style.without_words(),
+            visual: visual.clone(),
+            canvas: canvas.clone(),
+        }
+    }
+
+    /// `style` with this look, keeping its own words: titles, tick label
+    /// wording, and each series' own settings and order.
+    pub fn style_over(&self, style: &crate::plot_style::PlotStyle) -> crate::plot_style::PlotStyle {
+        self.style.with_words_of(style)
+    }
+
+    /// `visual` with this look's fonts, text sizes and date labelling, and
+    /// with its size and resolution when `size` is set. Whether the
+    /// preview resizes stays the plot's own.
+    pub fn visual_over(&self, visual: &PlotVisual, size: bool) -> PlotVisual {
+        let mut look = PlotVisual {
+            resize_preview: visual.resize_preview,
+            ..self.visual.clone()
+        };
+        if !size {
+            look.width = visual.width;
+            look.height = visual.height;
+            look.dpi = visual.dpi;
+        }
+        look
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.visual.validate()?;
+        self.style.validate()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "section", rename_all = "snake_case")]
 pub enum PlotEdit {
@@ -1227,6 +1279,12 @@ pub enum PlotEdit {
     Style {
         style: Box<crate::plot_style::PlotStyle>,
     },
+    /// A style preset's look, laid over the plot's style, canvas and
+    /// visual settings, and over its size and resolution when `size` is set.
+    Look {
+        preset: Box<StylePreset>,
+        size: bool,
+    },
 }
 
 impl PlotEdit {
@@ -1242,6 +1300,7 @@ impl PlotEdit {
             Self::Axes { .. } => "Set plot axes",
             Self::References { .. } => "Set reference lines",
             Self::Style { .. } => "Set plot style",
+            Self::Look { .. } => "Apply a style preset",
         }
     }
 
@@ -1264,6 +1323,9 @@ impl PlotEdit {
         }
         if let Self::Style { style } = self {
             style.validate()?;
+        }
+        if let Self::Look { preset, .. } = self {
+            preset.validate()?;
         }
         if let Self::Panel { settings } = self {
             anyhow::ensure!(
@@ -1294,6 +1356,11 @@ impl PlotEdit {
             Self::Axes { settings } => plot.axes.clone_from(settings),
             Self::References { settings } => plot.references.clone_from(settings),
             Self::Style { style } => plot.style.clone_from(style),
+            Self::Look { preset, size } => {
+                plot.style = preset.style_over(&plot.style);
+                plot.visual = preset.visual_over(&plot.visual, *size);
+                plot.canvas.clone_from(&preset.canvas);
+            }
         }
     }
 }
@@ -1547,5 +1614,110 @@ mod tests {
         assert!(visual(672, 71).validate().is_err());
         let wide = visual(1400, 300).validate().unwrap_err().to_string();
         assert!(wide.contains("4096 pixels per side"), "{wide}");
+    }
+
+    /// A preset keeps a plot's look without its words, and applying it as a
+    /// step gives another plot that look while it keeps its own words.
+    #[test]
+    fn style_presets_carry_the_look_not_the_words() -> anyhow::Result<()> {
+        use crate::plot_style::{Color, Palette, PlotStyle, SeriesLook, TextLook};
+        let mut source = PlotStyle::default();
+        source.text.font = Some(PlotFont::DejaVuSans);
+        source.x_axis.labels = TextLook {
+            size: Some(14),
+            bold: true,
+            ..TextLook::default()
+        };
+        source.series.palette = Palette::Greyscale;
+        source.canvas.plot_area = Some(Color::opaque([250, 250, 240]));
+        // Words that belong to the plot they were written for.
+        source.title.text = "Kitchen PM2.5".into();
+        source.x_axis.title_text = Some("Time".into());
+        source.y_axis.tick_labels.insert("10".into(), "ten".into());
+        source.series.each.insert(
+            "site-a".into(),
+            SeriesLook {
+                color: Some(Color::opaque([200, 0, 0])),
+                ..SeriesLook::default()
+            },
+        );
+        source.series.order = vec!["site-b".into()];
+        let visual = PlotVisual {
+            width: 672,
+            height: 480,
+            dpi: 300,
+            legend_size: 9,
+            resize_preview: false,
+            ..PlotVisual::default()
+        };
+        let canvas = PlotCanvas {
+            minor_grid: true,
+            ..PlotCanvas::default()
+        };
+        let preset = StylePreset::new(&source, &visual, &canvas);
+        assert!(preset.style.title.text.is_empty());
+        assert!(preset.style.x_axis.title_text.is_none());
+        assert!(preset.style.y_axis.tick_labels.is_empty());
+        assert!(preset.style.series.each.is_empty() && preset.style.series.order.is_empty());
+        assert_eq!(preset.style.series.palette, Palette::Greyscale);
+        // Saved and read back whole.
+        let saved: StylePreset = serde_json::from_str(&serde_json::to_string(&preset)?)?;
+        assert_eq!(saved, preset);
+
+        // Another plot, with words of its own.
+        let mut plot = PlotSettings::default();
+        plot.style.title.text = "Living room".into();
+        plot.style.y_axis.title_text = Some("PM2.5".into());
+        plot.style.series.order = vec!["room-2".into()];
+        plot.style.x_axis.labels.italic = true;
+        plot.visual.resize_preview = true;
+        let mut applied = plot.clone();
+        let edit = PlotEdit::Look {
+            preset: Box::new(preset.clone()),
+            size: true,
+        };
+        edit.validate()?;
+        edit.apply(&mut applied);
+        assert_eq!(edit.label(), "Apply a style preset");
+        // The preset's look replaces the plot's, its italic labels included.
+        assert_eq!(applied.style.x_axis.labels, source.x_axis.labels);
+        assert_eq!(applied.style.series.palette, Palette::Greyscale);
+        assert_eq!(applied.style.canvas, source.canvas);
+        assert_eq!(applied.canvas, canvas);
+        assert_eq!((applied.visual.width, applied.visual.dpi), (672, 300));
+        assert_eq!(applied.visual.legend_size, 9);
+        // The plot keeps its words, and its own preview setting.
+        assert_eq!(applied.style.title.text, "Living room");
+        assert_eq!(applied.style.y_axis.title_text.as_deref(), Some("PM2.5"));
+        assert_eq!(applied.style.series.order, ["room-2"]);
+        assert!(applied.style.x_axis.title_text.is_none());
+        assert!(applied.visual.resize_preview);
+
+        // Without the size, the plot keeps its canvas size and DPI.
+        let mut kept = plot.clone();
+        PlotEdit::Look {
+            preset: Box::new(preset.clone()),
+            size: false,
+        }
+        .apply(&mut kept);
+        assert_eq!(
+            (kept.visual.width, kept.visual.height, kept.visual.dpi),
+            (plot.visual.width, plot.visual.height, plot.visual.dpi)
+        );
+        assert_eq!(kept.visual.legend_size, 9);
+
+        // A preset that could not be drawn is refused.
+        let broken = PlotEdit::Look {
+            preset: Box::new(StylePreset {
+                visual: PlotVisual {
+                    dpi: 1000,
+                    ..PlotVisual::default()
+                },
+                ..preset
+            }),
+            size: true,
+        };
+        assert!(broken.validate().is_err());
+        Ok(())
     }
 }

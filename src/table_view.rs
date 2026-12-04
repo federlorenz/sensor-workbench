@@ -757,7 +757,7 @@ impl StepSection {
                 PlotEdit::Canvas { .. } => Self::PlotCanvas,
                 PlotEdit::Components { .. } => Self::PlotComponents,
                 PlotEdit::Panel { .. } => Self::PlotPanel,
-                PlotEdit::Style { .. } => Self::PlotStyle,
+                PlotEdit::Style { .. } | PlotEdit::Look { .. } => Self::PlotStyle,
             },
         }
     }
