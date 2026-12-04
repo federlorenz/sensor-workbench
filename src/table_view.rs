@@ -589,6 +589,30 @@ pub struct CompletenessScreen {
 }
 
 pub const WINDOW_START: &str = "window_start";
+/// The columns an aggregation by events gives for each event.
+pub const EVENT_START: &str = "event_start";
+pub const EVENT_END: &str = "event_end";
+pub const EVENT_DURATION: &str = "event_duration";
+
+/// How an aggregation by events finds them, as the Events plot does: an
+/// event starts where a reading rises above `level` after at least
+/// `gap_minutes` with none above it, and ends at its last reading above the
+/// level before such a quiet stretch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventRule {
+    /// The column whose readings rise above the level.
+    pub column: String,
+    pub level: f64,
+    pub gap_minutes: u32,
+    /// Events shorter than this, from first to last reading above the
+    /// level, are left out.
+    #[serde(default)]
+    pub minimum_minutes: u32,
+    /// The datetime column that puts readings in time order.
+    pub time: String,
+}
+
+impl Eq for EventRule {}
 
 /// The heading a column is shown under: built-in columns by name, others as
 /// they are called.
@@ -599,6 +623,9 @@ pub fn heading(field: &str) -> &str {
         "length" => "Length",
         "elapsed" => "Elapsed",
         WINDOW_START => "Window start",
+        EVENT_START => "Event start",
+        EVENT_END => "Event end",
+        EVENT_DURATION => "Event duration",
         "source" => "Source",
         crate::model::IDENTIFIER => crate::model::IDENTIFIER,
         _ => field,
@@ -636,6 +663,10 @@ pub struct Aggregation {
     pub calendar: Option<CalendarGrouping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completeness: Option<CompletenessScreen>,
+    /// One row per event, such as each time PM2.5 rose above a level, in
+    /// place of time windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Box<EventRule>>,
     /// Saved aggregations written before time bases were introduced use UTC.
     #[serde(default = "TimeBasis::legacy_utc")]
     pub time_basis: TimeBasis,
@@ -694,6 +725,11 @@ impl Aggregation {
             .iter()
             .cloned()
             .chain(self.time.iter().map(|_| WINDOW_START.to_owned()))
+            .chain(
+                self.events
+                    .iter()
+                    .flat_map(|_| [EVENT_START, EVENT_END, EVENT_DURATION].map(str::to_owned)),
+            )
             .chain(self.calendar_fields().map(str::to_owned))
             .chain(self.statistic_fields().map(|(name, _)| name))
     }
@@ -719,6 +755,20 @@ impl Aggregation {
         }
         if let Some(bin) = &self.time {
             ensure!(bin.amount > 0, "Time bin width must be positive");
+        }
+        if let Some(events) = &self.events {
+            ensure!(
+                self.time.is_none() && self.calendar.is_none(),
+                "Aggregate by events or by time windows and calendar parts, not both"
+            );
+            ensure!(
+                self.completeness.is_none() && !self.statistics.contains(&Statistic::Completeness),
+                "Completeness does not apply to events"
+            );
+            ensure!(
+                events.level.is_finite(),
+                "Enter the level readings rise above to start an event"
+            );
         }
         if let Some(calendar) = &self.calendar {
             ensure!(

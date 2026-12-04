@@ -37,6 +37,16 @@ Groups with a single reading leave `std`, `se` and `ci` empty. Statistics of dur
 
 To do that, aggregate twice: first by `household` (and the condition, such as `period`) for the mean of each, then, in a second **Aggregate** step, by the condition alone with `mean` and `ci` of those household means.
 
+## Events
+
+Tick **Events** to make one row per event instead of per time window: each time a column rose above a level, such as each cooking episode or each exceedance. Choose the column under **When**, the level it **rises above**, how long readings must stay at or below it before a rise starts a new event (**after … at or below it**), and optionally how long an event must last.
+
+Events are found as the **Events** plot finds them, so the two agree: an event starts at a reading above the level that follows one at or below it, with no reading above it in the quiet time before. A rise sooner than that continues the event before. An event ends at its last reading above the level, and a rise at a source's very first readings is not counted, since what came before is unknown.
+
+Each source's readings are searched on their own, in time order. Each row has the **Group by** columns (group by `identifier` for a row per monitor's event, or by `household`), **Event start**, **Event end** and **Event duration**, then the chosen statistics of the value columns over the readings from the event's start to its end, including any below the level in between. Group by `identifier` and choose `max` and `mean` of PM2.5 for each event's peak and mean, or `count` for its readings.
+
+The result is a table like any other aggregation's: filter it by **Event duration**, plot each event's peak, or aggregate again by household with `count` of events or `mean` of their durations. Durations are real time, also across a change of the clocks, and the start and end are shown on the table's clock.
+
 ## Lining up deployments
 
 **Time bins** also take **Elapsed** as the time column: bins count from each source's first reading, so 1-hour bins give the mean in each hour of every deployment, lined up from their starts, whenever they began. **Window start** is then a duration. Calendar parts and completeness need a datetime.

@@ -287,6 +287,7 @@ fn matches_that_cannot_apply_say_why() -> anyhow::Result<()> {
             time: None,
             calendar: None,
             completeness: None,
+            events: None,
         },
     })?;
     let mean = format!("{PM}_mean");

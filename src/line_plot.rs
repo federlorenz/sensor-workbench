@@ -1236,6 +1236,7 @@ mod tests {
                 time: None,
                 calendar: None,
                 completeness: None,
+                events: None,
                 time_basis: Default::default(),
             },
         })?;
@@ -1355,6 +1356,7 @@ mod tests {
                 }),
                 calendar: None,
                 completeness: None,
+                events: None,
             },
         })?;
         let table = history.settings()?;
@@ -1483,6 +1485,7 @@ mod tests {
                     components: vec![CalendarComponent::HourOfDay],
                 }),
                 completeness: None,
+                events: None,
             },
         })?;
         let table = history.settings()?;
@@ -1615,6 +1618,7 @@ mod tests {
                     components: vec![CalendarComponent::Weekday, CalendarComponent::HourOfDay],
                 }),
                 completeness: None,
+                events: None,
             },
         })?;
         let table = history.settings()?;
