@@ -342,7 +342,7 @@ enum Unsaved {
     OpenDemo,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DatasetDialog {
     Scan,
     Import,
@@ -438,6 +438,7 @@ mod plot_render;
 mod reference_renders;
 mod scan_dialogs;
 mod shared_plots;
+mod shortcuts;
 mod source_table;
 mod table_controls;
 mod table_grid;
@@ -1674,6 +1675,7 @@ impl eframe::App for Desktop {
             || self.table_controls.dialog.is_some()
             || self.figures.dialog.is_some()
             || self.source_table.modal_open();
+        self.keyboard_shortcuts(ctx, modal_open);
         self.menu_bar(ctx, modal_open);
         match self.metadata_request.take() {
             Some(MetadataRequest::Export) => self.export_metadata(parent),

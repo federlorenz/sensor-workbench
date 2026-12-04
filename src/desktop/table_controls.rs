@@ -388,11 +388,11 @@ pub(super) fn history_buttons(
         ui,
         idle && history.is_some_and(|h| h.cursor() > 0),
         egui::include_image!("../../assets/phosphor/arrow-u-up-left.png"),
-        "Undo",
+        &super::shortcuts::with_shortcut(ui.ctx(), "Undo", &super::shortcuts::UNDO),
     );
     let label = match blocked {
         Some((index, reason)) => format!("Redo: step {} cannot be applied. {reason}", index + 1),
-        None => "Redo".to_owned(),
+        None => super::shortcuts::with_shortcut(ui.ctx(), "Redo", &super::shortcuts::REDO),
     };
     let redo = toolbar_icon(
         ui,
@@ -951,7 +951,7 @@ impl Desktop {
                     ui,
                     idle && figure.is_some_and(|history| history.cursor() > 0),
                     egui::include_image!("../../assets/phosphor/arrow-u-up-left.png"),
-                    "Undo",
+                    &super::shortcuts::with_shortcut(ui.ctx(), "Undo", &super::shortcuts::UNDO),
                 ) {
                     figure_action = Some(super::combined_view::FigureAction::Undo);
                 }
@@ -959,7 +959,7 @@ impl Desktop {
                     ui,
                     idle && figure.is_some_and(|history| history.cursor() < history.edits().len()),
                     egui::include_image!("../../assets/phosphor/arrow-u-up-right.png"),
-                    "Redo",
+                    &super::shortcuts::with_shortcut(ui.ctx(), "Redo", &super::shortcuts::REDO),
                 ) {
                     figure_action = Some(super::combined_view::FigureAction::Redo);
                 }

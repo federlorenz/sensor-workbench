@@ -31,7 +31,7 @@ The app has a small demo built in: particle monitors logging PM2.5 and temperatu
 
 Every change to a view, from a filter to a plot's legend, is a **step**. Nothing changes the imported readings: a view is its steps applied to them, so you can always go back.
 
-- **Undo** and **Redo** move through the steps, in the left sidebar for table steps and the right sidebar for plot steps.
+- **Undo** and **Redo** move through the steps, in the left sidebar for table steps and the right sidebar for plot steps. **Ctrl+Z** undoes and **Ctrl+Shift+Z** (or **Ctrl+Y**) redoes the shown view's or figure's last step; on a Mac, use **Cmd**. While you type in a field, they undo the typing instead.
 - **History** lists the steps: click one to go back to just before it, or × to remove it. **Redo all** brings back every undone step.
 - After an **Undo**, a new step replaces the next one and keeps those after it, so you can change a step in the middle and keep the rest.
 - **Break history** makes the current state the first step, for a long history you no longer need.
@@ -39,7 +39,7 @@ Every change to a view, from a filter to a plot's legend, is a **step**. Nothing
 
 ## Saving and coming back
 
-**Dataset → Save dataset** writes one `.swb` file with the readings, the metadata, your edits and your saved views. **Dataset → Open dataset** opens it again, here or on another computer, without the original logfiles. The app asks before closing a dataset with unsaved changes.
+**Dataset → Save dataset** writes one `.swb` file with the readings, the metadata, your edits and your saved views. **Dataset → Open dataset** opens it again, here or on another computer, without the original logfiles. The app asks before closing a dataset with unsaved changes. **Ctrl+S** (**Cmd+S** on a Mac) saves the dataset, asking where as the menu does, and **Ctrl+O** opens one.
 
 ## More detail
 
