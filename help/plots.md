@@ -43,6 +43,16 @@ Long logs draw quickly: each line keeps only the readings that change what a pix
 - **All series** sets the palette (**Default**, **Okabe–Ito** for colour vision deficiency, **Greyscale**, **Viridis**) and the line width, marker and opacity every series starts from; **Each series** sets one series' colour and legend name.
 - Typed text takes `\n` for a new line and `²` for a character by its code, so `PM₂.₅` gives PM₂.₅.
 
+### Style presets
+
+**Style presets**, at the top of **Style**, give plots and figures the same look, such as one for a journal's figures:
+
+- **Save this plot's look as** keeps the applied look under a name: fonts, text sizes, colours, the palette, lines, gridlines, number and date formats, and the canvas size and DPI. A name already used is replaced.
+- Choose a preset and **Apply** gives the plot that look, as one step that **Undo** takes back. Untick **Canvas size and DPI too** to keep the plot's own size.
+- The plot keeps its own words: its title, axis titles, tick label wording, and each series' own colour, name and order.
+- Combined figures have the same presets under their **Style**.
+- Presets are kept with the app, not the dataset, so every dataset can use them. **Delete** forgets one; plots it was applied to keep their look.
+
 ## Exporting
 
 **Export** in the right sidebar saves the plot as applied: **PNG…** at the DPI set under **Visual**, or **SVG…** for editing in a drawing program. The default is 640 × 480 at 100 DPI, in DejaVu Sans with Matplotlib's colours. The preview on screen fits the pane; exports use the canvas size.

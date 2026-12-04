@@ -58,6 +58,7 @@ pub fn launch() -> eframe::Result {
             let mut desktop = Desktop {
                 background: background::KeptViews::new(settings.background_limit()),
                 app_settings: settings,
+                style_presets: style_presets::StylePresets::load(),
                 ..Desktop::default()
             };
             desktop.use_user_folders();
@@ -440,6 +441,7 @@ mod scan_dialogs;
 mod shared_plots;
 mod shortcuts;
 mod source_table;
+mod style_presets;
 mod table_controls;
 mod table_grid;
 mod table_rows;
@@ -594,6 +596,9 @@ struct Desktop {
     /// Tables and plots of views not on screen, kept to show them at once.
     background: background::KeptViews<background::Kept>,
     app_settings: app_settings::AppSettings,
+    /// Looks saved to give plots and figures, kept with the app.
+    style_presets: style_presets::StylePresets,
+    preset_form: style_presets::PresetForm,
     show_memory_settings: bool,
     /// Whether a view's next step to redo fits, for its history and the
     /// source revision; checked once per change, not every frame.
@@ -766,6 +771,8 @@ impl Default for Desktop {
                 app_settings::AppSettings::default().background_limit(),
             ),
             app_settings: app_settings::AppSettings::default(),
+            style_presets: Default::default(),
+            preset_form: Default::default(),
             show_memory_settings: false,
             redo_check: Default::default(),
             insert_steps: false,

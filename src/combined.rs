@@ -238,6 +238,12 @@ pub enum FigureEdit {
     Style {
         style: Box<crate::plot_style::PlotStyle>,
     },
+    /// A style preset's look, laid over the figure's style, canvas and
+    /// visual settings, and over its size and resolution when `size` is set.
+    Look {
+        preset: Box<crate::plot_view::StylePreset>,
+        size: bool,
+    },
 }
 
 impl FigureEdit {
@@ -249,6 +255,7 @@ impl FigureEdit {
             Self::Visual { .. } => "Set figure appearance",
             Self::Canvas { .. } => "Set figure canvas",
             Self::Style { .. } => "Set figure style",
+            Self::Look { .. } => "Apply a style preset",
         }
     }
 
@@ -287,6 +294,7 @@ impl FigureEdit {
             }
             Self::Visual { visual } => visual.validate(),
             Self::Style { style } => style.validate(),
+            Self::Look { preset, .. } => preset.validate(),
             Self::Options { .. } | Self::Canvas { .. } => Ok(()),
         }
     }
@@ -299,6 +307,11 @@ impl FigureEdit {
             Self::Visual { visual } => settings.visual.clone_from(visual),
             Self::Canvas { canvas } => settings.canvas.clone_from(canvas),
             Self::Style { style } => settings.style.clone_from(style),
+            Self::Look { preset, size } => {
+                settings.style = preset.style_over(&settings.style);
+                settings.visual = preset.visual_over(&settings.visual, *size);
+                settings.canvas.clone_from(&preset.canvas);
+            }
         }
     }
 }

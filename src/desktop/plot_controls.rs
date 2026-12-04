@@ -142,7 +142,7 @@ impl Section {
             PlotEdit::Components { .. } => Self::Components,
             PlotEdit::Axes { .. } => Self::Axes,
             PlotEdit::References { .. } => Self::References,
-            PlotEdit::Style { .. } => Self::Style,
+            PlotEdit::Style { .. } | PlotEdit::Look { .. } => Self::Style,
         }
     }
 }
@@ -184,6 +184,11 @@ impl Controls {
                 self.draft.references.clone_from(&settings.references);
             }
             PlotEdit::Style { .. } => self.draft.style.clone_from(&settings.style),
+            PlotEdit::Look { .. } => {
+                self.draft.style.clone_from(&settings.style);
+                self.draft.visual.clone_from(&settings.visual);
+                self.draft.canvas.clone_from(&settings.canvas);
+            }
         }
         self.applied = settings;
     }
@@ -1213,6 +1218,8 @@ impl Desktop {
             .entry(view)
             .or_insert_with(|| Controls::new(history.plot_settings()));
         let display = &mut self.plot_display;
+        let (presets, preset_form) = (&mut self.style_presets, &mut self.preset_form);
+        let mut preset_message = None;
         let panel_titles = display.panel_keys(view);
         let panel_space = display.panel_space(view);
         let legend_series = display.legend_series(view, controls.draft.style.series.palette);
@@ -1472,6 +1479,28 @@ impl Desktop {
                         })
                     } else if section == Style {
                         let applied = &controls.applied;
+                        let preset_edit = match super::style_presets::preset_controls(
+                            ui,
+                            preset_form,
+                            presets,
+                            super::style_presets::Look {
+                                style: &applied.style,
+                                visual: &applied.visual,
+                                canvas: &applied.canvas,
+                            },
+                            "plot",
+                            idle,
+                        ) {
+                            Some(super::style_presets::PresetOutcome::Apply(preset, size)) => {
+                                Some(PlotEdit::Look { preset, size })
+                            }
+                            Some(other) => {
+                                preset_message = Some(other);
+                                None
+                            }
+                            None => None,
+                        };
+                        ui.separator();
                         let context = style_editor::StyleContext {
                             plot_type: applied.general.plot_type,
                             time_x: time_x && applied.general.plot_type == PlotType::Line,
@@ -1538,6 +1567,7 @@ impl Desktop {
                             })
                         })
                         .inner
+                        .or(preset_edit)
                     } else if section == Visual {
                         visual_controls(ui, &mut controls.draft.visual);
                         let valid = controls.draft.visual.validate();
@@ -1616,6 +1646,9 @@ impl Desktop {
                     None => {}
                 }
             }
+        }
+        if let Some(message) = preset_message {
+            self.preset_message(message);
         }
         if let Some(steps) = steps_action {
             self.run_steps_action(view, steps);

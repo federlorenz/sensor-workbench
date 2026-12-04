@@ -55,7 +55,7 @@ impl FigureSection {
             FigureEdit::Legend { .. } => Self::Legend,
             FigureEdit::Visual { .. } => Self::Visual,
             FigureEdit::Canvas { .. } => Self::Canvas,
-            FigureEdit::Style { .. } => Self::Style,
+            FigureEdit::Style { .. } | FigureEdit::Look { .. } => Self::Style,
         }
     }
 }
@@ -855,6 +855,8 @@ impl Desktop {
         let revision_id = self.revision.as_ref().map(|revision| revision.id.clone());
         let idle = self.job.is_none();
         let figures = &mut self.figures;
+        let (presets, preset_form) = (&mut self.style_presets, &mut self.preset_form);
+        let mut preset_message = None;
         let controls = figures
             .controls
             .entry(view)
@@ -1234,6 +1236,25 @@ impl Desktop {
                 }
                 Style => {
                     let applied = &controls.applied;
+                    match super::style_presets::preset_controls(
+                        ui,
+                        preset_form,
+                        presets,
+                        super::style_presets::Look {
+                            style: &applied.style,
+                            visual: &applied.visual,
+                            canvas: &applied.canvas,
+                        },
+                        "figure",
+                        idle,
+                    ) {
+                        Some(super::style_presets::PresetOutcome::Apply(preset, size)) => {
+                            action = Some(FigureAction::Apply(FigureEdit::Look { preset, size }));
+                        }
+                        Some(other) => preset_message = Some(other),
+                        None => {}
+                    }
+                    ui.separator();
                     let overlay = applied.options.mode == FigureMode::Overlay;
                     let parts: Vec<&PreparedPart> = figures
                         .drawn
@@ -1430,6 +1451,9 @@ impl Desktop {
             if let Err(error) = result {
                 self.show_error(error);
             }
+        }
+        if let Some(message) = preset_message {
+            self.preset_message(message);
         }
         if let Some(action) = action {
             if let Err(error) = self.apply_figure_action(view, action) {
