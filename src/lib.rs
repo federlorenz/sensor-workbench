@@ -10,6 +10,7 @@ pub use dataset::Dataset;
 pub mod ingest;
 pub mod length;
 pub mod line_plot;
+pub mod lookup;
 pub mod metadata;
 pub mod model;
 pub mod plot_style;

@@ -29,6 +29,7 @@ pub(super) struct ColumnControls {
     cast_field: String,
     cast_to: Option<ColumnCast>,
     window: WindowForm,
+    pub(super) join: super::join_form::JoinForm,
     #[serde(skip)]
     assist: CalculationAssist,
 }
@@ -103,15 +104,15 @@ impl Drop for PreviewJob {
     }
 }
 
-/// What the calculation form needs to check and preview an expression:
-/// the table it would apply to, and the dataset to read it from.
-pub(super) struct CalculationTable<'a> {
+/// What a form needs to check or preview a step on the table: the table
+/// the step would apply to, and the dataset to read it from.
+pub(super) struct TableContext<'a> {
     pub revision: &'a Arc<Revision>,
     pub settings: &'a TableSettings,
     /// Changes whenever the table does, so a check made for another table
     /// is made again.
     pub version: TableVersion,
-    /// The view's columns, to insert into the expression.
+    /// The columns a form offers.
     pub columns: &'a [String],
     pub workspace: &'a std::path::Path,
     /// Kept alive while a preview reads the dataset.
@@ -195,6 +196,7 @@ impl ColumnControls {
                 self.cast_to = None;
             }
             ColumnEdit::Window { .. } => self.window = WindowForm::default(),
+            ColumnEdit::Join { .. } => self.join.reset(),
         }
     }
 
@@ -236,7 +238,7 @@ impl ColumnControls {
         &mut self,
         ui: &mut egui::Ui,
         idle: bool,
-        table: &CalculationTable<'_>,
+        table: &TableContext<'_>,
     ) -> Option<(String, String)> {
         ui.label("Output column name");
         ui.text_edit_singleline(&mut self.calculation_name);
@@ -332,7 +334,7 @@ impl ColumnControls {
     /// gives; checked again only when the expression or table changes.
     fn check(
         &mut self,
-        table: &CalculationTable<'_>,
+        table: &TableContext<'_>,
         expression: &str,
     ) -> Option<Result<ColumnKind, String>> {
         if expression.is_empty() {
@@ -386,7 +388,7 @@ impl ColumnControls {
 
     fn start_preview(
         &mut self,
-        table: &CalculationTable<'_>,
+        table: &TableContext<'_>,
         made_for: (String, String, TableVersion),
     ) {
         let (name, expression, _) = made_for.clone();
