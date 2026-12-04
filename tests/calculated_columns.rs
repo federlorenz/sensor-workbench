@@ -461,6 +461,7 @@ fn calculations_on_measurements_give_a_value_per_reading() -> anyhow::Result<()>
             calendar: None,
             completeness: None,
             events: None,
+            threshold: None,
         },
     })?;
     let index = ViewIndex::new(&cache, &revision, &aggregated.settings()?)?;

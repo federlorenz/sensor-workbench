@@ -376,10 +376,18 @@ pub enum Statistic {
     /// there, in percent: each monitor is expected to read at its cadence
     /// from its first reading to its last.
     Completeness,
+    /// The mean with each reading weighted by the time it stands for: until
+    /// its source's next reading, at most twice the source's usual interval.
+    TwMean,
+    /// How long readings were above the aggregation's threshold, with each
+    /// reading standing for time as in `TwMean`.
+    TimeAbove,
+    /// The share of that time above the threshold, in percent.
+    PctAbove,
 }
 
 impl Statistic {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 16] = [
         Self::Mean,
         Self::Sum,
         Self::Min,
@@ -393,6 +401,9 @@ impl Statistic {
         Self::CiLow,
         Self::CiHigh,
         Self::Completeness,
+        Self::TwMean,
+        Self::TimeAbove,
+        Self::PctAbove,
     ];
 
     pub fn name(self) -> &'static str {
@@ -410,7 +421,16 @@ impl Statistic {
             Self::CiLow => "ci_low",
             Self::CiHigh => "ci_high",
             Self::Completeness => "completeness",
+            Self::TwMean => "twmean",
+            Self::TimeAbove => "time_above",
+            Self::PctAbove => "pct_above",
         }
+    }
+
+    /// Whether this statistic weights readings by the time they stand for,
+    /// which needs each source's readings in time order.
+    pub fn is_timed(self) -> bool {
+        matches!(self, Self::TwMean | Self::TimeAbove | Self::PctAbove)
     }
 
     /// The kind of this statistic of values of kind `input`: statistics of
@@ -418,7 +438,8 @@ impl Statistic {
     pub(crate) fn field_kind(self, input: FieldKind) -> FieldKind {
         match self {
             Self::Count => FieldKind::Record,
-            Self::Completeness => FieldKind::Number,
+            Self::Completeness | Self::PctAbove => FieldKind::Number,
+            Self::TimeAbove => FieldKind::Duration,
             _ if input == FieldKind::Duration => FieldKind::Duration,
             _ => FieldKind::Number,
         }
@@ -653,7 +674,7 @@ impl TimeBasis {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Aggregation {
     pub group_by: Vec<String>,
     pub values: Vec<String>,
@@ -667,6 +688,9 @@ pub struct Aggregation {
     /// place of time windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Box<EventRule>>,
+    /// The level `time_above` and `pct_above` count readings above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
     /// Saved aggregations written before time bases were introduced use UTC.
     #[serde(default = "TimeBasis::legacy_utc")]
     pub time_basis: TimeBasis,
@@ -677,6 +701,8 @@ pub struct Aggregation {
     )]
     pub confidence: u8,
 }
+
+impl Eq for Aggregation {}
 
 impl Aggregation {
     pub const DEFAULT_CONFIDENCE: u8 = 95;
@@ -755,6 +781,16 @@ impl Aggregation {
         }
         if let Some(bin) = &self.time {
             ensure!(bin.amount > 0, "Time bin width must be positive");
+        }
+        if self
+            .statistics
+            .iter()
+            .any(|statistic| matches!(statistic, Statistic::TimeAbove | Statistic::PctAbove))
+        {
+            ensure!(
+                self.threshold.is_some_and(f64::is_finite),
+                "Enter the level time_above and pct_above count readings above"
+            );
         }
         if let Some(events) = &self.events {
             ensure!(

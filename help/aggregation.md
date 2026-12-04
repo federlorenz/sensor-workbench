@@ -29,6 +29,12 @@ The demo view above groups by site in 1-hour bins of **Datetime**, takes the mea
 - `ci`: a confidence interval for the mean from Student's t, as two columns, such as `particle-monitor_PM2.5_ci95_low` and `_ci95_high`.
 - `completeness`: the share of the readings expected in the row that are there, in percent, from each monitor's logging interval. A monitor that missed nothing reads 100%. Group by `identifier` for it, as each row must be one monitor's readings.
 
+- `twmean`: the time-weighted mean. Each reading counts for the time until its monitor's next reading, up to twice the monitor's usual interval in the row, so a monitor that logged more often, or a burst of readings, does not count more. A reading before a longer gap, and a monitor's last reading in the row, count for the usual interval. With readings evenly spaced it equals `mean`.
+- `time_above`: how long the readings were above the **Threshold**, as a duration, with each reading standing for time as in `twmean`.
+- `pct_above`: the share of that time above the **Threshold**, in percent.
+
+These three need readings, so take them in a first aggregation, not of an aggregated table. With **Events**, they are taken over each event's readings.
+
 Groups with a single reading leave `std`, `se` and `ci` empty. Statistics of durations, such as `elapsed`, are durations, apart from `count`.
 
 ## Independence

@@ -74,6 +74,12 @@ pub(super) fn schema(
             bin.field
         );
     }
+    ensure!(
+        !stage.input.is_aggregated()
+            || !spec.statistics.iter().any(|statistic| statistic.is_timed()),
+        "twmean, time_above and pct_above weight each reading by the time it stands for: \
+         take them of readings, not of an aggregated table"
+    );
     if let Some(rule) = &spec.events {
         let kind = edited::edited_kind(columns, &stage.input, &rule.column)?;
         ensure!(
@@ -294,6 +300,77 @@ struct Measures {
 struct ExtraMeasures {
     samples: Option<Vec<f64>>,
     variance: Option<Variance>,
+    /// Readings with their times and sources, for statistics weighted by
+    /// the time each reading stands for.
+    timed: Option<Timed>,
+}
+
+struct Timed {
+    /// (source, time in milliseconds, value).
+    readings: Vec<(u32, i64, f64)>,
+    threshold: f64,
+}
+
+impl Timed {
+    fn new(threshold: Option<f64>) -> Self {
+        Self {
+            readings: Vec::new(),
+            threshold: threshold.unwrap_or(f64::NAN),
+        }
+    }
+}
+
+/// The time each reading stands for, in milliseconds, with its value:
+/// until its source's next reading, but at most twice the source's usual
+/// (median) interval; a reading before a longer gap, and a source's last
+/// reading, stand for the usual interval. A source with a single reading
+/// takes the usual interval of the others, and with none known every
+/// reading counts equally.
+fn time_weights(readings: &mut [(u32, i64, f64)]) -> Vec<(f64, f64)> {
+    readings.sort_by_key(|&(source, time, _)| (source, time));
+    let mut sources: Vec<(usize, usize, Option<i64>)> = Vec::new();
+    let mut start = 0;
+    while start < readings.len() {
+        let source = readings[start].0;
+        let end = start + readings[start..].partition_point(|reading| reading.0 == source);
+        let mut intervals: Vec<i64> = readings[start..end]
+            .windows(2)
+            .map(|pair| pair[1].1 - pair[0].1)
+            .filter(|&interval| interval > 0)
+            .collect();
+        let usual = (!intervals.is_empty()).then(|| {
+            let middle = intervals.len() / 2;
+            *intervals.select_nth_unstable(middle).1
+        });
+        sources.push((start, end, usual));
+        start = end;
+    }
+    let mut known: Vec<i64> = sources.iter().filter_map(|&(_, _, usual)| usual).collect();
+    let fallback = (!known.is_empty()).then(|| {
+        let middle = known.len() / 2;
+        *known.select_nth_unstable(middle).1
+    });
+    let mut weighted = Vec::with_capacity(readings.len());
+    for (start, end, usual) in sources {
+        let Some(usual) = usual.or(fallback) else {
+            weighted.extend(
+                readings[start..end]
+                    .iter()
+                    .map(|&(_, _, value)| (1.0, value)),
+            );
+            continue;
+        };
+        for index in start..end {
+            let interval = readings
+                .get(index + 1)
+                .filter(|_| index + 1 < end)
+                .map(|next| next.1 - readings[index].1)
+                .filter(|&interval| interval <= 2 * usual)
+                .unwrap_or(usual);
+            weighted.push((interval as f64, readings[index].2));
+        }
+    }
+    weighted
 }
 
 #[derive(Default)]
@@ -370,6 +447,51 @@ impl Measures {
         }
     }
 
+    /// Add a reading of `source` at `time`, also for time-weighted
+    /// statistics.
+    fn add_timed(&mut self, value: &Value, time: i64, source: u32) {
+        let Some(number) = numeric(value) else {
+            return;
+        };
+        self.add_number(number);
+        if let Some(timed) = self.extra.as_mut().and_then(|extra| extra.timed.as_mut()) {
+            timed.readings.push((source, time, number));
+        }
+    }
+
+    /// A statistic weighted by the time each reading stands for.
+    fn timed_result(&mut self, statistic: Statistic) -> Value {
+        let Some(timed) = self.extra.as_mut().and_then(|extra| extra.timed.as_mut()) else {
+            return Value::Missing;
+        };
+        let threshold = timed.threshold;
+        let weighted = time_weights(&mut timed.readings);
+        let total: f64 = weighted.iter().map(|(weight, _)| weight).sum();
+        if weighted.is_empty() || total <= 0.0 {
+            return Value::Missing;
+        }
+        let above = || {
+            weighted
+                .iter()
+                .filter(|(_, value)| *value > threshold)
+                .map(|(weight, _)| weight)
+                .sum::<f64>()
+        };
+        Value::Number(match statistic {
+            Statistic::TwMean => {
+                weighted
+                    .iter()
+                    .map(|(weight, value)| weight * value)
+                    .sum::<f64>()
+                    / total
+            }
+            // With no time known, the readings above are the time above.
+            Statistic::TimeAbove => above(),
+            Statistic::PctAbove => above() * 100.0 / total,
+            _ => return Value::Missing,
+        })
+    }
+
     #[cfg(test)]
     fn result(&mut self, statistic: Statistic) -> Value {
         self.result_at(
@@ -393,6 +515,9 @@ impl Measures {
         let value = match statistic {
             // Worked out from the row's monitor and window, not its readings.
             Statistic::Completeness => return Value::Missing,
+            Statistic::TwMean | Statistic::TimeAbove | Statistic::PctAbove => {
+                return self.timed_result(statistic)
+            }
             Statistic::Count => return Value::Record(self.count),
             Statistic::Sum => self.sum,
             _ if self.count == 0 => return Value::Missing,
@@ -639,6 +764,22 @@ fn compute(
         .iter()
         .map(&mut include)
         .collect::<Result<Vec<_>>>()?;
+    // Time-weighted statistics need each reading's instant.
+    let timed = spec.statistics.iter().any(|statistic| statistic.is_timed());
+    let reading_time = timed.then(|| {
+        let name = if revision.has_local_time() {
+            "timestamp_utc"
+        } else {
+            "timestamp"
+        };
+        projection
+            .iter()
+            .position(|field| field == name)
+            .unwrap_or_else(|| {
+                projection.push(name.to_owned());
+                projection.len() - 1
+            })
+    });
 
     // Monitoring identity is an input to screening even when hidden from the table.
     let monitor = coverage_time.map(|_| {
@@ -726,16 +867,18 @@ fn compute(
         )
     });
     let new_measure = || Measures {
-        extra: (track_median || track_std).then(|| {
+        extra: (track_median || track_std || timed).then(|| {
             Box::new(ExtraMeasures {
                 samples: track_median.then(Vec::new),
                 variance: track_std.then(Variance::default),
+                timed: timed.then(|| Timed::new(spec.threshold)),
             })
         }),
         ..Measures::default()
     };
     let fresh = || (0..values.len()).map(|_| new_measure()).collect::<Vec<_>>();
     if !input.is_aggregated()
+        && !timed
         && input.column_edits.is_empty()
         && spec.group_by.is_empty()
         && spec.time.is_none()
@@ -769,41 +912,46 @@ fn compute(
     }
     // Batches are read, screened and grouped on all cores, then merged in
     // table order, so the statistics do not depend on the number of cores.
-    let columnar = index.map_column_batches(
-        workspace,
-        revision,
-        |source, columns, len| {
-            let zone = source.filter(|_| local_screen).map(Source::time_zone);
-            let included = screening
-                .as_ref()
-                .map(|(monitor, time, spec, screened)| {
-                    screened.batch(&columns[*monitor], &columns[*time], &spec.interval, zone)
-                })
-                .transpose()?;
-            let grouping = grouped::Grouping {
-                keys: &keys,
-                time: time.zip(spec.time.as_ref()),
-                local_bins: bin_utc.map(|utc| {
-                    let zone = source.map_or(
-                        SourceTimeZone::Fixed(chrono::FixedOffset::east_opt(0).expect("UTC")),
-                        Source::time_zone,
-                    );
-                    (utc, zone)
-                }),
-                calendar: calendar.zip(spec.calendar.as_ref()),
-                values: &values,
-                statistics: &spec.statistics,
-            };
-            grouped::partial(
-                &columns,
-                &index.field_kinds,
-                len,
-                grouping,
-                included.as_deref(),
-            )
-        },
-        |batch| grouped::merge(&mut groups, &fresh, batch, &spec.statistics),
-    );
+    // Time-weighted statistics read rows, which know their source.
+    let columnar = if timed {
+        Err(anyhow::Error::new(columnar::UnsupportedProjection))
+    } else {
+        index.map_column_batches(
+            workspace,
+            revision,
+            |source, columns, len| {
+                let zone = source.filter(|_| local_screen).map(Source::time_zone);
+                let included = screening
+                    .as_ref()
+                    .map(|(monitor, time, spec, screened)| {
+                        screened.batch(&columns[*monitor], &columns[*time], &spec.interval, zone)
+                    })
+                    .transpose()?;
+                let grouping = grouped::Grouping {
+                    keys: &keys,
+                    time: time.zip(spec.time.as_ref()),
+                    local_bins: bin_utc.map(|utc| {
+                        let zone = source.map_or(
+                            SourceTimeZone::Fixed(chrono::FixedOffset::east_opt(0).expect("UTC")),
+                            Source::time_zone,
+                        );
+                        (utc, zone)
+                    }),
+                    calendar: calendar.zip(spec.calendar.as_ref()),
+                    values: &values,
+                    statistics: &spec.statistics,
+                };
+                grouped::partial(
+                    &columns,
+                    &index.field_kinds,
+                    len,
+                    grouping,
+                    included.as_deref(),
+                )
+            },
+            |batch| grouped::merge(&mut groups, &fresh, batch, &spec.statistics),
+        )
+    };
     if let Err(error) = columnar {
         if !error.is::<columnar::UnsupportedProjection>() {
             return Err(error);
@@ -814,6 +962,14 @@ fn compute(
         }
         // Traverse shard selections in source order and reuse the projected batches.
         index.for_each_batch(workspace, revision, |source, rows| {
+            let source_id = source
+                .and_then(|source| {
+                    revision
+                        .sources
+                        .iter()
+                        .position(|other| std::ptr::eq(other, source))
+                })
+                .map_or(0, |index| index as u32);
             let zone = source.filter(|_| local_screen).map(Source::time_zone);
             let bin_zone = source.filter(|_| local_bins).map(Source::time_zone);
             let mut memo = None;
@@ -876,7 +1032,12 @@ fn compute(
                     measurements.iter_mut().zip(&values).enumerate()
                 {
                     if counted.is_none_or(|mask| mask[offset]) {
-                        measurement.add(&row[column]);
+                        match reading_time.map(|slot| &row[slot]) {
+                            Some(Value::Timestamp(at)) => {
+                                measurement.add_timed(&row[column], *at, source_id)
+                            }
+                            _ => measurement.add(&row[column]),
+                        }
                     }
                 }
             }
@@ -1050,6 +1211,7 @@ mod cache_tests {
                 calendar: None,
                 completeness: None,
                 events: None,
+                threshold: None,
             },
         })?;
         let settings = history.settings()?;
@@ -1093,6 +1255,80 @@ mod cache_tests {
 }
 
 #[cfg(test)]
+mod time_weight_tests {
+    use super::*;
+
+    const MIN: i64 = 60_000;
+
+    fn weights(readings: &[(u32, i64, f64)]) -> Vec<(f64, f64)> {
+        let mut readings = readings.to_vec();
+        time_weights(&mut readings)
+    }
+
+    #[test]
+    fn readings_stand_for_the_time_until_the_next() {
+        // Every 10 minutes, then a burst every minute, then a 2-hour gap.
+        let readings: Vec<_> = [0, 10, 20, 21, 22, 23, 143, 153]
+            .iter()
+            .map(|&m| (1, m * MIN, m as f64))
+            .collect();
+        let found: Vec<f64> = weights(&readings)
+            .iter()
+            .map(|(w, _)| w / MIN as f64)
+            .collect();
+        // The usual interval is the median, 10 minutes: the reading before
+        // the gap and the last stand for 10.
+        assert_eq!(found, [10.0, 10.0, 1.0, 1.0, 1.0, 10.0, 10.0, 10.0]);
+    }
+
+    #[test]
+    fn single_readings_take_the_others_usual_interval() {
+        let readings = [(1, 0, 1.0), (1, 5 * MIN, 2.0), (2, 7 * MIN, 3.0)];
+        let found: Vec<f64> = weights(&readings)
+            .iter()
+            .map(|(w, _)| w / MIN as f64)
+            .collect();
+        assert_eq!(found, [5.0, 5.0, 5.0]);
+        // With no interval known at all, readings count equally.
+        assert_eq!(
+            weights(&[(1, 0, 4.0), (2, 0, 6.0)]),
+            [(1.0, 4.0), (1.0, 6.0)]
+        );
+    }
+
+    #[test]
+    fn time_weighted_statistics() {
+        let mut measures = Measures {
+            extra: Some(Box::new(ExtraMeasures {
+                samples: None,
+                variance: None,
+                timed: Some(Timed::new(Some(15.0))),
+            })),
+            ..Measures::default()
+        };
+        // 10 for an hour at one reading a minute, then 30 once, an hour on.
+        for minute in 0..60 {
+            measures.add_timed(&Value::Number(10.0), minute * MIN, 7);
+        }
+        measures.add_timed(&Value::Number(30.0), 60 * MIN, 7);
+        // 61 readings: the plain mean is barely above 10; each stands for a
+        // minute, so the time-weighted mean is the same here.
+        let Value::Number(twmean) = measures.result(Statistic::TwMean) else {
+            panic!()
+        };
+        assert!((twmean - (600.0 + 30.0) / 61.0).abs() < 1e-12);
+        assert_eq!(
+            measures.result(Statistic::TimeAbove),
+            Value::Number(MIN as f64)
+        );
+        let Value::Number(share) = measures.result(Statistic::PctAbove) else {
+            panic!()
+        };
+        assert!((share - 100.0 / 61.0).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
 mod interval_tests {
     use super::*;
 
@@ -1101,6 +1337,7 @@ mod interval_tests {
             extra: Some(Box::new(ExtraMeasures {
                 samples: None,
                 variance: Some(Variance::default()),
+                timed: None,
             })),
             ..Measures::default()
         };
@@ -1152,6 +1389,7 @@ mod interval_tests {
                 extra: Some(Box::new(ExtraMeasures {
                     samples: Some(Vec::new()),
                     variance: None,
+                    timed: None,
                 })),
                 ..Measures::default()
             };

@@ -288,6 +288,7 @@ fn matches_that_cannot_apply_say_why() -> anyhow::Result<()> {
             calendar: None,
             completeness: None,
             events: None,
+            threshold: None,
         },
     })?;
     let mean = format!("{PM}_mean");

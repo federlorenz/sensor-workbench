@@ -50,6 +50,7 @@ fn main() -> Result<()> {
                 calendar: None,
                 completeness: None,
                 events: None,
+                threshold: None,
             },
         })?,
         _ => bail!("{usage}"),

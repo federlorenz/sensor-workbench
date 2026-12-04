@@ -2278,6 +2278,7 @@ mod tests {
                 minimum_percent: 75,
             }),
             events: None,
+            threshold: None,
         };
         let raw = view("Raw CO", None, line("timestamp", co), true);
         let hourly = view(

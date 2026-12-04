@@ -1193,6 +1193,7 @@ mod tests {
                 }),
                 completeness: None,
                 events: None,
+                threshold: None,
             },
         };
         let figures = [
