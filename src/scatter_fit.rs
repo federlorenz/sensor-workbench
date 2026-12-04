@@ -185,6 +185,48 @@ impl Agreement {
     }
 }
 
+/// How far Y is from X, such as a sensor from a reference instrument:
+/// the mean difference Y − X (bias), the mean absolute difference (MAE)
+/// and the root mean square difference (RMSE).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ErrorMetrics {
+    pub bias: f64,
+    pub mae: f64,
+    pub rmse: f64,
+    pub count: usize,
+}
+
+impl ErrorMetrics {
+    /// From the points with finite coordinates; None without any.
+    pub fn new(points: &[(f64, f64)]) -> Option<Self> {
+        let differences: Vec<f64> = points
+            .iter()
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .map(|(x, y)| y - x)
+            .collect();
+        if differences.is_empty() {
+            return None;
+        }
+        let n = differences.len() as f64;
+        Some(Self {
+            bias: differences.iter().sum::<f64>() / n,
+            mae: differences.iter().map(|d| d.abs()).sum::<f64>() / n,
+            rmse: (differences.iter().map(|d| d * d).sum::<f64>() / n).sqrt(),
+            count: differences.len(),
+        })
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "Y − X: bias = {}, MAE = {}, RMSE = {}, n = {}",
+            significant(self.bias),
+            significant(self.mae),
+            significant(self.rmse),
+            self.count
+        )
+    }
+}
+
 /// Bland–Altman coordinates: the mean of X and Y, and Y − X.
 pub fn agreement_point((x, y): (f64, f64)) -> (f64, f64) {
     ((x + y) / 2.0, y - x)
@@ -301,5 +343,20 @@ mod tests {
         assert_eq!(significant_figures(21.3456, 3), "21.3");
         assert_eq!(significant_figures(1234.6, 3), "1235");
         assert_eq!(significant_figures(-0.04567, 2), "−0.046");
+    }
+
+    #[test]
+    fn error_metrics_of_y_against_x() {
+        // Differences 1, −1, 3: bias 1, MAE 5/3, RMSE √(11/3).
+        let points = [(0.0, 1.0), (2.0, 1.0), (4.0, 7.0), (f64::NAN, 3.0)];
+        let errors = ErrorMetrics::new(&points).unwrap();
+        assert_eq!((errors.bias, errors.count), (1.0, 3));
+        assert!((errors.mae - 5.0 / 3.0).abs() < 1e-12);
+        assert!((errors.rmse - (11.0f64 / 3.0).sqrt()).abs() < 1e-12);
+        assert_eq!(
+            errors.summary(),
+            "Y − X: bias = 1, MAE = 1.667, RMSE = 1.915, n = 3"
+        );
+        assert!(ErrorMetrics::new(&[(f64::NAN, 1.0)]).is_none());
     }
 }

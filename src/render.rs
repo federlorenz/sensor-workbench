@@ -1269,6 +1269,7 @@ struct Scatter {
     moved: Option<Vec<(f64, f64)>>,
     fit: Option<LinearFit>,
     agreement: Option<Agreement>,
+    errors: Option<crate::scatter_fit::ErrorMetrics>,
     /// The X range of the points, which a fitted line spans.
     x_span: (f64, f64),
 }

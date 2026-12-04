@@ -382,6 +382,9 @@ pub struct PlotComponents {
     pub fit: ScatterFit,
     /// Write each fit's equation, R² and count in the plot.
     pub fit_summary: bool,
+    /// Write each group's bias, mean absolute error and root mean square
+    /// error of Y − X in the plot, such as a sensor against a reference.
+    pub error_metrics: bool,
     /// What each heatmap cell's colour shows of the readings in it.
     pub cell_statistic: BarStatistic,
     pub colormap: Colormap,
@@ -430,6 +433,7 @@ impl Default for PlotComponents {
             identity_line: false,
             fit: ScatterFit::default(),
             fit_summary: true,
+            error_metrics: false,
             cell_statistic: BarStatistic::default(),
             colormap: Colormap::default(),
             color_min: String::new(),

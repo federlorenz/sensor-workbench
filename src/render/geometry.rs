@@ -464,6 +464,11 @@ fn scatter(plot: &PreparedPlot, components: &PlotComponents) -> Result<Geometry>
             ScatterFit::Origin => LinearFit::new(points, true),
         };
         let agreement = agreement_view.then(|| Agreement::new(raw)).flatten();
+        // Of the points as measured, in either view.
+        let errors = components
+            .error_metrics
+            .then(|| crate::scatter_fit::ErrorMetrics::new(raw))
+            .flatten();
         let x = union(points.iter().map(|(x, _)| (*x, *x)));
         let mut y = union(points.iter().map(|(_, y)| (*y, *y)));
         // The limits of agreement stay in view, as the points do.
@@ -476,6 +481,7 @@ fn scatter(plot: &PreparedPlot, components: &PlotComponents) -> Result<Geometry>
             moved,
             fit,
             agreement,
+            errors,
             x_span: x,
         }));
     }

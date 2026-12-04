@@ -29,6 +29,7 @@ One numeric column against another, a marker per reading: for comparing a sensor
 - **Fitted line**: a least-squares line through each group's points, `y = ax + b` or through zero (`y = ax`). **Write equation and R² in the plot** lists each group's equation, R² and point count.
 - **1:1 line (Y = X)**: a dashed line where the two agree.
 - **Show → Bland–Altman** plots each point's mean of X and Y against Y − X, with the mean difference (bias) and the limits of agreement (bias ± 1.96 standard deviations).
+- **Write bias, MAE and RMSE of Y − X** lists, for each group, how far Y is from X: the mean difference (bias), the mean absolute difference (MAE) and the root mean square difference (RMSE), in Y's unit. Put the sensor on Y and the reference on X to evaluate a sensor; with **Match readings** the two can come from different monitors.
 - Markers' shape, size and opacity are set under **Style**; translucent markers darken where readings pile up.
 
 ## Box

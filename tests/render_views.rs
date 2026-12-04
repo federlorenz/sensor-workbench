@@ -122,3 +122,37 @@ fn views_keep_their_groups_colours() -> Result<()> {
     assert_eq!(drawn.series_colors(), &swapped);
     Ok(())
 }
+
+/// Bias, MAE and RMSE of Y − X are written for each group of a scatter
+/// plot when asked for.
+#[test]
+fn scatter_plots_write_error_metrics() -> Result<()> {
+    use sensor_workbench::{plot_view::PlotEdit, table_view::TableEdit};
+    let temp = tempfile::tempdir()?;
+    let (document, revision) = demo::open(temp.path())?;
+    let mut history = document
+        .saved_table(demo::SCATTER_VIEW)
+        .expect("the demo's scatter view")
+        .clone();
+    let mut components = history.plot_settings().components;
+    let drawn = |history: &sensor_workbench::table_view::TableHistory| -> Result<String> {
+        let path = temp.path().join("scatter.svg");
+        let plot = ViewPlot::prepare(&document.workspace, &revision, history)?;
+        sensor_workbench::render::export(&plot.figure(), ExportFormat::Svg, &path)?;
+        Ok(std::fs::read_to_string(path)?)
+    };
+    assert!(!drawn(&history)?.contains("RMSE"));
+    components.error_metrics = true;
+    components.fit_summary = false;
+    history.push(TableEdit::Plot {
+        edit: PlotEdit::Components {
+            settings: Box::new(components),
+        },
+    })?;
+    let svg = drawn(&history)?;
+    // One line for each site, without the fit's.
+    assert_eq!(svg.matches("Y − X: bias = ").count(), 2, "{svg}");
+    assert!(svg.contains("n = 440"));
+    assert!(!svg.contains("R² ="));
+    Ok(())
+}
