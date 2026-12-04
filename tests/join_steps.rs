@@ -155,6 +155,7 @@ fn tables_join_after_an_aggregation_and_by_number() -> anyhow::Result<()> {
             time: None,
             calendar: None,
             completeness: None,
+            events: None,
         },
     })?;
     history.push(join("site", &sites(temp.path())))?;

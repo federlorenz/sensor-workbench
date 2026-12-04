@@ -1981,12 +1981,12 @@ enum DraftsUpdate {
     /// Leave them as they are.
     Keep,
     /// Clear the form of the section that made this step.
-    ResetAfter(TableEdit),
+    ResetAfter(Box<TableEdit>),
 }
 
 impl From<Option<TableEdit>> for DraftsUpdate {
     fn from(edit: Option<TableEdit>) -> Self {
-        edit.map_or(Self::Keep, Self::ResetAfter)
+        edit.map_or(Self::Keep, |edit| Self::ResetAfter(Box::new(edit)))
     }
 }
 
@@ -2524,6 +2524,7 @@ mod tests {
                     time: None,
                     calendar: None,
                     completeness: None,
+                    events: None,
                 },
             }),
         )?;
@@ -2783,6 +2784,7 @@ mod tests {
                 components: vec![CalendarComponent::HourOfDay],
             }),
             completeness: None,
+            events: None,
         };
         // The disabled interval controls and another form carry unsent values.
         let mut aggregate =

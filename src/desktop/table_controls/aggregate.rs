@@ -3,8 +3,8 @@ use eframe::egui;
 use sensor_workbench::{
     dataset::FieldKind,
     table_view::{
-        Aggregation, CalendarComponent, CalendarGrouping, CompletenessScreen, Statistic, TimeBasis,
-        TimeBin, TimeUnit, WINDOW_START,
+        Aggregation, CalendarComponent, CalendarGrouping, CompletenessScreen, EventRule, Statistic,
+        TimeBasis, TimeBin, TimeUnit, WINDOW_START,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,11 @@ pub(super) struct AggregateControls {
     screening_amount: u32,
     screening_unit: TimeUnit,
     confidence: u8,
+    events_enabled: bool,
+    event_column: String,
+    event_level: String,
+    event_gap: u32,
+    event_minimum: u32,
 }
 
 impl Default for AggregateControls {
@@ -51,6 +56,11 @@ impl Default for AggregateControls {
             screening_amount: 1,
             screening_unit: TimeUnit::Hour,
             confidence: Aggregation::DEFAULT_CONFIDENCE,
+            events_enabled: false,
+            event_column: String::new(),
+            event_level: String::new(),
+            event_gap: 30,
+            event_minimum: 0,
         }
     }
 }
@@ -73,6 +83,14 @@ impl AggregateControls {
         if let Some(calendar) = &spec.calendar {
             controls.calendar = calendar.components.iter().copied().collect();
             controls.time_field.clone_from(&calendar.field);
+        }
+        if let Some(rule) = &spec.events {
+            controls.events_enabled = true;
+            controls.event_column.clone_from(&rule.column);
+            controls.event_level = rule.level.to_string();
+            controls.event_gap = rule.gap_minutes;
+            controls.event_minimum = rule.minimum_minutes;
+            controls.time_field.clone_from(&rule.time);
         }
         if let Some(screen) = &spec.completeness {
             controls.screen_enabled = true;
@@ -199,7 +217,82 @@ impl AggregateControls {
             });
         }
 
-        let has_time = !time_columns.is_empty();
+        ui.add_enabled(
+            !timestamps.is_empty(),
+            egui::Checkbox::new(&mut self.events_enabled, "Events"),
+        )
+        .on_hover_text(
+            "One row per event, such as each time PM2.5 rose above a level, with the \
+             statistics of the readings during it, in place of time windows",
+        );
+        let events = (self.events_enabled && !timestamps.is_empty()).then(|| {
+            self.time_enabled = false;
+            self.calendar.clear();
+            self.screen_enabled = false;
+            ui.label("When");
+            let event_columns = numeric.iter().copied().filter(|field| {
+                fields
+                    .iter()
+                    .zip(kinds)
+                    .any(|(name, kind)| name == *field && *kind != FieldKind::Duration)
+            });
+            column_picker(ui, "event_column", &mut self.event_column, event_columns);
+            ui.horizontal(|ui| {
+                ui.label("rises above");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.event_level)
+                        .desired_width(70.0)
+                        .hint_text("100"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("after");
+                ui.add(egui::DragValue::new(&mut self.event_gap).suffix(" min"));
+            })
+            .response
+            .on_hover_text(
+                "How long readings must stay at or below the level before a rise starts a new \
+                 event. A rise sooner continues the event before it.",
+            );
+            ui.weak("at or below it");
+            ui.horizontal(|ui| {
+                ui.label("lasting at least");
+                ui.add(egui::DragValue::new(&mut self.event_minimum).suffix(" min"));
+            });
+            if !timestamps.contains(&&self.time_field) {
+                self.time_field = timestamps
+                    .iter()
+                    .find(|field| field.as_str() == "timestamp")
+                    .or(timestamps.first())
+                    .map(|field| field.to_string())
+                    .unwrap_or_default();
+            }
+            ui.label("Time column");
+            column_picker(
+                ui,
+                "event_time",
+                &mut self.time_field,
+                timestamps.iter().copied(),
+            );
+            ui.weak(
+                "Each source's readings are searched for events on their own. Group by adds \
+                 columns to each event's row; the statistics are of the readings from its \
+                 start to its end.",
+            );
+            self.event_level
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|level| level.is_finite() && !self.event_column.is_empty())
+                .map(|level| EventRule {
+                    column: self.event_column.clone(),
+                    level,
+                    gap_minutes: self.event_gap,
+                    minimum_minutes: self.event_minimum,
+                    time: self.time_field.clone(),
+                })
+        });
+        let has_time = !time_columns.is_empty() && !self.events_enabled;
         if span {
             self.calendar.clear();
             self.screen_enabled = false;
@@ -316,8 +409,12 @@ impl AggregateControls {
             }
         });
         let available_time = !temporal || has_time;
+        let events_ready = !self.events_enabled || matches!(events, Some(Some(_)));
         ui.add_enabled(
-            idle && !self.values.is_empty() && !self.statistics.is_empty() && available_time,
+            idle && !self.values.is_empty()
+                && !self.statistics.is_empty()
+                && available_time
+                && events_ready,
             egui::Button::new("Apply aggregation"),
         )
         .clicked()
@@ -338,6 +435,7 @@ impl AggregateControls {
             time,
             calendar,
             completeness,
+            events: events.flatten().map(Box::new),
         })
     }
 }

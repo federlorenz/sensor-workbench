@@ -260,6 +260,7 @@ fn after_an_aggregation_each_group_is_a_timeline() -> anyhow::Result<()> {
             }),
             calendar: None,
             completeness: None,
+            events: None,
         },
     })?;
     let mean = format!("{PM}_mean");

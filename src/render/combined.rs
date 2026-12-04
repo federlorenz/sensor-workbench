@@ -1192,6 +1192,7 @@ mod tests {
                     components: vec![CalendarComponent::HourOfDay],
                 }),
                 completeness: None,
+                events: None,
             },
         };
         let figures = [

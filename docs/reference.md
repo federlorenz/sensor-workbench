@@ -1002,6 +1002,19 @@ demo's views or how plots are drawn, draw them again with
    source holds one value of, such as folder tags. It does not combine with
    calendar parts or **Minimum completeness**, and is blank where a
    monitor's cadence is unknown.
+   **Events** makes one row per event instead of per window, and does not
+   combine with time bins, calendar parts or completeness. An event, as the
+   Events plot finds them, starts at a reading of the event column above the
+   level that follows one at or below it, with none above it for the quiet
+   time before (measured from the first reading for the first event); a
+   rise within the quiet time continues the event before; an event ends at
+   its last reading above the level; missing values are passed over.
+   Events shorter than **lasting at least**, from first to last reading
+   above, are left out. Each source is searched on its own (each group of
+   an aggregated input). Rows hold the **Group by** values, `event_start`
+   and `event_end` (shown on the table's clock), `event_duration` (real
+   time), and the statistics of the value columns over the readings from
+   start to end, sorted by group and start.
    **Minimum completeness** keeps only readings from windows (such as each
    monitor's hours) complete enough, before time bins or calendar parts pool
    them. Each value column is screened on its own, against the readings

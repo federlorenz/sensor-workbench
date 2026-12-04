@@ -2,6 +2,7 @@ use super::*;
 use crate::table_view::{AggregateStage, Statistic, TimeBin, WINDOW_START};
 
 pub(crate) mod completeness;
+mod events;
 mod grouped;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -19,6 +20,14 @@ pub(super) fn field_kind(
     }
     if spec.calendar_fields().any(|field| field == name) {
         return Ok(FieldKind::Record);
+    }
+    if spec.events.is_some() {
+        if let Some((_, kind)) = events::fields()
+            .into_iter()
+            .find(|(field, _)| *field == name)
+        {
+            return Ok(kind);
+        }
     }
     let (_, input, stat) = spec
         .statistic_inputs()
@@ -65,10 +74,19 @@ pub(super) fn schema(
             bin.field
         );
     }
+    if let Some(rule) = &spec.events {
+        let kind = edited::edited_kind(columns, &stage.input, &rule.column)?;
+        ensure!(
+            matches!(kind, FieldKind::Number | FieldKind::Record),
+            "Events are found in a column of numbers; {:?} is not one",
+            rule.column
+        );
+    }
     let time_fields = spec.calendar.iter().map(|calendar| &calendar.field).chain(
         spec.completeness
             .iter()
-            .map(|screen| &screen.interval.field),
+            .map(|screen| &screen.interval.field)
+            .chain(spec.events.iter().map(|rule| &rule.time)),
     );
     for field in time_fields {
         ensure!(
@@ -88,6 +106,13 @@ pub(super) fn schema(
         .collect::<Result<Vec<_>>>()?;
     if let Some(bin) = &spec.time {
         fields.push((WINDOW_START.to_owned(), window_kind(columns, stage, bin)?));
+    }
+    if spec.events.is_some() {
+        fields.extend(
+            events::fields()
+                .into_iter()
+                .map(|(name, kind)| (name.to_owned(), kind)),
+        );
     }
     fields.extend(
         spec.calendar_fields()
@@ -570,6 +595,11 @@ fn compute(
 ) -> Result<Rows> {
     let started = Instant::now();
     let spec = &stage.specification;
+    if let Some(rule) = &spec.events {
+        let mut rows = events::compute(workspace, revision, columns, stage, rule)?;
+        durations_from_millis(columns, stage, &mut rows)?;
+        return Ok(rows);
+    }
     let selected = view_columns_with_schema(revision, columns, &stage.input).selected;
     let mut projection = Vec::new();
     let mut include = |name: &String| -> Result<usize> {
@@ -910,12 +940,23 @@ fn compute(
         }
         rows.push(key);
     }
-    // Statistics of durations were summarised in milliseconds.
+    durations_from_millis(columns, stage, &mut rows)?;
+    log_timing(started, &index, &rows);
+    Ok(rows)
+}
+
+/// Statistics of durations are summarised in milliseconds: make them
+/// durations again.
+fn durations_from_millis(
+    columns: &DatasetColumns,
+    stage: &AggregateStage,
+    rows: &mut Rows,
+) -> Result<()> {
     let kinds: Vec<_> = schema(columns, stage)?
         .into_iter()
         .map(|(_, kind)| kind)
         .collect();
-    for row in &mut rows {
+    for row in rows {
         for (value, kind) in row.iter_mut().zip(&kinds) {
             if let (FieldKind::Duration, Value::Number(millis)) = (kind, &*value) {
                 *value =
@@ -923,8 +964,7 @@ fn compute(
             }
         }
     }
-    log_timing(started, &index, &rows);
-    Ok(rows)
+    Ok(())
 }
 
 /// The completeness statistic needs each row to be one monitor's readings:
@@ -1009,6 +1049,7 @@ mod cache_tests {
                 }),
                 calendar: None,
                 completeness: None,
+                events: None,
             },
         })?;
         let settings = history.settings()?;

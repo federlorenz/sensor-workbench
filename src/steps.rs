@@ -261,6 +261,7 @@ mod tests {
                     }),
                     calendar: None,
                     completeness: None,
+                    events: None,
                 },
             },
             TableEdit::Sort {
