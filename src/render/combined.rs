@@ -328,12 +328,7 @@ pub fn figure_colors(parts: &[&PreparedPart], overlay: bool) -> Vec<Vec<RGBColor
 fn legend_key(settings: &PlotSettings) -> LegendKey {
     match settings.general.plot_type {
         PlotType::Line | PlotType::Paired | PlotType::Events => LegendKey::Line,
-        PlotType::Histogram
-            if settings.components.histogram_view
-                == crate::plot_view::HistogramView::Exceedance =>
-        {
-            LegendKey::Line
-        }
+        PlotType::Histogram if settings.components.histogram_view.is_curve() => LegendKey::Line,
         PlotType::Scatter => LegendKey::Marker,
         _ => LegendKey::Patch,
     }

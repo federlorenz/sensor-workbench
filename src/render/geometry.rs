@@ -31,8 +31,8 @@ pub fn geometry(
         PlotType::Line => lines(plot, components),
         PlotType::Scatter => scatter(plot, components),
         PlotType::Heatmap => heatmap(plot, components),
-        PlotType::Histogram if components.histogram_view == HistogramView::Exceedance => {
-            exceedance(plot)
+        PlotType::Histogram if components.histogram_view.is_curve() => {
+            exceedance(plot, components.histogram_view == HistogramView::Ecdf)
         }
         PlotType::Histogram => bins(plot, components, panels),
         PlotType::Box => boxes(plot, components, panels),
@@ -545,7 +545,9 @@ fn heatmap(plot: &PreparedPlot, components: &PlotComponents) -> Result<Geometry>
 }
 
 /// A histogram's exceedance curve: the share of readings above each value.
-fn exceedance(plot: &PreparedPlot) -> Result<Geometry> {
+/// Each group's exceedance curve, or with `cumulative` its cumulative
+/// distribution: the share of readings at or below each value.
+fn exceedance(plot: &PreparedPlot, cumulative: bool) -> Result<Geometry> {
     let series = &plot.series;
     let mut marks = Vec::with_capacity(series.len());
     let mut extents = Vec::with_capacity(series.len());
@@ -557,7 +559,12 @@ fn exceedance(plot: &PreparedPlot) -> Result<Geometry> {
             .filter(|value| value.is_finite())
             .collect();
         readings.sort_by(f64::total_cmp);
-        let curve = exceedance_curve(&readings);
+        let mut curve = exceedance_curve(&readings);
+        if cumulative {
+            for point in &mut curve {
+                point.1 = 100.0 - point.1;
+            }
+        }
         let x = union(readings.iter().map(|value| (*value, *value)));
         extents.push((x, (0.0, 100.0)));
         marks.push(Marks::Curve(curve));

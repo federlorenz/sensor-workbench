@@ -82,6 +82,7 @@ How often values occur: each Y column's readings counted in equal bins (20 by de
 
 - **Layout**: groups overlaid, stacked or drawn as steps. **Scale**: counts, percentages or densities, and **Share of** what the percentages divide by.
 - **View → Exceedance curve** draws, for each group, the share of readings above each value, from 100% down to 0%. A vertical reference line at a guideline adds each group's share above it.
+- **View → Cumulative distribution (ECDF)** draws the complement: the share of readings at or below each value, rising from 0% to 100%. It compares whole distributions, such as exposures by stove type: a curve further right is higher throughout. A vertical reference line adds each group's share at or below it.
 
 ## Heatmap
 

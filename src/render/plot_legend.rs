@@ -1,7 +1,5 @@
 use super::styled::{draw_marker, Stroke, Swatch};
-use crate::plot_view::{
-    BarStyle, HistogramView, LegendPosition, PlotComponents, PlotLegend, PlotType,
-};
+use crate::plot_view::{BarStyle, LegendPosition, PlotComponents, PlotLegend, PlotType};
 use anyhow::{anyhow, Result};
 use plotters::{
     coord::Shift,
@@ -35,9 +33,7 @@ impl LegendKey {
         match plot_type {
             PlotType::Line => Self::Line,
             PlotType::Bar if components.bar_style == BarStyle::Points => Self::Marker,
-            PlotType::Histogram if components.histogram_view == HistogramView::Exceedance => {
-                Self::Line
-            }
+            PlotType::Histogram if components.histogram_view.is_curve() => Self::Line,
             PlotType::Scatter => Self::Marker,
             PlotType::Paired | PlotType::Events => Self::Line,
             PlotType::Box | PlotType::Bar | PlotType::Histogram | PlotType::Heatmap => Self::Patch,

@@ -321,8 +321,10 @@ demo's views or how plots are drawn, draw them again with
      100% at the lowest reading to 0% at the highest (the complement of the
      cumulative distribution). A vertical reference line, such as a
      guideline, adds each group's share above it in a corner of the plot,
-     as in “Kitchen: 92% above 15”. The curves take the series' line width
-     and dash under **Style**.
+     as in “Kitchen: 92% above 15”. **Cumulative distribution (ECDF)** draws
+     its complement, the share at or below each value, rising from 0% to
+     100%, with a reference line's share written as “Kitchen: 8% at or below
+     15”. The curves take the series' line width and dash under **Style**.
    - **Paired** draws one line for each pair, such as a household, across
      the values of a condition column, such as baseline and follow-up.
      **Conditions (X axis)** and **Pairs (one line each)** each take a

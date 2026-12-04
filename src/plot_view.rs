@@ -122,6 +122,14 @@ choice! {
     HistogramView {
         Bins => "Histogram",
         Exceedance => "Exceedance curve",
+        Ecdf => "Cumulative distribution (ECDF)",
+    }
+}
+
+impl HistogramView {
+    /// Whether this view draws each group as a curve rather than bins.
+    pub fn is_curve(self) -> bool {
+        matches!(self, Self::Exceedance | Self::Ecdf)
     }
 }
 
