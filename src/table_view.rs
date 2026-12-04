@@ -661,6 +661,14 @@ pub(crate) struct AggregateStage {
 }
 
 impl TableSettings {
+    /// These settings with one more step applied, as a view's history
+    /// would apply it next.
+    pub fn after(&self, edit: &TableEdit) -> Result<TableSettings> {
+        let mut settings = self.clone();
+        apply(&mut settings, edit)?;
+        Ok(settings)
+    }
+
     pub fn is_aggregated(&self) -> bool {
         self.aggregate.is_some()
     }

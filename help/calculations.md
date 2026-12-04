@@ -2,6 +2,14 @@
 
 **Calculate column values** in a view's left sidebar adds a column worked out from the others, row by row. Give it an **Output column name** and an **Expression**, and press **Calculate column**. The new column can be filtered, sorted, aggregated and plotted like any other, and later calculations can use it.
 
+## Checking before adding
+
+As you type, the line under the expression says whether it can be worked out on this view and what it gives, such as **✔ Valid · gives durations**, or what is wrong, such as an unknown column. **Calculate column** waits for a valid expression.
+
+**Insert column** lists the view's columns and puts the one you pick where the cursor was, quoted as the expression needs it: `elapsed` as it is, `col('particle-monitor_PM2.5')` with `col()`.
+
+**Preview** works out the first ten values without adding the column, beside the view's first datetime column (or its first column) to place them, and counts the missing values among all the rows, such as **540 of the 960 rows are missing.** A count you did not expect usually means a column that is blank for some sensors, or a division by zero. The preview goes away when you change the expression or the table.
+
 ## Writing expressions
 
 - Columns by name, such as `elapsed`, or with `col('name')` for names with spaces or punctuation: `col('particle-monitor_PM2.5')`.

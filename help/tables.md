@@ -31,7 +31,7 @@ Choose a column in **Filters**, then how to match it. **Positive** keeps the row
 
 ## Calculated columns in short
 
-**Calculate column values** takes an expression, such as `col('particle-monitor_PM2.5') * 1.2` or `elapsed / hours(1)`. The column's type follows from the expression.
+**Calculate column values** takes an expression, such as `col('particle-monitor_PM2.5') * 1.2` or `elapsed / hours(1)`. The column's type follows from the expression, and the form shows it as you type. **Preview** shows the first values and how many rows would be missing before you add the column.
 
 [[demo: Help: Edited table]]
 
