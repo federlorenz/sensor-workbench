@@ -354,6 +354,9 @@ impl Controls {
     }
 }
 
+// A message made at most once a frame and handled at once: its size does not
+// matter, and boxing each step would only add noise at every sidebar control.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Action {
     Edit(TableEdit),
     Undo,
@@ -2525,6 +2528,7 @@ mod tests {
                     calendar: None,
                     completeness: None,
                     events: None,
+                    threshold: None,
                 },
             }),
         )?;
@@ -2785,6 +2789,7 @@ mod tests {
             }),
             completeness: None,
             events: None,
+            threshold: None,
         };
         // The disabled interval controls and another form carry unsent values.
         let mut aggregate =

@@ -182,13 +182,15 @@ pub(super) fn compute(
             Statistic::Std | Statistic::Se | Statistic::CiLow | Statistic::CiHigh
         )
     });
+    let timed = spec.statistics.iter().any(|statistic| statistic.is_timed());
     let fresh = || -> Vec<Measures> {
         (0..values.len())
             .map(|_| Measures {
-                extra: (track_median || track_std).then(|| {
+                extra: (track_median || track_std || timed).then(|| {
                     Box::new(ExtraMeasures {
                         samples: track_median.then(Vec::new),
                         variance: track_std.then(Variance::default),
+                        timed: timed.then(|| Timed::new(spec.threshold)),
                     })
                 }),
                 ..Measures::default()
@@ -219,8 +221,9 @@ pub(super) fn compute(
                 continue;
             }
             if let Some(measures) = measures.get_mut(&(line, event)) {
+                // Each event is one source's (or group's) readings.
                 for (measure, &column) in measures.iter_mut().zip(&values) {
-                    measure.add(&row[column]);
+                    measure.add_timed(&row[column], at, 0);
                 }
             }
         }

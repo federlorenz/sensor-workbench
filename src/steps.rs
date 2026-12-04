@@ -262,6 +262,7 @@ mod tests {
                     calendar: None,
                     completeness: None,
                     events: None,
+                    threshold: None,
                 },
             },
             TableEdit::Sort {

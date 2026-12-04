@@ -1063,7 +1063,9 @@ pub fn column_unit(revision: &Revision, table: &TableSettings, field: &str) -> O
                 .find(|statistic| format!("{value}_{}", statistic.name()) == field)
                 .and_then(|statistic| match statistic {
                     Statistic::Count => None,
-                    Statistic::Completeness => Some("%".to_owned()),
+                    Statistic::Completeness | Statistic::PctAbove => Some("%".to_owned()),
+                    // A duration, whatever the value's unit.
+                    Statistic::TimeAbove => None,
                     _ => resolve(units, &stage.input, value),
                 })
         })
@@ -1237,6 +1239,7 @@ mod tests {
                 calendar: None,
                 completeness: None,
                 events: None,
+                threshold: None,
                 time_basis: Default::default(),
             },
         })?;
@@ -1357,6 +1360,7 @@ mod tests {
                 calendar: None,
                 completeness: None,
                 events: None,
+                threshold: None,
             },
         })?;
         let table = history.settings()?;
@@ -1486,6 +1490,7 @@ mod tests {
                 }),
                 completeness: None,
                 events: None,
+                threshold: None,
             },
         })?;
         let table = history.settings()?;
@@ -1619,6 +1624,7 @@ mod tests {
                 }),
                 completeness: None,
                 events: None,
+                threshold: None,
             },
         })?;
         let table = history.settings()?;

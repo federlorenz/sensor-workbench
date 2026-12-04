@@ -981,6 +981,19 @@ demo's views or how plots are drawn, draw them again with
    Means per monitor and day are still repeated measures of the same
    monitor. Statistics of a
    duration, such as `elapsed`, are durations, apart from `count`.
+   `twmean`, `time_above` and `pct_above` weight each reading by the time it
+   stands for: within a row, each monitor's readings are put in time order
+   (by their instants), and each stands for the time until that monitor's
+   next reading in the row, unless that is more than twice the monitor's
+   usual (median) interval in the row; a reading before such a gap, and
+   its last reading, stand for the usual interval. A monitor with a single
+   reading in the row takes the median of the other monitors' usual
+   intervals, and with none known every reading counts equally.
+   `twmean` is the weighted mean; `time_above` the time stood for by
+   readings above the aggregation's **Threshold** (a duration);
+   `pct_above` that time as a percentage of all of it. They are taken of
+   readings only, not of an aggregated table, and read rows rather than
+   whole columns, so they are slower on large tables.
    **Time bins** also take a duration as the **Time column**: bins of
    `elapsed` count from each source's first reading, so 1-hour bins give,
    for example, the mean temperature in each hour of every deployment, lined

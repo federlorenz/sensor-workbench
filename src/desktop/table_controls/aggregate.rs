@@ -38,6 +38,7 @@ pub(super) struct AggregateControls {
     event_level: String,
     event_gap: u32,
     event_minimum: u32,
+    threshold: String,
 }
 
 impl Default for AggregateControls {
@@ -61,6 +62,7 @@ impl Default for AggregateControls {
             event_level: String::new(),
             event_gap: 30,
             event_minimum: 0,
+            threshold: String::new(),
         }
     }
 }
@@ -83,6 +85,9 @@ impl AggregateControls {
         if let Some(calendar) = &spec.calendar {
             controls.calendar = calendar.components.iter().copied().collect();
             controls.time_field.clone_from(&calendar.field);
+        }
+        if let Some(threshold) = spec.threshold {
+            controls.threshold = threshold.to_string();
         }
         if let Some(rule) = &spec.events {
             controls.events_enabled = true;
@@ -181,6 +186,19 @@ impl AggregateControls {
                          of freedom: two columns, such as pm25_ci95_low and pm25_ci95_high.\n\n\
                          {INDEPENDENT_READINGS}"
                     )),
+                    Statistic::TwMean => response.on_hover_text(
+                        "Time-weighted mean: each reading counts for the time until its \
+                         monitor's next one, up to twice the monitor's usual interval, so \
+                         readings logged more often, or during a burst, do not count more",
+                    ),
+                    Statistic::TimeAbove => response.on_hover_text(
+                        "How long the readings were above the threshold, with each reading \
+                         standing for time as in twmean; a duration",
+                    ),
+                    Statistic::PctAbove => response.on_hover_text(
+                        "The share of the time the readings were above the threshold, in \
+                         percent, with each reading standing for time as in twmean",
+                    ),
                     Statistic::Completeness => response.on_hover_text(
                         "The share of expected readings present, in percent: each monitor is \
                          expected to read at its cadence from its first reading to its last. \
@@ -206,6 +224,26 @@ impl AggregateControls {
                 }
             }
         });
+        let needs_threshold = self.statistics.contains(&Statistic::TimeAbove)
+            || self.statistics.contains(&Statistic::PctAbove);
+        let threshold = self
+            .threshold
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|t| t.is_finite());
+        if needs_threshold {
+            ui.horizontal(|ui| {
+                ui.label("Threshold");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.threshold)
+                        .desired_width(70.0)
+                        .hint_text("15"),
+                );
+            })
+            .response
+            .on_hover_text("time_above and pct_above count readings above this level");
+        }
         if self.statistics.contains(&Statistic::CiLow) {
             ui.horizontal(|ui| {
                 ui.label("Confidence level");
@@ -409,7 +447,8 @@ impl AggregateControls {
             }
         });
         let available_time = !temporal || has_time;
-        let events_ready = !self.events_enabled || matches!(events, Some(Some(_)));
+        let events_ready = (!self.events_enabled || matches!(events, Some(Some(_))))
+            && (!needs_threshold || threshold.is_some());
         ui.add_enabled(
             idle && !self.values.is_empty()
                 && !self.statistics.is_empty()
@@ -436,6 +475,7 @@ impl AggregateControls {
             calendar,
             completeness,
             events: events.flatten().map(Box::new),
+            threshold: threshold.filter(|_| needs_threshold),
         })
     }
 }

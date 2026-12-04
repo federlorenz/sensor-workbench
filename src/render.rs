@@ -5946,6 +5946,7 @@ mod tests {
                 calendar: None,
                 completeness: None,
                 events: None,
+                threshold: None,
             },
         })?;
         let table = history.settings()?;
@@ -6058,6 +6059,7 @@ mod tests {
                 }),
                 completeness: None,
                 events: None,
+                threshold: None,
             },
         })?;
         let table = history.settings()?;

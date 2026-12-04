@@ -33,6 +33,7 @@ fn by_events(level: f64, gap_minutes: u32, minimum_minutes: u32) -> TableEdit {
                 minimum_minutes,
                 time: "timestamp".into(),
             })),
+            threshold: None,
         },
     }
 }
@@ -182,6 +183,7 @@ fn events_can_be_filtered_and_aggregated_again() -> anyhow::Result<()> {
             calendar: None,
             completeness: None,
             events: None,
+            threshold: None,
         },
     })?;
     let counts = rows(workspace, &revision, &history);
