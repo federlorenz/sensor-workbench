@@ -11,13 +11,8 @@ use super::{
     thin_to_columns, Bar, CellGrid, Geometry, Marks, PreparedSeries, Scatter, SeriesMark, Window,
     XAxis,
 };
-use crate::desktop::{plot_legend, plot_marks::BoxStats, plot_text};
-use anyhow::{anyhow, Result};
-use plotters::{
-    prelude::*,
-    style::text_anchor::{HPos, Pos, VPos},
-};
-use sensor_workbench::{
+use crate::render::{plot_legend, plot_marks::BoxStats, plot_text};
+use crate::{
     colormap::Colormap,
     line_plot::SeriesData,
     plot_style::{unescape, Dash, LineLook, Over, PlotStyle},
@@ -29,11 +24,16 @@ use sensor_workbench::{
     records,
     scatter_fit::significant_figures,
 };
+use anyhow::{anyhow, Result};
+use plotters::{
+    prelude::*,
+    style::text_anchor::{HPos, Pos, VPos},
+};
 use std::{cell::Cell, ops::Range};
 
 /// What drawing a panel's contents needs: where they go, the panel's window
 /// onto the data, and how they look.
-pub(super) struct PanelPainter<'a, DB: DrawingBackend> {
+pub struct PanelPainter<'a, DB: DrawingBackend> {
     pub area: &'a DrawingArea<DB, plotters::coord::Shift>,
     /// From plot units to pixels on `area`.
     pub to_pixel: &'a dyn Fn(f64, f64) -> (i32, i32),
@@ -72,7 +72,7 @@ pub(super) struct PanelPainter<'a, DB: DrawingBackend> {
 
 /// How the summary of fits, shares and event counts looks, and where the
 /// legend keeps it from.
-pub(super) struct SummaryLook<'a> {
+pub struct SummaryLook<'a> {
     pub axes: &'a PlotAxes,
     pub legend: &'a PlotLegend,
     pub text_styles: TextStyles,

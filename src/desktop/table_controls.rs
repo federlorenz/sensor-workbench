@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use sensor_workbench::{
     dataset::{Condition, FieldKind, Value},
-    model::{Revision, ViewPane, IDENTIFIER},
+    model::{Revision, ViewPane},
     query::{
         table_calculation_kind, table_cast_options, table_field_kinds, table_filter_kind,
         table_range_condition, validate_view, view_columns, ViewColumns, ViewIndex,
@@ -13,7 +13,7 @@ use sensor_workbench::{
     records,
     table_view::{
         ColumnCast, ColumnEdit, OwnedFilter, Sort, StepPlacement, StepSection, StepView, TableEdit,
-        TableHistory, TableLayout, TableSettings, TimeBasis, WINDOW_START,
+        TableHistory, TableLayout, TableSettings, TimeBasis,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -1956,18 +1956,7 @@ fn appearance_only(edit: &sensor_workbench::plot_view::PlotEdit) -> bool {
     )
 }
 
-pub(super) fn heading(field: &str) -> &str {
-    match field {
-        "timestamp" => "Datetime",
-        "timestamp_utc" => "Datetime (UTC)",
-        "length" => "Length",
-        "elapsed" => "Elapsed",
-        WINDOW_START => "Window start",
-        "source" => "Source",
-        IDENTIFIER => IDENTIFIER,
-        _ => field,
-    }
-}
+pub(super) use sensor_workbench::table_view::heading;
 
 fn column_picker<'a>(
     ui: &mut egui::Ui,

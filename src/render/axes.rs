@@ -5,11 +5,15 @@ use super::{
     styled::{opaque, Stroke, TextStyles},
     y_axis_title, DrawnTicks, Geometry, PreparedPlot, XAxis,
 };
-use crate::desktop::{
+use crate::render::{
     plot_marks::{block_ticks, category_ticks, format_number, log_ticks, log_value, numeric_ticks},
     plot_text,
-    table_controls::heading,
     time_ticks::TimeAxis,
+};
+use crate::table_view::heading;
+use crate::{
+    plot_style::{unescape, Over, PlotStyle, Rotation},
+    plot_view::{BarStatistic, PlotAxes, PlotComponents, PlotType, PlotVisual, ScatterView},
 };
 use anyhow::{anyhow, Result};
 use plotters::{
@@ -17,14 +21,10 @@ use plotters::{
     prelude::*,
     style::text_anchor::{HPos, Pos, VPos},
 };
-use sensor_workbench::{
-    plot_style::{unescape, Over, PlotStyle, Rotation},
-    plot_view::{BarStatistic, PlotAxes, PlotComponents, PlotType, PlotVisual, ScatterView},
-};
 use std::{cell::RefCell, ops::Range};
 
 /// What the axes and a heatmap's colour bar are titled.
-pub(super) struct AxisTitles {
+pub struct AxisTitles {
     pub x: String,
     pub y: String,
     pub color_bar: String,
@@ -32,7 +32,7 @@ pub(super) struct AxisTitles {
 
 /// The axis titles: the style's or the settings' own, else named after the
 /// columns plotted. On its side, a bar plot's values are titled along X.
-pub(super) fn axis_titles(
+pub fn axis_titles(
     plot: &PreparedPlot,
     components: &PlotComponents,
     axes: &PlotAxes,
@@ -43,13 +43,13 @@ pub(super) fn axis_titles(
 ) -> AxisTitles {
     let single = |fields: &[String], several: &str| match fields {
         // Elapsed time is always in hours.
-        [field] if field == sensor_workbench::model::ELAPSED => format!("{} (h)", heading(field)),
+        [field] if field == crate::model::ELAPSED => format!("{} (h)", heading(field)),
         [field] => heading(field).to_owned(),
         _ => several.to_owned(),
     };
     // Calendar parts are titled by name, such as "Hour of day".
     let calendar = |fields: &[String]| match fields {
-        [field] => sensor_workbench::line_plot::calendar_title(field).map(str::to_owned),
+        [field] => crate::line_plot::calendar_title(field).map(str::to_owned),
         _ => None,
     };
     let automatic_x = match plot.general.plot_type {
@@ -124,7 +124,7 @@ pub(super) fn axis_titles(
 /// pixels. Plotters puts tick labels two tick lengths from the axis; below
 /// the X tick labels comes the shared date when it is shown, then the axis
 /// title, each a small gap apart.
-pub(super) struct AxisText {
+pub struct AxisText {
     /// The Y tick labels; other small text, such as reference labels,
     /// follows them unless styled itself.
     pub tick_font: FontDesc<'static>,
@@ -255,7 +255,7 @@ impl AxisText {
 /// The X ticks for `x_axis` over `x_min..x_max`, with their labels, as many
 /// as `fits` finds room for, and the date a time axis's labels share:
 /// major ticks, minor ticks, labels and the shared date.
-pub(super) fn x_ticks(
+pub fn x_ticks(
     x_axis: &XAxis,
     (x_min, x_max): (f64, f64),
     fits: &dyn Fn(&[f64], &[String]) -> bool,
@@ -367,7 +367,7 @@ pub(super) fn x_ticks(
 }
 
 /// What drawing a panel's axes needs, once its plotting box is known.
-pub(super) struct AxesDrawing<'a> {
+pub struct AxesDrawing<'a> {
     pub text: &'a AxisText,
     pub style: &'a PlotStyle,
     pub foreground: RGBColor,

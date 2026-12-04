@@ -89,8 +89,12 @@ The same binary can scan and export without the window:
 sensor-workbench scan <logs-folder> <schemas> <cache-folder> <dataset.swb>
 sensor-workbench export <dataset.swb> <records.csv>
 sensor-workbench apply-steps <dataset.swb> <steps.json> <table.csv>
+sensor-workbench render <dataset.swb> "<saved view>" <figure.png|svg> [--dpi N]
+sensor-workbench render-all <dataset.swb> <folder> [--svg] [--dpi N]
 sensor-workbench propose <sample.csv> <timestamp-column>
 ```
+
+`render` draws a saved view's plot, or a saved combined figure, exactly as the app's **Export** does. `render-all` draws every one into a folder, each file named after its view. Together with `apply-steps`, a script can rebuild a paper's tables and figures from the dataset.
 
 See the [reference](docs/reference.md#command-line) for all commands.
 

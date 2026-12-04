@@ -8,10 +8,10 @@ use super::{
     },
     plot_render::{
         combined::{
-            automatic_columns, figure_series, part_axes, place, row_tops, CombinedFigure, PartCell,
-            PreparedPart,
+            automatic_columns, figure_series, part_axes, place, prepare_part_with,
+            prepare_view_plot, row_tops, CombinedFigure, PartCell, PartCellResult, PreparedPart,
         },
-        export, render_bitmap, ExportFormat, LayoutSpace, PreparedPlot,
+        export, render_bitmap, ExportFormat, LayoutSpace,
     },
     sidebar_sections, Desktop, SidebarTabColor, Tab,
 };
@@ -22,7 +22,7 @@ use sensor_workbench::{
         overlay_plan, FigureEdit, FigureHistory, FigureMode, FigurePart, FigureSettings,
         FigureSteps, PartAxes, PartLabels, PartX, MAX_COLUMNS,
     },
-    line_plot::{column_unit, prepare_plot},
+    line_plot::column_unit,
     model::{Revision, ViewPane},
     plot_view::{ErrorBand, HistogramLayout, LegendPosition, PlotComponents, PlotType},
     records::ReadCancellation,
@@ -106,8 +106,6 @@ struct CachedPart {
     steps: Vec<TableEdit>,
     cell: Arc<PartCellResult>,
 }
-
-type PartCellResult = std::result::Result<Arc<PreparedPart>, String>;
 
 struct Drawn {
     /// The dataset revision the figure was drawn from.
@@ -362,46 +360,11 @@ pub(in crate::desktop) fn prepare_part(
     part: &FigurePart,
     shared: &SharedPlots,
 ) -> PartCellResult {
-    let prepare = || -> Result<Option<Arc<PreparedPart>>> {
-        let history = part.history()?;
-        let table = history.settings()?;
-        let settings = history.plot_settings();
-        let general = &settings.general;
-        if general.x.is_empty() || general.y.is_empty() {
-            anyhow::bail!("“{}” has no plot yet.", part.title);
-        }
-        let data = PlotData::new(&revision.id, &table, &settings);
-        let Some(plot) = shared.get_or_prepare(data, || {
-            let series = prepare_plot(workspace, revision, &table, &settings)?;
-            if series.is_empty() {
-                return Ok(None);
-            }
-            let units = general
-                .y
-                .iter()
-                .map(|field| column_unit(revision, &table, field))
-                .collect();
-            Ok(Some(PreparedPlot::new(series, general.clone(), units)))
-        })?
-        else {
-            return Ok(None);
-        };
-        let x_units = general
-            .x
-            .iter()
-            .map(|field| column_unit(revision, &table, field))
-            .collect();
-        Ok(Some(Arc::new(PreparedPart {
-            x_units,
-            plot,
-            settings,
-        })))
-    };
-    match prepare() {
-        Ok(Some(part)) => Ok(part),
-        Ok(None) => Err(format!("No data to plot for “{}”", part.title)),
-        Err(error) => Err(format!("{error:#}")),
-    }
+    prepare_part_with(revision, part, |table, settings| {
+        shared.get_or_prepare(PlotData::new(&revision.id, table, settings), || {
+            prepare_view_plot(workspace, revision, table, settings)
+        })
+    })
 }
 
 /// A view's plot axes as its schema describes them, without reading data:

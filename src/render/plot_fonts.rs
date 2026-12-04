@@ -1,14 +1,14 @@
+use crate::plot_view::PlotFont;
 use anyhow::Result;
 use plotters::style::{register_font, FontStyle};
-use sensor_workbench::plot_view::PlotFont;
 use std::{env, fs, path::PathBuf, sync::OnceLock};
 use ttf_parser::{name_id, Face};
 
-pub(super) fn available(font: PlotFont) -> bool {
+pub fn available(font: PlotFont) -> bool {
     family(font).is_some()
 }
 
-pub(super) fn render_family(font: PlotFont) -> Result<&'static str> {
+pub fn render_family(font: PlotFont) -> Result<&'static str> {
     family(font)
         .or_else(|| family(PlotFont::DejaVuSans))
         .ok_or_else(|| anyhow::anyhow!("Could not load the plot font"))
@@ -42,11 +42,7 @@ fn family(font: PlotFont) -> Option<&'static str> {
 /// The family and style to draw text of a font, bold or italic: DejaVu Sans
 /// has its bold and oblique faces built in; another family uses them where
 /// the system has them, and its regular face otherwise.
-pub(super) fn render_face(
-    font: PlotFont,
-    bold: bool,
-    italic: bool,
-) -> Result<(&'static str, FontStyle)> {
+pub fn render_face(font: PlotFont, bold: bool, italic: bool) -> Result<(&'static str, FontStyle)> {
     let family = render_family(font)?;
     // Plotters has no bold italic style: that face takes the oblique slot,
     // which an SVG shows as slanted but not bold.

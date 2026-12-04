@@ -148,7 +148,7 @@ pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
 }
 
 /// An identity excludes the source so all paths in a group share a legend entry.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct LineIdentity {
     x: String,
     y: String,

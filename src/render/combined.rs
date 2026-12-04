@@ -7,14 +7,7 @@ use super::{
     Drawable, Figure, LayoutSpace, LegendKey, LegendLayout, PanelLayout, PlotBox, PreparedPlot,
     XAxis, PALETTE,
 };
-use anyhow::{anyhow, Result};
-use plotters::coord::{ranged1d::Ranged, types::RangedCoordf64};
-use plotters::{
-    coord::Shift,
-    prelude::*,
-    style::text_anchor::{HPos, Pos, VPos},
-};
-use sensor_workbench::{
+use crate::{
     combined::{
         overlay_plan, part_letter, FigureMode, FigureSettings, PartAxes, PartLabels, PartX,
         MAX_COLUMNS,
@@ -23,19 +16,104 @@ use sensor_workbench::{
     plot_style::{unescape, Over, Palette, PlotStyle, SeriesStyle},
     plot_view::{LegendPosition, PlotLegend, PlotSettings, PlotType, PlotVisual},
 };
+use anyhow::{anyhow, Result};
+use plotters::coord::{ranged1d::Ranged, types::RangedCoordf64};
+use plotters::{
+    coord::Shift,
+    prelude::*,
+    style::text_anchor::{HPos, Pos, VPos},
+};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// A part's prepared plot, with the plot settings it was prepared from.
-pub(in crate::desktop) struct PreparedPart {
+pub struct PreparedPart {
     pub plot: Arc<PreparedPlot>,
     pub settings: PlotSettings,
     /// The unit of each X column, where the schema gives one.
     pub x_units: Vec<Option<String>>,
 }
 
+/// A part's prepared plot, or why it has none.
+pub type PartCellResult = std::result::Result<Arc<PreparedPart>, String>;
+
+/// A view's plot prepared from its data: its table from its steps, then its
+/// series. `None` when there is nothing to plot.
+pub fn prepare_view_plot(
+    workspace: &std::path::Path,
+    revision: &crate::model::Revision,
+    table: &crate::table_view::TableSettings,
+    settings: &PlotSettings,
+) -> Result<Option<PreparedPlot>> {
+    let series = crate::line_plot::prepare_plot(workspace, revision, table, settings)?;
+    if series.is_empty() {
+        return Ok(None);
+    }
+    let y_units = settings
+        .general
+        .y
+        .iter()
+        .map(|field| crate::line_plot::column_unit(revision, table, field))
+        .collect();
+    Ok(Some(PreparedPlot::new(
+        series,
+        settings.general.clone(),
+        y_units,
+    )))
+}
+
+/// Prepare a figure part's plot from its view, with `plot` preparing or
+/// reusing its series: the app shares them with view tabs and other figures.
+pub fn prepare_part_with(
+    revision: &crate::model::Revision,
+    part: &crate::combined::FigurePart,
+    plot: impl FnOnce(
+        &crate::table_view::TableSettings,
+        &PlotSettings,
+    ) -> Result<Option<Arc<PreparedPlot>>>,
+) -> PartCellResult {
+    let prepare = || -> Result<Option<Arc<PreparedPart>>> {
+        let history = part.history()?;
+        let table = history.settings()?;
+        let settings = history.plot_settings();
+        let general = &settings.general;
+        if general.x.is_empty() || general.y.is_empty() {
+            anyhow::bail!("“{}” has no plot yet.", part.title);
+        }
+        let Some(plot) = plot(&table, &settings)? else {
+            return Ok(None);
+        };
+        let x_units = general
+            .x
+            .iter()
+            .map(|field| crate::line_plot::column_unit(revision, &table, field))
+            .collect();
+        Ok(Some(Arc::new(PreparedPart {
+            x_units,
+            plot,
+            settings,
+        })))
+    };
+    match prepare() {
+        Ok(Some(part)) => Ok(part),
+        Ok(None) => Err(format!("No data to plot for “{}”", part.title)),
+        Err(error) => Err(format!("{error:#}")),
+    }
+}
+
+/// Prepare a figure part's plot from its view.
+pub fn prepare_part(
+    workspace: &std::path::Path,
+    revision: &crate::model::Revision,
+    part: &crate::combined::FigurePart,
+) -> PartCellResult {
+    prepare_part_with(revision, part, |table, settings| {
+        Ok(prepare_view_plot(workspace, revision, table, settings)?.map(Arc::new))
+    })
+}
+
 /// What a figure cell shows.
 #[derive(Clone)]
-pub(in crate::desktop) enum PartCell {
+pub enum PartCell {
     Blank,
     Ready(Arc<PreparedPart>),
     /// A part that could not be prepared, and why.
@@ -43,7 +121,7 @@ pub(in crate::desktop) enum PartCell {
 }
 
 /// A figure ready to draw: its settings, and a cell for each of its cells.
-pub(in crate::desktop) struct CombinedFigure<'a> {
+pub struct CombinedFigure<'a> {
     pub settings: &'a FigureSettings,
     pub cells: &'a [PartCell],
     /// Where to report the room the grid was laid out in, so the sidebar's
@@ -92,7 +170,7 @@ impl Drawable for CombinedFigure<'_> {
 /// Where each cell sits: its row, first column and the columns it spans,
 /// filling rows left to right. A part too wide for what is left of a row
 /// starts the next. Returns the places and the number of rows.
-pub(in crate::desktop) fn place(spans: &[u32], columns: u32) -> (Vec<(u32, u32, u32)>, u32) {
+pub fn place(spans: &[u32], columns: u32) -> (Vec<(u32, u32, u32)>, u32) {
     let columns = columns.max(1);
     let (mut row, mut column) = (0, 0);
     let mut places = Vec::with_capacity(spans.len());
@@ -117,7 +195,7 @@ pub(in crate::desktop) fn place(spans: &[u32], columns: u32) -> (Vec<(u32, u32, 
 
 /// The columns that fit the cells best: cells closest to Matplotlib's 4:3,
 /// among those at least `minimum` in size. None when no number fits.
-pub(in crate::desktop) fn automatic_columns(
+pub fn automatic_columns(
     spans: &[u32],
     (width, height): (i32, i32),
     minimum: (i32, i32),
@@ -136,7 +214,7 @@ pub(in crate::desktop) fn automatic_columns(
 
 /// What a prepared part's axes are, to check whether parts can overlay:
 /// its X, and each Y column with its unit.
-pub(in crate::desktop) fn part_axes(part: &PreparedPart, title: &str) -> PartAxes {
+pub fn part_axes(part: &PreparedPart, title: &str) -> PartAxes {
     let general = &part.settings.general;
     let x = if general.plot_type == PlotType::Bar {
         PartX::Categories(general.x.first().cloned().unwrap_or_default())
@@ -210,10 +288,7 @@ fn part_extent(part: &PreparedPart) -> Result<(Extent, XAxis)> {
 /// such as room-1 in a line plot and in a histogram; a part's series without
 /// groups get colours of their own. Overlaid, every part's series gets its
 /// own colour, as they share one set of axes.
-pub(in crate::desktop) fn figure_colors(
-    parts: &[&PreparedPart],
-    overlay: bool,
-) -> Vec<Vec<RGBColor>> {
+pub fn figure_colors(parts: &[&PreparedPart], overlay: bool) -> Vec<Vec<RGBColor>> {
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     enum Key {
         Groups(Vec<(String, Value)>),
@@ -255,7 +330,7 @@ fn legend_key(settings: &PlotSettings) -> LegendKey {
         PlotType::Line | PlotType::Paired | PlotType::Events => LegendKey::Line,
         PlotType::Histogram
             if settings.components.histogram_view
-                == sensor_workbench::plot_view::HistogramView::Exceedance =>
+                == crate::plot_view::HistogramView::Exceedance =>
         {
             LegendKey::Line
         }
@@ -770,7 +845,7 @@ fn figure_text(settings: &FigureSettings, pixel_scale: f64) -> TextStyles {
 
 /// The figure's series, each once by its automatic legend name, with the
 /// colour each takes from `palette`: for styling each series.
-pub(in crate::desktop) fn figure_series(
+pub fn figure_series(
     parts: &[&PreparedPart],
     overlay: bool,
     palette: Palette,
@@ -791,7 +866,7 @@ pub(in crate::desktop) fn figure_series(
 /// The top of each row, from 0, and the bottom of the last, at `height`:
 /// rows share the height in proportion to `heights`, missing or invalid
 /// ones counting as 1.
-pub(in crate::desktop) fn row_tops(heights: &[f64], rows: u32, height: i32) -> Vec<i32> {
+pub fn row_tops(heights: &[f64], rows: u32, height: i32) -> Vec<i32> {
     let weight = |row: usize| {
         heights
             .get(row)
@@ -972,7 +1047,7 @@ fn draw_overlay<DB: DrawingBackend>(
         show: false,
         ..PlotLegend::default()
     };
-    let axes_for = |axes: &sensor_workbench::plot_view::PlotAxes| {
+    let axes_for = |axes: &crate::plot_view::PlotAxes| {
         let mut axes = axes.clone();
         if let Some(title) = x_title.as_ref().filter(|_| axes.x_title.trim().is_empty()) {
             axes.x_title.clone_from(title);
@@ -1061,8 +1136,7 @@ fn draw_overlay<DB: DrawingBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop::combined_view::prepare_part;
-    use sensor_workbench::{
+    use crate::{
         combined::{FigureOptions, FigurePart, FigureParts},
         ingest,
         model::Config,
@@ -1178,11 +1252,7 @@ mod tests {
             };
             let cells: Vec<PartCell> = parts
                 .iter()
-                .map(|part| {
-                    PartCell::Ready(
-                        prepare_part(&workspace, &revision, part, &Default::default()).unwrap(),
-                    )
-                })
+                .map(|part| PartCell::Ready(prepare_part(&workspace, &revision, part).unwrap()))
                 .collect();
             let ready: Vec<&PreparedPart> = cells
                 .iter()
@@ -1289,7 +1359,7 @@ mod tests {
                     super::super::ExportFormat::Png,
                     &path,
                 )?;
-                crate::desktop::reference_renders::check_png_file(&format!("{name}.png"), &path)?;
+                crate::render::reference_renders::check_png_file(&format!("{name}.png"), &path)?;
             }
         }
         Ok(())
@@ -1301,8 +1371,7 @@ mod tests {
     /// plot's.
     #[test]
     fn figure_style_lays_over_every_plot() -> Result<()> {
-        use eframe::egui;
-        use sensor_workbench::plot_style::{Color, OKABE_ITO};
+        use crate::plot_style::{Color, OKABE_ITO};
         let temp = tempfile::tempdir()?;
         let workspace = temp.path().join("cache");
         let revision = ingest::scan(
@@ -1321,8 +1390,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(index, part)| {
-                let prepared =
-                    prepare_part(&workspace, &revision, part, &Default::default()).unwrap();
+                let prepared = prepare_part(&workspace, &revision, part).unwrap();
                 let mut settings = prepared.settings.clone();
                 // The first plot has its own plot area colour.
                 if index == 0 {
@@ -1358,12 +1426,12 @@ mod tests {
                 96.0,
             )
         };
-        let count = |image: &egui::ColorImage, color: Color| {
+        let count = |image: &crate::render::Bitmap, color: Color| {
             let [r, g, b] = color.rgb;
             image
                 .pixels
                 .iter()
-                .filter(|pixel| **pixel == egui::Color32::from_rgb(r, g, b))
+                .filter(|pixel| **pixel == crate::render::Rgb::from_rgb(r, g, b))
                 .count()
         };
         let plain = draw(&settings)?;
@@ -1378,10 +1446,10 @@ mod tests {
         style.part_labels.color = Some(green);
         style.part_labels.bold = true;
         style.legend.fill = Some(fill);
-        style.series.palette = sensor_workbench::plot_style::Palette::OkabeIto;
+        style.series.palette = crate::plot_style::Palette::OkabeIto;
         let styled = draw(&settings)?;
         for (name, image) in [("default", &plain), ("styled", &styled)] {
-            crate::desktop::reference_renders::check_image(
+            crate::render::reference_renders::check_image(
                 &format!("figure-style-{name}.png"),
                 image,
             )?;
@@ -1480,7 +1548,7 @@ mod tests {
                     share_x,
                     ..FigureOptions::default()
                 },
-                legend: sensor_workbench::combined::FigureLegend {
+                legend: crate::combined::FigureLegend {
                     per_part: true,
                     ..Default::default()
                 },
@@ -1488,11 +1556,7 @@ mod tests {
             };
             let cells: Vec<PartCell> = parts
                 .iter()
-                .map(|part| {
-                    PartCell::Ready(
-                        prepare_part(&workspace, &revision, part, &Default::default()).unwrap(),
-                    )
-                })
+                .map(|part| PartCell::Ready(prepare_part(&workspace, &revision, part).unwrap()))
                 .collect();
             let image = super::super::render_bitmap(
                 &CombinedFigure {
@@ -1515,7 +1579,7 @@ mod tests {
                     super::super::ExportFormat::Png,
                     &path,
                 )?;
-                crate::desktop::reference_renders::check_png_file(
+                crate::render::reference_renders::check_png_file(
                     &format!("aligned-{share_x}.png"),
                     &path,
                 )?;

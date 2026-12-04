@@ -2136,6 +2136,16 @@ impl Document {
         self.saved_figures.contains_key(name)
     }
 
+    /// A saved table view's steps and plot, by name.
+    pub fn saved_table(&self, name: &str) -> Option<&crate::table_view::TableHistory> {
+        self.saved_tables.get(name)
+    }
+
+    /// A saved combined figure's steps, by name.
+    pub fn saved_figure(&self, name: &str) -> Option<&crate::combined::FigureHistory> {
+        self.saved_figures.get(name)
+    }
+
     pub fn saved_table_names(&self) -> impl Iterator<Item = &str> {
         self.saved_tables.keys().map(String::as_str)
     }

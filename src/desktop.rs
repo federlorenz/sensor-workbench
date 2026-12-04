@@ -430,18 +430,16 @@ mod help;
 mod import_form;
 mod plot_controls;
 mod plot_display;
-mod plot_fonts;
-mod plot_legend;
-mod plot_marks;
 mod plot_render;
-mod plot_text;
 #[cfg(test)]
 mod reference_renders;
 mod shared_plots;
 mod source_table;
 mod table_controls;
 mod table_grid;
-mod time_ticks;
+// The renderer lives in the library, so the command line can draw plots
+// too; the app reaches its parts under their old names.
+use sensor_workbench::render::plot_fonts;
 
 struct AttentionForm {
     input: ScanInput,

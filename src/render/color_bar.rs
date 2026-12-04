@@ -2,15 +2,15 @@
 //! (bottom) to high, framed, with ticks and labels on its right and its title
 //! beyond them.
 use super::styled::{opaque, Stroke};
+use crate::{colormap::Colormap, plot_style::LineLook};
 use anyhow::{anyhow, Result};
 use plotters::{
     coord::Shift,
     prelude::*,
     style::text_anchor::{HPos, Pos, VPos},
 };
-use sensor_workbench::{colormap::Colormap, plot_style::LineLook};
 
-pub(super) struct ColorBar<'a> {
+pub struct ColorBar<'a> {
     pub ticks: &'a [f64],
     pub labels: &'a [String],
     /// The values at the bottom and the top.
@@ -99,9 +99,9 @@ impl ColorBar<'_> {
             }
             area.draw_text(label, &label_style, (right + tick_mark + px(3), y))
                 .map_err(draw_error)?;
-            widest = widest.max(crate::desktop::plot_text::measure(bar_font, label)?.0);
+            widest = widest.max(crate::render::plot_text::measure(bar_font, label)?.0);
         }
-        let title_height = crate::desktop::plot_text::measure(bar_title_font, color_title)?.1;
+        let title_height = crate::render::plot_text::measure(bar_title_font, color_title)?.1;
         let title = TextStyle::from(bar_title_font.clone().transform(FontTransform::Rotate270))
             .color(&bar_title_color)
             .pos(Pos::new(HPos::Center, VPos::Center));
