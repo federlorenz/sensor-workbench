@@ -20,6 +20,7 @@ pub mod records;
 pub mod render;
 pub mod scatter_fit;
 pub mod steps;
+pub mod summary;
 pub mod upas;
 
 pub mod table_view;

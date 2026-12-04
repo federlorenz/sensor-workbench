@@ -1008,6 +1008,16 @@ to close it. Click a sidebar section header to expand its controls and
 collapse the other section. Click the expanded header to close it.
 The Sources sidebar has
 **Summary**, **Delete sources**, **Add column**, and **Map column values**.
+**Summary** describes the whole dataset, regardless of the table's filters:
+the number of sources and readings; the time span from the first reading to
+the last in UTC, and the sources' lengths added up ("logged without gaps");
+the stored size of the readings on disk, from the files in the working
+folder or as embedded in the dataset file it was opened from; the sources
+and readings per monitor name, per schema ID and version, and per time
+zone; and each measurement column (read from files or calculated per
+reading, not metadata) with its unit, the most common interval between its
+readings among the sources that have it (the shorter one when tied), and
+how many sources have it. **Copy summary** copies it as text.
 **Add column** creates an empty metadata column with the entered name, of
 the chosen **Datatype**: **Text** (the default), **Number** or **Datetime**.
 A datetime column takes values written year-month-day, padded or not, with
@@ -1569,6 +1579,7 @@ cargo run --locked -- scan demo/logs demo/schemas sensor-cache demo.swb --verify
 cargo run --locked -- export demo.swb imported-records.csv
 cargo run --locked -- save-dataset sensor-view.json dataset.swb
 cargo run --locked -- verify-dataset dataset.swb
+cargo run --locked -- summary dataset.swb
 cargo run --locked -- apply-steps dataset.swb steps.json table.csv
 cargo run --locked -- render dataset.swb "PM2.5 by site" figure.png --dpi 300
 cargo run --locked -- render-all dataset.swb figures --svg
@@ -1578,6 +1589,9 @@ cargo run --locked -- propose demo/logs/site-a/room-1/particles.csv timestamp
 `apply-steps` applies a steps file exported from a view to a dataset (a
 `.swb` or a JSON view file) and writes the resulting table to CSV. It stops
 with the failing step and the reason if the steps do not fit the dataset.
+
+`summary` prints the dataset's summary as **Sources → Summary → Copy
+summary** copies it.
 
 `render` draws a saved view to a PNG or SVG file, chosen by the file's
 extension, exactly as the app's **Export** draws it: a table view's plot

@@ -15,8 +15,8 @@ const APPLICATION_ID: u32 = u32::from_be_bytes(*b"SWBP");
 const FORMAT_VERSION: u32 = 1;
 const CHUNK_SIZE: usize = 1024 * 1024;
 mod backing;
-pub(crate) use backing::open_shard;
 pub use backing::ProjectWorkspace;
+pub(crate) use backing::{open_shard, shard_sizes};
 
 pub fn is_project_path(path: &Path) -> bool {
     path.extension()
