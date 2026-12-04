@@ -598,8 +598,9 @@ demo's views or how plots are drawn, draw them again with
    many were taken from the shared plots instead since the app started.
    Plotters draws the legend as part of the figure. The **Legend** section
    controls its position, placement inside or outside the axes, and columns.
-   Use **Visual** to set the canvas width and height and the PNG export DPI
-   (the font, text sizes and colours are set under **Style**). Canvas and
+   Use **Visual** to set the canvas width and height and the PNG export DPI,
+   from 72 to 300, within 4096 pixels a side (the font, text sizes and
+   colours are set under **Style**). Canvas and
    text sizes use reference pixels at 96 DPI, so a higher DPI exports a larger
    PNG with the same proportions and relative text sizes. An outside legend
    is placed within the canvas, beside the axes. The defaults export a
@@ -1550,7 +1551,7 @@ cargo run --locked -- export demo.swb imported-records.csv
 cargo run --locked -- save-dataset sensor-view.json dataset.swb
 cargo run --locked -- verify-dataset dataset.swb
 cargo run --locked -- apply-steps dataset.swb steps.json table.csv
-cargo run --locked -- render dataset.swb "PM2.5 by site" figure.png --dpi 200
+cargo run --locked -- render dataset.swb "PM2.5 by site" figure.png --dpi 300
 cargo run --locked -- render-all dataset.swb figures --svg
 cargo run --locked -- propose demo/logs/site-a/room-1/particles.csv timestamp
 ```
@@ -1564,7 +1565,7 @@ extension, exactly as the app's **Export** draws it: a table view's plot
 or a combined figure, at its canvas size, style and resolution.
 
 - `--dpi N` draws PNGs at N DPI instead of the view's own resolution,
-  from 72 to 240.
+  from 72 to 300.
 - `render-all DATASET FOLDER` draws every saved table view with a plot and
   every combined figure into FOLDER (made if needed), each named after its
   view, with characters file systems refuse replaced by `_`. PNG unless

@@ -48,9 +48,9 @@ fn every_saved_plot_and_figure_is_drawn() -> Result<()> {
         &revision,
         "Help: PM2.5 by site",
         &sharp,
-        Some(200),
+        Some(300),
     )?;
-    assert_eq!(png_size(&sharp)?, at(200));
+    assert_eq!(png_size(&sharp)?, at(300));
 
     // SVG by the file's extension, for figures too.
     let grid = temp.path().join("grid.SVG");
