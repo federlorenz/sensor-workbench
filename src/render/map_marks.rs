@@ -652,7 +652,9 @@ impl<DB: DrawingBackend> PanelPainter<'_, DB> {
         let rgba = sample(&image, background.bounds, covered, size, opacity);
         let RGBColor(r, g, b) = canvas;
         let rgb: Vec<u8> = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|pixel| {
                 let alpha = f64::from(pixel[3]) / 255.0;
                 let blend = |value: u8, under: u8| {
