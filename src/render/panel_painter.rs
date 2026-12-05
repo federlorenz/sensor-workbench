@@ -1243,7 +1243,7 @@ impl<DB: DrawingBackend> PanelPainter<'_, DB> {
             })
             .collect();
         let events = plot_type == PlotType::Events;
-        if (plot_type == PlotType::Scatter && components.fit_summary)
+        if (plot_type == PlotType::Scatter && (components.fit_summary || components.error_metrics))
             || !levels.is_empty()
             || events
         {
@@ -1301,11 +1301,17 @@ impl<DB: DrawingBackend> PanelPainter<'_, DB> {
                             _ => None,
                         })
                         .flat_map(|(index, scatter)| {
+                            let written = components.fit_summary;
                             [
-                                scatter.agreement.map(|agreement| agreement.summary()),
+                                scatter
+                                    .agreement
+                                    .filter(|_| written)
+                                    .map(|agreement| agreement.summary()),
                                 scatter
                                     .fit
+                                    .filter(|_| written)
                                     .map(|fit| fit.summary_on(axes.x_log, axes.y_log)),
+                                scatter.errors.map(|errors| errors.summary()),
                             ]
                             .into_iter()
                             .flatten()

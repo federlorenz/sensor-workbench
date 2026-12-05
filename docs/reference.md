@@ -274,7 +274,11 @@ demo's views or how plots are drawn, draw them again with
      standard deviations of the differences, as dashed lines kept in view;
      the zero-difference line and fitted line (which shows proportional
      bias) are optional. The axis titles name the pair, such as "Mean of
-     Sensor and Reference" and "Sensor − Reference".
+     Sensor and Reference" and "Sensor − Reference". **Write bias, MAE and
+     RMSE of Y − X** adds a line for each group with the mean of Y − X, the
+     mean of |Y − X| and the square root of the mean of (Y − X)², over the
+     points with both coordinates, as measured (also in the Bland–Altman
+     view, and on log axes), and the point count.
    - **Box** draws a box for each category of the text X columns (or one
      per Y column without any): the quartiles, the median, and whiskers to
      the furthest reading within 1.5 times the interquartile range.

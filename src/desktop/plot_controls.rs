@@ -844,6 +844,16 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                 "One line for each group, in its colour. A fit through zero reports R² \
                  against zero, as Excel does.",
             );
+            ui.checkbox(
+                &mut components.error_metrics,
+                "Write bias, MAE and RMSE of Y − X",
+            )
+            .on_hover_text(
+                "How far Y is from X, for each group, such as a sensor (Y) from a reference \
+                 instrument (X): the mean difference (bias), the mean absolute difference \
+                 and the root mean square difference, in Y's unit. Of the points as \
+                 measured, also in the Bland–Altman view.",
+            );
         }
         PlotType::Box => {
             ui.checkbox(&mut components.outliers, "Show outliers")
