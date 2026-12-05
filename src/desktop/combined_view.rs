@@ -1305,8 +1305,7 @@ impl Desktop {
                         band: components(&|part| part.settings.components.band != ErrorBand::None),
                         step: components(&|part| {
                             part.settings.components.histogram == HistogramLayout::Step
-                                || part.settings.components.histogram_view
-                                    == sensor_workbench::plot_view::HistogramView::Exceedance
+                                || part.settings.components.histogram_view.is_curve()
                         }),
                         overlaid: false,
                         figure: true,

@@ -1208,6 +1208,9 @@ pub fn y_axis_title(
         PlotType::Histogram if components.histogram_view == HistogramView::Exceedance => {
             "Readings above (%)".to_owned()
         }
+        PlotType::Histogram if components.histogram_view == HistogramView::Ecdf => {
+            "Readings at or below (%)".to_owned()
+        }
         PlotType::Histogram => components.scale.label().to_owned(),
         PlotType::Bar | PlotType::Paired if components.statistic == BarStatistic::Count => {
             "Count".to_owned()
@@ -1768,6 +1771,19 @@ fn exceedance_curve(sorted: &[f64]) -> Vec<(f64, f64)> {
 /// below it.
 fn share_above(curve: &[(f64, f64)], level: f64) -> f64 {
     let mut share = 100.0;
+    for &(value, after) in curve {
+        if value > level {
+            break;
+        }
+        share = after;
+    }
+    share
+}
+
+/// The share of readings at or below `level` along a cumulative
+/// distribution, in percent.
+fn share_at_or_below(curve: &[(f64, f64)], level: f64) -> f64 {
+    let mut share = 0.0;
     for &(value, after) in curve {
         if value > level {
             break;
@@ -4432,6 +4448,38 @@ mod tests {
         );
         let image = render_bitmap(&figure, 96.0)?;
         crate::render::reference_renders::check_image("exceedance.png", &image)?;
+
+        // The cumulative distribution is its complement: the shares at or
+        // below the line and above it make 100%.
+        let flipped: Vec<_> = curve.iter().map(|&(x, y)| (x, 100.0 - y)).collect();
+        for level in [0.5, 2.0, 3.0, 9.0] {
+            assert_eq!(
+                share_at_or_below(&flipped, level) + share_above(&curve, level),
+                100.0
+            );
+        }
+        let mut ecdf = settings.clone();
+        ecdf.components.histogram_view = HistogramView::Ecdf;
+        let figure = Figure {
+            components: &ecdf.components,
+            ..figure
+        };
+        let path = temp.path().join("ecdf.svg");
+        export(&figure, ExportFormat::Svg, &path)?;
+        let shares = |svg: &str, after: &str| -> Vec<f64> {
+            svg.split(after)
+                .filter_map(|before| before.rsplit(": ").next()?.trim().parse().ok())
+                .collect()
+        };
+        let cumulative = std::fs::read_to_string(&path)?;
+        assert!(cumulative.contains("Readings at or below (%)"));
+        let below = shares(&cumulative, "% at or below 15");
+        let above = shares(&drawn, "% above 15");
+        assert_eq!(below.len(), 1, "one room has PM2.5: {cumulative}");
+        assert_eq!(below.len(), above.len());
+        for (below, above) in below.iter().zip(&above) {
+            assert!((below + above - 100.0).abs() < 0.2, "{below} + {above}");
+        }
         Ok(())
     }
 

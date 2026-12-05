@@ -868,13 +868,24 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                 HistogramView::ALL,
                 HistogramView::label,
             );
-            if components.histogram_view == HistogramView::Exceedance {
-                ui.weak(
-                    "Each group's share of readings above each value, as the complement of \
-                     its cumulative distribution. A vertical reference line adds each \
-                     group's share above it.",
-                );
-                return;
+            match components.histogram_view {
+                HistogramView::Exceedance => {
+                    ui.weak(
+                        "Each group's share of readings above each value, as the complement \
+                         of its cumulative distribution. A vertical reference line adds each \
+                         group's share above it.",
+                    );
+                    return;
+                }
+                HistogramView::Ecdf => {
+                    ui.weak(
+                        "Each group's share of readings at or below each value: its empirical \
+                         cumulative distribution. A vertical reference line adds each group's \
+                         share at or below it.",
+                    );
+                    return;
+                }
+                HistogramView::Bins => {}
             }
             number(ui, "Bins", &mut components.bins, PlotComponents::BINS, "");
             choose(
@@ -1532,7 +1543,7 @@ impl Desktop {
                             band_opacity: applied.components.band_opacity,
                             band: applied.components.band != ErrorBand::None,
                             step: applied.components.histogram == HistogramLayout::Step
-                                || applied.components.histogram_view == HistogramView::Exceedance,
+                                || applied.components.histogram_view.is_curve(),
                             figure: false,
                             part_labels: false,
                             part_types: vec![applied.general.plot_type],

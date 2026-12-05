@@ -6,7 +6,7 @@
 //! turn.
 use super::{
     band_polygons, draw_error_bar, draw_label, draw_line_chunk, draw_styled_segment, envelope,
-    share_above, stacked_opacity,
+    share_above, share_at_or_below, stacked_opacity,
     styled::{self, draw_marker, draw_point, faded, opaque, rgba, Stroke, TextStyles},
     thin_to_columns, Bar, CellGrid, Geometry, Marks, PreparedSeries, Scatter, SeriesMark, Window,
     XAxis,
@@ -1231,8 +1231,8 @@ impl<DB: DrawingBackend> PanelPainter<'_, DB> {
         use LegendPosition::*;
         // Each group's share above each vertical line of an exceedance
         // curve, as for the fit summary below.
-        let exceedance = plot_type == PlotType::Histogram
-            && components.histogram_view == HistogramView::Exceedance;
+        let exceedance = plot_type == PlotType::Histogram && components.histogram_view.is_curve();
+        let cumulative = components.histogram_view == HistogramView::Ecdf;
         let levels: Vec<(&str, f64)> = references
             .iter()
             .filter_map(|(line, reference)| match (line.axis, reference) {
@@ -1263,10 +1263,17 @@ impl<DB: DrawingBackend> PanelPainter<'_, DB> {
                     .map(move |(text, level)| {
                         let label = &label;
                         (
-                            format!(
-                                "{label}: {}% above {text}",
-                                significant_figures(share_above(curve, *level), 3)
-                            ),
+                            if cumulative {
+                                format!(
+                                    "{label}: {}% at or below {text}",
+                                    significant_figures(share_at_or_below(curve, *level), 3)
+                                )
+                            } else {
+                                format!(
+                                    "{label}: {}% above {text}",
+                                    significant_figures(share_above(curve, *level), 3)
+                                )
+                            },
                             color_of(index),
                         )
                     })
