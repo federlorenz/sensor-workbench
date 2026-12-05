@@ -10,6 +10,7 @@ use panel_designer::{Outcome, PanelDesigner};
 use sensor_workbench::{
     dataset::FieldKind,
     line_plot::{band_issue, validate_plot},
+    map_overlay::MapOverlay,
     plot_view::{
         heatmap_axis, numerical, BarOrder, BarStatistic, BarStyle, ErrorBand, ErrorBars,
         EventSettings, EventSource, HistogramBasis, HistogramLayout, HistogramScale, HistogramView,
@@ -692,6 +693,80 @@ fn references_controls(
 }
 
 /// Settings for the marks of the plot type that is drawn.
+/// A map's GeoJSON overlays: added from files, each with its colour, fill,
+/// labels and whether the map fits to it.
+fn map_overlay_controls(ui: &mut egui::Ui, overlays: &mut Vec<MapOverlay>) {
+    ui.separator();
+    ui.label("Overlays");
+    let error_id = ui.id().with("map_overlay_error");
+    let mut remove = None;
+    for (index, overlay) in overlays.iter_mut().enumerate() {
+        ui.push_id(index, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.color_edit_button_srgb(&mut overlay.color);
+                ui.label(&overlay.file);
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(index);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if !overlay.shapes.polygons.is_empty() {
+                    ui.checkbox(&mut overlay.fill, "Fill");
+                }
+                ui.checkbox(&mut overlay.fit, "Fit map to it");
+            });
+            let properties = overlay.shapes.point_properties();
+            if !properties.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Label points by");
+                    let shown = if overlay.labels.is_empty() {
+                        "None"
+                    } else {
+                        overlay.labels.as_str()
+                    };
+                    egui::ComboBox::from_id_salt("labels")
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut overlay.labels, String::new(), "None");
+                            for property in properties {
+                                let label = property.clone();
+                                ui.selectable_value(&mut overlay.labels, property, label);
+                            }
+                        });
+                });
+            }
+        });
+    }
+    if let Some(index) = remove {
+        overlays.remove(index);
+    }
+    if ui.button("Add GeoJSON…").clicked() {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("GeoJSON", &["geojson", "json"])
+            .set_title("Map overlay")
+            .pick_file()
+        {
+            let message = match MapOverlay::read(&path) {
+                Ok(overlay) => {
+                    overlays.push(overlay);
+                    String::new()
+                }
+                Err(error) => format!("{error:#}"),
+            };
+            ui.data_mut(|data| data.insert_temp(error_id, message));
+        }
+    }
+    let message: String = ui.data_mut(|data| data.get_temp(error_id).unwrap_or_default());
+    if !message.is_empty() {
+        ui.colored_label(ui.visuals().error_fg_color, message);
+    }
+    ui.weak(
+        "Boundaries, roads or sites from a GeoJSON file in longitude and latitude \
+         (WGS 84), drawn beneath the readings. The shapes are kept in the view, so it \
+         draws the same after the file moves.",
+    );
+}
+
 fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut PlotComponents) {
     let number = |ui: &mut egui::Ui, label: &str, value: &mut u32, range, suffix: &str| {
         ui.horizontal_wrapped(|ui| {
@@ -1020,6 +1095,7 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                 "With a colour column or a grid, the colour map is set under Style → \
                  Heatmap cells; values beyond typed limits take the end colours.",
             );
+            map_overlay_controls(ui, &mut components.map_overlays);
         }
         PlotType::Heatmap => {
             choose(

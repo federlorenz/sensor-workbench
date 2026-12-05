@@ -439,6 +439,20 @@ demo's views or how plots are drawn, draw them again with
      of ten metres) no longer than a fifth of the map's width at the bottom
      left, and an arrow at the top right. Gridlines are lines of longitude
      and latitude. Log axes do not apply.
+     **Overlays → Add GeoJSON…** reads a GeoJSON file (a FeatureCollection,
+     a Feature or a bare geometry; every geometry type, with altitudes
+     ignored and features without a geometry skipped) and keeps its shapes
+     in the view, rounded to a millionth of a degree, as **Join table**
+     keeps its table, so a saved view does not depend on the file. Overlays
+     draw beneath the readings, in their listed order: filled polygons (when
+     **Fill** is on, at 22% opacity, holes left open), then polygon
+     outlines and lines, then points as small circles, labelled by the
+     chosen property (by default one called `name`, in any case). **Fit map
+     to it** includes the overlay's bounds in the map's extent; otherwise
+     the map fits its readings and overlays are clipped to it. Positions
+     must be longitude and latitude in degrees: a file whose `crs` names
+     another system, or with a position outside ±180°/±90°, is refused,
+     as is one of more than 250,000 vertices.
    Groups sit side by side within each category of box and bar plots, and
    categories get no vertical gridlines. Statistics such as box quartiles
    and histogram counts are kept with the plot, so a legend, axes or other

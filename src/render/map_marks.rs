@@ -10,10 +10,11 @@ use super::{
     panel_painter::PanelPainter,
     plot_text,
     styled::{draw_marker, faded, opaque},
-    union, Geometry, Marks, PreparedPlot, SeriesMark, XAxis,
+    union, Extent, Geometry, Marks, PreparedPlot, SeriesMark, Window, XAxis,
 };
 use crate::{
     line_plot::{MapPoint, SeriesData},
+    map_overlay::{MapOverlay, Position},
     plot_view::{BarStatistic, MapMarks as Mode, PlotComponents},
     records,
     render::plot_marks::bar_value,
@@ -191,7 +192,7 @@ pub(super) fn geometry(plot: &PreparedPlot, components: &PlotComponents) -> Resu
                 }
             }
         }
-        extents.push((x, y));
+        extents.push(fitted((x, y), &components.map_overlays));
         marks.push(Marks::Map(drawn));
     }
     let coloured = colored || components.map_marks == Mode::Grid;
@@ -199,6 +200,62 @@ pub(super) fn geometry(plot: &PreparedPlot, components: &PlotComponents) -> Resu
         cell_range: (coloured && range.0 <= range.1).then_some(range),
         ..Geometry::plain(XAxis::Numeric, marks, extents, false)
     })
+}
+
+/// A series' extent, grown to take in the overlays the map fits to.
+fn fitted((x, y): Extent, overlays: &[MapOverlay]) -> Extent {
+    overlays
+        .iter()
+        .filter(|overlay| overlay.fit)
+        .filter_map(|overlay| overlay.shapes.bounds())
+        .fold((x, y), |(x, y), [west, south, east, north]| {
+            (
+                (x.0.min(west), x.1.max(east)),
+                (y.0.min(south), y.1.max(north)),
+            )
+        })
+}
+
+/// The part of a ring within the window (Sutherland–Hodgman), in degrees.
+fn clip_ring(ring: &[Position], window: &Window) -> Vec<(f64, f64)> {
+    let mut points: Vec<(f64, f64)> = ring.iter().map(|&[x, y]| (x, y)).collect();
+    for (keep_low, edge, along_x) in [
+        (true, window.x.0, true),
+        (false, window.x.1, true),
+        (true, window.y.0, false),
+        (false, window.y.1, false),
+    ] {
+        if points.is_empty() {
+            break;
+        }
+        let value = |point: (f64, f64)| if along_x { point.0 } else { point.1 };
+        let inside = |point: (f64, f64)| {
+            if keep_low {
+                value(point) >= edge
+            } else {
+                value(point) <= edge
+            }
+        };
+        let crossing = |a: (f64, f64), b: (f64, f64)| {
+            let t = (edge - value(a)) / (value(b) - value(a));
+            (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1))
+        };
+        let mut clipped = Vec::with_capacity(points.len());
+        for (index, &current) in points.iter().enumerate() {
+            let previous = points[(index + points.len() - 1) % points.len()];
+            match (inside(previous), inside(current)) {
+                (true, true) => clipped.push(current),
+                (true, false) => clipped.push(crossing(previous, current)),
+                (false, true) => {
+                    clipped.push(crossing(previous, current));
+                    clipped.push(current);
+                }
+                (false, false) => {}
+            }
+        }
+        points = clipped;
+    }
+    points
 }
 
 /// The grid's south-west corner and its cells' width and height, in
@@ -386,6 +443,105 @@ impl<DB: DrawingBackend> PanelPainter<'_, DB> {
                 color.filled(),
             ))
             .map_err(draw_error)?;
+        }
+        Ok(())
+    }
+
+    /// The overlays, beneath the readings: filled polygons, then outlines
+    /// and lines, then points with their labels.
+    pub(super) fn map_overlays(&self, overlays: &[MapOverlay]) -> Result<()> {
+        let &Self {
+            area,
+            to_pixel,
+            window,
+            pixel_scale,
+            value_font,
+            ..
+        } = self;
+        let draw_error = |error| anyhow!("{error}");
+        let px = |pixels: f64| (pixels * pixel_scale).round().max(1.0) as i32;
+        let pixel = |(x, y): (f64, f64)| to_pixel(x, y);
+        for overlay in overlays {
+            records::check_cancelled()?;
+            let [r, g, b] = overlay.color;
+            let ink = RGBColor(r, g, b);
+            let shapes = &overlay.shapes;
+            if overlay.fill {
+                for polygon in &shapes.polygons {
+                    // The outer ring, closed, then each hole, closed, by a
+                    // bridge from the ring's start and back along it: filled
+                    // even-odd, the bridges cancel and the holes stay open.
+                    let mut outline: Vec<(i32, i32)> = Vec::new();
+                    for ring in polygon {
+                        let clipped: Vec<(i32, i32)> =
+                            clip_ring(ring, &window).into_iter().map(pixel).collect();
+                        if clipped.len() < 3 {
+                            continue;
+                        }
+                        let start = outline.first().copied();
+                        outline.extend(&clipped);
+                        outline.push(clipped[0]);
+                        if let Some(start) = start {
+                            outline.push(start);
+                        }
+                    }
+                    if outline.len() >= 3 {
+                        area.draw(&Polygon::new(outline, faded(opaque(ink), 0.22).filled()))
+                            .map_err(draw_error)?;
+                    }
+                }
+            }
+            let rings = shapes.polygons.iter().flatten();
+            let width = px(1.0) as u32;
+            for (line, width) in rings
+                .map(|ring| (ring, width))
+                .chain(shapes.lines.iter().map(|line| (line, px(1.5) as u32)))
+            {
+                // Runs of visible segments, each drawn as one path.
+                let mut run: Vec<(i32, i32)> = Vec::new();
+                let flush = |run: &mut Vec<(i32, i32)>| {
+                    let path = std::mem::take(run);
+                    if path.len() >= 2 {
+                        area.draw(&PathElement::new(path, ink.stroke_width(width)))
+                            .map_err(draw_error)?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                for pair in line.windows(2) {
+                    let (a, b) = ((pair[0][0], pair[0][1]), (pair[1][0], pair[1][1]));
+                    match window.segment(a, b) {
+                        Some((start, end)) => {
+                            let (start, end) = (pixel(start), pixel(end));
+                            if run.last() != Some(&start) {
+                                flush(&mut run)?;
+                                run.push(start);
+                            }
+                            if run.last() != Some(&end) {
+                                run.push(end);
+                            }
+                        }
+                        None => flush(&mut run)?,
+                    }
+                }
+                flush(&mut run)?;
+            }
+            let radius = px(3.5);
+            let text = TextStyle::from(value_font.clone())
+                .color(&ink)
+                .pos(Pos::new(HPos::Left, VPos::Center));
+            for point in &shapes.points {
+                let at = (point.at[0], point.at[1]);
+                if !window.contains(at) {
+                    continue;
+                }
+                let at = pixel(at);
+                area.draw(&Circle::new(at, radius, ink.stroke_width(px(1.5) as u32)))
+                    .map_err(draw_error)?;
+                if let Some(label) = point.properties.get(&overlay.labels) {
+                    plot_text::draw(area, label, &text, (at.0 + radius + px(3.0), at.1))
+                        .map_err(draw_error)?;
+                }
+            }
         }
         Ok(())
     }
@@ -587,6 +743,49 @@ mod tests {
             ..components
         };
         assert!(grid_size(&tiny, lon, lat).is_err());
+    }
+
+    #[test]
+    fn overlay_polygons_clip_to_the_map_and_can_fit_it() {
+        let window = Window {
+            x: (0.0, 1.0),
+            y: (0.0, 1.0),
+        };
+        // A square over the map's right edge keeps its part inside.
+        let clipped = clip_ring(
+            &[
+                [0.5, 0.25],
+                [1.5, 0.25],
+                [1.5, 0.75],
+                [0.5, 0.75],
+                [0.5, 0.25],
+            ],
+            &window,
+        );
+        assert!(clipped
+            .iter()
+            .all(|&(x, y)| (0.5..=1.0).contains(&x) && (0.25..=0.75).contains(&y)));
+        assert!(clipped.contains(&(1.0, 0.25)) && clipped.contains(&(1.0, 0.75)));
+        // Wholly outside, nothing.
+        assert!(clip_ring(&[[2.0, 2.0], [3.0, 2.0], [3.0, 3.0]], &window).is_empty());
+        // An overlay the map fits to widens the readings' extent.
+        let mut overlay = crate::map_overlay::MapOverlay {
+            file: "area.geojson".into(),
+            color: [0, 0, 0],
+            fill: false,
+            labels: String::new(),
+            fit: false,
+            shapes: std::sync::Arc::new(
+                crate::map_overlay::parse(
+                    r#"{"type": "LineString", "coordinates": [[-1, 50], [2, 53]]}"#,
+                )
+                .unwrap(),
+            ),
+        };
+        let readings = ((0.0, 1.0), (51.0, 52.0));
+        assert_eq!(fitted(readings, std::slice::from_ref(&overlay)), readings);
+        overlay.fit = true;
+        assert_eq!(fitted(readings, &[overlay]), ((-1.0, 2.0), (50.0, 53.0)));
     }
 
     #[test]
