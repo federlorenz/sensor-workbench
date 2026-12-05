@@ -11,6 +11,7 @@ pub mod ingest;
 pub mod length;
 pub mod line_plot;
 pub mod lookup;
+pub mod map_background;
 pub mod map_overlay;
 pub mod metadata;
 pub mod model;

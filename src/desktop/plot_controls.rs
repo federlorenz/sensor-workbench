@@ -10,6 +10,7 @@ use panel_designer::{Outcome, PanelDesigner};
 use sensor_workbench::{
     dataset::FieldKind,
     line_plot::{band_issue, validate_plot},
+    map_background::MapBackground,
     map_overlay::MapOverlay,
     plot_view::{
         heatmap_axis, numerical, BarOrder, BarStatistic, BarStyle, ErrorBand, ErrorBars,
@@ -693,6 +694,96 @@ fn references_controls(
 }
 
 /// Settings for the marks of the plot type that is drawn.
+/// A map's background image: added from a file, placed by its GeoTIFF tags,
+/// world file or typed bounds, with its opacity.
+fn map_background_controls(ui: &mut egui::Ui, background: &mut Option<MapBackground>) {
+    ui.separator();
+    ui.label("Background image");
+    let error_id = ui.id().with("map_background_error");
+    let mut remove = false;
+    if let Some(image) = background.as_mut() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(&image.file);
+            let bytes = image.image.kept_bytes() as f64;
+            ui.weak(if bytes >= 1e6 {
+                format!("({:.1} MB in the view)", bytes / 1e6)
+            } else {
+                format!("({:.0} kB in the view)", (bytes / 1e3).ceil())
+            });
+            remove = ui.small_button("Remove").clicked();
+        });
+        egui::Grid::new("map_background_bounds")
+            .num_columns(4)
+            .show(ui, |ui| {
+                let [west, south, east, north] = &mut image.bounds;
+                for (row, [(first, first_value), (second, second_value)]) in [
+                    [("West", west), ("East", east)],
+                    [("South", south), ("North", north)],
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let range = if row == 0 {
+                        -180.0..=180.0
+                    } else {
+                        -90.0..=90.0
+                    };
+                    for (label, value) in [(first, first_value), (second, second_value)] {
+                        ui.label(label);
+                        ui.add(
+                            egui::DragValue::new(value)
+                                .range(range.clone())
+                                .speed(0.0001)
+                                .max_decimals(6)
+                                .suffix("°"),
+                        );
+                    }
+                    ui.end_row();
+                }
+            });
+        if !image.placed() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Type the image's edges in degrees: it came without GeoTIFF tags or a \
+                 world file to place it.",
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Opacity");
+            ui.add(egui::Slider::new(&mut image.opacity, 0..=100).suffix("%"));
+        });
+        ui.checkbox(&mut image.fit, "Fit map to it");
+    } else if ui.button("Add image…").clicked() {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "tif", "tiff"])
+            .set_title("Map background")
+            .pick_file()
+        {
+            let message = match MapBackground::read(&path) {
+                Ok(image) => {
+                    *background = Some(image);
+                    String::new()
+                }
+                Err(error) => format!("{error:#}"),
+            };
+            ui.data_mut(|data| data.insert_temp(error_id, message));
+        }
+    }
+    if remove {
+        *background = None;
+    }
+    let message: String = ui.data_mut(|data| data.get_temp(error_id).unwrap_or_default());
+    if !message.is_empty() {
+        ui.colored_label(ui.visuals().error_fg_color, message);
+    }
+    ui.weak(
+        "A basemap, aerial photo or site plan beneath the map: a GeoTIFF, or a PNG, \
+         JPEG or TIFF with a world file (.pgw, .jgw, .tfw, .wld) beside it, in \
+         longitude and latitude or Web Mercator; or type its edges. Images are kept in \
+         the view, at most 4096 pixels a side.",
+    );
+}
+
 /// A map's GeoJSON overlays: added from files, each with its colour, fill,
 /// labels and whether the map fits to it.
 fn map_overlay_controls(ui: &mut egui::Ui, overlays: &mut Vec<MapOverlay>) {
@@ -1096,6 +1187,7 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                  Heatmap cells; values beyond typed limits take the end colours.",
             );
             map_overlay_controls(ui, &mut components.map_overlays);
+            map_background_controls(ui, &mut components.map_background);
         }
         PlotType::Heatmap => {
             choose(

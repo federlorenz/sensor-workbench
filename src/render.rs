@@ -1180,12 +1180,15 @@ pub fn export(figure: &impl Drawable, format: ExportFormat, path: &std::path::Pa
             // size so that viewers show it at its intended size.
             const DETAIL: u32 = 4;
             let (width, height) = (visual.width, visual.height);
-            let mut svg = String::new();
-            {
-                let area = SVGBackend::with_string(&mut svg, (width * DETAIL, height * DETAIL))
-                    .into_drawing_area();
-                figure.draw_onto(&area, f64::from(DETAIL))?;
-            }
+            let svg = map_marks::with_embedded_rasters(f64::from(DETAIL), || {
+                let mut svg = String::new();
+                {
+                    let area = SVGBackend::with_string(&mut svg, (width * DETAIL, height * DETAIL))
+                        .into_drawing_area();
+                    figure.draw_onto(&area, f64::from(DETAIL))?;
+                }
+                Ok(svg)
+            })?;
             figure.check()?;
             let drawn = format!(r#"width="{}" height="{}""#, width * DETAIL, height * DETAIL);
             let svg = svg.replacen(&drawn, &format!(r#"width="{width}" height="{height}""#), 1);
@@ -2886,6 +2889,14 @@ fn draw_plot<DB: DrawingBackend>(
                 base,
                 grid: panel_layout.grid,
             };
+            // A map's background image lies beneath everything else.
+            if let Some(background) = components
+                .map_background
+                .as_ref()
+                .filter(|_| plot_type == PlotType::Map)
+            {
+                painter.map_background(background)?;
+            }
             // Reference ranges lie beneath the gridlines, as Matplotlib's
             // spans lie beneath its grid.
             painter.reference_ranges(&references)?;
@@ -6657,6 +6668,79 @@ optional = true
         assert_eq!(red(&without), 0);
         assert!(red(&with) > 100, "{}", red(&with));
         assert!(tinted(&with) > 200, "{}", tinted(&with));
+        // A background image, green to the west and blue to the east,
+        // beneath the readings, which still show over it.
+        let temp_image = tempfile::tempdir()?;
+        let image_path = temp_image.path().join("basemap.png");
+        image::RgbaImage::from_fn(2, 1, |x, _| {
+            if x == 0 {
+                image::Rgba([0, 200, 0, 255])
+            } else {
+                image::Rgba([0, 0, 200, 255])
+            }
+        })
+        .save(&image_path)?;
+        std::fs::write(
+            temp_image.path().join("basemap.pgw"),
+            "0.02\n0\n0\n-0.03\n-0.115\n51.52\n",
+        )?;
+        let basemap = PlotComponents {
+            map_background: Some(crate::map_background::MapBackground::read(&image_path)?),
+            ..PlotComponents::default()
+        };
+        assert!(basemap.map_background.as_ref().unwrap().placed());
+        let backed = draw(&basemap)?;
+        let count = |image: &Bitmap, test: &dyn Fn(&[u8; 3]) -> bool| {
+            image.pixels.iter().filter(|Rgb(pixel)| test(pixel)).count()
+        };
+        let green = count(&backed, &|[r, g, b]| *r < 40 && *g > 150 && *b < 40);
+        let blue = count(&backed, &|[r, g, b]| *r < 40 && *g < 40 && *b > 150);
+        assert!(green > 1000 && blue > 1000, "{green} {blue}");
+        assert!(yellow(&backed, backed.size[0] / 2, backed.size[0] * 4 / 5) > 20);
+        // Half opacity blends it with the canvas.
+        let faint = draw(&PlotComponents {
+            map_background: basemap.map_background.clone().map(|mut background| {
+                background.opacity = 50;
+                background
+            }),
+            ..PlotComponents::default()
+        })?;
+        assert_eq!(
+            count(&faint, &|[r, g, b]| *r < 40 && *g > 150 && *b < 40),
+            0
+        );
+        assert!(
+            count(&faint, &|[r, g, b]| *r > 100
+                && *g > 200
+                && *b > 100
+                && r < g)
+                > 1000
+        );
+        // In SVG it is embedded as an image, with no placeholder left.
+        let svg_path = temp_image.path().join("map.svg");
+        export(
+            &Figure {
+                plot: &plot,
+                legend: &settings.legend,
+                visual: &settings.visual,
+                canvas: &settings.canvas,
+                panel_variables: &[],
+                panel_layout: PanelLayout::default(),
+                colors: &colors,
+                components: &basemap,
+                axes: &PlotAxes::default(),
+                references: &PlotReferences::default(),
+                style: &PlotStyle::default(),
+            },
+            ExportFormat::Svg,
+            &svg_path,
+        )?;
+        let svg = std::fs::read_to_string(&svg_path)?;
+        assert_eq!(svg.matches("<image ").count(), 1);
+        assert!(svg.contains("data:image/png;base64,"));
+        assert!(!svg.contains("#FE01FD"));
+        // The image lies beneath the readings: it comes first.
+        assert!(svg.find("<image ").unwrap() < svg.find("<circle").unwrap());
         // A hole over the middle half of the street stays unfilled.
         let mut holed = (*overlay.shapes).clone();
         holed.polygons[0].push(vec![

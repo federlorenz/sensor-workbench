@@ -1637,6 +1637,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3536,6 +3538,7 @@ name = "sensor-workbench"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "base64",
  "blake3",
  "calamine",
  "chrono",
@@ -3545,6 +3548,7 @@ dependencies = [
  "egui_extras",
  "epaint_default_fonts",
  "flate2",
+ "image",
  "plotters",
  "png",
  "polars",
@@ -3557,6 +3561,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "tempfile",
+ "tiff",
  "toml",
  "ttf-parser",
  "uuid",
