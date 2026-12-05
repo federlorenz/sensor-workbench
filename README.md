@@ -88,7 +88,7 @@ The same binary can scan and export without the window:
 ```bash
 sensor-workbench scan <logs-folder> <schemas> <cache-folder> <dataset.swb>
 sensor-workbench export <dataset.swb> <records.csv>
-sensor-workbench apply-steps <dataset.swb> <steps.json> <table.csv>
+sensor-workbench apply-steps <dataset.swb> <steps.json> <table.csv|table.parquet>
 sensor-workbench render <dataset.swb> "<saved view>" <figure.png|svg> [--dpi N]
 sensor-workbench render-all <dataset.swb> <folder> [--svg] [--dpi N]
 sensor-workbench summary <dataset.swb>

@@ -1,4 +1,5 @@
-//! Exporting tables and metadata to CSV, and importing metadata back.
+//! Exporting tables to CSV or Parquet and metadata to CSV, and importing
+//! metadata back.
 use super::*;
 
 impl Desktop {
@@ -23,13 +24,13 @@ impl Desktop {
         } else {
             "Export imported records"
         };
-        ui.label("CSV path");
+        ui.label("CSV or Parquet path");
         path_field(
             parent,
             ui,
             &mut self.table_path,
             label,
-            PathDialog::Save("csv"),
+            PathDialog::SaveTable,
         );
         if ui.button(label).clicked() {
             let path = PathBuf::from(self.table_path.trim());
@@ -37,8 +38,9 @@ impl Desktop {
         }
     }
 
-    /// The current table view as a CSV file: its rows and columns as set
-    /// up, or the imported records when the table is as imported.
+    /// The current table view as a CSV file (its rows and columns as set
+    /// up, or the imported records when the table is as imported), or as a
+    /// Parquet file with typed columns when the name ends in `.parquet`.
     pub(super) fn export_table(&mut self, ctx: &egui::Context, path: PathBuf) {
         let local_time = self
             .revision
@@ -57,9 +59,28 @@ impl Desktop {
             .and_then(|prepared| prepared.result.as_ref().ok())
             .map(|table| Arc::clone(&table.index));
         let workspace = self.project_workspace.clone();
+        let parquet = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("parquet"));
+        let settings = self
+            .active_table_state()
+            .map(|state| state.settings.clone())
+            .unwrap_or_default();
         self.run_query(ctx, "Exporting table…", move || {
             let _workspace = workspace;
-            if let Some(state) = configured {
+            if parquet {
+                match prepared.as_deref() {
+                    Some(TableRows::View(index)) => {
+                        index.export_parquet(&doc.workspace, &revision, &path)?
+                    }
+                    _ => sensor_workbench::query::ViewIndex::new(
+                        &doc.workspace,
+                        &revision,
+                        &settings,
+                    )?
+                    .export_parquet(&doc.workspace, &revision, &path)?,
+                }
+            } else if let Some(state) = configured {
                 if let Some(TableRows::View(index)) = prepared.as_deref() {
                     index.export_csv(&doc.workspace, &revision, &path)?;
                 } else {
@@ -102,12 +123,17 @@ impl Desktop {
             .filter(|folder| folder.is_dir())
             .map(Path::to_path_buf)
             .unwrap_or_default();
-        let suggested = folder.join(format!("{name}.csv"));
+        // The format last chosen, by the last export's extension.
+        let extension = Path::new(self.table_path.trim())
+            .extension()
+            .filter(|extension| extension.eq_ignore_ascii_case("parquet"))
+            .map_or("csv", |_| "parquet");
+        let suggested = folder.join(format!("{name}.{extension}"));
         let Some(mut path) = choose_path(
             parent,
             &suggested.to_string_lossy(),
-            "Export table as CSV",
-            PathDialog::Save("csv"),
+            "Export table as CSV or Parquet",
+            PathDialog::SaveTable,
         ) else {
             return;
         };

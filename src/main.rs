@@ -117,8 +117,11 @@ fn main() -> Result<()> {
         }
         [command, dataset, steps, output] if command == "apply-steps" => {
             let output = Path::new(output);
-            ensure!(output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csv")),
-                "Choose a .csv filename for the resulting table");
+            let parquet = output
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"));
+            ensure!(parquet || output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csv")),
+                "Choose a .csv or .parquet filename for the resulting table");
             let text = std::fs::read_to_string(steps)
                 .with_context(|| format!("Could not read steps file {steps}"))?;
             let steps = sensor_workbench::steps::Steps::from_json(&text)?;
@@ -130,7 +133,11 @@ fn main() -> Result<()> {
                 &revision,
                 &applied.history.settings()?,
             )?;
-            index.export_csv(&doc.workspace, &revision, output)?;
+            if parquet {
+                index.export_parquet(&doc.workspace, &revision, output)?;
+            } else {
+                index.export_csv(&doc.workspace, &revision, output)?;
+            }
             eprintln!("{}", applied.summary());
             println!("Wrote {} rows to {}", index.row_count(), output.display());
             Ok(())
@@ -186,6 +193,6 @@ fn main() -> Result<()> {
             print!("{}", ingest::propose(Path::new(sample), timestamp, Vec::new(), None, ',')?);
             Ok(())
         }
-        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER]"),
+        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER]"),
     }
 }
