@@ -11,13 +11,15 @@ The app asks before closing a dataset, opening another or quitting with unsaved 
 
 ## Exporting tables
 
-The **Export table as CSV…** icon at the top of the left sidebar asks for the file's name and folder, suggesting the view's name, and writes the current view as CSV. **Tools → Export table…** does the same with a path you type. Both write the view as filtered, calculated and aggregated:
+The **Export table as CSV or Parquet…** icon at the top of the left sidebar asks for the file's name and folder, suggesting the view's name, and writes the current view as CSV, or as Parquet when the name ends in `.parquet`. **Tools → Export table…** does the same with a path you type. Both write the view as filtered, calculated and aggregated:
 
 - Datetimes are written in the view's **Table time**.
-- Durations are written as hours past 24, such as `26:15:00`, which spreadsheets and pandas read.
+- In CSV, durations are written as hours past 24, such as `26:15:00`, which spreadsheets and pandas read.
 - Large tables are written in the background, with **Activity** showing progress.
 
-To analyse further in R or Python, export the aggregated view rather than every reading.
+**Parquet** keeps each column's type, so Python and R read it without parsing: numbers, whole numbers, text, true/false, datetimes (milliseconds, on the table's clock, without a time zone) and durations (milliseconds). It is also much smaller and faster to read than CSV for large tables. Read it with `pandas.read_parquet("table.parquet")`, `polars.read_parquet(…)` or R's `arrow::read_parquet(…)`.
+
+To analyse further in R or Python, export the aggregated view rather than every reading, or use Parquet when you need them all.
 
 ## Exporting plots and figures
 

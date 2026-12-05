@@ -1528,11 +1528,18 @@ enum PathDialog {
     Folder,
     Open(&'static [&'static str]),
     Save(&'static str),
+    /// Save a table: CSV or Parquet, by the name's extension.
+    SaveTable,
 }
 
 fn browse_path(parent: &eframe::Frame, value: &mut String, title: &str, mode: PathDialog) {
     if let Some(mut path) = choose_path(parent, value, title, mode) {
-        if let PathDialog::Save(extension) = mode {
+        let extension = match mode {
+            PathDialog::Save(extension) => Some(extension),
+            PathDialog::SaveTable => Some("csv"),
+            _ => None,
+        };
+        if let Some(extension) = extension {
             if path.extension().is_none() {
                 path.set_extension(extension);
             }
@@ -1557,7 +1564,7 @@ fn choose_path(
         if let Some(directory) = absolute.ancestors().find(|path| path.is_dir()) {
             dialog = dialog.set_directory(directory);
         }
-        if matches!(mode, PathDialog::Save(_)) && !absolute.is_dir() {
+        if matches!(mode, PathDialog::Save(_) | PathDialog::SaveTable) && !absolute.is_dir() {
             if let Some(name) = absolute.file_name().and_then(|name| name.to_str()) {
                 dialog = dialog.set_file_name(name);
             }
@@ -1571,6 +1578,10 @@ fn choose_path(
             .pick_file(),
         PathDialog::Save(extension) => dialog
             .add_filter(extension.to_uppercase(), &[extension])
+            .save_file(),
+        PathDialog::SaveTable => dialog
+            .add_filter("CSV", &["csv"])
+            .add_filter("Parquet", &["parquet"])
             .save_file(),
     }
 }

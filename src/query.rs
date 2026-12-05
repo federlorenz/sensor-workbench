@@ -2208,6 +2208,58 @@ impl ViewIndex {
     }
 }
 
+impl ViewIndex {
+    /// The table as a Parquet file, with each column's type: numbers as
+    /// floats, whole numbers as integers, text, true/false, datetimes as
+    /// millisecond datetimes on the table's clock (without a time zone),
+    /// and durations as millisecond durations. Written in row groups of
+    /// 65,536 rows, so a large table is never held whole.
+    pub fn export_parquet(&self, workspace: &Path, revision: &Revision, path: &Path) -> Result<()> {
+        const GROUP: usize = 65_536;
+        use polars::prelude::DataType;
+        let types: Vec<DataType> = self
+            .field_kinds
+            .iter()
+            .map(|kind| match kind {
+                FieldKind::Timestamp => {
+                    DataType::Datetime(polars::prelude::TimeUnit::Milliseconds, None)
+                }
+                FieldKind::Duration => DataType::Duration(polars::prelude::TimeUnit::Milliseconds),
+                kind => columnar::dtype(*kind),
+            })
+            .collect();
+        let frame = |rows: Rows| -> Result<DataFrame> {
+            let columns = self
+                .fields
+                .iter()
+                .zip(&self.field_kinds)
+                .zip(&types)
+                .enumerate()
+                .map(|(index, ((name, kind), dtype))| {
+                    let column =
+                        columnar::from_values(rows.iter().map(|row| row[index].clone()), *kind);
+                    Ok(column.cast(dtype)?.with_name(name.as_str().into()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(DataFrame::new(columns)?)
+        };
+        crate::model::atomic_write_with(path, |file| {
+            let first = frame(self.read(workspace, revision, 0..self.count.min(GROUP))?)?;
+            let mut writer = polars::prelude::ParquetWriter::new(file)
+                .with_row_group_size(Some(GROUP))
+                .batched(first.schema())?;
+            writer.write_batch(&first)?;
+            for start in (GROUP..self.count).step_by(GROUP) {
+                check_cancelled()?;
+                let rows = self.read(workspace, revision, start..start.saturating_add(GROUP))?;
+                writer.write_batch(&frame(rows)?)?;
+            }
+            writer.finish()?;
+            Ok(())
+        })
+    }
+}
+
 /// A table cell as shown. Every column shows its values the same way, by
 /// type; durations such as length and elapsed as `1d 02:15:00`.
 pub fn display_view_cell(_field: &str, value: Value) -> String {

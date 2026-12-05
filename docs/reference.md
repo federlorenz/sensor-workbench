@@ -830,10 +830,14 @@ demo's views or how plots are drawn, draw them again with
    to delete a saved view. **Dataset → Save dataset** writes these changes to
    the dataset file. A saved table runs against the current dataset,
    including newly scanned sources.
-   Use the **Export table as CSV…** icon at the top of the left sidebar to
-   choose a file name and folder in the system's save dialog (the view's name
-   is suggested) and export the current table as CSV, or **Tools → Export
-   table…** to type a path.
+   Use the **Export table as CSV or Parquet…** icon at the top of the left
+   sidebar to choose a file name and folder in the system's save dialog (the
+   view's name is suggested) and export the current table, or **Tools →
+   Export table…** to type a path. A name ending in `.parquet` writes
+   Parquet: columns typed as Float64 (numbers), Int64 (whole numbers),
+   String, Boolean, Datetime in milliseconds without a time zone (as shown
+   on the table's clock; `timestamp_utc` is UTC) and Duration in
+   milliseconds, in row groups of 65,536 rows. Otherwise it writes CSV.
    **Add column** inserts an empty text, numeric, boolean or datetime column. **Map column
    values** sets a column from typed conditions, with AND evaluated before OR.
    **Cast column values** turns numbers into text, into durations (read as
@@ -1685,7 +1689,8 @@ cargo run --locked -- propose demo/logs/site-a/room-1/particles.csv timestamp
 ```
 
 `apply-steps` applies a steps file exported from a view to a dataset (a
-`.swb` or a JSON view file) and writes the resulting table to CSV. It stops
+`.swb` or a JSON view file) and writes the resulting table to CSV, or to
+Parquet with typed columns when the output ends in `.parquet`. It stops
 with the failing step and the reason if the steps do not fit the dataset.
 
 `summary` prints the dataset's summary as **Sources → Summary → Copy

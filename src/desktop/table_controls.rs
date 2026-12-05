@@ -964,7 +964,7 @@ impl Desktop {
                 ui,
                 idle && doc.is_some() && self.revision.is_some() && self.tab == Tab::Table,
                 egui::include_image!("../../assets/phosphor/file-csv.png"),
-                "Export table as CSV…",
+                "Export table as CSV or Parquet…",
             ) {
                 self.export_table_requested = true;
             }
