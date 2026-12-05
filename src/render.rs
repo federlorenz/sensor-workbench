@@ -2965,6 +2965,9 @@ fn draw_plot<DB: DrawingBackend>(
             if plot_type == PlotType::Events {
                 painter.events_backdrop(&marks)?;
             }
+            if plot_type == PlotType::Map {
+                painter.map_overlays(&components.map_overlays)?;
+            }
             for &index in &panel.series {
                 painter.series(index, &series[index], &marks[index])?;
             }
@@ -6613,6 +6616,69 @@ optional = true
         );
         let shape = geometry(&plain, &PlotComponents::default(), &[])?;
         assert_eq!(shape.cell_range, None);
+        // A red, filled overlay around Ana's street, with a labelled site,
+        // drawn beneath the readings.
+        let overlay = crate::map_overlay::MapOverlay {
+            file: "area.geojson".into(),
+            color: [220, 0, 0],
+            fill: true,
+            labels: "name".into(),
+            fit: false,
+            shapes: std::sync::Arc::new(crate::map_overlay::parse(
+                r#"{"type": "FeatureCollection", "features": [
+                    {"type": "Feature", "properties": {},
+                     "geometry": {"type": "Polygon", "coordinates": [[
+                        [-0.121, 51.4995], [-0.09, 51.4995], [-0.09, 51.5005],
+                        [-0.121, 51.5005], [-0.121, 51.4995]]]}},
+                    {"type": "Feature", "properties": {"name": "School"},
+                     "geometry": {"type": "Point", "coordinates": [-0.1, 51.505]}}
+                ]}"#,
+            )?),
+        };
+        let red = |image: &Bitmap| {
+            image
+                .pixels
+                .iter()
+                .filter(|Rgb([r, g, b])| *r > 180 && *g < 60 && *b < 60)
+                .count()
+        };
+        let tinted = |image: &Bitmap| {
+            image
+                .pixels
+                .iter()
+                .filter(|Rgb([r, g, b])| *r > 230 && (150..230).contains(g) && g == b)
+                .count()
+        };
+        let without = draw(&PlotComponents::default())?;
+        let with = draw(&PlotComponents {
+            map_overlays: vec![overlay.clone()],
+            ..PlotComponents::default()
+        })?;
+        assert_eq!(red(&without), 0);
+        assert!(red(&with) > 100, "{}", red(&with));
+        assert!(tinted(&with) > 200, "{}", tinted(&with));
+        // A hole over the middle half of the street stays unfilled.
+        let mut holed = (*overlay.shapes).clone();
+        holed.polygons[0].push(vec![
+            [-0.113, 51.4997],
+            [-0.098, 51.4997],
+            [-0.098, 51.5003],
+            [-0.113, 51.5003],
+            [-0.113, 51.4997],
+        ]);
+        let with_hole = draw(&PlotComponents {
+            map_overlays: vec![crate::map_overlay::MapOverlay {
+                shapes: std::sync::Arc::new(holed),
+                ..overlay
+            }],
+            ..PlotComponents::default()
+        })?;
+        assert!(
+            tinted(&with_hole) * 10 < tinted(&with) * 7,
+            "{} of {}",
+            tinted(&with_hole),
+            tinted(&with)
+        );
         Ok(())
     }
 

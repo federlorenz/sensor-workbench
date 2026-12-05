@@ -136,5 +136,7 @@ Readings at their positions: **Longitude (X axis)** and **Latitude (Y axis)** ta
 - **Marks → Grid**: square cells of a **Cell size** in metres (about 40 across the map when left empty), each coloured by the **Cell statistic** of its readings, or by their count without a colour column.
 - The map keeps its true proportions: a degree of longitude is drawn cos(latitude) as long as a degree of latitude, and the narrower range widens to fill the plot. **Scale bar and north arrow** adds both.
 - Readings without a usable position are left out: missing, outside ±180° and ±90°, or exactly 0, 0, which GPS loggers write before a fix.
+- **Overlays → Add GeoJSON…** draws boundaries, roads or sites from a GeoJSON file beneath the readings, in a colour of your choice. Polygons can be **filled**; points can be **labelled by** one of their properties (their name, if they have one); **Fit map to it** widens the map to show the whole overlay. The shapes are kept in the view, so a saved view draws the same after the file moves.
+- GeoJSON is in longitude and latitude (WGS 84). A file in another coordinate system, such as a national grid in metres, is refused: reproject it first, for example with QGIS or ogr2ogr. Files of more than 250,000 vertices are refused too: simplify them first, for example with mapshaper.
 
 The demo has no positions. To try a map, join a table of sites with their latitude and longitude, or calculate columns from your own.

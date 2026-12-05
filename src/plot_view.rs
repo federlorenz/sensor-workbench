@@ -423,6 +423,9 @@ pub struct PlotComponents {
     pub map_cell: String,
     /// Draw a scale bar and a north arrow on maps.
     pub map_scale_bar: bool,
+    /// Boundaries, roads and sites drawn beneath a map's readings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub map_overlays: Vec<crate::map_overlay::MapOverlay>,
     /// Box and bar categories, by the name the axis shows, in the order
     /// they are drawn; categories not listed follow in their own order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -470,6 +473,7 @@ impl Default for PlotComponents {
             map_marks: MapMarks::default(),
             map_cell: String::new(),
             map_scale_bar: true,
+            map_overlays: Vec::new(),
             cell_values: false,
             category_order: Vec::new(),
             hidden_categories: BTreeSet::new(),
