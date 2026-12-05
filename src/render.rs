@@ -188,7 +188,10 @@ impl PreparedPlot {
                         }
                         Marks::Boxes(boxes) => boxes
                             .iter()
-                            .map(|(_, stats)| 64 + stats.outliers.len() * 8)
+                            .map(|(_, stats)| {
+                                64 + stats.outliers.len() * 8
+                                    + (stats.shape.len() + stats.log_shape.len()) * 16
+                            })
                             .sum(),
                         _ => 0,
                     })
@@ -1450,11 +1453,15 @@ fn log_marks(marks: &mut [Marks], extents: &mut [Extent]) {
                         .outliers
                         .iter_mut()
                         .for_each(|value| *value = value.log10());
+                    // The violin of the readings' log10.
+                    stats.shape = std::mem::take(&mut stats.log_shape);
                 }
                 let mut values = boxes.iter().flat_map(|(_, stats)| {
                     [stats.low_whisker, stats.high_whisker, stats.mean]
                         .into_iter()
                         .chain(stats.outliers.iter().copied())
+                        .chain(stats.shape.first().map(|point| point.0))
+                        .chain(stats.shape.last().map(|point| point.0))
                 });
                 extent.1 = shown(&mut values);
             }

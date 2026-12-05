@@ -859,6 +859,12 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
             ui.checkbox(&mut components.outliers, "Show outliers")
                 .on_hover_text("Readings beyond the whiskers, which reach 1.5 times the interquartile range past the box.");
             ui.checkbox(&mut components.means, "Show means");
+            ui.checkbox(&mut components.violin, "Violins")
+                .on_hover_text(
+                    "Draw each box as a violin: the shape of the readings' distribution (a \
+                     kernel density estimate) from the lowest to the highest, around a slim \
+                     box of the quartiles and median",
+                );
         }
         PlotType::Histogram => {
             choose(

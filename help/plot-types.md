@@ -41,6 +41,7 @@ The spread of readings in each category of the text X columns (or one box per Y 
 [[demo: Help: PM2.5 distribution]]
 
 - **Show outliers** draws the readings beyond the whiskers; **Show means** marks each box's mean.
+- **Violins** draws each box as a violin: the shape of the readings' distribution from the lowest to the highest, around a slim box of the quartiles with a light dot at the median. A violin shows what a box hides, such as two clusters of readings (a kitchen with and without cooking). Each violin is scaled to the same width, so compare shapes, not areas.
 - With grouping, each category gets a box per group, side by side.
 - See **Categories** below for several X columns, and for leaving out or reordering categories.
 

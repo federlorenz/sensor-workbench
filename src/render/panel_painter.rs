@@ -802,18 +802,56 @@ impl<DB: DrawingBackend> PanelPainter<'_, DB> {
             .then(|| Stroke::new(opaque(foreground), 2.0).styled(&[&parts.median]));
         for (category, stats) in boxes {
             let centre = *category as f64 + offset;
+            // A violin's outline, with a slim box inside it.
+            let violin = components.violin && !stats.shape.is_empty();
+            let box_half = if violin { half * 0.12 } else { half };
+            if violin {
+                let inside = clip_shape(&stats.shape, window.y);
+                for piece in inside {
+                    let outline: Vec<(i32, i32)> = piece
+                        .iter()
+                        .map(|&(y, width)| to_pixel(centre - width * half, y))
+                        .chain(
+                            piece
+                                .iter()
+                                .rev()
+                                .map(|&(y, width)| to_pixel(centre + width * half, y)),
+                        )
+                        .collect();
+                    if outline.len() >= 3 {
+                        area.draw(&Polygon::new(
+                            outline.clone(),
+                            color.mix(mark.opacity.unwrap_or(0.8)).filled(),
+                        ))
+                        .map_err(draw_error)?;
+                        let mut closed = outline;
+                        closed.push(closed[0]);
+                        area.draw(&PathElement::new(closed, edge))
+                            .map_err(draw_error)?;
+                    }
+                }
+            }
             if let Some([a, b]) =
-                window.rectangle((centre - half, stats.q3), (centre + half, stats.q1))
+                window.rectangle((centre - box_half, stats.q3), (centre + box_half, stats.q1))
             {
                 let corners = [to_pixel(a.0, a.1), to_pixel(b.0, b.1)];
-                area.draw(&Rectangle::new(
-                    corners,
-                    color.mix(mark.opacity.unwrap_or(0.8)).filled(),
-                ))
-                .map_err(draw_error)?;
-                outline.draw_box(area, (corners[0], corners[1]), pixel_scale)?;
+                let fill = if violin {
+                    opaque(foreground).filled()
+                } else {
+                    color.mix(mark.opacity.unwrap_or(0.8)).filled()
+                };
+                area.draw(&Rectangle::new(corners, fill))
+                    .map_err(draw_error)?;
+                if !violin {
+                    outline.draw_box(area, (corners[0], corners[1]), pixel_scale)?;
+                }
             }
-            let cap = (to_pixel(centre + half / 2.0, 0.0).0 - to_pixel(centre, 0.0).0).max(1);
+            // A violin's whiskers have no caps: its outline shows the ends.
+            let cap = if violin {
+                0
+            } else {
+                (to_pixel(centre + half / 2.0, 0.0).0 - to_pixel(centre, 0.0).0).max(1)
+            };
             for (from, to) in [
                 (stats.q3, stats.high_whisker),
                 (stats.q1, stats.low_whisker),
@@ -844,7 +882,12 @@ impl<DB: DrawingBackend> PanelPainter<'_, DB> {
                     None => draw_error_bar(area, ends, [0, end_cap], edge)?,
                 }
             }
-            if window.contains((centre, stats.median)) {
+            if violin && window.contains((centre, stats.median)) {
+                // A light dot on the slim box marks the median.
+                let point = to_pixel(centre, stats.median);
+                area.draw(&Circle::new(point, px(3), background.filled()))
+                    .map_err(draw_error)?;
+            } else if window.contains((centre, stats.median)) {
                 let ends = [
                     to_pixel(centre - half, stats.median),
                     to_pixel(centre + half, stats.median),
@@ -1397,5 +1440,57 @@ impl<DB: DrawingBackend> PanelPainter<'_, DB> {
             }
         }
         Ok(())
+    }
+}
+
+/// The parts of a violin's outline, (value, width) in value order, within
+/// the window's values `(low, high)`, ending at its edges.
+fn clip_shape(shape: &[(f64, f64)], (low, high): (f64, f64)) -> Vec<Vec<(f64, f64)>> {
+    let at = |a: (f64, f64), b: (f64, f64), y: f64| {
+        let t = (y - a.0) / (b.0 - a.0);
+        (y, a.1 + (b.1 - a.1) * t)
+    };
+    let inside = |y: f64| y >= low && y <= high;
+    let mut pieces = Vec::new();
+    let mut piece: Vec<(f64, f64)> = Vec::new();
+    for (index, &point) in shape.iter().enumerate() {
+        if let Some(&previous) = index.checked_sub(1).map(|i| &shape[i]) {
+            for edge in [low, high] {
+                let crosses = (previous.0 < edge) != (point.0 < edge);
+                if crosses && previous.0 != point.0 {
+                    let cut = at(previous, point, edge);
+                    if inside(previous.0) {
+                        piece.push(cut);
+                        pieces.push(std::mem::take(&mut piece));
+                    } else {
+                        piece.push(cut);
+                    }
+                }
+            }
+        }
+        if inside(point.0) {
+            piece.push(point);
+        }
+    }
+    if !piece.is_empty() {
+        pieces.push(piece);
+    }
+    pieces.retain(|piece| piece.len() >= 2);
+    pieces
+}
+
+#[cfg(test)]
+mod violin_tests {
+    use super::*;
+
+    #[test]
+    fn violins_are_cut_at_the_window() {
+        let shape = [(0.0, 0.0), (2.0, 1.0), (4.0, 0.5), (6.0, 0.0)];
+        assert_eq!(clip_shape(&shape, (-1.0, 10.0)), [shape.to_vec()]);
+        assert_eq!(
+            clip_shape(&shape, (1.0, 5.0)),
+            [vec![(1.0, 0.5), (2.0, 1.0), (4.0, 0.5), (5.0, 0.25)]]
+        );
+        assert!(clip_shape(&shape, (7.0, 9.0)).is_empty());
     }
 }
