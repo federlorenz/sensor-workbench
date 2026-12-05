@@ -426,6 +426,9 @@ pub struct PlotComponents {
     /// Boundaries, roads and sites drawn beneath a map's readings.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub map_overlays: Vec<crate::map_overlay::MapOverlay>,
+    /// An image beneath a map's gridlines, overlays and readings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_background: Option<crate::map_background::MapBackground>,
     /// Box and bar categories, by the name the axis shows, in the order
     /// they are drawn; categories not listed follow in their own order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -474,6 +477,7 @@ impl Default for PlotComponents {
             map_cell: String::new(),
             map_scale_bar: true,
             map_overlays: Vec::new(),
+            map_background: None,
             cell_values: false,
             category_order: Vec::new(),
             hidden_categories: BTreeSet::new(),

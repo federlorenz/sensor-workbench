@@ -20,6 +20,9 @@ egui_extras = { version = "0.31", features = ["image"] }
 epaint_default_fonts = "0.31"
 plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "svg_backend", "line_series", "ab_glyph"] }
 png = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
+tiff = "0.11"
+base64 = "0.22"
 polars = { version = "0.46", default-features = false, features = ["parquet", "dtype-datetime", "dtype-duration"] }
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 rayon = "1"

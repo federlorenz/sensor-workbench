@@ -453,6 +453,27 @@ demo's views or how plots are drawn, draw them again with
      must be longitude and latitude in degrees: a file whose `crs` names
      another system, or with a position outside ±180°/±90°, is refused,
      as is one of more than 250,000 vertices.
+     **Background image → Add image…** reads a PNG, JPEG or TIFF (at most
+     30,000 pixels a side) and keeps it in the view as a PNG, scaled with a
+     triangle filter to at most 4096 pixels a side. It is placed by, in
+     order: a GeoTIFF's ModelTiepoint and ModelPixelScale (or
+     ModelTransformation) tags, with its GeoKeys saying whether they are
+     degrees or Web Mercator (EPSG:3857) metres, and PixelIsPoint ties
+     moved to the pixel's corner; else a world file beside the image (the
+     extension's first and last letters with `w`, the extension with `w`,
+     or `.wld`), its system read from a `.prj` file beside it, or, with
+     none, from its numbers (degrees if they are within ±180°/±90°, else
+     Web Mercator metres). Rotated images, and other projected systems
+     (a national grid or UTM, say), are refused. A Web Mercator image is
+     resampled when read so that its rows are evenly spaced in latitude,
+     and its edges converted to degrees. An image with no placement takes
+     typed **West**, **East**, **South** and **North** edges. It draws
+     first, beneath the reference ranges, gridlines, overlays and
+     readings: bilinear where enlarged, averaged where reduced, its own
+     transparency kept, and at **Opacity** blended with the canvas colour
+     (in SVG, embedded as a PNG at the canvas's resolution, with its
+     transparency). **Fit map to it** includes its edges in the map's
+     extent.
    Groups sit side by side within each category of box and bar plots, and
    categories get no vertical gridlines. Statistics such as box quartiles
    and histogram counts are kept with the plot, so a legend, axes or other

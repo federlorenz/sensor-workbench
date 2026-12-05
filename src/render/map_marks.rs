@@ -14,12 +14,15 @@ use super::{
 };
 use crate::{
     line_plot::{MapPoint, SeriesData},
+    map_background::MapBackground,
     map_overlay::{MapOverlay, Position},
     plot_view::{BarStatistic, MapMarks as Mode, PlotComponents},
     records,
     render::plot_marks::bar_value,
 };
 use anyhow::{anyhow, ensure, Context, Result};
+use base64::Engine;
+use image::RgbaImage;
 use plotters::{
     prelude::*,
     style::text_anchor::{HPos, Pos, VPos},
@@ -192,7 +195,7 @@ pub(super) fn geometry(plot: &PreparedPlot, components: &PlotComponents) -> Resu
                 }
             }
         }
-        extents.push(fitted((x, y), &components.map_overlays));
+        extents.push(fitted((x, y), components));
         marks.push(Marks::Map(drawn));
     }
     let coloured = colored || components.map_marks == Mode::Grid;
@@ -202,18 +205,152 @@ pub(super) fn geometry(plot: &PreparedPlot, components: &PlotComponents) -> Resu
     })
 }
 
-/// A series' extent, grown to take in the overlays the map fits to.
-fn fitted((x, y): Extent, overlays: &[MapOverlay]) -> Extent {
-    overlays
+/// A series' extent, grown to take in the overlays and background the map
+/// fits to.
+fn fitted((x, y): Extent, components: &PlotComponents) -> Extent {
+    let background = components
+        .map_background
+        .as_ref()
+        .filter(|background| background.fit && background.placed())
+        .map(|background| background.bounds);
+    components
+        .map_overlays
         .iter()
         .filter(|overlay| overlay.fit)
         .filter_map(|overlay| overlay.shapes.bounds())
+        .chain(background)
         .fold((x, y), |(x, y), [west, south, east, north]| {
             (
                 (x.0.min(west), x.1.max(east)),
                 (y.0.min(south), y.1.max(north)),
             )
         })
+}
+
+/// The colour of the placeholders an SVG export swaps for its embedded
+/// background images.
+const RASTER_PLACEHOLDER: RGBColor = RGBColor(0xFE, 0x01, 0xFD);
+
+thread_local! {
+    /// While an SVG is drawn: its scale, and the PNGs of the background
+    /// images drawn so far, in order.
+    static VECTOR_RASTERS: std::cell::RefCell<Option<(f64, Vec<Vec<u8>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Draws an SVG with `draw`, then swaps each background image's placeholder
+/// for the image, embedded as a PNG at the canvas's own resolution (the SVG
+/// is drawn at `scale` times it): SVG backends draw images pixel by pixel.
+pub(super) fn with_embedded_rasters(
+    scale: f64,
+    draw: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    VECTOR_RASTERS.with(|rasters| *rasters.borrow_mut() = Some((scale, Vec::new())));
+    let drawn = draw();
+    let rasters = VECTOR_RASTERS
+        .with(|rasters| rasters.borrow_mut().take())
+        .map(|(_, rasters)| rasters)
+        .unwrap_or_default();
+    let svg = drawn?;
+    let placeholder = regex::Regex::new(
+        r##"<rect x="(-?\d+)" y="(-?\d+)" width="(\d+)" height="(\d+)" opacity="[^"]*" fill="#FE01FD" stroke="none"/>"##,
+    )?;
+    let mut rasters = rasters.into_iter();
+    Ok(placeholder
+        .replace_all(&svg, |found: &regex::Captures| match rasters.next() {
+            Some(png) => format!(
+                r#"<image x="{}" y="{}" width="{}" height="{}" preserveAspectRatio="none" href="data:image/png;base64,{}"/>"#,
+                &found[1],
+                &found[2],
+                &found[3],
+                &found[4],
+                base64::engine::general_purpose::STANDARD.encode(png)
+            ),
+            None => found[0].to_owned(),
+        })
+        .into_owned())
+}
+
+/// The part of `image` placed at `bounds` that shows across `area` (west,
+/// south, east, north), as straight RGBA at `size` pixels: bilinear when
+/// enlarged, averaged when reduced.
+fn sample(
+    image: &RgbaImage,
+    bounds: [f64; 4],
+    area: [f64; 4],
+    (width, height): (u32, u32),
+    opacity: f64,
+) -> Vec<u8> {
+    let (source_width, source_height) = image.dimensions();
+    let [west, south, east, north] = bounds;
+    // Source pixels per output pixel, along each axis.
+    let step_x = (area[2] - area[0]) / f64::from(width) / (east - west) * f64::from(source_width);
+    let step_y =
+        (area[3] - area[1]) / f64::from(height) / (north - south) * f64::from(source_height);
+    let samples_x = step_x.ceil().clamp(1.0, 8.0) as u32;
+    let samples_y = step_y.ceil().clamp(1.0, 8.0) as u32;
+    let pixel = |x: i64, y: i64| {
+        image
+            .get_pixel(
+                x.clamp(0, i64::from(source_width) - 1) as u32,
+                y.clamp(0, i64::from(source_height) - 1) as u32,
+            )
+            .0
+    };
+    let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+    for row in 0..height {
+        for column in 0..width {
+            // The output pixel's top-left, in source pixels.
+            let lon = area[0] + f64::from(column) / f64::from(width) * (area[2] - area[0]);
+            let lat = area[3] - f64::from(row) / f64::from(height) * (area[3] - area[1]);
+            let u = (lon - west) / (east - west) * f64::from(source_width);
+            let v = (north - lat) / (north - south) * f64::from(source_height);
+            let mut sum = [0.0_f64; 4];
+            let mut add = |value: [u8; 4], weight: f64| {
+                let alpha = f64::from(value[3]) * weight;
+                for channel in 0..3 {
+                    sum[channel] += f64::from(value[channel]) * alpha;
+                }
+                sum[3] += alpha;
+            };
+            if samples_x == 1 && samples_y == 1 {
+                // Bilinear between the four nearest pixels' centres.
+                let (u, v) = (u + step_x / 2.0 - 0.5, v + step_y / 2.0 - 0.5);
+                let (x, y) = (u.floor() as i64, v.floor() as i64);
+                let (fx, fy) = (u - u.floor(), v - v.floor());
+                add(pixel(x, y), (1.0 - fx) * (1.0 - fy));
+                add(pixel(x + 1, y), fx * (1.0 - fy));
+                add(pixel(x, y + 1), (1.0 - fx) * fy);
+                add(pixel(x + 1, y + 1), fx * fy);
+            } else {
+                // The mean of a grid of samples across the pixel.
+                let count = f64::from(samples_x * samples_y);
+                for i in 0..samples_x {
+                    for j in 0..samples_y {
+                        let x = u + (f64::from(i) + 0.5) / f64::from(samples_x) * step_x;
+                        let y = v + (f64::from(j) + 0.5) / f64::from(samples_y) * step_y;
+                        add(pixel(x.floor() as i64, y.floor() as i64), 1.0 / count);
+                    }
+                }
+            }
+            // Colours weighted by alpha, so transparent pixels add none.
+            let alpha = sum[3];
+            let color = |channel: usize| {
+                if alpha > 0.0 {
+                    (sum[channel] / alpha).round() as u8
+                } else {
+                    0
+                }
+            };
+            out.extend([
+                color(0),
+                color(1),
+                color(2),
+                (alpha * opacity).round() as u8,
+            ]);
+        }
+    }
+    out
 }
 
 /// The part of a ring within the window (Sutherland–Hodgman), in degrees.
@@ -444,6 +581,89 @@ impl<DB: DrawingBackend> PanelPainter<'_, DB> {
             ))
             .map_err(draw_error)?;
         }
+        Ok(())
+    }
+
+    /// The background image, beneath the gridlines: blended with the
+    /// canvas colour into a bitmap, or for SVG embedded with its
+    /// transparency.
+    pub(super) fn map_background(&self, background: &MapBackground) -> Result<()> {
+        let &Self {
+            area,
+            to_pixel,
+            window,
+            x_pixels,
+            y_pixels,
+            background: canvas,
+            ..
+        } = self;
+        let draw_error = |error| anyhow!("{error}");
+        let Some(image) = background.image.pixels().filter(|_| background.placed()) else {
+            return Ok(());
+        };
+        let [west, south, east, north] = background.bounds;
+        // The part of the plotting box the image covers, in whole pixels.
+        let (left, top) = to_pixel(west.max(window.x.0), north.min(window.y.1));
+        let (right, bottom) = to_pixel(east.min(window.x.1), south.max(window.y.0));
+        let (left, right) = (left.max(x_pixels.start), right.min(x_pixels.end));
+        let (top, bottom) = (top.max(y_pixels.start), bottom.min(y_pixels.end));
+        if right <= left || bottom <= top {
+            return Ok(());
+        }
+        // The degrees those pixels span, from the box's own scale.
+        let lon = |x: i32| {
+            window.x.0
+                + f64::from(x - x_pixels.start) / f64::from(x_pixels.end - x_pixels.start)
+                    * (window.x.1 - window.x.0)
+        };
+        let lat = |y: i32| {
+            window.y.1
+                - f64::from(y - y_pixels.start) / f64::from(y_pixels.end - y_pixels.start)
+                    * (window.y.1 - window.y.0)
+        };
+        let covered = [lon(left), lat(bottom), lon(right), lat(top)];
+        let size = ((right - left) as u32, (bottom - top) as u32);
+        let opacity = f64::from(background.opacity.min(100)) / 100.0;
+        let vector_scale =
+            VECTOR_RASTERS.with(|rasters| rasters.borrow().as_ref().map(|(scale, _)| *scale));
+        if let Some(scale) = vector_scale {
+            // At the canvas's own resolution, not the SVG's drawing scale.
+            let small = (
+                ((f64::from(size.0) / scale).ceil() as u32).max(1),
+                ((f64::from(size.1) / scale).ceil() as u32).max(1),
+            );
+            let rgba = sample(&image, background.bounds, covered, small, opacity);
+            let mut png = Vec::new();
+            RgbaImage::from_raw(small.0, small.1, rgba)
+                .context("The background's pixels do not fill it")?
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+            VECTOR_RASTERS.with(|rasters| {
+                if let Some((_, rasters)) = rasters.borrow_mut().as_mut() {
+                    rasters.push(png);
+                }
+            });
+            area.draw(&Rectangle::new(
+                [(left, top), (right, bottom)],
+                RASTER_PLACEHOLDER.filled(),
+            ))
+            .map_err(draw_error)?;
+            return Ok(());
+        }
+        let rgba = sample(&image, background.bounds, covered, size, opacity);
+        let RGBColor(r, g, b) = canvas;
+        let rgb: Vec<u8> = rgba
+            .chunks_exact(4)
+            .flat_map(|pixel| {
+                let alpha = f64::from(pixel[3]) / 255.0;
+                let blend = |value: u8, under: u8| {
+                    (f64::from(under) + (f64::from(value) - f64::from(under)) * alpha).round() as u8
+                };
+                [blend(pixel[0], r), blend(pixel[1], g), blend(pixel[2], b)]
+            })
+            .collect();
+        let element = BitMapElement::<(i32, i32)>::with_owned_buffer((left, top), size, rgb)
+            .context("The background's pixels do not fill it")?;
+        area.draw(&element).map_err(draw_error)?;
         Ok(())
     }
 
@@ -783,9 +1003,16 @@ mod tests {
             ),
         };
         let readings = ((0.0, 1.0), (51.0, 52.0));
-        assert_eq!(fitted(readings, std::slice::from_ref(&overlay)), readings);
+        let with = |overlay: &crate::map_overlay::MapOverlay| PlotComponents {
+            map_overlays: vec![overlay.clone()],
+            ..PlotComponents::default()
+        };
+        assert_eq!(fitted(readings, &with(&overlay)), readings);
         overlay.fit = true;
-        assert_eq!(fitted(readings, &[overlay]), ((-1.0, 2.0), (50.0, 53.0)));
+        assert_eq!(
+            fitted(readings, &with(&overlay)),
+            ((-1.0, 2.0), (50.0, 53.0))
+        );
     }
 
     #[test]
