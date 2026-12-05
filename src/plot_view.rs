@@ -19,10 +19,13 @@ pub enum PlotType {
     /// Readings around events, such as cooking starting: each event's trace
     /// over time from its start, and their mean.
     Events,
+    /// Readings at their longitude (X) and latitude (Y), at true map
+    /// proportions: as points, as each source's track, or as a grid.
+    Map,
 }
 
 impl PlotType {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Line,
         Self::Box,
         Self::Scatter,
@@ -31,6 +34,7 @@ impl PlotType {
         Self::Heatmap,
         Self::Paired,
         Self::Events,
+        Self::Map,
     ];
 
     pub fn label(self) -> &'static str {
@@ -43,6 +47,7 @@ impl PlotType {
             Self::Heatmap => "Heatmap",
             Self::Paired => "Paired",
             Self::Events => "Events",
+            Self::Map => "Map",
         }
     }
 
@@ -50,7 +55,7 @@ impl PlotType {
         match self {
             // Datetimes, or numbers such as calendar parts.
             Self::Line => kind == FieldKind::Timestamp || numerical(kind),
-            Self::Scatter => numerical(kind),
+            Self::Scatter | Self::Map => numerical(kind),
             Self::Box | Self::Bar => kind == FieldKind::Text,
             Self::Histogram => false,
             Self::Heatmap | Self::Paired => heatmap_axis(kind),
@@ -71,7 +76,7 @@ impl PlotType {
         match self {
             Self::Line | Self::Scatter => 1..=usize::MAX,
             Self::Box | Self::Bar => 0..=usize::MAX,
-            Self::Heatmap | Self::Paired | Self::Events => 1..=1,
+            Self::Heatmap | Self::Paired | Self::Events | Self::Map => 1..=1,
             Self::Histogram => 0..=0,
         }
     }
@@ -110,6 +115,11 @@ macro_rules! choice {
             }
         }
     };
+}
+
+choice! {
+    /// How a map shows its readings.
+    MapMarks { Points => "Points", Tracks => "Tracks", Grid => "Grid" }
 }
 
 choice! {
@@ -407,6 +417,12 @@ pub struct PlotComponents {
     /// Outline the heatmap cells whose value is below this; empty for none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cell_below: String,
+    /// How a map shows its readings.
+    pub map_marks: MapMarks,
+    /// A map grid's cell size in metres; empty for about 40 cells across.
+    pub map_cell: String,
+    /// Draw a scale bar and a north arrow on maps.
+    pub map_scale_bar: bool,
     /// Box and bar categories, by the name the axis shows, in the order
     /// they are drawn; categories not listed follow in their own order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -451,6 +467,9 @@ impl Default for PlotComponents {
             color_min: String::new(),
             color_max: String::new(),
             cell_below: String::new(),
+            map_marks: MapMarks::default(),
+            map_cell: String::new(),
+            map_scale_bar: true,
             cell_values: false,
             category_order: Vec::new(),
             hidden_categories: BTreeSet::new(),
@@ -610,6 +629,14 @@ pub struct PlotGeneral {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub marker: Vec<String>,
+    /// A map's colour column: its values colour points, tracks and grid
+    /// cells. Empty to colour by group.
+    #[serde(
+        default,
+        deserialize_with = "axis_columns",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub color: Vec<String>,
 }
 
 fn axis_columns<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -845,14 +872,16 @@ impl PlotAxes {
             | PlotType::Bar
             | PlotType::Heatmap
             | PlotType::Paired
-            | PlotType::Events => false,
+            | PlotType::Events
+            // Maps keep degrees on both axes.
+            | PlotType::Map => false,
         }
     }
 
     /// Whether a plot type's Y axis can take a log scale: all but a
     /// heatmap's rows.
     pub fn y_log_applies(plot_type: PlotType) -> bool {
-        plot_type != PlotType::Heatmap
+        !matches!(plot_type, PlotType::Heatmap | PlotType::Map)
     }
 
     /// The X limits, as log10 of the typed values on a log scale.
@@ -860,7 +889,7 @@ impl PlotAxes {
         let time = match plot_type {
             PlotType::Line => time_x,
             // Events run over minutes from their start.
-            PlotType::Scatter | PlotType::Histogram | PlotType::Events => false,
+            PlotType::Scatter | PlotType::Histogram | PlotType::Events | PlotType::Map => false,
             PlotType::Box | PlotType::Bar | PlotType::Heatmap | PlotType::Paired => {
                 return Ok((None, None))
             }
@@ -987,7 +1016,9 @@ impl ReferenceLine {
                     return Ok(None)
                 }
                 PlotType::Line => ("X", time_x),
-                PlotType::Scatter | PlotType::Histogram | PlotType::Events => ("X", false),
+                PlotType::Scatter | PlotType::Histogram | PlotType::Events | PlotType::Map => {
+                    ("X", false)
+                }
             },
         };
         let parse = |text: &str| {

@@ -126,3 +126,15 @@ The readings around events, such as cooking starting, over the minutes from each
 - **Each event's trace** draws every event faintly, **Summary line** their mean or median, and **Band** a spread around it, which needs two events. A box gives each group's number of events.
 
 The demo's events start where PM2.5 first rises above 20 µg/m³ in the evening, once at each site. With only two events, its band is ± one standard deviation: a 95% confidence interval from two events would be very wide.
+
+## Map
+
+Readings at their positions: **Longitude (X axis)** and **Latitude (Y axis)** take numeric columns in decimal degrees, such as a GPS logger's, or a sites table's joined to the readings by **Join table**. **Colour by** colours the marks by a numeric column's values, with a colour bar in place of the legend; left at **None**, each group takes its own colour.
+
+- **Marks → Points**: each reading's point, the highest values on top.
+- **Marks → Tracks**: each source's readings joined in time order, as a route walked with a personal monitor. A gap of more than five times the track's usual interval breaks the line.
+- **Marks → Grid**: square cells of a **Cell size** in metres (about 40 across the map when left empty), each coloured by the **Cell statistic** of its readings, or by their count without a colour column.
+- The map keeps its true proportions: a degree of longitude is drawn cos(latitude) as long as a degree of latitude, and the narrower range widens to fill the plot. **Scale bar and north arrow** adds both.
+- Readings without a usable position are left out: missing, outside ±180° and ±90°, or exactly 0, 0, which GPS loggers write before a fix.
+
+The demo has no positions. To try a map, join a table of sites with their latitude and longitude, or calculate columns from your own.

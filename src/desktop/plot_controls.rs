@@ -13,9 +13,9 @@ use sensor_workbench::{
     plot_view::{
         heatmap_axis, numerical, BarOrder, BarStatistic, BarStyle, ErrorBand, ErrorBars,
         EventSettings, EventSource, HistogramBasis, HistogramLayout, HistogramScale, HistogramView,
-        LegendPosition, LineStyle, PairSummary, PlotAxes, PlotComponents, PlotEdit, PlotLegend,
-        PlotReferences, PlotSettings, PlotType, PlotVisual, ReferenceAxis, ReferenceLine,
-        ScatterFit, ScatterView,
+        LegendPosition, LineStyle, MapMarks, PairSummary, PlotAxes, PlotComponents, PlotEdit,
+        PlotLegend, PlotReferences, PlotSettings, PlotType, PlotVisual, ReferenceAxis,
+        ReferenceLine, ScatterFit, ScatterView,
     },
     table_view::TableEdit,
 };
@@ -257,6 +257,33 @@ impl Controls {
             );
             return;
         }
+        if plot_type == PlotType::Map {
+            required_picker(
+                ui,
+                "Longitude (X axis)",
+                columns.matching(numerical),
+                &mut self.draft.general.x,
+            );
+            required_picker(
+                ui,
+                "Latitude (Y axis)",
+                columns.matching(numerical),
+                &mut self.draft.general.y,
+            );
+            optional_picker(
+                ui,
+                "Colour by",
+                "None",
+                columns.matching(numerical),
+                &mut self.draft.general.color,
+            );
+            ui.weak(
+                "Readings at their position, in decimal degrees, at true proportions. \
+                 Coloured by a column's values, or else by group. Readings without a \
+                 usable position (missing, out of range, or exactly 0, 0) are left out.",
+            );
+            return;
+        }
         if plot_type == PlotType::Paired {
             required_picker(
                 ui,
@@ -311,7 +338,11 @@ impl Controls {
             return;
         }
         match plot_type {
-            PlotType::Histogram | PlotType::Heatmap | PlotType::Paired | PlotType::Events => {}
+            PlotType::Histogram
+            | PlotType::Heatmap
+            | PlotType::Paired
+            | PlotType::Events
+            | PlotType::Map => {}
             PlotType::Box | PlotType::Bar => {
                 multi_picker(
                     ui,
@@ -923,6 +954,72 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                  panel add up to 100%; bars of each group compare their shapes.",
             )
             .on_disabled_hover_text("Counts are not divided.");
+        }
+        PlotType::Map => {
+            choose(
+                ui,
+                "Marks",
+                &mut components.map_marks,
+                MapMarks::ALL,
+                MapMarks::label,
+            );
+            match components.map_marks {
+                MapMarks::Points => {
+                    ui.weak("Each reading's point; the highest values are drawn on top.");
+                }
+                MapMarks::Tracks => {
+                    ui.weak(
+                        "Each source's readings joined in time order, as a route walked or \
+                         driven with a personal monitor. A gap of more than five times the \
+                         usual interval breaks the line.",
+                    );
+                }
+                MapMarks::Grid => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Cell size");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut components.map_cell)
+                                .hint_text("automatic")
+                                .desired_width(70.0),
+                        );
+                        ui.label("m");
+                    });
+                    choose(
+                        ui,
+                        "Cell statistic",
+                        &mut components.cell_statistic,
+                        BarStatistic::ALL,
+                        BarStatistic::label,
+                    );
+                    ui.weak(
+                        "Square cells of the readings within them, about 40 across when \
+                         the size is automatic. Without a colour column, each cell counts \
+                         its readings.",
+                    );
+                }
+            }
+            ui.checkbox(&mut components.map_scale_bar, "Scale bar and north arrow");
+            let width = (ui.available_width() - 70.0).max(80.0);
+            egui::Grid::new("map_color_limits")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (label, value) in [
+                        ("Colour from", &mut components.color_min),
+                        ("Colour to", &mut components.color_max),
+                    ] {
+                        ui.label(label);
+                        ui.add(
+                            egui::TextEdit::singleline(value)
+                                .hint_text("automatic")
+                                .desired_width(width),
+                        );
+                        ui.end_row();
+                    }
+                });
+            ui.weak(
+                "With a colour column or a grid, the colour map is set under Style → \
+                 Heatmap cells; values beyond typed limits take the end colours.",
+            );
         }
         PlotType::Heatmap => {
             choose(

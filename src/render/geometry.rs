@@ -37,13 +37,14 @@ pub fn geometry(
         PlotType::Histogram => bins(plot, components, panels),
         PlotType::Box => boxes(plot, components, panels),
         PlotType::Bar => bars(plot, components, panels),
+        PlotType::Map => super::map_marks::geometry(plot, components),
     }
 }
 
 impl Geometry {
     /// A geometry of `marks` and their `extents`, with each series in the
     /// middle of its category and none of the extras some plot types have.
-    fn plain(
+    pub(super) fn plain(
         x_axis: XAxis,
         marks: Vec<Marks>,
         extents: Vec<super::Extent>,

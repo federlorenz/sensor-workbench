@@ -14,7 +14,7 @@ use crate::{
     },
     dataset::Value,
     plot_style::{unescape, Over, Palette, PlotStyle, SeriesStyle},
-    plot_view::{LegendPosition, PlotLegend, PlotSettings, PlotType, PlotVisual},
+    plot_view::{LegendPosition, MapMarks, PlotLegend, PlotSettings, PlotType, PlotVisual},
 };
 use anyhow::{anyhow, Result};
 use plotters::coord::{ranged1d::Ranged, types::RangedCoordf64};
@@ -330,7 +330,21 @@ fn legend_key(settings: &PlotSettings) -> LegendKey {
         PlotType::Line | PlotType::Paired | PlotType::Events => LegendKey::Line,
         PlotType::Histogram if settings.components.histogram_view.is_curve() => LegendKey::Line,
         PlotType::Scatter => LegendKey::Marker,
+        PlotType::Map if settings.components.map_marks == MapMarks::Tracks => LegendKey::Line,
+        PlotType::Map => LegendKey::Marker,
         _ => LegendKey::Patch,
+    }
+}
+
+/// Whether a part shows a colour bar in place of legend entries: a heatmap,
+/// or a map coloured by value or in grid cells.
+fn colored_by_value(settings: &PlotSettings) -> bool {
+    match settings.general.plot_type {
+        PlotType::Heatmap => true,
+        PlotType::Map => {
+            !settings.general.color.is_empty() || settings.components.map_marks == MapMarks::Grid
+        }
+        _ => false,
     }
 }
 
@@ -347,7 +361,7 @@ fn figure_entries(
     let mut entries: Vec<(String, Swatch, LegendKey)> = Vec::new();
     for (index, (part, colors)) in parts.iter().zip(colors).enumerate() {
         // A heatmap shows its colour bar, not legend entries.
-        if part.settings.general.plot_type == PlotType::Heatmap {
+        if colored_by_value(&part.settings) {
             continue;
         }
         let panel_variables: Vec<String> = part.settings.panel_variables().cloned().collect();
@@ -645,7 +659,7 @@ fn draw_combined<DB: DrawingBackend>(
     let draw_part = |cell_index: usize, part: &PreparedPart, margins: (i32, i32), measure: bool| {
         let (row, column, span) = places[cell_index];
         let time = time_extents[cell_index].is_some();
-        let heatmap = part.settings.general.plot_type == PlotType::Heatmap;
+        let heatmap = colored_by_value(&part.settings);
         let legend = if settings.legend.per_part || heatmap {
             &part.settings.legend
         } else {

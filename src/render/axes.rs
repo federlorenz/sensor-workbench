@@ -80,9 +80,23 @@ pub fn axis_titles(
         // A histogram's X axis holds the readings.
         PlotType::Histogram => plot.y_label(),
         PlotType::Events => "Minutes from event start".to_owned(),
+        PlotType::Map => single(&plot.general.x, "Longitude"),
     };
-    // A heatmap's colour bar is titled with what the colours show.
-    let color_title = if components.cell_statistic == BarStatistic::Count {
+    // A heatmap's colour bar is titled with what the colours show; a map's
+    // with its colour column, or its cells' statistic of it.
+    let color_title = if plot.general.plot_type == PlotType::Map {
+        let colour = (!plot.general.color.is_empty()).then(|| single(&plot.general.color, ""));
+        match (colour, components.map_marks) {
+            (None, _) => "Readings".to_owned(),
+            (Some(colour), crate::plot_view::MapMarks::Grid)
+                if components.cell_statistic != BarStatistic::Count =>
+            {
+                format!("{} {colour}", components.cell_statistic.label())
+            }
+            (Some(_), crate::plot_view::MapMarks::Grid) => "Readings".to_owned(),
+            (Some(colour), _) => colour,
+        }
+    } else if components.cell_statistic == BarStatistic::Count {
         "Count".to_owned()
     } else if geometry.single_readings {
         // The statistic of one reading is that reading.

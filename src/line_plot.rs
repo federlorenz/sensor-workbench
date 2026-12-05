@@ -36,6 +36,7 @@ pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
     let x_expected = match plot_type {
         PlotType::Line => "datetime or numeric",
         PlotType::Scatter => "numeric",
+        PlotType::Map => "numeric (longitude)",
         PlotType::Box | PlotType::Bar => "text",
         PlotType::Histogram => "",
         PlotType::Heatmap | PlotType::Paired => "text, numeric or datetime",
@@ -104,6 +105,28 @@ pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
             _ => issues.general.push(format!("{role}: select one column.")),
         }
     }
+    if plot_type == PlotType::Map {
+        if plot.general.y.len() > 1 {
+            issues
+                .general
+                .push("Latitude: select one column.".to_owned());
+        }
+        match plot.general.color.as_slice() {
+            [] => {}
+            [column] => match kind(column) {
+                None => issues.general.push(format!(
+                    "Colour: {column} is unavailable in the current view."
+                )),
+                Some(kind) if !numerical(kind) => issues
+                    .general
+                    .push(format!("Colour: {column} must be numeric.")),
+                _ => {}
+            },
+            _ => issues
+                .general
+                .push("Colour: select at most one column.".to_owned()),
+        }
+    }
     // An events plot's marker column may hold any kind of value.
     if plot_type == PlotType::Events {
         match plot.general.marker.as_slice() {
@@ -122,6 +145,8 @@ pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings)
     if plot.general.y.is_empty() {
         issues.general.push(if heatmap {
             "Select a numeric column to colour the cells by.".to_owned()
+        } else if plot_type == PlotType::Map {
+            "Select a numeric latitude column.".to_owned()
         } else {
             "Select a numeric Y-axis column.".to_owned()
         });
@@ -170,6 +195,33 @@ pub enum SeriesData {
     /// The readings in each heatmap cell, keyed by its column (X) and row
     /// values, in that order. Cells without readings are left out.
     Cells(Vec<((Value, Value), Vec<f64>)>),
+    /// A map's readings with usable coordinates, in table order.
+    Map(Vec<MapPoint>),
+}
+
+/// A reading on a map.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MapPoint {
+    pub lon: f64,
+    pub lat: f64,
+    /// The colour column's value, NaN where it is missing or there is none.
+    pub value: f64,
+    /// The reading's real time in milliseconds, for tracks; None without.
+    pub time: Option<i64>,
+    /// Its source within the series, for tracks.
+    pub track: u32,
+}
+
+impl MapPoint {
+    /// Whether a longitude and latitude can be a place: on the globe, and
+    /// not exactly 0, 0, which GPS receivers report without a fix.
+    pub fn usable(lon: f64, lat: f64) -> bool {
+        lon.is_finite()
+            && lat.is_finite()
+            && (-180.0..=180.0).contains(&lon)
+            && (-90.0..=90.0).contains(&lat)
+            && !(lon == 0.0 && lat == 0.0)
+    }
 }
 
 impl SeriesData {
@@ -183,6 +235,7 @@ impl SeriesData {
                 .map(|path| size_of::<Vec<()>>() + path.len() * size_of::<(f64, Option<f64>)>())
                 .sum(),
             Self::Points(points) => points.len() * size_of::<(f64, f64)>(),
+            Self::Map(points) => points.len() * size_of::<MapPoint>(),
             Self::Values(values) => values
                 .iter()
                 .map(|(category, values)| category.memory_bytes() + readings(values))
@@ -458,6 +511,10 @@ impl LineIdentity {
             )),
             (true, false) => parts.push(axis_label(&self.x).into()),
             (false, true) => parts.push(axis_label(&self.y).into()),
+            // A map's one series is its readings, not its latitude column.
+            (false, false) if self.groups.is_empty() && general.plot_type == PlotType::Map => {
+                parts.push("Readings".into())
+            }
             (false, false) if self.groups.is_empty() => parts.push(axis_label(&self.y).into()),
             _ => {}
         }
@@ -493,6 +550,9 @@ pub fn prepare_plot(
             .join("\n"),
     );
     let events = plot.general.plot_type == PlotType::Events;
+    if plot.general.plot_type == PlotType::Map {
+        return prepare_map(workspace, revision, table, plot, &view.available);
+    }
     if plot.general.plot_type != PlotType::Line && !events {
         return prepare_values(workspace, revision, table, plot);
     }
@@ -825,6 +885,102 @@ pub const CATEGORY_SEPARATOR: char = '\u{1}';
 /// of columns. Rows without a category are left out, as without a reading.
 /// Several box or bar X columns make one category of each combination of
 /// values.
+/// A map's readings: each series' usable coordinates, with the colour
+/// column's value, the reading's real time and its source, for tracks.
+fn prepare_map(
+    workspace: &Path,
+    revision: &Revision,
+    table: &TableSettings,
+    plot: &PlotSettings,
+    available: &[String],
+) -> Result<Vec<PlotSeries>> {
+    let mut fields = Vec::new();
+    let mut include = |name: &str| {
+        if let Some(position) = fields.iter().position(|column| column == name) {
+            return position;
+        }
+        fields.push(name.to_owned());
+        fields.len() - 1
+    };
+    let group_slots: Vec<_> = plot.groups.iter().map(|name| include(name)).collect();
+    let (Some(lon), Some(lat)) = (plot.general.x.first(), plot.general.y.first()) else {
+        anyhow::bail!("Select the longitude (X) and latitude (Y) columns");
+    };
+    let lon_slot = include(lon);
+    let lat_slot = include(lat);
+    let value_slot = plot.general.color.first().map(|name| include(name));
+    // Tracks follow real time: UTC where sources keep their own clocks,
+    // and each window's start after an aggregation.
+    let has = |name: &str| available.iter().any(|field| field == name);
+    let time_field = if table.is_aggregated() {
+        has(WINDOW_START).then_some(WINDOW_START)
+    } else if revision.has_local_time() && has("timestamp_utc") {
+        Some("timestamp_utc")
+    } else {
+        has("timestamp").then_some("timestamp")
+    };
+    let time_slot = time_field.map(&mut include);
+    let id_slot = has(IDENTIFIER).then(|| include(IDENTIFIER));
+    let mut projection = table.clone();
+    projection.sort = None;
+    projection.fields = Some(fields);
+    let index = ViewIndex::new(workspace, revision, &projection)?;
+    // Each group's readings, and its sources' track numbers.
+    type Tracks = BTreeMap<Value, u32>;
+    let mut groups: BTreeMap<Vec<Value>, (Vec<MapPoint>, Tracks)> = BTreeMap::new();
+    index.for_each_batch(workspace, revision, |source, batch| {
+        let fallback = source.map_or(Value::Missing, |source| Value::Text(source.key.clone()));
+        for (offset, row) in batch.into_iter().enumerate() {
+            if offset % 4096 == 0 {
+                check_cancelled()?;
+            }
+            let (Some(lon), Some(lat)) = (number(&row[lon_slot]), number(&row[lat_slot])) else {
+                continue;
+            };
+            if !MapPoint::usable(lon, lat) {
+                continue;
+            }
+            let key: Vec<Value> = group_slots.iter().map(|&slot| row[slot].clone()).collect();
+            let (points, tracks) = groups.entry(key).or_default();
+            let source = id_slot.map_or_else(|| fallback.clone(), |slot| row[slot].clone());
+            let next = tracks.len() as u32;
+            let track = *tracks.entry(source).or_insert(next);
+            points.push(MapPoint {
+                lon,
+                lat,
+                value: value_slot
+                    .and_then(|slot| number(&row[slot]))
+                    .unwrap_or(f64::NAN),
+                time: time_slot.and_then(|slot| match row[slot] {
+                    Value::Timestamp(time) => Some(time),
+                    _ => None,
+                }),
+                track,
+            });
+        }
+        Ok(())
+    })?;
+    Ok(groups
+        .into_iter()
+        .filter(|(_, (points, _))| !points.is_empty())
+        .map(|(key, (points, _))| {
+            let identity = LineIdentity {
+                x: lon.clone(),
+                y: lat.clone(),
+                groups: plot.groups.iter().cloned().zip(key).collect(),
+            };
+            PlotSeries {
+                bands: Bands::default(),
+                time_x: false,
+                marker_changes: Vec::new(),
+                label: identity.label(&plot.general),
+                identity,
+                data: SeriesData::Map(points),
+            }
+        })
+        .collect())
+}
+
 fn prepare_values(
     workspace: &Path,
     revision: &Revision,
@@ -1190,6 +1346,7 @@ mod tests {
                 y: vec![pm.into()],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: [status.into(), "room".into()].into(),
             ..PlotSettings::default()
@@ -1371,6 +1528,7 @@ mod tests {
                 y: vec![format!("{pm}_mean")],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -1501,6 +1659,7 @@ mod tests {
                 y: vec![format!("{pm}_mean")],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -1559,6 +1718,7 @@ mod tests {
                 y: vec![y.into()],
                 rows: vec![rows.into()],
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: groups.iter().map(|group| group.to_string()).collect(),
             ..PlotSettings::default()
@@ -1591,6 +1751,7 @@ mod tests {
                     y: vec![pm.into()],
                     rows: Vec::new(),
                     marker: Vec::new(),
+                    color: Vec::new(),
                 },
                 ..PlotSettings::default()
             },
@@ -1688,6 +1849,7 @@ mod tests {
                     y: vec!["pm".into()],
                     rows: Vec::new(),
                     marker: Vec::new(),
+                    color: Vec::new(),
                 },
                 ..PlotSettings::default()
             };
@@ -1712,6 +1874,7 @@ mod tests {
             y: vec!["pm".into()],
             rows: Vec::new(),
             marker: Vec::new(),
+            color: Vec::new(),
         };
         assert_eq!(identity.label(&general(PlotType::Box)), "pm");
         assert_eq!(identity.label(&general(PlotType::Scatter)), "room");
@@ -1782,6 +1945,7 @@ sampling_seconds = 120
                 y: vec!["test_inferred".into(), "test_configured".into()],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             ..PlotSettings::default()
         };

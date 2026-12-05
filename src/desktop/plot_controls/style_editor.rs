@@ -314,7 +314,9 @@ impl StyleContext<'_> {
         if has(PlotType::Scatter) {
             parts.push(ScatterLines);
         }
-        if has(PlotType::Heatmap) {
+        // A map coloured by value takes its colour map and colour bar from
+        // the heatmap's.
+        if has(PlotType::Heatmap) || has(PlotType::Map) {
             parts.extend([HeatmapCells, ColorBar]);
         }
         if self.references {

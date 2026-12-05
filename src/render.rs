@@ -6,6 +6,7 @@ pub mod combined;
 mod events;
 mod geometry;
 mod layout;
+mod map_marks;
 mod panel_painter;
 pub mod plot_fonts;
 pub mod plot_legend;
@@ -180,6 +181,9 @@ impl PreparedPlot {
                     .map(|marks| match marks {
                         Marks::Points(scatter) => scatter.moved.as_ref().map_or(0, Vec::len) * 16,
                         Marks::Cells(cells) => cells.len() * 24,
+                        Marks::Map(map) => {
+                            map.points.len() * 24 + map.segments.len() * 40 + map.cells.len() * 40
+                        }
                         Marks::Events {
                             traces, summary, ..
                         } => {
@@ -276,6 +280,8 @@ impl PreparedPlot {
                         .filter_map(|&(x, y)| Some((log(log_x, x)?, log(log_y, y)?)))
                         .collect(),
                 ),
+                // Maps keep degrees on both axes.
+                SeriesData::Map(points) => SeriesData::Map(points.clone()),
                 SeriesData::Values(categories) if plot_type == PlotType::Histogram => {
                     SeriesData::Values(
                         categories
@@ -1267,6 +1273,8 @@ enum Marks {
         bottoms: Vec<f64>,
         tops: Vec<f64>,
     },
+    /// A map's points, track segments or grid cells, in degrees.
+    Map(map_marks::MapMarks),
 }
 
 /// A scatter series' points as drawn, and the lines fitted to them.
@@ -1667,7 +1675,7 @@ fn panel_ranges(
                 | PlotType::Paired
                 // Events span their window.
                 | PlotType::Events => x,
-                PlotType::Scatter | PlotType::Histogram => padded(x),
+                PlotType::Scatter | PlotType::Histogram | PlotType::Map => padded(x),
             };
             let padded_y = padded(y);
             // Heatmap rows span exactly their cells.
@@ -2292,6 +2300,10 @@ fn draw_plot<DB: DrawingBackend>(
     let stroke = px(2).max(1) as u32;
     let hairline = px(1).max(1) as u32;
     let geometry = plot.geometry(components, &panels, panel_variables, value_log)?;
+    // A heatmap, or a map coloured by value, shows a colour bar in place of
+    // a legend.
+    let color_mapped =
+        heatmap || (plot.general.plot_type == PlotType::Map && geometry.cell_range.is_some());
     let plot_type = plot.general.plot_type;
     // Lines at values turn with horizontal bars: they run up the plot.
     let turned;
@@ -2479,8 +2491,7 @@ fn draw_plot<DB: DrawingBackend>(
     };
     use LegendPosition::*;
     let side = matches!(settings.position, Left | Right);
-    // A heatmap shows a colour bar in place of a legend.
-    let legend = if settings.inside || heatmap {
+    let legend = if settings.inside || color_mapped {
         None
     } else {
         let bounds = if side {
@@ -2594,10 +2605,6 @@ fn draw_plot<DB: DrawingBackend>(
             let mut chart_area = area.clone().shrink(offset, (cell_width, cell_height));
             let ((x_min, x_max), (y_low, y_high)) = ranges[index];
             let y_range = y_low / scale..y_high / scale;
-            let window = Window {
-                x: (x_min, x_max),
-                y: (y_low, y_high),
-            };
             // A panel title is drawn once the plotting box is known, so that it
             // can be centred on the box rather than on the whole cell, which
             // includes the Y-axis labels. Here its row is reserved.
@@ -2648,6 +2655,34 @@ fn draw_plot<DB: DrawingBackend>(
             )?
             .plotting_area()
             .get_pixel_range();
+            // A map keeps its true proportions: the narrower range widens to
+            // fill the plotting box.
+            let ((x_min, x_max), (y_low, y_high)) = if plot_type == PlotType::Map {
+                map_marks::proportioned(
+                    ranges[index],
+                    (
+                        x_pixels.end - x_pixels.start,
+                        measured_y.end - measured_y.start,
+                    ),
+                )
+            } else {
+                ranges[index]
+            };
+            let y_range = y_low / scale..y_high / scale;
+            let window = Window {
+                x: (x_min, x_max),
+                y: (y_low, y_high),
+            };
+            let given = |major: Vec<f64>, minor: Vec<f64>| GivenTicks {
+                range: (x_min..x_max).into(),
+                major,
+                minor,
+            };
+            let given_y = |major: Vec<f64>, minor: Vec<f64>| GivenTicks {
+                range: y_range.clone().into(),
+                major,
+                minor,
+            };
             // Y ticks: Plotters' own for numbers, or each heatmap row whose
             // label has room, every second row's if not, and so on.
             let (y_major, y_minor) = if rows_y {
@@ -2936,6 +2971,9 @@ fn draw_plot<DB: DrawingBackend>(
             if plot_type == PlotType::Scatter {
                 painter.scatter_lines(&marks, axes)?;
             }
+            if plot_type == PlotType::Map && components.map_scale_bar && !panel_layout.marks_only {
+                painter.map_furniture()?;
+            }
             painter.references(&references, reference_font)?;
             painter.summary(
                 &marks,
@@ -2948,7 +2986,7 @@ fn draw_plot<DB: DrawingBackend>(
                     row_gap,
                 },
             )?;
-            if settings.inside && !heatmap {
+            if settings.inside && !color_mapped {
                 // Half an em in from the frame, as Matplotlib's borderaxespad.
                 let inset = px(legend_size / 2);
                 let rectangle = (
@@ -3824,6 +3862,7 @@ mod tests {
                 y: vec![pm.clone()],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -4030,6 +4069,7 @@ mod tests {
             y: vec![pm.clone()],
             rows,
             marker: Vec::new(),
+            color: Vec::new(),
         };
         let draw = |settings: &PlotSettings, style: &PlotStyle| -> Result<Bitmap> {
             let series = prepare_plot(&workspace, &revision, &table, settings)?;
@@ -4263,6 +4303,7 @@ mod tests {
                 y: vec![pm.clone()],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: groups.iter().map(|group| group.to_string()).collect(),
             ..PlotSettings::default()
@@ -4415,6 +4456,7 @@ mod tests {
                 y: vec!["particle-monitor_PM2.5".into()],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -4529,6 +4571,7 @@ mod tests {
                 y: vec!["particle-monitor_PM2.5".into()],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             ..PlotSettings::default()
         };
@@ -4687,6 +4730,7 @@ mod tests {
                 y: vec!["particle-monitor_PM2.5".into()],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: ["site".to_owned()].into(),
             ..PlotSettings::default()
@@ -5198,6 +5242,7 @@ mod tests {
                 x: vec!["timestamp".into()],
                 y: vec!["particle-monitor_PM2.5".into()],
                 marker: vec!["particle-monitor_Status".into()],
+                color: Vec::new(),
                 ..PlotGeneral::default()
             },
             groups: ["room".to_owned()].into(),
@@ -5355,6 +5400,7 @@ mod tests {
                 y: vec!["particle-monitor_PM2.5".into()],
                 rows: vec!["household".into()],
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: ["arm".to_owned()].into(),
             ..PlotSettings::default()
@@ -5490,6 +5536,7 @@ mod tests {
                 y: vec![pm.clone()],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: groups.iter().map(|group| group.to_string()).collect(),
             ..PlotSettings::default()
@@ -5665,6 +5712,7 @@ mod tests {
                 y: vec![pm.clone()],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -6013,6 +6061,7 @@ mod tests {
                 y: vec![format!("{pm}_mean")],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -6130,6 +6179,7 @@ mod tests {
                     y: vec![format!("{pm}_mean")],
                     rows: Vec::new(),
                     marker: Vec::new(),
+                    color: Vec::new(),
                 },
                 groups: [group.to_owned()].into(),
                 ..PlotSettings::default()
@@ -6211,6 +6261,7 @@ mod tests {
                 y: vec![pm.clone()],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             groups: ["room".to_owned()].into(),
             ..PlotSettings::default()
@@ -6387,6 +6438,185 @@ mod tests {
     }
 
     #[test]
+    fn maps_draw_points_tracks_and_grid_cells_at_true_proportions() -> Result<()> {
+        use crate::plot_view::{MapMarks, PlotType};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("logs");
+        std::fs::write(
+            temp.path().join("schemas.toml"),
+            r#"tag_levels = ["person"]
+
+[[schemas]]
+id = "gps"
+version = 1
+timestamp = "timestamp"
+
+[[schemas.fields]]
+name = "Latitude"
+source = "lat"
+kind = "number"
+
+[[schemas.fields]]
+name = "Longitude"
+source = "lon"
+kind = "number"
+
+[[schemas.fields]]
+name = "PM2.5"
+source = "pm25"
+kind = "number"
+optional = true
+"#,
+        )?;
+        // Two people walking east along their own streets, a reading a
+        // minute, PM2.5 rising as they go; one reading without a fix (0, 0)
+        // and an hour's gap.
+        for (person, lat) in [("Ana", 51.50), ("Ben", 51.51)] {
+            let folder = root.join(person);
+            std::fs::create_dir_all(&folder)?;
+            let mut body = String::from("timestamp,lat,lon,pm25\n");
+            for minute in 0..60_u32 {
+                let (lat, lon) = if minute == 7 {
+                    (0.0, 0.0)
+                } else {
+                    (lat, -0.12 + f64::from(minute) * 0.0005)
+                };
+                let hour = if minute >= 30 { 1 } else { 0 };
+                body.push_str(&format!(
+                    "2026-10-01T{hour:02}:{:02}:00Z,{lat},{lon},{}\n",
+                    minute % 60,
+                    f64::from(minute)
+                ));
+            }
+            std::fs::write(folder.join("walk.csv"), body)?;
+        }
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            &root,
+            &workspace,
+            &Config::load(&temp.path().join("schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let settings = PlotSettings {
+            general: PlotGeneral {
+                plot_type: PlotType::Map,
+                x: vec!["gps_Longitude".into()],
+                y: vec!["gps_Latitude".into()],
+                rows: Vec::new(),
+                marker: Vec::new(),
+                color: vec!["gps_PM2.5".into()],
+            },
+            ..PlotSettings::default()
+        };
+        let plot = PreparedPlot::new(
+            prepare_plot(&workspace, &revision, &table, &settings)?,
+            settings.general.clone(),
+            vec![None],
+        );
+        let shape = geometry(&plot, &PlotComponents::default(), &[])?;
+        let Marks::Map(points) = &shape.marks[0] else {
+            panic!("map marks")
+        };
+        // Both walks, without the readings at 0, 0, highest values last.
+        assert_eq!(points.points.len(), 2 * 59);
+        assert_eq!(points.points.last().map(|point| point.2), Some(59.0));
+        assert_eq!(shape.cell_range, Some((0.0, 59.0)));
+        // Tracks break at the hour's gap, and each walk is its own track.
+        let tracks = PlotComponents {
+            map_marks: MapMarks::Tracks,
+            ..PlotComponents::default()
+        };
+        let shape = geometry(&plot, &tracks, &[])?;
+        let Marks::Map(lines) = &shape.marks[0] else {
+            panic!("map marks")
+        };
+        assert_eq!(lines.segments.len(), 2 * (59 - 2));
+        assert!(lines
+            .segments
+            .iter()
+            .all(|(a, b, _)| a.1 == b.1 && (b.0 - a.0).abs() < 0.0011));
+        // 100 m cells along each street: their mean PM2.5 rises eastward.
+        let grid = PlotComponents {
+            map_marks: MapMarks::Grid,
+            map_cell: "100".into(),
+            ..PlotComponents::default()
+        };
+        let shape = geometry(&plot, &grid, &[])?;
+        let Marks::Map(cells) = &shape.marks[0] else {
+            panic!("map marks")
+        };
+        assert!(cells.cells.len() > 20, "{}", cells.cells.len());
+        let west = cells
+            .cells
+            .iter()
+            .min_by(|a, b| a.0[0].total_cmp(&b.0[0]))
+            .unwrap();
+        assert!(west.1 < 3.0, "{west:?}");
+        // Drawn: the colour bar replaces the legend, and the top of the
+        // scale shows.
+        let colors = series_colors(&plot, &[], &mut SeriesColors::default())?;
+        let draw = |components: &PlotComponents| {
+            render_bitmap(
+                &Figure {
+                    plot: &plot,
+                    legend: &settings.legend,
+                    visual: &settings.visual,
+                    canvas: &settings.canvas,
+                    panel_variables: &[],
+                    panel_layout: PanelLayout::default(),
+                    colors: &colors,
+                    components,
+                    axes: &PlotAxes::default(),
+                    references: &PlotReferences::default(),
+                    style: &PlotStyle::default(),
+                },
+                96.0,
+            )
+        };
+        // Viridis's yellow, as the highest readings are drawn, beside its
+        // place on the colour bar.
+        let yellow = |image: &Bitmap, left: usize, right: usize| {
+            image
+                .pixels
+                .chunks(image.size[0])
+                .flat_map(|row| &row[left..right])
+                .filter(|Rgb([r, g, b])| *r > 200 && *g > 200 && *b < 100)
+                .count()
+        };
+        for components in [&PlotComponents::default(), &tracks, &grid] {
+            let image = draw(components)?;
+            let middle = image.size[0] / 2;
+            let marks = yellow(&image, middle, image.size[0] * 4 / 5);
+            assert!(marks > 20, "{:?}: {marks}", components.map_marks);
+            assert!(yellow(&image, 0, middle) < marks / 4);
+        }
+        // Without a colour column, points take their group's colour: no
+        // colour bar.
+        let plain = PreparedPlot::new(
+            prepare_plot(
+                &workspace,
+                &revision,
+                &table,
+                &PlotSettings {
+                    general: PlotGeneral {
+                        color: Vec::new(),
+                        ..settings.general.clone()
+                    },
+                    ..settings.clone()
+                },
+            )?,
+            PlotGeneral {
+                color: Vec::new(),
+                ..settings.general.clone()
+            },
+            vec![None],
+        );
+        let shape = geometry(&plain, &PlotComponents::default(), &[])?;
+        assert_eq!(shape.cell_range, None);
+        Ok(())
+    }
+
+    #[test]
     fn heatmaps_colour_cells_by_a_statistic_with_a_colour_bar() -> Result<()> {
         use crate::plot_view::{Colormap, PlotType};
         let temp = tempfile::tempdir()?;
@@ -6422,6 +6652,7 @@ mod tests {
                 y: vec![pm.clone()],
                 rows: vec!["room".into()],
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             ..PlotSettings::default()
         };
@@ -6595,6 +6826,7 @@ mod tests {
                 y: vec!["particle-monitor_PM2.5".into()],
                 rows: Vec::new(),
                 marker: Vec::new(),
+                color: Vec::new(),
             },
             ..PlotSettings::default()
         };
