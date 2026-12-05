@@ -156,3 +156,52 @@ fn scatter_plots_write_error_metrics() -> Result<()> {
     assert!(!svg.contains("R² ="));
     Ok(())
 }
+
+/// Box plots drawn as violins: an outline for each box, also on a log axis.
+#[test]
+fn box_plots_draw_violins() -> Result<()> {
+    use sensor_workbench::{plot_view::PlotEdit, table_view::TableEdit};
+    let temp = tempfile::tempdir()?;
+    let (document, revision) = demo::open(temp.path())?;
+    let history = document
+        .saved_table(demo::BOX_VIEW)
+        .expect("the demo's box view")
+        .clone();
+    let drawn = |history: &sensor_workbench::table_view::TableHistory| -> Result<String> {
+        let path = temp.path().join("boxes.svg");
+        let plot = ViewPlot::prepare(&document.workspace, &revision, history)?;
+        sensor_workbench::render::export(&plot.figure(), ExportFormat::Svg, &path)?;
+        Ok(std::fs::read_to_string(path)?)
+    };
+    let boxes = drawn(&history)?;
+    let mut violins = history.clone();
+    let mut settings = violins.plot_settings();
+    settings.components.violin = true;
+    violins.push(TableEdit::Plot {
+        edit: PlotEdit::Components {
+            settings: Box::new(settings.components.clone()),
+        },
+    })?;
+    let drawn_violins = drawn(&violins)?;
+    // Each site's violin is a filled outline of many points.
+    let outlines = |svg: &str| {
+        svg.split("<polygon")
+            .skip(1)
+            .filter(|polygon| {
+                polygon.split(" points=\"").nth(1).is_some_and(|points| {
+                    points.split('"').next().unwrap_or("").split(' ').count() > 100
+                })
+            })
+            .count()
+    };
+    assert_eq!(outlines(&boxes), 0);
+    assert_eq!(outlines(&drawn_violins), 2, "one violin for each site");
+    settings.axes.y_log = true;
+    violins.push(TableEdit::Plot {
+        edit: PlotEdit::Axes {
+            settings: settings.axes,
+        },
+    })?;
+    assert_eq!(outlines(&drawn(&violins)?), 2);
+    Ok(())
+}

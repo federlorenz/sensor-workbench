@@ -283,6 +283,15 @@ demo's views or how plots are drawn, draw them again with
      per Y column without any): the quartiles, the median, and whiskers to
      the furthest reading within 1.5 times the interquartile range.
      Components show or hide the readings beyond the whiskers, and the means.
+     **Violins** draws each box as a violin: a Gaussian kernel density
+     estimate of its readings, with Silverman's bandwidth
+     (0.9 · min(sd, IQR / 1.34) · n^(−1/5)), from the lowest reading to the
+     highest, each scaled to the box's width at its widest; a slim black
+     box spans the quartiles, with a light dot at the median, and the
+     whiskers run through the violin. Sets of more than 8,192 readings are
+     binned into 2,048 bins first. On a log Y axis the density is of the
+     readings' log10, leaving out readings at or below zero. Readings that
+     do not vary get the slim box alone.
    - **Box and bar categories**: with several X columns, each combination
      of their values that occurs is a category, named with the values
      joined, like `site-a · room-1`, sorted by the first column and then

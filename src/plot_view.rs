@@ -374,6 +374,9 @@ pub struct PlotComponents {
     /// interquartile range past the box.
     pub outliers: bool,
     pub means: bool,
+    /// Draw each box as a violin: the shape of its readings' distribution,
+    /// a kernel density estimate, around a slim box.
+    pub violin: bool,
     /// Shaded band around each line.
     pub band: ErrorBand,
     /// Band opacity, in percent.
@@ -434,6 +437,7 @@ impl Default for PlotComponents {
             events: EventSettings::default(),
             outliers: true,
             means: false,
+            violin: false,
             band: ErrorBand::default(),
             band_opacity: 20,
             hide_isolated: false,

@@ -23,6 +23,11 @@ pub struct BoxStats {
     pub mean: f64,
     /// Readings beyond the whiskers.
     pub outliers: Vec<f64>,
+    /// For a violin, the density of the readings from the lowest to the
+    /// highest, as (value, width) with the widest 1; empty for a box. With
+    /// `log_shape`, the same of the readings' log10, for a log axis.
+    pub shape: Vec<(f64, f64)>,
+    pub log_shape: Vec<(f64, f64)>,
 }
 
 impl BoxStats {
@@ -62,8 +67,87 @@ impl BoxStats {
                 .into_iter()
                 .filter(|value| *value < low_whisker || *value > high_whisker)
                 .collect(),
+            shape: Vec::new(),
+            log_shape: Vec::new(),
         })
     }
+
+    /// The box with its violin's shape, on a linear and a log axis.
+    pub fn with_violin(mut self, values: &[f64]) -> Self {
+        self.shape = density_shape(values);
+        let logged: Vec<f64> = values
+            .iter()
+            .filter(|value| **value > 0.0)
+            .map(|value| value.log10())
+            .collect();
+        self.log_shape = density_shape(&logged);
+        self
+    }
+}
+
+/// How many points a violin's outline has.
+const SHAPE_POINTS: usize = 128;
+
+/// A Gaussian kernel density estimate of `values` with Silverman's
+/// bandwidth, 0.9 · min(sd, IQR / 1.34) · n^(−1/5), from the lowest value to
+/// the highest, scaled so its widest is 1. Empty when the values do not
+/// vary. Large sets are binned first (2048 bins), which changes the
+/// outline by far less than a pixel.
+pub fn density_shape(values: &[f64]) -> Vec<(f64, f64)> {
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.len() < 2 {
+        return Vec::new();
+    }
+    sorted.sort_by(f64::total_cmp);
+    let (low, high) = (sorted[0], sorted[sorted.len() - 1]);
+    let n = sorted.len() as f64;
+    let mean = sorted.iter().sum::<f64>() / n;
+    let sd = (sorted.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+    let iqr = quantile(&sorted, 0.75) - quantile(&sorted, 0.25);
+    let spread = if iqr > 0.0 { sd.min(iqr / 1.34) } else { sd };
+    let bandwidth = 0.9 * spread * n.powf(-0.2);
+    if !bandwidth.is_finite() || bandwidth <= 0.0 || high <= low {
+        return Vec::new();
+    }
+    // (value, weight): the readings, or bin centres with counts.
+    const BINS: usize = 2048;
+    let weighted: Vec<(f64, f64)> = if sorted.len() > 4 * BINS {
+        let width = (high - low) / BINS as f64;
+        let mut counts = vec![0.0; BINS];
+        for value in &sorted {
+            let bin = (((value - low) / width) as usize).min(BINS - 1);
+            counts[bin] += 1.0;
+        }
+        counts
+            .into_iter()
+            .enumerate()
+            .filter(|(_, count)| *count > 0.0)
+            .map(|(bin, count)| (low + (bin as f64 + 0.5) * width, count))
+            .collect()
+    } else {
+        sorted.iter().map(|&value| (value, 1.0)).collect()
+    };
+    let mut shape: Vec<(f64, f64)> = (0..SHAPE_POINTS)
+        .map(|index| {
+            let at = low + (high - low) * index as f64 / (SHAPE_POINTS - 1) as f64;
+            let density = weighted
+                .iter()
+                .map(|(value, weight)| {
+                    let z = (at - value) / bandwidth;
+                    weight * (-0.5 * z * z).exp()
+                })
+                .sum::<f64>();
+            (at, density)
+        })
+        .collect();
+    let widest = shape.iter().map(|(_, width)| *width).fold(0.0, f64::max);
+    if widest <= 0.0 {
+        return Vec::new();
+    }
+    for point in &mut shape {
+        point.1 /= widest;
+    }
+    shape
 }
 
 /// The statistic a bar shows, or None for no readings.
@@ -467,5 +551,52 @@ mod tests {
         assert_eq!(values, [1.0, 2.0, 5.0, 10.0, 20.0, 50.0]);
         assert_eq!(log_value(-1.0), 0.1);
         assert_eq!(log_value(3.0f64.log10() + 2.0), 300.0);
+    }
+
+    #[test]
+    fn violins_trace_the_density_of_the_readings() {
+        // Two clusters: around 2 and around 8, the second twice as large.
+        let values: Vec<f64> = (0..100)
+            .map(|i| 2.0 + (i % 10) as f64 * 0.05)
+            .chain((0..200).map(|i| 8.0 + (i % 10) as f64 * 0.05))
+            .collect();
+        let shape = density_shape(&values);
+        assert_eq!(shape.len(), SHAPE_POINTS);
+        assert_eq!((shape[0].0, shape[SHAPE_POINTS - 1].0), (2.0, 8.45));
+        let widest = shape
+            .iter()
+            .cloned()
+            .fold((0.0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+        assert_eq!(widest.1, 1.0);
+        assert!(
+            (7.9..8.6).contains(&widest.0),
+            "the larger cluster: {widest:?}"
+        );
+        // Between the clusters the shape nearly closes.
+        let middle = shape.iter().find(|(at, _)| *at > 5.0).unwrap();
+        assert!(middle.1 < 0.01, "{middle:?}");
+        // Readings that do not vary have no shape.
+        assert!(density_shape(&[3.0, 3.0, 3.0]).is_empty());
+        assert!(density_shape(&[3.0]).is_empty());
+    }
+
+    #[test]
+    fn binned_densities_match_exact_ones() {
+        let values: Vec<f64> = (0..20_000)
+            .map(|i| ((i * 7919) % 10_007) as f64 / 1000.0)
+            .collect();
+        let binned = density_shape(&values);
+        let exact = density_shape(&values[..8000]);
+        assert_eq!(binned.len(), exact.len());
+        // The first 8000 are a fair sample: the outlines agree closely.
+        for (a, b) in binned.iter().zip(&exact) {
+            assert!((a.1 - b.1).abs() < 0.1, "{a:?} {b:?}");
+        }
+        let box_stats = BoxStats::new(&values).unwrap().with_violin(&values);
+        assert!(!box_stats.shape.is_empty() && !box_stats.log_shape.is_empty());
+        assert!(box_stats
+            .log_shape
+            .iter()
+            .all(|(at, _)| *at <= 10.007f64.log10()));
     }
 }

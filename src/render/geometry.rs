@@ -661,8 +661,18 @@ fn boxes(plot: &PreparedPlot, components: &PlotComponents, panels: &[Panel]) -> 
                 continue;
             };
             if let Some(stats) = BoxStats::new(readings) {
+                let stats = if components.violin {
+                    stats.with_violin(readings)
+                } else {
+                    stats
+                };
                 extend(stats.low_whisker);
                 extend(stats.high_whisker);
+                // A violin reaches the lowest and highest readings.
+                if let (Some(first), Some(last)) = (stats.shape.first(), stats.shape.last()) {
+                    extend(first.0);
+                    extend(last.0);
+                }
                 if components.outliers {
                     stats.outliers.iter().copied().for_each(&mut extend);
                 }
