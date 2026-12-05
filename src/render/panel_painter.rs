@@ -183,6 +183,7 @@ impl<DB: DrawingBackend> PanelPainter<'_, DB> {
             Marks::Bars(bars) => self.bars(mark, bars, self.geometry.slots[index]),
             Marks::Cells(cells) => self.cells(cells),
             Marks::Boxes(boxes) => self.boxes(mark, boxes, self.geometry.slots[index]),
+            Marks::Map(map) => self.map(map, mark),
         }
     }
 

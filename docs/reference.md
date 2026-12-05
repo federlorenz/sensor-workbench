@@ -413,6 +413,32 @@ demo's views or how plots are drawn, draw them again with
      titled panel, as cells would otherwise cover each other. An axis shows
      at most 1,000 distinct values; aggregate first for more. Axis limits and
      reference lines do not apply to heatmaps, whose axes hold categories.
+   - **Map** draws readings at their positions: **Longitude (X axis)** and
+     **Latitude (Y axis)** take numeric columns in decimal degrees, and the
+     optional **Colour by** a numeric column whose values colour the marks
+     through the heatmap's colour map, with a colour bar in place of the
+     legend (and **Colour from** and **Colour to** limits). Without one,
+     each group takes its series colour. Readings that are missing, outside
+     ±180° longitude or ±90° latitude, or exactly at 0, 0 (which GPS
+     loggers write before a fix) are left out. **Marks**: **Points** draws
+     each reading, the highest values last, so on top, one marker per
+     screen position; **Tracks** joins each source's readings (by
+     identifier, else by file) in time order, the mean of each segment's
+     two ends colouring it, and breaks the line where a gap exceeds five
+     times the track's median interval; **Grid** bins readings into cells
+     of **Cell size** metres (by default a round size about 1/40 of the
+     map's wider side; at most a million cells), from the south-west
+     corner of all readings, each showing the **Cell statistic** of its
+     colour values, or its number of readings without a colour column.
+     The map is drawn in an equirectangular projection about its middle
+     latitude, accurate to well under 1% across a city or region: a degree
+     of longitude is cos(latitude) as long as one of latitude, and the
+     narrower of the two ranges is widened about its middle to fill the
+     plotting box, after any typed limits. **Scale bar and north arrow**
+     (on by default) draws a bar of a round length (1, 2 or 5 times a power
+     of ten metres) no longer than a fifth of the map's width at the bottom
+     left, and an arrow at the top right. Gridlines are lines of longitude
+     and latitude. Log axes do not apply.
    Groups sit side by side within each category of box and bar plots, and
    categories get no vertical gridlines. Statistics such as box quartiles
    and histogram counts are kept with the plot, so a legend, axes or other

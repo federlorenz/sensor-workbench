@@ -279,6 +279,7 @@ mod tests {
                         y: vec![format!("{PM}_mean")],
                         rows: Vec::new(),
                         marker: Vec::new(),
+                        color: Vec::new(),
                     },
                 },
             },
@@ -393,6 +394,7 @@ mod tests {
                     y: vec!["missing".into()],
                     rows: Vec::new(),
                     marker: Vec::new(),
+                    color: Vec::new(),
                 },
             },
         });
