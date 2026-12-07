@@ -19,6 +19,7 @@ The left sidebar's sections each change the table and record a step when you pre
 - **Aggregate**: summaries by group and time window. See **Aggregation**.
 - **Filters**: keep or remove rows.
 - **Sort**: by one column, rising or falling.
+- **Highlights**: colour a column, or only its cells that meet a rule. See below.
 
 ## Filters
 
@@ -28,6 +29,20 @@ Choose a column in **Filters**, then how to match it. **Positive** keeps the row
 - **Range**: numbers, datetimes (`2026-05-12 06:00`, on the table's clock) or durations (`2:30:00`, `2.5h`, `90m`), from and to inclusive, with either end left open. **Include missing values** keeps blank rows too.
 - **Filter by time of day**: a datetime range by clock time only, such as `07:00` to `19:00` every day.
 - **Match regex**: text that matches a regular expression.
+
+## Highlights
+
+**Highlights** colours a column so that values stand out as you scroll. Choose a column and a colour, then what to colour:
+
+- **Whole column**: every cell, and the column's heading.
+- **Values between**: numbers, durations or datetimes from one value to another, inclusive, with either end left open, such as PM2.5 from `250`. Datetimes are written as the table shows them, on its clock.
+- **Values equal to**: text exactly as shown, or `true` or `false`.
+- **Text matching**: text that matches a regular expression.
+- **Missing values**: blank cells, to spot gaps.
+
+Press **Add highlight**. Add several to a column for bands, such as amber from `35` and red from `250`: where highlights overlap, the one added later shows. **Remove** or **Clear highlights** takes them away.
+
+Highlights change only how the table looks: they keep every row, and plots and exports ignore them. Each is a step in **History**, so it can be undone, and is saved with the view and the dataset. A highlight on a column the table no longer has, such as one renamed by an aggregation, waits in the list, greyed, until the column is back.
 
 ## Calculated columns in short
 

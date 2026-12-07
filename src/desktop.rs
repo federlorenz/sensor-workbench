@@ -1474,6 +1474,16 @@ impl Desktop {
             }
         }
 
+        // A view's highlights, from its history; raw records have none.
+        let highlights = if configured {
+            doc.table_history(doc.active_view())
+                .map(|history| history.highlights())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let painted = table_grid::Highlights::new(&highlights, ui.visuals());
+        table.set_highlights(highlights);
         let names = table.index.fields();
         let column_count = names.len();
         let (drawn, visible_columns) = table.grid.show(
@@ -1482,6 +1492,7 @@ impl Desktop {
             &names,
             table.index.row_count(),
             &table.cache,
+            &painted,
         );
         if !drawn.is_empty() && !visible_columns.is_empty() && ui.is_enabled() {
             table.prefetch(
@@ -2130,14 +2141,21 @@ mod table_tests {
     fn row_cache_keeps_recent_blocks_for_reverse_scrolling() {
         let mut cache = RowCache::default();
         for block in 0..TABLE_CACHE_BLOCKS {
-            cache.insert(block, 2..3, vec![vec![block.to_string()]]);
+            cache.insert(
+                block,
+                2..3,
+                vec![CachedRow {
+                    cells: vec![block.to_string()],
+                    marks: Vec::new(),
+                }],
+            );
         }
         assert!(!cache.touch(0, &(1..3)));
         assert!(cache.touch(0, &(2..3)));
         cache.insert(TABLE_CACHE_BLOCKS, 1..2, Vec::new());
         let (start, row) = cache.row(0).unwrap();
         assert_eq!(start, 2);
-        assert_eq!(row[0], "0");
+        assert_eq!(row.cells[0], "0");
         assert!(cache.row(TABLE_BLOCK_ROWS).is_none());
         let last = (TABLE_CACHE_BLOCKS - 1) * TABLE_BLOCK_ROWS;
         assert!(cache.row(last).is_some());

@@ -2,13 +2,37 @@
 //! prepared view, read in blocks in the background and cached around what
 //! is on screen.
 use super::*;
+use sensor_workbench::table_view::ColumnHighlight;
 
 pub(super) const TABLE_ROW_HEIGHT: f32 = 18.0;
 pub(super) const TABLE_BLOCK_ROWS: usize = 256;
 pub(super) const TABLE_CACHE_BLOCKS: usize = 8;
 pub(super) const TABLE_COLUMN_OVERSCAN: usize = 3;
 
-pub(super) type CachedRow = Vec<String>;
+/// A row's cells as shown, and which highlight colours each: none, or the
+/// highlight's position in the view's list plus one. Rows of a table without
+/// highlights have no marks.
+#[derive(Default)]
+pub(super) struct CachedRow {
+    pub(super) cells: Vec<String>,
+    pub(super) marks: Vec<u8>,
+}
+
+impl CachedRow {
+    fn plain(cells: Vec<String>) -> Self {
+        Self {
+            cells,
+            marks: Vec::new(),
+        }
+    }
+
+    /// The highlight colouring cell `index`, by its position in the list.
+    pub(super) fn highlight(&self, index: usize) -> Option<usize> {
+        self.marks
+            .get(index)
+            .and_then(|&mark| usize::from(mark).checked_sub(1))
+    }
+}
 pub(super) type TableRange = std::ops::Range<usize>;
 
 pub(super) struct CachedBlock {
@@ -65,6 +89,7 @@ impl TableRows {
         revision: &Revision,
         range: TableRange,
         columns: TableRange,
+        highlights: &[ColumnHighlight],
     ) -> Result<Vec<CachedRow>> {
         Ok(match self {
             Self::Imported(index) => {
@@ -90,23 +115,60 @@ impl TableRows {
                         if columns.contains(&(width + 2)) {
                             cells.push(row.identifier);
                         }
-                        cells
+                        CachedRow::plain(cells)
                     })
                     .collect()
             }
-            Self::View(index) => index
-                .read_columns(workspace, revision, range, columns.clone())?
-                .into_iter()
-                .map(|row| {
-                    index.fields()[columns.clone()]
-                        .iter()
-                        .zip(row)
-                        .map(|(field, value)| {
-                            sensor_workbench::query::display_view_cell(field, value)
-                        })
-                        .collect()
-                })
-                .collect(),
+            Self::View(index) => {
+                let fields = &index.fields()[columns.clone()];
+                // Each column's highlights, latest first, with their
+                // patterns compiled once for the block. At most 255 count.
+                let rules: Vec<Vec<(u8, &ColumnHighlight, Option<regex::Regex>)>> = fields
+                    .iter()
+                    .map(|field| {
+                        highlights
+                            .iter()
+                            .enumerate()
+                            .take(usize::from(u8::MAX))
+                            .rev()
+                            .filter(|(_, highlight)| highlight.field == *field)
+                            .map(|(position, highlight)| {
+                                (position as u8 + 1, highlight, highlight.regex())
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let marked = rules.iter().any(|rules| !rules.is_empty());
+                index
+                    .read_columns(workspace, revision, range, columns.clone())?
+                    .into_iter()
+                    .map(|row| {
+                        let mut marks = Vec::new();
+                        if marked {
+                            marks = rules
+                                .iter()
+                                .zip(&row)
+                                .map(|(rules, value)| {
+                                    rules
+                                        .iter()
+                                        .find(|(_, highlight, regex)| {
+                                            highlight.colors(value, regex.as_ref())
+                                        })
+                                        .map_or(0, |(mark, _, _)| *mark)
+                                })
+                                .collect();
+                        }
+                        let cells = fields
+                            .iter()
+                            .zip(row)
+                            .map(|(field, value)| {
+                                sensor_workbench::query::display_view_cell(field, value)
+                            })
+                            .collect();
+                        CachedRow { cells, marks }
+                    })
+                    .collect()
+            }
         })
     }
 }
@@ -159,6 +221,8 @@ pub(super) struct RawTable {
     pub(super) error: Option<String>,
     pub(super) last_top: usize,
     pub(super) scrolling_down: bool,
+    /// The view's highlights the cached rows were marked with.
+    pub(super) highlights: Arc<Vec<ColumnHighlight>>,
 }
 
 /// The dataset a background table read works on, kept alive while it runs.
@@ -182,8 +246,14 @@ impl RawTable {
             .blocks
             .iter()
             .flat_map(|(_, block)| &block.rows)
-            .flatten()
-            .map(|cell| std::mem::size_of::<String>() + cell.capacity())
+            .map(|row| {
+                row.marks.capacity()
+                    + row
+                        .cells
+                        .iter()
+                        .map(|cell| std::mem::size_of::<String>() + cell.capacity())
+                        .sum::<usize>()
+            })
             .sum();
         index + text
     }
@@ -202,7 +272,20 @@ impl RawTable {
             error: None,
             last_top: 0,
             scrolling_down: true,
+            highlights: Arc::default(),
         }
+    }
+
+    /// Mark rows with the view's current highlights: when they change, the
+    /// rows on screen are read again (a block at a time, as when scrolling)
+    /// and an in-flight read with the old ones is dropped.
+    pub(super) fn set_highlights(&mut self, highlights: Vec<ColumnHighlight>) {
+        if *self.highlights == highlights {
+            return;
+        }
+        self.highlights = Arc::new(highlights);
+        self.cache = RowCache::default();
+        self.pending = None;
     }
 
     pub(super) fn poll(&mut self) {
@@ -278,6 +361,7 @@ impl RawTable {
         let workspace = workspace.to_path_buf();
         let project_workspace = project_workspace.clone();
         let cancellation = Arc::clone(&self.cancellation);
+        let highlights = Arc::clone(&self.highlights);
         let ctx = ctx.clone();
         thread::spawn(move || {
             // Keep the extracted portable dataset alive through any in-flight read.
@@ -285,7 +369,8 @@ impl RawTable {
             let started = std::env::var_os("SENSOR_WORKBENCH_PROFILE_TABLE")
                 .map(|_| std::time::Instant::now());
             let (rows, width) = (range.len(), columns.len());
-            let result = cancellation.run(|| index.read(&workspace, &revision, range, columns));
+            let result =
+                cancellation.run(|| index.read(&workspace, &revision, range, columns, &highlights));
             if let Some(started) = started {
                 eprintln!(
                     "Table viewport: {:.3}s ({rows} rows × {width} columns)",

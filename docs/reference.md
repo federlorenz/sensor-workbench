@@ -823,7 +823,20 @@ demo's views or how plots are drawn, draw them again with
    or datetime bounds in the selected column's clock. Datetime filters accept time-of-day bounds, and
    duration bounds, such as for length, take `2:30:00`, `1d 02:00:00` or `2.5h`. **Positive** keeps matches and **Negative**
    removes them. Applying another filter narrows the current result, even when
-   it uses the same column. Applying an operation prepares its form for the
+   it uses the same column. **Highlights** adds a colour to a column: on
+   every cell and its heading (**Whole column**), or only on cells whose
+   value is between two inclusive bounds (numbers, durations, or datetimes
+   on the table's clock, either end open), equals a text or true/false
+   value as shown, matches a regular expression, or is missing. Rules are
+   matched on each cell's value as the table shows it, when its rows are
+   read for the grid. Where highlights on a column overlap, the one added
+   later shows (up to 255 are used). Highlights are steps
+   (**Highlight …**, **Remove highlight on …**, **Clear highlights**,
+   removal matched by the highlight itself, not its position), saved with
+   the view and in exported steps, but they never change the table: the
+   view is not prepared again, and plots, CSV exports and statistics
+   ignore them. A highlight on a column the table lacks is kept and shown
+   greyed in the list. Applying an operation prepares its form for the
    next operation. The **Undo** and **Redo** icons are at the top of the
    table sidebar. Each step is recorded when **Apply** (or a button that
    acts at once, such as **Clear sort**, a filter's **Remove**, or a
