@@ -796,7 +796,13 @@ pub struct PanelLayout<'a> {
     /// Where to report the area a map shows, so a background can be
     /// fetched for exactly that area.
     pub map_window: Option<&'a std::cell::Cell<Option<MapWindow>>>,
+    /// Where to report each panel's drawn X and Y ranges, in plot units
+    /// (log10 on a log axis), after typed limits and a map's proportions.
+    pub drawn_ranges: Option<&'a std::cell::RefCell<Vec<DrawnRange>>>,
 }
+
+/// A panel's drawn X and Y ranges.
+pub type DrawnRange = ((f64, f64), (f64, f64));
 
 /// The area a map's (first) panel shows, after its proportions are kept,
 /// and how wide it was drawn.
@@ -2689,6 +2695,9 @@ fn draw_plot<DB: DrawingBackend>(
                 x: (x_min, x_max),
                 y: (y_low, y_high),
             };
+            if let Some(drawn) = panel_layout.drawn_ranges {
+                drawn.borrow_mut().push(((x_min, x_max), (y_low, y_high)));
+            }
             if let Some(reported) = panel_layout
                 .map_window
                 .filter(|_| plot_type == PlotType::Map && index == 0)
@@ -6479,6 +6488,219 @@ mod tests {
         let error = draw_line(&at("noon")).unwrap_err().to_string();
         assert!(error.contains("Change it under Reference lines"), "{error}");
         assert!(at("2").resolve(PlotType::Box, false)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn typed_axis_limits_bound_every_plot_type() -> Result<()> {
+        use crate::plot_view::PlotType;
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let revision = ingest::scan(
+            Path::new("demo/logs"),
+            &workspace,
+            &Config::load(Path::new("demo/schemas.toml"))?,
+        )?;
+        let table = TableHistory::new(TableLayout::Full).settings()?;
+        let pm = "particle-monitor_PM2.5";
+        let temperature = "particle-monitor_Temperature";
+        let general = |plot_type, x: &[&str], y: &[&str], rows: &[&str]| PlotGeneral {
+            plot_type,
+            x: x.iter().map(|&field| field.to_owned()).collect(),
+            y: y.iter().map(|&field| field.to_owned()).collect(),
+            rows: rows.iter().map(|&field| field.to_owned()).collect(),
+            marker: Vec::new(),
+            color: Vec::new(),
+        };
+        let axes = |x: (&str, &str), y: (&str, &str)| PlotAxes {
+            x_min: x.0.into(),
+            x_max: x.1.into(),
+            y_min: y.0.into(),
+            y_max: y.1.into(),
+            ..PlotAxes::default()
+        };
+        // Each panel's drawn ranges for these settings.
+        let drawn =
+            |settings: &PlotSettings, panel_variables: &[String]| -> Result<Vec<DrawnRange>> {
+                let plot = PreparedPlot::new(
+                    prepare_plot(&workspace, &revision, &table, settings)?,
+                    settings.general.clone(),
+                    vec![None; settings.general.y.len().max(1)],
+                );
+                let colors = series_colors(&plot, panel_variables, &mut SeriesColors::default())?;
+                let ranges = std::cell::RefCell::new(Vec::new());
+                render_bitmap(
+                    &Figure {
+                        plot: &plot,
+                        legend: &settings.legend,
+                        visual: &settings.visual,
+                        canvas: &settings.canvas,
+                        panel_variables,
+                        panel_layout: PanelLayout {
+                            drawn_ranges: Some(&ranges),
+                            ..PanelLayout::default()
+                        },
+                        colors: &colors,
+                        components: &settings.components,
+                        axes: &settings.axes,
+                        references: &settings.references,
+                        style: &PlotStyle::default(),
+                    },
+                    96.0,
+                )?;
+                Ok(ranges.into_inner())
+            };
+        let close =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+        let plot = |general: PlotGeneral, axes: PlotAxes| PlotSettings {
+            general,
+            axes,
+            ..PlotSettings::default()
+        };
+
+        // Line over time: times typed as the table shows them.
+        let time = |text: &str| {
+            chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M")
+                .unwrap()
+                .and_utc()
+                .timestamp_millis() as f64
+        };
+        let ranges = drawn(
+            &plot(
+                general(PlotType::Line, &["timestamp"], &[pm], &[]),
+                axes(("2026-01-05 08:00", "2026-01-05 10:00"), ("5", "40")),
+            ),
+            &[],
+        )?;
+        assert!(
+            close(
+                ranges[0].0,
+                (time("2026-01-05 08:00"), time("2026-01-05 10:00"))
+            ),
+            "{ranges:?}"
+        );
+        assert!(close(ranges[0].1, (5.0, 40.0)));
+
+        // Line over elapsed hours, with only a Y minimum: the maximum stays
+        // automatic, above the readings.
+        let ranges = drawn(
+            &plot(
+                general(PlotType::Line, &["elapsed"], &[pm], &[]),
+                axes(("1", "3"), ("0", "")),
+            ),
+            &[],
+        )?;
+        assert!(close(ranges[0].0, (1.0, 3.0)), "{ranges:?}");
+        assert_eq!(ranges[0].1 .0, 0.0);
+        assert!(ranges[0].1 .1 > 20.0);
+
+        // Scatter, in two panels that do not share ranges: typed limits
+        // apply to each.
+        let mut scatter = plot(
+            general(PlotType::Scatter, &[temperature], &[pm], &[]),
+            axes(("21", "23"), ("10", "30")),
+        );
+        scatter.groups = ["site".to_owned()].into();
+        scatter.axes.share_x = false;
+        scatter.axes.share_y = false;
+        let ranges = drawn(&scatter, &["site".to_owned()])?;
+        assert_eq!(ranges.len(), 2);
+        for range in &ranges {
+            assert!(
+                close(range.0, (21.0, 23.0)) && close(range.1, (10.0, 30.0)),
+                "{ranges:?}"
+            );
+        }
+        // On a log scale, limits are drawn as their logarithms.
+        let mut logged = plot(
+            general(PlotType::Scatter, &[temperature], &[pm], &[]),
+            axes(("", ""), ("1", "100")),
+        );
+        logged.axes.y_log = true;
+        assert!(close(drawn(&logged, &[])?[0].1, (0.0, 2.0)));
+
+        // Histogram.
+        let ranges = drawn(
+            &plot(
+                general(PlotType::Histogram, &[], &[pm], &[]),
+                axes(("0", "40"), ("0", "50")),
+            ),
+            &[],
+        )?;
+        assert!(
+            close(ranges[0].0, (0.0, 40.0)) && close(ranges[0].1, (0.0, 50.0)),
+            "{ranges:?}"
+        );
+
+        // Box, bar and paired plots: Y limits apply; X holds categories,
+        // which show in full whatever X limits were typed.
+        for (plot_type, x, rows) in [
+            (PlotType::Box, vec!["room"], vec![]),
+            (PlotType::Bar, vec!["room"], vec![]),
+            (PlotType::Paired, vec!["site"], vec!["room"]),
+        ] {
+            let free = drawn(
+                &plot(general(plot_type, &x, &[pm], &rows), PlotAxes::default()),
+                &[],
+            )?;
+            let typed = drawn(
+                &plot(
+                    general(plot_type, &x, &[pm], &rows),
+                    axes(("1", "2"), ("0", "60")),
+                ),
+                &[],
+            )?;
+            assert_eq!(typed[0].0, free[0].0, "{plot_type:?} categories in full");
+            assert!(close(typed[0].1, (0.0, 60.0)), "{plot_type:?}: {typed:?}");
+        }
+        // Bars on their side: the value limits, typed as Y, run along X.
+        let mut sideways = plot(
+            general(PlotType::Bar, &["room"], &[pm], &[]),
+            axes(("", ""), ("0", "60")),
+        );
+        sideways.components.horizontal = true;
+        let ranges = drawn(&sideways, &[])?;
+        assert!(close(ranges[0].0, (0.0, 60.0)), "{ranges:?}");
+
+        // Heatmap: both axes hold categories, shown in full.
+        let heatmap = general(PlotType::Heatmap, &[temperature], &[pm], &["room"]);
+        let free = drawn(&plot(heatmap.clone(), PlotAxes::default()), &[])?;
+        let typed = drawn(&plot(heatmap, axes(("1", "2"), ("1", "2"))), &[])?;
+        assert_eq!(typed, free);
+
+        // Events: minutes from each event's start, and the level's units.
+        let mut events = plot(
+            general(PlotType::Events, &["timestamp"], &[pm], &[]),
+            axes(("-10", "45"), ("0", "100")),
+        );
+        events.groups = ["site".to_owned()].into();
+        events.components.events.level = "20".into();
+        events.components.events.before_minutes = 30;
+        events.components.events.after_minutes = 60;
+        let ranges = drawn(&events, &[])?;
+        assert!(
+            close(ranges[0].0, (-10.0, 45.0)) && close(ranges[0].1, (0.0, 100.0)),
+            "{ranges:?}"
+        );
+
+        // Map: the typed area shows in full and centred; one side widens so
+        // that the map keeps its true proportions.
+        let ranges = drawn(
+            &plot(
+                general(PlotType::Map, &[pm], &[temperature], &[]),
+                axes(("10", "30"), ("21", "23")),
+            ),
+            &[],
+        )?;
+        let (x, y) = ranges[0];
+        let middle = |range: (f64, f64)| (range.0 + range.1) / 2.0;
+        assert!(x.0 <= 10.0 + 1e-9 && x.1 >= 30.0 - 1e-9, "{ranges:?}");
+        assert!(y.0 <= 21.0 + 1e-9 && y.1 >= 23.0 - 1e-9, "{ranges:?}");
+        assert!((middle(x) - 20.0).abs() < 1e-9 && (middle(y) - 22.0).abs() < 1e-9);
+        assert!(
+            close(x, (10.0, 30.0)) || close(y, (21.0, 23.0)),
+            "{ranges:?}"
+        );
         Ok(())
     }
 
