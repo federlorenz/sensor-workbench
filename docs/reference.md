@@ -434,7 +434,8 @@ demo's views or how plots are drawn, draw them again with
      latitude, accurate to well under 1% across a city or region: a degree
      of longitude is cos(latitude) as long as one of latitude, and the
      narrower of the two ranges is widened about its middle to fill the
-     plotting box, after any typed limits. **Scale bar and north arrow**
+     plotting box, after any typed limits: the typed area shows in full,
+     centred, and only the other side widens. **Scale bar and north arrow**
      (on by default) draws a bar of a round length (1, 2 or 5 times a power
      of ten metres) no longer than a fifth of the map's width at the bottom
      left, and an arrow at the top right. Gridlines are lines of longitude

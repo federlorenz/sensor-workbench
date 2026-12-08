@@ -578,6 +578,12 @@ fn axes_controls(
     if plot_type == PlotType::Line && time_x {
         ui.weak("Times are dates such as 2026-03-01, optionally with a time.");
     }
+    if plot_type == PlotType::Map {
+        ui.weak(
+            "Longitude and latitude in degrees. A map keeps its true proportions: the \
+             typed area shows in full, centred, and one side widens to fill the plot.",
+        );
+    }
     ui.separator();
     ui.label("Scale");
     let why = if agreement {

@@ -867,9 +867,6 @@ fn parse_limit(text: &str, time: bool) -> anyhow::Result<Option<f64>> {
 pub type Limits = (Option<f64>, Option<f64>);
 
 impl PlotAxes {
-    /// The X limits for a plot type: times for line plots over datetimes
-    /// (`time_x`), numbers for other line plots, scatter plots and
-    /// histograms, and none for categories.
     /// Whether a plot type's X axis can take a log scale: numbers, not times
     /// or categories.
     pub fn x_log_applies(plot_type: PlotType, time_x: bool) -> bool {
@@ -892,7 +889,10 @@ impl PlotAxes {
         !matches!(plot_type, PlotType::Heatmap | PlotType::Map)
     }
 
-    /// The X limits, as log10 of the typed values on a log scale.
+    /// The X limits for a plot type: times for line plots over datetimes
+    /// (`time_x`); numbers for other line plots, scatter plots, histograms,
+    /// event plots (minutes from each start) and maps (longitude); none for
+    /// categories. On a log scale, log10 of the typed values.
     pub fn x_limits(&self, plot_type: PlotType, time_x: bool) -> anyhow::Result<Limits> {
         let time = match plot_type {
             PlotType::Line => time_x,
