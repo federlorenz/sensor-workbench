@@ -2041,6 +2041,10 @@ impl Desktop {
                                 .lies_horizontal(applied.general.plot_type),
                             bar_points: applied.general.plot_type == PlotType::Bar
                                 && applied.components.bar_style == BarStyle::Points,
+                            map_points: applied.general.plot_type == PlotType::Map
+                                && applied.components.map_marks == MapMarks::Points,
+                            map_tracks: applied.general.plot_type == PlotType::Map
+                                && applied.components.map_marks == MapMarks::Tracks,
                             x_ticks: &drawn_ticks.x,
                             y_ticks: &drawn_ticks.y,
                         };

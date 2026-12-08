@@ -6658,6 +6658,45 @@ optional = true
         );
         let shape = geometry(&plain, &PlotComponents::default(), &[])?;
         assert_eq!(shape.cell_range, None);
+        // Style's marker size enlarges the points, as on a scatter plot.
+        let plain_colors = series_colors(&plain, &[], &mut SeriesColors::default())?;
+        let points_drawn = |marker_size: Option<u32>| -> Result<usize> {
+            let style = PlotStyle {
+                series: crate::plot_style::SeriesStyle {
+                    all: crate::plot_style::SeriesLook {
+                        marker_size,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..PlotStyle::default()
+            };
+            let image = render_bitmap(
+                &Figure {
+                    plot: &plain,
+                    legend: &settings.legend,
+                    visual: &settings.visual,
+                    canvas: &settings.canvas,
+                    panel_variables: &[],
+                    panel_layout: PanelLayout::default(),
+                    colors: &plain_colors,
+                    components: &PlotComponents::default(),
+                    axes: &PlotAxes::default(),
+                    references: &PlotReferences::default(),
+                    style: &style,
+                },
+                96.0,
+            )?;
+            // The series colours: blue and orange, not the greys of the
+            // axes and gridlines.
+            Ok(image
+                .pixels
+                .iter()
+                .filter(|Rgb([r, _, b])| r.abs_diff(*b) > 60)
+                .count())
+        };
+        let (small, large) = (points_drawn(Some(2))?, points_drawn(Some(8))?);
+        assert!(large > small * 2, "{small} → {large}");
         // A red, filled overlay around Ana's street, with a labelled site,
         // drawn beneath the readings.
         let overlay = crate::map_overlay::MapOverlay {

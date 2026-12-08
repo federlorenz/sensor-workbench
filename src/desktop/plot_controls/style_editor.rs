@@ -268,6 +268,10 @@ pub(in crate::desktop) struct StyleContext<'a> {
     pub horizontal: bool,
     /// A bar plot of points, which take the series' markers.
     pub bar_points: bool,
+    /// Whether a map (or a figure's maps) draws points, or tracks: points
+    /// take markers, tracks lines.
+    pub map_points: bool,
+    pub map_tracks: bool,
     /// The tick labels the plot last drew along X and Y, before any wording
     /// of their own, for rewording; empty until it is drawn.
     pub x_ticks: &'a [String],
@@ -811,8 +815,12 @@ impl AutoSeries {
                 lines: has(PlotType::Line)
                     || has(PlotType::Histogram)
                     || has(PlotType::Paired)
-                    || has(PlotType::Events),
-                markers: has(PlotType::Scatter) || has(PlotType::Paired) || context.bar_points,
+                    || has(PlotType::Events)
+                    || context.map_tracks,
+                markers: has(PlotType::Scatter)
+                    || has(PlotType::Paired)
+                    || context.bar_points
+                    || context.map_points,
             };
         }
         Self {
@@ -824,6 +832,10 @@ impl AutoSeries {
                 PlotType::Paired => 35,
                 // An events plot's traces; the summary line stays opaque.
                 PlotType::Events => 30,
+                // A map's points as a scatter plot's; its grid cells let a
+                // little of the background through.
+                PlotType::Map if context.map_points => context.marker_opacity,
+                PlotType::Map if !context.map_tracks => 85,
                 _ => 100,
             },
             marker_size: if context.bar_points {
@@ -834,9 +846,11 @@ impl AutoSeries {
             lines: matches!(
                 plot_type,
                 PlotType::Line | PlotType::Paired | PlotType::Events
-            ) || plot_type == PlotType::Histogram && context.step,
+            ) || plot_type == PlotType::Histogram && context.step
+                || context.map_tracks,
             markers: matches!(plot_type, PlotType::Scatter | PlotType::Paired)
-                || context.bar_points,
+                || context.bar_points
+                || context.map_points,
         }
     }
 }
@@ -1647,6 +1661,8 @@ mod tests {
             colormap: Colormap::default(),
             horizontal: false,
             bar_points: false,
+            map_points: false,
+            map_tracks: false,
             x_ticks: &[],
             y_ticks: &[],
         };

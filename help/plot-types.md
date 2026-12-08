@@ -133,6 +133,7 @@ Readings at their positions: **Longitude (X axis)** and **Latitude (Y axis)** ta
 
 - **Marks → Points**: each reading's point, the highest values on top.
 - **Marks → Tracks**: each source's readings joined in time order, as a route walked with a personal monitor. A gap of more than five times the track's usual interval breaks the line.
+- **Style → Series** sets the points' marker, **Marker size** and **Opacity**, as on a scatter plot; the tracks' **Width**; and the grid cells' **Opacity**.
 - **Marks → Grid**: square cells of a **Cell size** in metres (about 40 across the map when left empty), each coloured by the **Cell statistic** of its readings, or by their count without a colour column.
 - The map keeps its true proportions: a degree of longitude is drawn cos(latitude) as long as a degree of latitude, and the narrower range widens to fill the plot. **Scale bar and north arrow** adds both.
 - Readings without a usable position are left out: missing, outside ±180° and ±90°, or exactly 0, 0, which GPS loggers write before a fix.
