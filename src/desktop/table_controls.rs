@@ -13,8 +13,8 @@ use sensor_workbench::{
     },
     records,
     table_view::{
-        ColumnCast, ColumnEdit, OwnedFilter, Sort, StepPlacement, StepSection, StepView, TableEdit,
-        TableHistory, TableLayout, TableSettings, TimeBasis,
+        ColumnCast, ColumnEdit, ColumnHighlight, OwnedFilter, Sort, StepPlacement, StepSection,
+        StepView, TableEdit, TableHistory, TableLayout, TableSettings, TimeBasis,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,7 @@ enum Section {
     Aggregate,
     Filters,
     Sort,
+    Highlights,
     History,
 }
 
@@ -112,11 +113,12 @@ impl Section {
             StepSection::Filters => Self::Filters,
             StepSection::Aggregate => Self::Aggregate,
             StepSection::Sort => Self::Sort,
+            StepSection::Highlights => Self::Highlights,
             _ => return None,
         })
     }
 
-    const TABS: [(Self, &'static str, SidebarTabColor); 12] = [
+    const TABS: [(Self, &'static str, SidebarTabColor); 13] = [
         (Self::Columns, "Columns", SidebarTabColor::Green),
         (Self::AddColumn, "Add column", SidebarTabColor::Teal),
         (Self::MapValues, "Map column values", SidebarTabColor::Amber),
@@ -140,6 +142,7 @@ impl Section {
         (Self::Aggregate, "Aggregate", SidebarTabColor::Teal),
         (Self::Filters, "Filters", SidebarTabColor::Purple),
         (Self::Sort, "Sort", SidebarTabColor::Amber),
+        (Self::Highlights, "Highlights", SidebarTabColor::Green),
         (Self::History, "History", SidebarTabColor::Blue),
     ];
 }
@@ -151,6 +154,70 @@ pub(super) struct Controls {
     version: Option<TableVersion>,
     drafts: Drafts,
     inactive_drafts: BTreeMap<u64, Drafts>,
+    highlight: HighlightForm,
+}
+
+/// Which cells of a column a new highlight colours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HighlightRule {
+    #[default]
+    WholeColumn,
+    /// Numbers, durations and datetimes from one value to another.
+    Between,
+    /// Text or a true/false value equal to one value.
+    Equals,
+    /// Text matching a regular expression.
+    Matches,
+    Missing,
+}
+
+impl HighlightRule {
+    fn label(self) -> &'static str {
+        match self {
+            Self::WholeColumn => "Whole column",
+            Self::Between => "Values between",
+            Self::Equals => "Values equal to",
+            Self::Matches => "Text matching",
+            Self::Missing => "Missing values",
+        }
+    }
+
+    /// The rules a column of `kind` can use.
+    fn for_kind(kind: FieldKind) -> &'static [Self] {
+        match kind {
+            FieldKind::Text => &[
+                Self::WholeColumn,
+                Self::Equals,
+                Self::Matches,
+                Self::Missing,
+            ],
+            FieldKind::Boolean => &[Self::WholeColumn, Self::Equals, Self::Missing],
+            _ => &[Self::WholeColumn, Self::Between, Self::Missing],
+        }
+    }
+}
+
+/// Colours offered for new highlights in turn: amber, red, green, blue and
+/// purple, each readable as a soft tint behind text.
+const HIGHLIGHT_COLORS: [[u8; 3]; 5] = [
+    [255, 193, 7],
+    [229, 57, 53],
+    [67, 160, 71],
+    [30, 136, 229],
+    [142, 36, 170],
+];
+
+/// The Highlights section's inputs.
+#[derive(Default)]
+struct HighlightForm {
+    field: String,
+    kind: Option<FieldKind>,
+    rule: HighlightRule,
+    color: Option<[u8; 3]>,
+    from: String,
+    to: String,
+    text: String,
+    truth: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -1218,6 +1285,7 @@ impl Desktop {
         let blocked = self.redo_block(view);
         let mut expanded = self.table_controls.section;
         let controls = &mut self.table_controls.drafts;
+        let highlight_form = &mut self.table_controls.highlight;
         let mut action = None;
         let mut steps_action = None;
         let mut column_edit = None;
@@ -1621,6 +1689,172 @@ impl Desktop {
                         action = Some(Action::Edit(TableEdit::Sort { by: None }));
                     }
                 }
+                Section::Highlights => {
+                    let form = &mut *highlight_form;
+                    let current = history.highlights();
+                    if column_picker(
+                        ui,
+                        "table_highlight_column",
+                        &mut form.field,
+                        &column_options.selected,
+                    ) {
+                        form.kind = None;
+                        form.rule = HighlightRule::WholeColumn;
+                        form.from.clear();
+                        form.to.clear();
+                        form.text.clear();
+                    }
+                    let field = form.field.clone();
+                    if column_options.selected.contains(&field) {
+                        if form.kind.is_none() {
+                            form.kind = table_filter_kind(revision, settings, &field).ok();
+                        }
+                        if let Some(kind) = form.kind {
+                            let rules = HighlightRule::for_kind(kind);
+                            if !rules.contains(&form.rule) {
+                                form.rule = HighlightRule::WholeColumn;
+                            }
+                            let mut color = form.color.unwrap_or(
+                                HIGHLIGHT_COLORS[current.len() % HIGHLIGHT_COLORS.len()],
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Colour");
+                                if ui.color_edit_button_srgb(&mut color).changed() {
+                                    form.color = Some(color);
+                                }
+                            });
+                            egui::ComboBox::from_id_salt("table_highlight_rule")
+                                .selected_text(form.rule.label())
+                                .show_ui(ui, |ui| {
+                                    for &rule in rules {
+                                        ui.selectable_value(&mut form.rule, rule, rule.label());
+                                    }
+                                });
+                            let ready = match form.rule {
+                                HighlightRule::WholeColumn | HighlightRule::Missing => true,
+                                HighlightRule::Between => {
+                                    let hint = match kind {
+                                        FieldKind::Timestamp => "YYYY-MM-DD or date and time",
+                                        FieldKind::Duration => "2:30:00, 2.5h or 90m",
+                                        _ => "Number",
+                                    };
+                                    for (label, value) in [
+                                        ("From (inclusive)", &mut form.from),
+                                        ("To (inclusive)", &mut form.to),
+                                    ] {
+                                        ui.label(label);
+                                        ui.add(egui::TextEdit::singleline(value).hint_text(hint));
+                                    }
+                                    ui.weak("Leave one empty for no limit on that side.");
+                                    !form.from.trim().is_empty() || !form.to.trim().is_empty()
+                                }
+                                HighlightRule::Equals if kind == FieldKind::Boolean => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.selectable_value(&mut form.truth, true, "true");
+                                        ui.selectable_value(&mut form.truth, false, "false");
+                                    });
+                                    true
+                                }
+                                HighlightRule::Equals | HighlightRule::Matches => {
+                                    let hint = if form.rule == HighlightRule::Matches {
+                                        "Regular expression"
+                                    } else {
+                                        "Text, exactly as shown"
+                                    };
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut form.text).hint_text(hint),
+                                    );
+                                    !form.text.is_empty()
+                                }
+                            };
+                            if ui
+                                .add_enabled(ready, egui::Button::new("Add highlight"))
+                                .clicked()
+                            {
+                                let condition = match form.rule {
+                                    HighlightRule::WholeColumn => Ok(None),
+                                    HighlightRule::Missing => Ok(Some(Condition::IsMissing)),
+                                    HighlightRule::Between => table_range_condition(
+                                        revision, settings, &field, &form.from, &form.to, false,
+                                        false,
+                                    )
+                                    .map(Some),
+                                    HighlightRule::Equals if kind == FieldKind::Boolean => {
+                                        Ok(Some(Condition::Eq(Value::Bool(form.truth))))
+                                    }
+                                    HighlightRule::Equals => {
+                                        Ok(Some(Condition::Eq(Value::Text(form.text.clone()))))
+                                    }
+                                    HighlightRule::Matches => regex::Regex::new(&form.text)
+                                        .map(|_| Some(Condition::Regex(form.text.clone())))
+                                        .context("Invalid regular expression"),
+                                };
+                                match condition {
+                                    Ok(condition) => {
+                                        action = Some(Action::Edit(TableEdit::AddHighlight {
+                                            highlight: ColumnHighlight {
+                                                field: field.clone(),
+                                                color,
+                                                condition,
+                                            },
+                                        }));
+                                        form.color = None;
+                                    }
+                                    Err(error) => {
+                                        self.status = format!("{error:#}");
+                                        self.error = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if current.is_empty() {
+                        ui.weak(
+                            "Colour a column, or only its cells that meet a rule, to find \
+                             values at a glance. Highlights change how the table looks, \
+                             not its rows, plots or exports, and are saved with the view.",
+                        );
+                    } else {
+                        ui.separator();
+                        for (index, highlight) in current.iter().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                let [r, g, b] = highlight.color;
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(12.0, 12.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    rect,
+                                    2.0,
+                                    egui::Color32::from_rgb(r, g, b),
+                                );
+                                // Remove before the label, so that a long
+                                // label wraps beside it rather than
+                                // squeezing the button.
+                                if ui
+                                    .push_id(index, |ui| ui.small_button("Remove").clicked())
+                                    .inner
+                                {
+                                    action = Some(Action::Edit(TableEdit::RemoveHighlight {
+                                        highlight: highlight.clone(),
+                                    }));
+                                }
+                                let label = highlight_label(highlight);
+                                if column_options.selected.contains(&highlight.field) {
+                                    ui.label(label);
+                                } else {
+                                    ui.weak(label).on_hover_text("Not a column of this table");
+                                }
+                            });
+                        }
+                        if current.len() > 1 {
+                            ui.weak("Where highlights overlap, the later one shows.");
+                        }
+                        if ui.button("Clear highlights").clicked() {
+                            action = Some(Action::Edit(TableEdit::ClearHighlights));
+                        }
+                    }
+                }
                 Section::History => {
                     if let Some(chosen) =
                         show_history(ui, history, &blocked, idle, &mut self.insert_steps)
@@ -1790,7 +2024,7 @@ impl Desktop {
                 _ => None,
             })
             .collect();
-        let table_changed = plot_edits.len() < affected.len();
+        let table_changed = affected.iter().any(TableEdit::changes_table);
         if !plot_edits.is_empty() {
             let settings = history.plot_settings();
             if plot_edits.iter().all(appearance_only) {
@@ -1854,7 +2088,7 @@ impl Desktop {
         // Each step keeps what the view showed and only its own section's
         // inputs, to show them again when the history goes back to it.
         let shown = self.step_view();
-        if plot.is_some() {
+        if !edit.changes_table() {
             history.apply_step(edit.clone(), placement)?;
         } else {
             let version = self.table_version().unwrap();
@@ -1879,6 +2113,11 @@ impl Desktop {
             }
             *self.document.as_mut().unwrap().table_history_mut(view)? = history;
             self.status = placed.unwrap_or_else(|| "Plot settings updated.".into());
+        } else if edit.is_highlight() {
+            // The grid reads the highlights from the history; the table's
+            // rows stay as they are.
+            *self.document.as_mut().unwrap().table_history_mut(view)? = history;
+            self.status = placed.unwrap_or_else(|| "Highlights updated.".into());
         } else {
             // Only the applied section's form is cleared; others keep their
             // inputs.
@@ -2070,6 +2309,24 @@ fn filter_label(filter: &OwnedFilter) -> String {
     condition_label(&filter.field, &filter.condition)
 }
 
+/// A highlight as the Highlights section lists it.
+fn highlight_label(highlight: &ColumnHighlight) -> String {
+    let field = &highlight.field;
+    let shown = |value: &Value| sensor_workbench::query::display_view_cell(field, value.clone());
+    match &highlight.condition {
+        None => format!("{} · whole column", heading(field)),
+        Some(Condition::Range { min, max, .. }) => match (min.as_ref(), max.as_ref()) {
+            (Some(min), Some(max)) => {
+                format!("{} from {} to {}", heading(field), shown(min), shown(max))
+            }
+            (Some(min), None) => format!("{} ≥ {}", heading(field), shown(min)),
+            (None, Some(max)) => format!("{} ≤ {}", heading(field), shown(max)),
+            (None, None) => format!("{} · any value", heading(field)),
+        },
+        Some(condition) => condition_label(field, condition),
+    }
+}
+
 fn condition_label(field: &str, condition: &Condition) -> String {
     use Condition::*;
     let (operator, value) = match condition {
@@ -2143,6 +2400,160 @@ mod tests {
         let other = desktop.active_table_state().unwrap();
         assert_eq!(other.settings.layout, TableLayout::Legacy);
         assert!(other.settings.sort.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn highlights_are_saved_steps_that_colour_cells_without_preparing_the_table() -> Result<()> {
+        use sensor_workbench::{ingest, model::Config, query::ViewIndex};
+        use std::path::Path;
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(Path::new("demo/logs"), &workspace, &config)?;
+        let mut doc = Document::new(workspace.clone(), revision.id.clone());
+        let view = doc.add_table(TableLayout::Full)?;
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision.clone());
+        let history = |desktop: &Desktop| {
+            desktop
+                .document
+                .as_ref()
+                .unwrap()
+                .table_history(view)
+                .unwrap()
+                .clone()
+        };
+        let pm = "particle-monitor_PM2.5";
+        let settings = history(&desktop).settings()?;
+        let session = desktop.table_session;
+
+        // The whole column in amber, then readings of 20 µg/m³ or more in
+        // red, which shows over the amber.
+        let column = ColumnHighlight {
+            field: pm.into(),
+            color: [255, 193, 7],
+            condition: None,
+        };
+        let high = ColumnHighlight {
+            field: pm.into(),
+            color: [229, 57, 53],
+            condition: Some(sensor_workbench::query::table_range_condition(
+                &revision, &settings, pm, "20", "", false, false,
+            )?),
+        };
+        for highlight in [column.clone(), high.clone()] {
+            desktop
+                .apply_table_action(view, Action::Edit(TableEdit::AddHighlight { highlight }))?;
+            assert_eq!(desktop.status, "Highlights updated.");
+            assert!(!desktop.error);
+        }
+        assert_eq!(
+            desktop.table_session, session,
+            "the table is not prepared again"
+        );
+        assert_eq!(
+            history(&desktop).highlights(),
+            [column.clone(), high.clone()]
+        );
+        assert_eq!(
+            history(&desktop).context(1).unwrap().section,
+            StepSection::Highlights
+        );
+
+        // Rows read for the grid carry each cell's highlight.
+        let index = ViewIndex::new(&workspace, &revision, &settings)?;
+        let rows = TableRows::View(Box::new(index));
+        let fields: Vec<String> = rows
+            .fields()
+            .iter()
+            .map(|&field| field.to_owned())
+            .collect();
+        let pm_column = fields.iter().position(|field| field == pm).unwrap();
+        let read = rows.read(
+            &workspace,
+            &revision,
+            0..400,
+            0..fields.len(),
+            &history(&desktop).highlights(),
+        )?;
+        let (mut amber, mut red) = (0, 0);
+        for row in &read {
+            for (column, _) in fields.iter().enumerate() {
+                let mark = row.highlight(column);
+                if column != pm_column {
+                    assert_eq!(mark, None);
+                    continue;
+                }
+                match row.cells[column].parse::<f64>() {
+                    Ok(value) if value >= 20.0 => {
+                        assert_eq!(mark, Some(1));
+                        red += 1;
+                    }
+                    _ => {
+                        assert_eq!(mark, Some(0));
+                        amber += 1;
+                    }
+                }
+            }
+        }
+        assert!(amber > 0 && red > 0, "{amber} amber, {red} red");
+
+        // A datetime rule is written as the table shows times (here each
+        // source's local time): one reading's time colours that reading.
+        let time_column = fields
+            .iter()
+            .position(|field| field == "timestamp")
+            .unwrap();
+        let shown = read[5].cells[time_column].clone();
+        let at = ColumnHighlight {
+            field: "timestamp".into(),
+            color: [30, 136, 229],
+            condition: Some(sensor_workbench::query::table_range_condition(
+                &revision,
+                &settings,
+                "timestamp",
+                &shown,
+                &shown,
+                false,
+                false,
+            )?),
+        };
+        let marked = rows.read(
+            &workspace,
+            &revision,
+            0..400,
+            0..fields.len(),
+            std::slice::from_ref(&at),
+        )?;
+        assert_eq!(marked[5].highlight(time_column), Some(0));
+        let matching = marked
+            .iter()
+            .filter(|row| row.highlight(time_column).is_some())
+            .all(|row| row.cells[time_column] == shown);
+        assert!(matching);
+
+        // Undone, removed and cleared like any step; kept when saved.
+        desktop.apply_table_action(view, Action::Undo)?;
+        assert_eq!(
+            history(&desktop).highlights(),
+            std::slice::from_ref(&column)
+        );
+        desktop.apply_table_action(view, Action::Redo)?;
+        let saved: TableHistory =
+            serde_json::from_str(&serde_json::to_string(&history(&desktop))?)?;
+        assert_eq!(saved.highlights(), [column.clone(), high.clone()]);
+        desktop.apply_table_action(
+            view,
+            Action::Edit(TableEdit::RemoveHighlight {
+                highlight: column.clone(),
+            }),
+        )?;
+        assert_eq!(history(&desktop).highlights(), [high]);
+        desktop.apply_table_action(view, Action::Edit(TableEdit::ClearHighlights))?;
+        assert!(history(&desktop).highlights().is_empty());
+        assert_eq!(desktop.table_session, session);
         Ok(())
     }
 

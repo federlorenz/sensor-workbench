@@ -13,6 +13,36 @@ pub struct OwnedFilter {
     pub condition: Condition,
 }
 
+/// A colour on a table column: on every cell, or only on the cells that meet
+/// a condition. Highlights change how the table looks, never what it holds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColumnHighlight {
+    pub field: String,
+    pub color: [u8; 3],
+    /// The cells to colour; None for the whole column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Condition>,
+}
+
+impl ColumnHighlight {
+    /// Whether it colours the cell holding `value`. A whole-column
+    /// highlight colours every cell; a rule only the cells meeting it,
+    /// matched as the table shows them.
+    pub fn colors(&self, value: &Value, regex: Option<&regex::Regex>) -> bool {
+        self.condition
+            .as_ref()
+            .is_none_or(|condition| condition.matches(value, regex))
+    }
+
+    /// The regular expression a rule matches text with, if it has one.
+    pub fn regex(&self) -> Option<regex::Regex> {
+        match self.condition.as_ref().map(Condition::base) {
+            Some(Condition::Regex(pattern)) => regex::Regex::new(pattern).ok(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sort {
     pub field: String,
@@ -892,9 +922,40 @@ pub enum TableEdit {
     Plot {
         edit: PlotEdit,
     },
+    /// Colour a column, or the cells of it that meet a condition.
+    AddHighlight {
+        highlight: ColumnHighlight,
+    },
+    /// Remove a highlight, matched by what it is rather than where it is in
+    /// the list, so a step redone after others were inserted removes the
+    /// same one.
+    RemoveHighlight {
+        highlight: ColumnHighlight,
+    },
+    ClearHighlights,
 }
 
 impl TableEdit {
+    /// Whether the step changes the table's rows or columns. Plot steps and
+    /// highlights change only how the view looks, so the table is not
+    /// prepared again.
+    pub fn changes_table(&self) -> bool {
+        !matches!(
+            self,
+            Self::Plot { .. }
+                | Self::AddHighlight { .. }
+                | Self::RemoveHighlight { .. }
+                | Self::ClearHighlights
+        )
+    }
+
+    pub fn is_highlight(&self) -> bool {
+        matches!(
+            self,
+            Self::AddHighlight { .. } | Self::RemoveHighlight { .. } | Self::ClearHighlights
+        )
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::ColumnValues { edit } => edit.label(),
@@ -931,6 +992,14 @@ impl TableEdit {
             ),
             Self::Sort { by: None } => "Clear sort".into(),
             Self::Plot { edit } => edit.label().into(),
+            Self::AddHighlight { highlight } => match &highlight.condition {
+                None => format!("Highlight {}", highlight.field),
+                Some(_) => format!("Highlight cells of {}", highlight.field),
+            },
+            Self::RemoveHighlight { highlight } => {
+                format!("Remove highlight on {}", highlight.field)
+            }
+            Self::ClearHighlights => "Clear highlights".into(),
         }
     }
 }
@@ -1040,6 +1109,7 @@ pub enum StepSection {
     Aggregate,
     Filters,
     Sort,
+    Highlights,
     PlotGeneral,
     PlotGrouping,
     PlotAxes,
@@ -1074,6 +1144,9 @@ impl StepSection {
             | TableEdit::ClearFilters => Self::Filters,
             TableEdit::Aggregate { .. } => Self::Aggregate,
             TableEdit::Sort { .. } => Self::Sort,
+            TableEdit::AddHighlight { .. }
+            | TableEdit::RemoveHighlight { .. }
+            | TableEdit::ClearHighlights => Self::Highlights,
             TableEdit::Plot { edit } => match edit {
                 PlotEdit::General { .. } => Self::PlotGeneral,
                 PlotEdit::Grouping { .. } => Self::PlotGrouping,
@@ -1374,6 +1447,25 @@ impl TableHistory {
         plot
     }
 
+    /// The view's highlights, in the order they were added: where several
+    /// colour a cell, the latest shows.
+    pub fn highlights(&self) -> Vec<ColumnHighlight> {
+        let mut highlights: Vec<ColumnHighlight> = Vec::new();
+        for edit in &self.edits[..self.cursor] {
+            match edit {
+                TableEdit::AddHighlight { highlight } => highlights.push(highlight.clone()),
+                TableEdit::RemoveHighlight { highlight } => {
+                    if let Some(index) = highlights.iter().position(|kept| kept == highlight) {
+                        highlights.remove(index);
+                    }
+                }
+                TableEdit::ClearHighlights => highlights.clear(),
+                _ => {}
+            }
+        }
+        highlights
+    }
+
     fn replay(&self, through: usize) -> Result<TableSettings> {
         let mut settings = TableSettings {
             layout: self.layout,
@@ -1493,6 +1585,18 @@ fn apply(settings: &mut TableSettings, edit: &TableEdit) -> Result<()> {
         }
         TableEdit::Sort { by } => settings.sort.clone_from(by),
         TableEdit::Plot { edit } => edit.validate()?,
+        TableEdit::AddHighlight { highlight } => {
+            ensure!(
+                !highlight.field.trim().is_empty(),
+                "Choose a column to highlight"
+            );
+            if let Some(Condition::Regex(pattern)) =
+                highlight.condition.as_ref().map(Condition::base)
+            {
+                regex::Regex::new(pattern).context("Invalid regular expression")?;
+            }
+        }
+        TableEdit::RemoveHighlight { .. } | TableEdit::ClearHighlights => {}
     }
     Ok(())
 }

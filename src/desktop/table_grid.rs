@@ -1,12 +1,82 @@
 use super::{table_controls::heading, RowCache, TableRange, TABLE_ROW_HEIGHT};
 use eframe::egui::{self, pos2, Rect};
 use egui_extras::{Column, TableBuilder};
-use sensor_workbench::{dataset::FieldKind, model::IDENTIFIER};
+use sensor_workbench::{dataset::FieldKind, model::IDENTIFIER, table_view::ColumnHighlight};
 
 const TYPE_HEIGHT: f32 = 18.0;
 const HEADER_HEIGHT: f32 = 25.0;
 const CELL_GAP: f32 = 8.0;
 const MIN_WIDTH: f32 = 32.0;
+
+/// A cell's highlight: the colour behind it, and black or white text,
+/// whichever reads better on it.
+pub(super) type Tint = (egui::Color32, egui::Color32);
+
+/// A view's highlights as the grid paints them: each one's colour, blended
+/// a little with the table's background, with text that contrasts with it.
+#[derive(Default)]
+pub(super) struct Highlights {
+    colors: Vec<Tint>,
+    whole_columns: Vec<(String, Tint)>,
+}
+
+impl Highlights {
+    pub(super) fn new(highlights: &[ColumnHighlight], visuals: &egui::Visuals) -> Self {
+        let under = visuals.extreme_bg_color;
+        // Mostly the chosen colour, so that it is recognisable.
+        let share = if visuals.dark_mode { 0.7 } else { 0.55 };
+        let tint = |[r, g, b]: [u8; 3]| -> Tint {
+            let mix = |top: u8, bottom: u8| {
+                (f32::from(bottom) + (f32::from(top) - f32::from(bottom)) * share).round() as u8
+            };
+            let fill =
+                egui::Color32::from_rgb(mix(r, under.r()), mix(g, under.g()), mix(b, under.b()));
+            // Relative luminance, by the sRGB weights.
+            let linear = |channel: u8| {
+                let value = f32::from(channel) / 255.0;
+                if value <= 0.040_45 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let luminance =
+                0.2126 * linear(fill.r()) + 0.7152 * linear(fill.g()) + 0.0722 * linear(fill.b());
+            // Black text contrasts more above about 0.18, white below.
+            let text = if luminance > 0.18 {
+                egui::Color32::BLACK
+            } else {
+                egui::Color32::WHITE
+            };
+            (fill, text)
+        };
+        Self {
+            colors: highlights
+                .iter()
+                .map(|highlight| tint(highlight.color))
+                .collect(),
+            whole_columns: highlights
+                .iter()
+                .filter(|highlight| highlight.condition.is_none())
+                .map(|highlight| (highlight.field.clone(), tint(highlight.color)))
+                .collect(),
+        }
+    }
+
+    fn color(&self, highlight: usize) -> Option<Tint> {
+        self.colors.get(highlight).copied()
+    }
+
+    /// The colour of the latest whole-column highlight on `field`, for its
+    /// header.
+    fn whole_column(&self, field: &str) -> Option<Tint> {
+        self.whole_columns
+            .iter()
+            .rev()
+            .find(|(name, _)| name == field)
+            .map(|(_, color)| *color)
+    }
+}
 
 /// Column positions for the entire table. egui lays out one strip per row,
 /// with labels and resize handles only for the intersecting columns.
@@ -40,11 +110,32 @@ impl TableGrid {
     }
 
     fn draw_cell(&self, ui: &mut egui::Ui, column: usize, label: egui::Label) -> egui::Response {
+        self.draw_tinted_cell(ui, column, label, None)
+    }
+
+    /// A cell, with a highlight's colour behind it, across the gap to the
+    /// next column so that a highlighted column reads as one band.
+    fn draw_tinted_cell(
+        &self,
+        ui: &mut egui::Ui,
+        column: usize,
+        label: egui::Label,
+        tint: Option<Tint>,
+    ) -> egui::Response {
         let row = ui.max_rect();
         let rect = Rect::from_min_max(
             pos2(row.left() + self.edges[column], row.top()),
             pos2(row.left() + self.edges[column + 1] - CELL_GAP, row.bottom()),
         );
+        if let Some((fill, _)) = tint {
+            let band = Rect::from_min_max(
+                pos2(rect.left() - CELL_GAP / 2.0, rect.top()),
+                pos2(rect.right() + CELL_GAP / 2.0, rect.bottom()),
+            );
+            ui.painter()
+                .with_clip_rect(ui.clip_rect())
+                .rect_filled(band, 0.0, fill);
+        }
         let mut cell = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt(column)
@@ -62,6 +153,7 @@ impl TableGrid {
         names: &[&str],
         row_count: usize,
         cache: &RowCache,
+        highlights: &Highlights,
     ) -> (TableRange, TableRange) {
         let mut rows = 0..0;
         let mut columns = 0..0;
@@ -94,8 +186,17 @@ impl TableGrid {
                             let label = egui::RichText::new(kind).small();
                             self.draw_cell(&mut type_row, column, egui::Label::new(label))
                                 .on_hover_text(kind);
-                            let title = egui::RichText::new(heading(names[column])).strong();
-                            self.draw_cell(&mut name_row, column, egui::Label::new(title));
+                            let tint = highlights.whole_column(names[column]);
+                            let mut title = egui::RichText::new(heading(names[column])).strong();
+                            if let Some((_, text)) = tint {
+                                title = title.color(text);
+                            }
+                            self.draw_tinted_cell(
+                                &mut name_row,
+                                column,
+                                egui::Label::new(title),
+                                tint,
+                            );
                         }
                     });
                 })
@@ -109,16 +210,26 @@ impl TableGrid {
                         let record = cache.row(index);
                         row.col(|ui| {
                             for column in columns.clone() {
-                                let value = record.and_then(|(start, cells)| {
-                                    cells.get(column.checked_sub(start)?)
-                                });
+                                let position =
+                                    record.and_then(|(start, _)| column.checked_sub(start));
+                                let value = record
+                                    .zip(position)
+                                    .and_then(|((_, row), position)| row.cells.get(position));
+                                let tint = record
+                                    .zip(position)
+                                    .and_then(|((_, row), position)| row.highlight(position))
+                                    .and_then(|highlight| highlights.color(highlight));
                                 let text = match value.map(String::as_str) {
                                     Some("") => "—",
                                     Some(value) => value,
                                     None if column == columns.start => "…",
                                     None => "",
                                 };
-                                self.draw_cell(ui, column, egui::Label::new(text))
+                                let mut shown = egui::RichText::new(text);
+                                if let Some((_, color)) = tint {
+                                    shown = shown.color(color);
+                                }
+                                self.draw_tinted_cell(ui, column, egui::Label::new(shown), tint)
                                     .on_hover_text(text);
                             }
                         });
@@ -160,7 +271,7 @@ impl TableGrid {
                     for row in rows.clone() {
                         if let Some(text) = cache
                             .row(row)
-                            .and_then(|(start, cells)| cells.get(column.checked_sub(start)?))
+                            .and_then(|(start, row)| row.cells.get(column.checked_sub(start)?))
                         {
                             ideal = ideal.max(width(text));
                         }
@@ -230,8 +341,14 @@ mod tests {
                     let mut horizontal = egui::scroll_area::State::default();
                     horizontal.offset.x = grid.edges[120];
                     horizontal.store(ctx, ui.make_persistent_id(egui::Id::new(id)));
-                    let (rows, columns) =
-                        grid.show(ui, id, &names, 1_000_000, &RowCache::default());
+                    let (rows, columns) = grid.show(
+                        ui,
+                        id,
+                        &names,
+                        1_000_000,
+                        &RowCache::default(),
+                        &Highlights::default(),
+                    );
                     assert!(rows.len() < 30 && rows.start == 0, "{rows:?}");
                     assert!(
                         (3..=6).contains(&columns.len()) && columns.contains(&120),
