@@ -12,6 +12,37 @@ pub(super) struct AppSettings {
     /// zero to keep none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_memory_mb: Option<u64>,
+    /// Where map backgrounds are fetched from. Kept with the app, not in
+    /// datasets, as a custom address may hold a private key.
+    #[serde(skip_serializing_if = "MapTileSettings::is_default")]
+    pub map_tiles: MapTileSettings,
+}
+
+/// The web map tiles a map background is fetched from: OpenStreetMap's, or
+/// a custom address with its credit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct MapTileSettings {
+    pub custom: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub credit: String,
+}
+
+impl MapTileSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The source to fetch from, or why the custom one cannot be used.
+    pub fn source(&self) -> Result<sensor_workbench::map_tiles::TileSource> {
+        if self.custom {
+            sensor_workbench::map_tiles::TileSource::custom(&self.url, &self.credit)
+        } else {
+            Ok(sensor_workbench::map_tiles::TileSource::openstreetmap())
+        }
+    }
 }
 
 impl AppSettings {
@@ -111,6 +142,7 @@ mod tests {
         assert_eq!(toml::to_string(&empty)?, "");
         let custom = AppSettings {
             background_memory_mb: Some(1500),
+            ..AppSettings::default()
         };
         let text = toml::to_string(&custom)?;
         assert_eq!(text.trim(), "background_memory_mb = 1500");
@@ -118,10 +150,28 @@ mod tests {
         assert_eq!(custom.background_limit(), 1500 * 1024 * 1024);
         assert_eq!(
             AppSettings {
-                background_memory_mb: Some(0)
+                background_memory_mb: Some(0),
+                ..AppSettings::default()
             }
             .background_limit(),
             0
+        );
+        // A custom tile address, with its key, is kept in the settings file.
+        let tiles = AppSettings {
+            map_tiles: MapTileSettings {
+                custom: true,
+                url: "https://tiles.example.org/{z}/{x}/{y}.png?key=abc".into(),
+                credit: "© Example".into(),
+            },
+            ..AppSettings::default()
+        };
+        let text = toml::to_string(&tiles)?;
+        assert!(text.contains("[map_tiles]"), "{text}");
+        assert_eq!(toml::from_str::<AppSettings>(&text)?, tiles);
+        assert_eq!(tiles.map_tiles.source()?.host(), "tiles.example.org");
+        assert_eq!(
+            AppSettings::default().map_tiles.source()?,
+            sensor_workbench::map_tiles::TileSource::openstreetmap()
         );
         Ok(())
     }

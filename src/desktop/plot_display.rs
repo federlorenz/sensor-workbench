@@ -2,7 +2,7 @@ use super::{
     background::{Kept, Part, Prepared},
     plot_render::{
         combined::prepare_view_plot, export, render_bitmap, series_colors, DrawnTicks,
-        ExportFormat, Figure, LayoutSpace, PanelLayout, PreparedPlot, SeriesColors,
+        ExportFormat, Figure, LayoutSpace, MapWindow, PanelLayout, PreparedPlot, SeriesColors,
     },
     shared_plots::PlotData,
     Desktop,
@@ -38,6 +38,8 @@ struct PlotFrame {
     space: Option<LayoutSpace>,
     /// The tick labels drawn.
     ticks: DrawnTicks,
+    /// The area a map shows.
+    map_window: Option<MapWindow>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -61,6 +63,7 @@ impl Appearance {
         colors: &'a [plotters::style::RGBColor],
         space: Option<&'a std::cell::Cell<Option<LayoutSpace>>>,
         ticks: Option<&'a std::cell::RefCell<DrawnTicks>>,
+        map_window: Option<&'a std::cell::Cell<Option<MapWindow>>>,
     ) -> Figure<'a> {
         Figure {
             plot,
@@ -73,6 +76,7 @@ impl Appearance {
                 order: &self.panel_order,
                 space,
                 ticks,
+                map_window,
                 ..PanelLayout::default()
             },
             colors,
@@ -93,8 +97,15 @@ impl Appearance {
         let assigned = series_colors(&data, &self.panel_variables, &mut colors)?;
         let space = std::cell::Cell::new(None);
         let ticks = std::cell::RefCell::new(DrawnTicks::default());
+        let map_window = std::cell::Cell::new(None);
         let image = render_bitmap(
-            &self.figure(&data, &assigned, Some(&space), Some(&ticks)),
+            &self.figure(
+                &data,
+                &assigned,
+                Some(&space),
+                Some(&ticks),
+                Some(&map_window),
+            ),
             dpi,
         );
         Ok(Some(PlotFrame {
@@ -103,6 +114,7 @@ impl Appearance {
             colors: Some(colors),
             space: space.get(),
             ticks: ticks.into_inner(),
+            map_window: map_window.get(),
         }))
     }
 }
@@ -186,6 +198,8 @@ pub(super) struct PlotDisplay {
     panel_space: Option<LayoutSpace>,
     /// The tick labels the shown plot drew, for rewording under Style.
     ticks: DrawnTicks,
+    /// The area the shown map shows, for fetching a background for it.
+    map_window: Option<MapWindow>,
 }
 
 /// A plot kept for a view in the background, with its drawn preview.
@@ -196,6 +210,7 @@ pub(super) struct KeptPlot {
     appearance: Appearance,
     panel_space: Option<LayoutSpace>,
     ticks: DrawnTicks,
+    map_window: Option<MapWindow>,
 }
 
 impl PlotDisplay {
@@ -220,6 +235,7 @@ impl PlotDisplay {
                         appearance: self.appearance.clone(),
                         panel_space: self.panel_space.take(),
                         ticks: std::mem::take(&mut self.ticks),
+                        map_window: self.map_window.take(),
                     },
                     bytes,
                 ))
@@ -239,6 +255,7 @@ impl PlotDisplay {
         self.appearance = kept.appearance;
         self.panel_space = kept.panel_space;
         self.ticks = kept.ticks;
+        self.map_window = kept.map_window;
         self.message.clear();
         self.prepared = Some(prepared);
     }
@@ -272,6 +289,7 @@ impl PlotDisplay {
         self.prepared = None;
         self.panel_space = None;
         self.ticks = DrawnTicks::default();
+        self.map_window = None;
         self.message.clear();
     }
 
@@ -320,7 +338,7 @@ impl PlotDisplay {
             let written = series_colors(&data, &appearance.panel_variables, &mut colors).and_then(
                 |assigned| {
                     export(
-                        &appearance.figure(&data, &assigned, None, None),
+                        &appearance.figure(&data, &assigned, None, None, None),
                         format,
                         &target,
                     )
@@ -339,6 +357,12 @@ impl PlotDisplay {
     /// The room the shown plot's panels were laid out in, if it is `view`'s.
     pub(super) fn panel_space(&self, view: u64) -> Option<LayoutSpace> {
         self.panel_space
+            .filter(|_| self.key.is_some_and(|key| key.view == view))
+    }
+
+    /// The area `view`'s shown map shows, and its width on screen.
+    pub(super) fn map_window(&self, view: u64) -> Option<MapWindow> {
+        self.map_window
             .filter(|_| self.key.is_some_and(|key| key.view == view))
     }
 
@@ -479,6 +503,7 @@ impl PlotDisplay {
                 if current {
                     self.panel_space = frame.space.or(self.panel_space);
                     self.ticks = frame.ticks;
+                    self.map_window = frame.map_window;
                 }
                 self.data = Some(frame.data);
                 if current {

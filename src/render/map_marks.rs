@@ -768,6 +768,40 @@ impl<DB: DrawingBackend> PanelPainter<'_, DB> {
         Ok(())
     }
 
+    /// A background's credit, small, at the bottom right of the map, on a
+    /// pale backing so that it reads over the image.
+    pub(super) fn map_credit(&self, credit: &str) -> Result<()> {
+        let &Self {
+            area,
+            pixel_scale,
+            foreground,
+            background,
+            value_font,
+            x_pixels,
+            y_pixels,
+            ..
+        } = self;
+        let draw_error = |error| anyhow!("{error}");
+        let px = |pixels: f64| (pixels * pixel_scale).round() as i32;
+        let font = value_font.clone().resize(value_font.get_size() * 0.85);
+        let (width, height) = plot_text::measure(&font, credit)?;
+        let right = x_pixels.end - px(3.0);
+        let bottom = y_pixels.end - px(2.0);
+        area.draw(&Rectangle::new(
+            [
+                (right - width - px(4.0), bottom - height - px(2.0)),
+                (x_pixels.end, y_pixels.end),
+            ],
+            faded(opaque(background), 0.75).filled(),
+        ))
+        .map_err(draw_error)?;
+        let text = TextStyle::from(font)
+            .color(&foreground)
+            .pos(Pos::new(HPos::Right, VPos::Bottom));
+        plot_text::draw(area, credit, &text, (right, bottom)).map_err(draw_error)?;
+        Ok(())
+    }
+
     /// A scale bar at the bottom left of the map, about a fifth of its
     /// width and a round length, and an arrow pointing north at the top
     /// right.
