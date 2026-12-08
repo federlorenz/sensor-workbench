@@ -1,3 +1,4 @@
+use super::{app_settings::MapTileSettings, plot_render::MapWindow};
 use super::{
     plot_display::PlotDisplay,
     plot_render::ExportFormat,
@@ -5,8 +6,10 @@ use super::{
     table_controls::{heading, history_buttons, show_history, steps_buttons, Action},
     Desktop, SidebarTabColor,
 };
+use anyhow::Result;
 use eframe::egui;
 use panel_designer::{Outcome, PanelDesigner};
+use sensor_workbench::map_tiles::TileSource;
 use sensor_workbench::{
     dataset::FieldKind,
     line_plot::{band_issue, validate_plot},
@@ -20,6 +23,10 @@ use sensor_workbench::{
         ReferenceLine, ScatterFit, ScatterView,
     },
     table_view::TableEdit,
+};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
 };
 
 mod panel_designer;
@@ -696,7 +703,90 @@ fn references_controls(
 /// Settings for the marks of the plot type that is drawn.
 /// A map's background image: added from a file, placed by its GeoTIFF tags,
 /// world file or typed bounds, with its opacity.
-fn map_background_controls(ui: &mut egui::Ui, background: &mut Option<MapBackground>) {
+/// A map background being fetched from a tile server in the background,
+/// and the outcome of the last fetch.
+#[derive(Default)]
+pub(super) struct MapTiles {
+    fetch: Option<MapFetch>,
+    message: String,
+    failed: bool,
+}
+
+struct MapFetch {
+    view: u64,
+    host: String,
+    receiver: mpsc::Receiver<Result<MapBackground>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl MapTiles {
+    /// Collect a finished fetch for `view`, to put into its draft.
+    fn finished(&mut self, view: u64) -> Option<Result<MapBackground>> {
+        let fetch = self.fetch.as_ref().filter(|fetch| fetch.view == view)?;
+        let result = match fetch.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("Fetching the map background stopped"))
+            }
+        };
+        self.fetch = None;
+        Some(result)
+    }
+
+    fn start(&mut self, view: u64, source: TileSource, window: MapWindow, ctx: &egui::Context) {
+        if let Some(fetch) = self.fetch.take() {
+            fetch.cancelled.store(true, Ordering::Relaxed);
+        }
+        let (sender, receiver) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        let ctx = ctx.clone();
+        let host = source.host().to_owned();
+        std::thread::spawn(move || {
+            let result =
+                sensor_workbench::map_tiles::fetch(&source, window.bounds, window.width, &stop);
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+        self.message.clear();
+        self.failed = false;
+        self.fetch = Some(MapFetch {
+            view,
+            host,
+            receiver,
+            cancelled,
+        });
+    }
+
+    fn cancel(&mut self) {
+        if let Some(fetch) = self.fetch.take() {
+            fetch.cancelled.store(true, Ordering::Relaxed);
+            self.message = "Fetching the map background was cancelled.".into();
+            self.failed = false;
+        }
+    }
+}
+
+/// What the Background image controls need to fetch a web map, and what
+/// they ask for.
+struct TileContext<'a> {
+    /// The area the shown map shows, if it is shown.
+    window: Option<MapWindow>,
+    settings: &'a mut MapTileSettings,
+    /// The server being fetched from for this view.
+    fetching: Option<String>,
+    message: &'a str,
+    failed: bool,
+    start: Option<TileSource>,
+    cancel: bool,
+}
+
+fn map_background_controls(
+    ui: &mut egui::Ui,
+    background: &mut Option<MapBackground>,
+    tiles: &mut TileContext,
+) {
     ui.separator();
     ui.label("Background image");
     let error_id = ui.id().with("map_background_error");
@@ -753,6 +843,14 @@ fn map_background_controls(ui: &mut egui::Ui, background: &mut Option<MapBackgro
             ui.add(egui::Slider::new(&mut image.opacity, 0..=100).suffix("%"));
         });
         ui.checkbox(&mut image.fit, "Fit map to it");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Credit");
+            ui.add(
+                egui::TextEdit::singleline(&mut image.credit)
+                    .hint_text("as the image's source asks")
+                    .desired_width(ui.available_width().max(80.0)),
+            );
+        });
     } else if ui.button("Add image…").clicked() {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Images", &["png", "jpg", "jpeg", "tif", "tiff"])
@@ -782,6 +880,84 @@ fn map_background_controls(ui: &mut egui::Ui, background: &mut Option<MapBackgro
          longitude and latitude or Web Mercator; or type its edges. Images are kept in \
          the view, at most 4096 pixels a side.",
     );
+    web_map_controls(ui, tiles);
+}
+
+/// Fetching a web map for the area the map shows: from OpenStreetMap or a
+/// custom tile address, kept in the app's settings.
+fn web_map_controls(ui: &mut egui::Ui, tiles: &mut TileContext) {
+    ui.add_space(4.0);
+    ui.label("Web map");
+    let settings = &mut *tiles.settings;
+    egui::ComboBox::from_id_salt("map_tile_source")
+        .selected_text(if settings.custom {
+            "Custom tile address"
+        } else {
+            "OpenStreetMap"
+        })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut settings.custom, false, "OpenStreetMap");
+            ui.selectable_value(&mut settings.custom, true, "Custom tile address");
+        });
+    if settings.custom {
+        ui.add(
+            egui::TextEdit::singleline(&mut settings.url)
+                .hint_text("https://…/{z}/{x}/{y}.png?key=…")
+                .desired_width(ui.available_width().max(80.0)),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Credit");
+            ui.add(
+                egui::TextEdit::singleline(&mut settings.credit)
+                    .hint_text("as the service's terms ask")
+                    .desired_width(ui.available_width().max(80.0)),
+            );
+        });
+        ui.weak(
+            "A tile service you have a key for, or your institution's tile server. The \
+             address is kept in this computer's settings, not in datasets.",
+        );
+    } else {
+        ui.weak(
+            "OpenStreetMap's tile servers are run by volunteers: fetch only the maps you \
+             need. The map is credited © OpenStreetMap contributors.",
+        );
+    }
+    let source = settings.source();
+    if let Some(host) = &tiles.fetching {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label(format!("Fetching map tiles from {host}…"));
+            tiles.cancel = ui.small_button("Cancel").clicked();
+        });
+    } else {
+        let ready = tiles.window.is_some() && source.is_ok();
+        let button = ui
+            .add_enabled(ready, egui::Button::new("Fetch map for the area shown"))
+            .on_disabled_hover_text(match (&source, tiles.window) {
+                (Err(error), _) => error.to_string(),
+                (_, None) => "Show the map first: the area it shows is fetched".into(),
+                _ => String::new(),
+            });
+        if button.clicked() {
+            tiles.start = source.as_ref().ok().cloned();
+        }
+        if let Ok(source) = &source {
+            ui.weak(format!(
+                "Sends the map's edges, not your readings, to {}: about where your \
+                 readings were taken. Replaces the background; Apply to keep it.",
+                source.host()
+            ));
+        }
+    }
+    if !tiles.message.is_empty() {
+        let color = if tiles.failed {
+            ui.visuals().error_fg_color
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        ui.colored_label(color, tiles.message);
+    }
 }
 
 /// A map's GeoJSON overlays: added from files, each with its colour, fill,
@@ -858,7 +1034,12 @@ fn map_overlay_controls(ui: &mut egui::Ui, overlays: &mut Vec<MapOverlay>) {
     );
 }
 
-fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut PlotComponents) {
+fn components_controls(
+    ui: &mut egui::Ui,
+    plot_type: PlotType,
+    components: &mut PlotComponents,
+    tiles: &mut TileContext,
+) {
     let number = |ui: &mut egui::Ui, label: &str, value: &mut u32, range, suffix: &str| {
         ui.horizontal_wrapped(|ui| {
             ui.label(label);
@@ -1187,7 +1368,7 @@ fn components_controls(ui: &mut egui::Ui, plot_type: PlotType, components: &mut 
                  Heatmap cells; values beyond typed limits take the end colours.",
             );
             map_overlay_controls(ui, &mut components.map_overlays);
-            map_background_controls(ui, &mut components.map_background);
+            map_background_controls(ui, &mut components.map_background, tiles);
         }
         PlotType::Heatmap => {
             choose(
@@ -1514,6 +1695,41 @@ impl Desktop {
         let mut preset_message = None;
         let panel_titles = display.panel_keys(view);
         let panel_space = display.panel_space(view);
+        let map_window = display.map_window(view);
+        let map_tiles = &mut self.map_tiles;
+        let tile_settings = &mut self.app_settings.map_tiles;
+        let tiles_before = tile_settings.clone();
+        // A fetched background goes into the draft, to Apply like an image.
+        if let Some(result) = map_tiles.finished(view) {
+            match result {
+                Ok(background) => {
+                    map_tiles.message = format!(
+                        "Fetched {}. Apply the components to keep it.",
+                        background.file
+                    );
+                    map_tiles.failed = false;
+                    controls.draft.components.map_background = Some(background);
+                }
+                Err(error) => {
+                    map_tiles.message = format!("{error:#}");
+                    map_tiles.failed = true;
+                }
+            }
+        }
+        let tile_message = map_tiles.message.clone();
+        let mut tiles = TileContext {
+            window: map_window,
+            settings: tile_settings,
+            fetching: map_tiles
+                .fetch
+                .as_ref()
+                .filter(|fetch| fetch.view == view)
+                .map(|fetch| fetch.host.clone()),
+            message: &tile_message,
+            failed: map_tiles.failed,
+            start: None,
+            cancel: false,
+        };
         let legend_series = display.legend_series(view, controls.draft.style.series.palette);
         let drawn_ticks = display.drawn_ticks(view);
         let categories = display.plot_categories(view);
@@ -1753,7 +1969,7 @@ impl Desktop {
                         let plot_type = controls.applied.general.plot_type;
                         ui.label(format!("{} plot", plot_type.label()));
                         let components = &mut controls.draft.components;
-                        components_controls(ui, plot_type, components);
+                        components_controls(ui, plot_type, components, &mut tiles);
                         if let Some(problem) = &band_problem {
                             ui.colored_label(ui.visuals().warn_fg_color, problem);
                         }
@@ -1937,6 +2153,18 @@ impl Desktop {
                     Some(Outcome::Cancel) => *designer = None,
                     None => {}
                 }
+            }
+        }
+        let (start, cancel) = (tiles.start.take(), tiles.cancel);
+        if cancel {
+            self.map_tiles.cancel();
+        }
+        if let (Some(source), Some(window)) = (start, map_window) {
+            self.map_tiles.start(view, source, window, ui.ctx());
+        }
+        if self.app_settings.map_tiles != tiles_before {
+            if let Err(error) = self.app_settings.save() {
+                self.show_error(error);
             }
         }
         if let Some(message) = preset_message {

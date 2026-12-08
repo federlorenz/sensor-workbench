@@ -473,7 +473,22 @@ demo's views or how plots are drawn, draw them again with
      transparency kept, and at **Opacity** blended with the canvas colour
      (in SVG, embedded as a PNG at the canvas's resolution, with its
      transparency). **Fit map to it** includes its edges in the map's
-     extent.
+     extent. **Credit** is drawn small at the bottom right of the map, on
+     a pale backing, above everything else.
+     **Web map → Fetch map for the area shown** fetches a background for
+     the area the shown map's first panel draws (after its proportions are
+     kept), from OpenStreetMap's standard tiles or a custom address with
+     `{z}`, `{x}` and `{y}` (and its credit), kept in the app's settings
+     file rather than the dataset. It picks the most detailed zoom level
+     whose tiles number at most 36 (OpenStreetMap) or 64 (custom) and
+     stops at the first that draws the area at least as wide as the
+     plotting box is drawn; downloads them one at a time, on the click
+     only, with a `SensorWorkbench/<version>` User-Agent and a 30-second
+     limit (cancellable between tiles); stitches them (256- or 512-pixel
+     tiles), crops to the area, and places the result as a Web Mercator
+     image with the source's credit, in the draft, to Apply. Nothing is
+     prefetched or kept besides the stitched image, and only the map's
+     edges are sent.
    Groups sit side by side within each category of box and bar plots, and
    categories get no vertical gridlines. Statistics such as box quartiles
    and histogram counts are kept with the plot, so a legend, axes or other

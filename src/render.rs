@@ -793,6 +793,19 @@ pub struct PanelLayout<'a> {
     /// Where to report a heatmap's grid of cells, so a pointer over the
     /// drawing can tell which cell it is on.
     pub grid: Option<&'a std::cell::Cell<Option<CellGrid>>>,
+    /// Where to report the area a map shows, so a background can be
+    /// fetched for exactly that area.
+    pub map_window: Option<&'a std::cell::Cell<Option<MapWindow>>>,
+}
+
+/// The area a map's (first) panel shows, after its proportions are kept,
+/// and how wide it was drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MapWindow {
+    /// West, south, east and north edges, in degrees.
+    pub bounds: [f64; 4],
+    /// The plotting box's width, in pixels.
+    pub width: u32,
 }
 
 /// Where a heatmap's cells lie in the drawing, as shares of its width and
@@ -2676,6 +2689,15 @@ fn draw_plot<DB: DrawingBackend>(
                 x: (x_min, x_max),
                 y: (y_low, y_high),
             };
+            if let Some(reported) = panel_layout
+                .map_window
+                .filter(|_| plot_type == PlotType::Map && index == 0)
+            {
+                reported.set(Some(MapWindow {
+                    bounds: [x_min, y_low, x_max, y_high],
+                    width: (x_pixels.end - x_pixels.start).max(0) as u32,
+                }));
+            }
             let given = |major: Vec<f64>, minor: Vec<f64>| GivenTicks {
                 range: (x_min..x_max).into(),
                 major,
@@ -2987,6 +3009,15 @@ fn draw_plot<DB: DrawingBackend>(
             }
             if plot_type == PlotType::Map && components.map_scale_bar && !panel_layout.marks_only {
                 painter.map_furniture()?;
+            }
+            // The background's credit, as its source's terms ask.
+            if let Some(background) = components.map_background.as_ref().filter(|background| {
+                plot_type == PlotType::Map
+                    && !panel_layout.marks_only
+                    && background.placed()
+                    && !background.credit.trim().is_empty()
+            }) {
+                painter.map_credit(background.credit.trim())?;
             }
             painter.references(&references, reference_font)?;
             painter.summary(
@@ -6697,6 +6728,53 @@ optional = true
         let blue = count(&backed, &|[r, g, b]| *r < 40 && *g < 40 && *b > 150);
         assert!(green > 1000 && blue > 1000, "{green} {blue}");
         assert!(yellow(&backed, backed.size[0] / 2, backed.size[0] * 4 / 5) > 20);
+        // Its credit is drawn at the bottom right, on top of everything.
+        let credited = draw(&PlotComponents {
+            map_background: basemap.map_background.clone().map(|mut background| {
+                background.credit = "© Test contributors".into();
+                background
+            }),
+            ..PlotComponents::default()
+        })?;
+        let corner = |image: &Bitmap| {
+            let [width, height] = image.size;
+            (height * 3 / 4..height)
+                .flat_map(|y| (width * 3 / 5..width).map(move |x| (x, y)))
+                .filter(|&(x, y)| image.pixels[y * width + x] != backed.pixels[y * width + x])
+                .count()
+        };
+        assert!(corner(&credited) > 50, "{}", corner(&credited));
+        // The area a map shows is reported, kept at true proportions, for
+        // fetching a background for it.
+        let reported = std::cell::Cell::new(None);
+        render_bitmap(
+            &Figure {
+                plot: &plot,
+                legend: &settings.legend,
+                visual: &settings.visual,
+                canvas: &settings.canvas,
+                panel_variables: &[],
+                panel_layout: PanelLayout {
+                    map_window: Some(&reported),
+                    ..PanelLayout::default()
+                },
+                colors: &colors,
+                components: &PlotComponents::default(),
+                axes: &PlotAxes::default(),
+                references: &PlotReferences::default(),
+                style: &PlotStyle::default(),
+            },
+            96.0,
+        )?;
+        let window = reported.get().expect("a map reports its area");
+        let [west, south, east, north] = window.bounds;
+        assert!(west < -0.12 && east > -0.09 && south < 51.5 && north > 51.51);
+        assert!(window.width > 100);
+        // Ground distance per pixel matches both ways: the box's height
+        // follows from its width.
+        let across = (east - west) * ((south + north) / 2.0).to_radians().cos();
+        let height = f64::from(window.width) * (north - south) / across;
+        assert!(height > 50.0 && height < 2000.0, "{height}");
         // Half opacity blends it with the canvas.
         let faint = draw(&PlotComponents {
             map_background: basemap.map_background.clone().map(|mut background| {

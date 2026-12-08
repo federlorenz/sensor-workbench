@@ -598,6 +598,9 @@ struct Desktop {
     /// Tables and plots of views not on screen, kept to show them at once.
     background: background::KeptViews<background::Kept>,
     app_settings: app_settings::AppSettings,
+    /// A map background being fetched from a tile server, and what the last
+    /// fetch came to.
+    map_tiles: plot_controls::MapTiles,
     /// Looks saved to give plots and figures, kept with the app.
     style_presets: style_presets::StylePresets,
     preset_form: style_presets::PresetForm,
@@ -774,6 +777,7 @@ impl Default for Desktop {
                 app_settings::AppSettings::default().background_limit(),
             ),
             app_settings: app_settings::AppSettings::default(),
+            map_tiles: Default::default(),
             style_presets: Default::default(),
             preset_form: Default::default(),
             show_memory_settings: false,

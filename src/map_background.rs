@@ -36,6 +36,10 @@ pub struct MapBackground {
     /// Fit the map to the image as well as to the readings.
     #[serde(default)]
     pub fit: bool,
+    /// The credit the image's source asks for, drawn on the map, such as
+    /// "© OpenStreetMap contributors".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub credit: String,
     pub image: Arc<BackgroundImage>,
 }
 
@@ -167,8 +171,28 @@ impl MapBackground {
             bounds,
             opacity: 100,
             fit: false,
+            credit: String::new(),
             image: Arc::new(BackgroundImage::new(&pixels)?),
         })
+    }
+
+    /// An image in Web Mercator with its edges in metres (west, south,
+    /// east, north), such as stitched web map tiles, named `label` and
+    /// credited with `credit`.
+    pub fn from_web_mercator(
+        label: &str,
+        image: RgbaImage,
+        edges: [f64; 4],
+        credit: &str,
+    ) -> Result<Self> {
+        let placement = mercator(edges)?;
+        let mut background = Self::from_image(
+            Path::new(label),
+            DynamicImage::ImageRgba8(image),
+            Some(placement),
+        )?;
+        background.credit = credit.to_owned();
+        Ok(background)
     }
 
     /// Whether the bounds place the image: finite, in range and the right

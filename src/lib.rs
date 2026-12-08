@@ -13,6 +13,7 @@ pub mod line_plot;
 pub mod lookup;
 pub mod map_background;
 pub mod map_overlay;
+pub mod map_tiles;
 pub mod metadata;
 pub mod model;
 pub mod plot_style;
