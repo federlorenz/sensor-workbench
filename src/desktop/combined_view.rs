@@ -1322,6 +1322,16 @@ impl Desktop {
                                 && part.settings.components.bar_style
                                     == sensor_workbench::plot_view::BarStyle::Points
                         }),
+                        map_points: components(&|part| {
+                            part.settings.general.plot_type == PlotType::Map
+                                && part.settings.components.map_marks
+                                    == sensor_workbench::plot_view::MapMarks::Points
+                        }),
+                        map_tracks: components(&|part| {
+                            part.settings.general.plot_type == PlotType::Map
+                                && part.settings.components.map_marks
+                                    == sensor_workbench::plot_view::MapMarks::Tracks
+                        }),
                         // A figure's tick labels are worded by typing them.
                         x_ticks: &[],
                         y_ticks: &[],
