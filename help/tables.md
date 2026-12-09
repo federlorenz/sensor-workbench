@@ -16,10 +16,15 @@ The left sidebar's sections each change the table and record a step when you pre
 - **Map column values**: set a column's values where conditions hold, such as `period = evening` where the hour is from 17 to 22.
 - **Calculate column values**: a new column from an expression over the others. See **Calculated columns**.
 - **Cast column values**: change a column's type, such as text to numbers, datetimes, true/false or durations (an imported file's true/false, duration and datetime measurements are text until cast), numbers to true/false, or durations to numbers of hours.
-- **Aggregate**: summaries by group and time window. See **Aggregation**.
+- **Values over time**: a running mean, a change between readings or a running total along each source's timeline. See **Values over time**.
+- **Join table**: columns from a CSV file matched on a key, such as each household's stove type. See **Joining and matching data**.
+- **Match readings**: another monitor's readings at about the same time as each row, such as an outdoor monitor's. See **Joining and matching data**.
+- **Aggregate**: summaries by group and time window, or by event. See **Aggregation**.
 - **Filters**: keep or remove rows.
 - **Sort**: by one column, rising or falling.
 - **Highlights**: colour a column, or only its cells that meet a rule. See below.
+
+Steps apply in the order they were added, each to the table the steps before it made: a filter before an aggregation leaves readings out of it, and one after it removes whole groups.
 
 ## Filters
 
@@ -44,46 +49,11 @@ Press **Add highlight**. Add several to a column for bands, such as amber from `
 
 Highlights change only how the table looks: they keep every row, and plots and exports ignore them. Each is a step in **History**, so it can be undone, and is saved with the view and the dataset. A highlight on a column the table no longer has, such as one renamed by an aggregation, waits in the list, greyed, until the column is back.
 
-## Calculated columns in short
-
-**Calculate column values** takes an expression, such as `col('particle-monitor_PM2.5') * 1.2` or `elapsed / hours(1)`. The column's type follows from the expression, and the form shows it as you type. **Preview** shows the first values and how many rows would be missing before you add the column.
+## An example
 
 [[demo: Help: Edited table]]
 
-The demo view above adds `Hours = elapsed / hours(1)`, keeps site-a's readings and sorts them by PM2.5, highest first. Open **History** in its left sidebar to see its four steps.
-
-## Values over time in short
-
-**Values over time** adds a column worked out from the rows around each one in time, within each source: a running mean over the last hours, the change since the previous reading, a cumulative sum or time integral. See **Values over time**.
-
-## Joining a table
-
-**Join table** brings columns into the view from a CSV file with one row per key, such as households with their stove type and number of members, devices with their calibration, or days with an outside temperature:
-
-1. Type the file's path or press **Browse…**, then **Load**.
-2. Choose the file's key column under **Match its column**, and the view's column it matches under **with the view's column**. A view column of the same name is chosen for you.
-3. Tick the columns to bring in. A column the view already has cannot be brought in; rename it in the file if you need both.
-4. Press **Check matches** to see how many of the file's keys are in the view, and examples of keys that match nothing on either side, such as `H07` against `h07`. Then press **Join**.
-
-Each key can have only one row in the file. Rows whose key the file lacks get blanks. Text keys match exactly, apart from spaces around them; numbers match however they are written (`7` and `7.0`). Datetime keys match datetimes as the table shows them.
-
-Each column brought in is numbers if all its values are, datetimes if all are dates or datetimes, and text otherwise; **Cast column values** can change it. A datetime without an offset is a clock time on the table's clock, as for datetime metadata.
-
-The file is kept in the step, so the view, the dataset file and exported steps work without it. A table can have up to 100,000 rows and be up to 10 MB. Join before an aggregation to group by the columns brought in, such as `stove`, or after one to add values per group, such as each day's outside temperature.
-
-## Matching readings from other sources
-
-**Match readings** adds a column of another monitor's readings at about the same time as each row: an outdoor monitor's PM2.5 beside each indoor reading, a reference instrument's beside a low-cost sensor's, or the room temperature beside each particle reading.
-
-- **Take the** **Nearest reading** (the one closest in time; the earlier of two equally close) or the **Mean of readings**.
-- **Of column**: the column to take, such as the outdoor monitor's PM2.5.
-- **Within**: how far from each row's time a reading may be, either side. A row with no reading that close gets a blank. For a mean, every reading within that time either side counts.
-- **From sources with the same**: take readings only from sources with the row's value of a column, such as the same `site` when each site has its own reference monitor.
-- **Only from sources where**: take readings only from sources whose column has a value, such as `location` is `outdoor`.
-
-A row never takes its own source's readings. Readings come from the whole dataset, whatever the filters above the step, so you can filter to the indoor monitors first and still match the outdoor one. Times are matched as instants, so monitors in different time zones match the readings taken at the same moment.
-
-Match before aggregating, on each reading. To compare hourly means, match first and then aggregate both columns by the hour. With the two side by side, a scatter plot with a fitted line, or its Bland–Altman view, compares the instruments; a calculated column such as `PM - outdoor_PM` gives the difference, or `PM / outdoor_PM` the indoor/outdoor ratio.
+The demo view above adds `Hours = elapsed / hours(1)` with **Calculate column values**, keeps site-a's readings and sorts them by PM2.5, highest first. Open **History** in its left sidebar to see its four steps.
 
 ## Time columns
 

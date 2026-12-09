@@ -16,17 +16,27 @@ The right sidebar sets up the plot, one section at a time, whether the table or 
 
 ## The sections
 
-- **General**: plot type and axes. See **Plot types** for what each type takes.
+- **General**: plot type and axes. See **Plot types** for what each type takes, and **Maps** for maps.
 - **Grouping**: colour by one or more columns.
-- **Axes**: axis limits (empty keeps them automatic), **Log X** and **Log Y**, and, with panels, **Share X range** and **Share Y range**.
+- **Axes**: axis limits, **Log X** and **Log Y**, and, with panels, **Share X range** and **Share Y range**. See **Axis limits** below.
 - **Reference lines**: lines at fixed values, such as a guideline of 15 µg/m³: horizontal at a Y value, vertical at an X value (a date and time on a time axis), or a shaded range when **To** is filled in. Each has a colour, dash and optional label.
 - **Legend**: its position, inside or outside the plot, and columns.
 - **Visual**: the canvas width and height, the PNG export DPI, and date labelling on time axes.
 - **Canvas**: major and minor gridlines.
-- **Components**: what the plot type draws beyond its basic marks: bands around lines, fitted lines, histogram bins, error bars, box outliers, event windows and more.
+- **Components**: what the plot type draws beyond its basic marks: bands around lines, fitted lines and agreement statistics, histogram bins and views, error bars, box outliers and violins, event windows, and a map's marks, overlays and background.
 - **Panel**: split the plot into panels. See **Panels and combined figures**.
 - **Style**: how every part looks: fonts, sizes and colours of text, axis titles and tick labels, number and date formats, the palette, each series' colour, line, marker and legend name, and the parts of each plot type.
 - **History**: the view's steps, shared with the left sidebar.
+
+## Axis limits
+
+Type a **From** and a **To** under **Axes** to fix an axis's range; leave either empty to keep that end automatic.
+
+- Datetime axes take dates such as `2026-03-01`, optionally with a time (`2026-03-01 08:00`), on the table's clock. Event plots take minutes from each event's start, and maps degrees.
+- On a log axis, limits are typed as values, such as `1` to `100`.
+- With panels, the limits apply to every panel, whether ranges are shared or not.
+- Axes that hold categories always show every category, so their limits are greyed out: the X axis of box, bar, paired and heatmap plots, and a heatmap's Y axis. On horizontal bars, the value limits are typed as Y and run along X. To leave categories out, use **Categories shown** (see **Plot types**).
+- A map shows the typed area in full and centred, widening one side to keep its true proportions.
 
 ## Lines and gaps
 
@@ -40,7 +50,8 @@ Long logs draw quickly: each line keeps only the readings that change what a pix
 
 - **All text** sets the font and colour every other text starts from.
 - **X axis** and **Y axis** set the axis titles (empty for the automatic title), ticks, number format and date format (`%H:%M`, `%d %b`).
-- **All series** sets the palette (**Default**, **Okabe–Ito** for colour vision deficiency, **Greyscale**, **Viridis**) and the line width, marker and opacity every series starts from; **Each series** sets one series' colour and legend name.
+- **All series** sets the palette (**Default**, **Okabe–Ito** for colour vision deficiency, **Greyscale**, **Viridis**) and the line width, marker, marker size and opacity every series starts from; **Each series** sets one series' colour, line, marker and legend name. Scatter plots and maps' points take markers; lines and maps' tracks take widths.
+- **Heatmap cells** sets the colour map of heatmaps and maps coloured by value, and **Colour bar** its bar.
 - Typed text takes `\n` for a new line and `²` for a character by its code, so `PM₂.₅` gives PM₂.₅.
 
 ### Style presets

@@ -6,7 +6,7 @@ Sensor Workbench is for folders of sensor logfiles: CSV and Excel files from log
 
 - **The menu bar**: **Dataset** (scan, import a file, open, save, merge, metadata import and export), **Tools** (**Export table…** and **Dataset tools…**), **Settings** and **Help**.
 - **Tabs** under the menu bar: **Sources**, **Help** while these pages are open, one tab for each view or combined figure you open, and **Scan report** after a scan. Double-click a tab to rename it, right-click it for **Duplicate tab**, **Save tab** and **Combine with…**, and close it with its **×**.
-- **The left sidebar** of a view shapes its table: columns, filters, sorting, new columns and aggregation, with **History** at the bottom. Its icons at the top make, load and save views, undo and redo, export the table as CSV, and switch between table and plot.
+- **The left sidebar** of a view shapes its table: columns, new and calculated columns, values over time, joined tables and matched readings, aggregation, filters, sorting and highlights, with **History** at the bottom. Its icons at the top make, load and save views, undo and redo, export the table as CSV, and switch between table and plot.
 - **The middle** shows the table or its plot. The display icon beside **Undo** and **Redo** switches between them.
 - **The right sidebar** sets up the plot, in sections from **General** to **Style**, with the plot's own history. It is there while the table is shown too, so you can set up a plot and then press **Show plot**.
 - **The status bar** at the bottom says what the app is doing and reports problems.
@@ -15,9 +15,11 @@ Sensor Workbench is for folders of sensor logfiles: CSV and Excel files from log
 
 1. **Scan** a folder of logfiles: **Dataset → Scan folder**. Folder names become metadata tags, such as site and room. See **Scanning files**. Or import one CSV or Excel file: **Dataset → Import CSV or Excel…**; see **Importing a CSV or Excel file**.
 2. **Check the sources** on the **Sources** tab: one row per source, with its time range, length and metadata, which you can edit. See **Sources and metadata**.
-3. **Explore the readings** in a view: **New → Full View** or **Simplified View**. Filter, sort, calculate new columns and aggregate. See **Tables**, **Calculated columns** and **Aggregation**.
-4. **Plot** the view: switch it from **Table** to **Plot** and choose a plot type under **General**. See **Plots**, **Plot types**, and **Panels and combined figures**.
-5. **Save** the dataset with **Dataset → Save dataset**. Views you save go with it. See **Exports and saving**.
+3. **Explore the readings** in a view: **New → Full View** or **Simplified View**. Filter, sort, highlight and calculate new columns. See **Tables**, **Calculated columns** and **Values over time**.
+4. **Bring in other data** if you need it: a table of households or sites with **Join table**, or another monitor's readings at the same times with **Match readings**. See **Joining and matching data**.
+5. **Summarise**: hourly means, daily maxima, per-household or per-event statistics. See **Aggregation**.
+6. **Plot** the view: switch it from **Table** to **Plot** and choose a plot type under **General**. See **Plots**, **Plot types**, **Maps**, and **Panels and combined figures**.
+7. **Save** the dataset with **Dataset → Save dataset**, and export tables and figures. Views you save go with it. See **Exports and saving**.
 
 ## Try it on the demo
 
@@ -41,6 +43,10 @@ Every change to a view, from a filter to a plot's legend, is a **step**. Nothing
 
 **Dataset → Save dataset** writes one `.swb` file with the readings, the metadata, your edits and your saved views. **Dataset → Open dataset** opens it again, here or on another computer, without the original logfiles. The app asks before closing a dataset with unsaved changes. **Ctrl+S** (**Cmd+S** on a Mac) saves the dataset, asking where as the menu does, and **Ctrl+O** opens one.
 
+## Your data stays on your computer
+
+The app works offline: readings, metadata and views stay in your files. The only time it goes online is when you ask it to fetch a street map for a map plot (see **Maps**).
+
 ## More detail
 
-These pages cover the everyday work. The README that comes with the app describes every option in full.
+These pages cover the everyday work. The reference guide, `docs/reference.md` in the app's repository on GitHub, describes every option, file format and setting in full.
