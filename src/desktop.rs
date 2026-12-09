@@ -1973,7 +1973,7 @@ mod table_tests {
         app.open_demo(&ctx, Some(demo::HOURLY_VIEW.into()));
         wait(&mut app);
         assert!(app.demo_is_open(), "{}", app.status);
-        assert_eq!(app.revision.as_ref().unwrap().sources.len(), 3);
+        assert_eq!(app.revision.as_ref().unwrap().sources.len(), 4);
         assert!(app.tab == Tab::Table && app.view_name == demo::HOURLY_VIEW);
         assert!(app.table_display() == ViewDisplay::Plot);
         assert_eq!(app.project_path, "demo-dataset.swb");

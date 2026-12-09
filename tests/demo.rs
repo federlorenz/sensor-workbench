@@ -16,6 +16,7 @@ fn the_built_in_demo_opens_with_views_that_prepare() -> anyhow::Result<()> {
         [
             ("particle-monitor", "site-a"),
             ("climate-monitor", "site-a"),
+            ("gps-logger", "site-a"),
             ("particle-monitor", "site-b"),
         ]
     );

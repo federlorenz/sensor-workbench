@@ -1,6 +1,7 @@
-//! The demo dataset built into the app: particle monitors at two sites and
-//! a climate logger in an Excel workbook, with saved views and combined
-//! figures that the help pages open and draw their figures from.
+//! The demo dataset built into the app: particle monitors at two sites, a
+//! climate logger in an Excel workbook and a walk with a GPS-logging
+//! monitor, with saved views and combined figures that the help pages open
+//! and draw their figures from.
 
 use crate::{
     combined::{
@@ -10,8 +11,8 @@ use crate::{
     ingest,
     model::{Config, Document, Revision},
     plot_view::{
-        BarStatistic, ErrorBand, ErrorBars, EventSettings, EventSource, PlotComponents, PlotEdit,
-        PlotGeneral, PlotPanel, PlotType, ScatterFit,
+        BarStatistic, ErrorBand, ErrorBars, EventSettings, EventSource, MapMarks, PlotComponents,
+        PlotEdit, PlotGeneral, PlotPanel, PlotType, ScatterFit,
     },
     table_view::{
         Aggregation, CalendarComponent, CalendarGrouping, ColumnEdit, ColumnKind, OwnedFilter,
@@ -37,6 +38,10 @@ const FILES: &[(&str, &[u8])] = &[
         "logs/site-b/room-1/particles.csv",
         include_bytes!("../demo/logs/site-b/room-1/particles.csv"),
     ),
+    (
+        "logs/site-a/walk/gps.csv",
+        include_bytes!("../demo/logs/site-a/walk/gps.csv"),
+    ),
 ];
 
 /// Files for **Import CSV or Excel…**, by name: kept outside the scanned
@@ -52,6 +57,12 @@ pub const PM25: &str = "particle-monitor_PM2.5";
 pub const MONITOR_TEMPERATURE: &str = "particle-monitor_Temperature";
 /// The climate logger's temperature column in a Full View.
 pub const ROOM_TEMPERATURE: &str = "climate-monitor_Temperature";
+/// The GPS logger's latitude column in a Full View.
+pub const WALK_LATITUDE: &str = "gps-logger_Latitude";
+/// The GPS logger's longitude column in a Full View.
+pub const WALK_LONGITUDE: &str = "gps-logger_Longitude";
+/// The GPS logger's PM2.5 column in a Full View.
+pub const WALK_PM25: &str = "gps-logger_PM2.5";
 
 /// A line plot of every PM2.5 reading, a line for each site.
 pub const LINE_VIEW: &str = "Help: PM2.5 by site";
@@ -75,6 +86,8 @@ pub const EVENTS_VIEW: &str = "Help: PM2.5 events";
 pub const PANEL_VIEW: &str = "Help: Panels by site";
 /// The climate logger's room temperature, for the overlay figure.
 pub const TEMPERATURE_VIEW: &str = "Help: Room temperature";
+/// The walk's track on a map, coloured by its PM2.5, with a scale bar.
+pub const MAP_VIEW: &str = "Help: Walk map";
 /// A table with a calculated column, a filter and a sort.
 pub const TABLE_VIEW: &str = "Help: Edited table";
 /// Three of the views above in one figure's grid, labelled (a) to (c).
@@ -332,6 +345,24 @@ pub fn views() -> Result<Vec<(&'static str, TableHistory)>> {
         (
             TEMPERATURE_VIEW,
             history(vec![general(PlotType::Line, "timestamp", ROOM_TEMPERATURE)])?,
+        ),
+        (
+            MAP_VIEW,
+            history(vec![
+                plot(PlotEdit::General {
+                    settings: PlotGeneral {
+                        plot_type: PlotType::Map,
+                        x: vec![WALK_LONGITUDE.into()],
+                        y: vec![WALK_LATITUDE.into()],
+                        color: vec![WALK_PM25.into()],
+                        ..PlotGeneral::default()
+                    },
+                }),
+                components(PlotComponents {
+                    map_marks: MapMarks::Tracks,
+                    ..PlotComponents::default()
+                }),
+            ])?,
         ),
         (
             TABLE_VIEW,

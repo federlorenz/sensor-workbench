@@ -109,7 +109,7 @@ fn joined_columns_follow_each_rows_key() -> anyhow::Result<()> {
         "height",
     ]))?;
     let all = rows(workspace, &revision, &history);
-    assert_eq!(all.len(), 960);
+    assert_eq!(all.len(), 1155);
     let installed = Value::Timestamp(clock_time("2026-01-04 09:00"));
     let (mut a, mut b) = (0, 0);
     for row in &all {
@@ -126,7 +126,7 @@ fn joined_columns_follow_each_rows_key() -> anyhow::Result<()> {
             assert!(row[1..].iter().all(|value| matches!(value, Value::Missing)));
         }
     }
-    assert_eq!((a, b), (520, 440));
+    assert_eq!((a, b), (715, 440));
 
     let mut north = history.clone();
     north.push(TableEdit::AddFilter {
@@ -135,7 +135,7 @@ fn joined_columns_follow_each_rows_key() -> anyhow::Result<()> {
             condition: Condition::Eq(text("North")),
         },
     })?;
-    assert_eq!(rows(workspace, &revision, &north).len(), 520);
+    assert_eq!(rows(workspace, &revision, &north).len(), 715);
     Ok(())
 }
 

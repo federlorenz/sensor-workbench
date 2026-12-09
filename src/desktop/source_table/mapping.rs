@@ -495,7 +495,7 @@ mod tests {
                 .iter()
                 .filter(|source| source.tags["site"] == "excluded")
                 .count(),
-            1
+            2
         );
 
         mapping.rules[0].value = "invalid".into();
@@ -534,10 +534,11 @@ mod tests {
                 .filter(|source| mapping.value_for(&groups, source).is_some())
                 .count())
         };
-        // The demo has two site-a sources and one site-b source.
-        assert_eq!(count(&fields[0], "site-a")?, 2);
-        assert_eq!(count(&fields[0], "-a$")?, 2);
-        assert_eq!(count(&fields[0], "^site-[ab]$")?, 3);
+        // The demo has three site-a sources, one of them in a walk folder
+        // rather than a room, and one site-b source.
+        assert_eq!(count(&fields[0], "site-a")?, 3);
+        assert_eq!(count(&fields[0], "-a$")?, 3);
+        assert_eq!(count(&fields[0], "^site-[ab]$")?, 4);
         assert_eq!(count(&fields[0], "^a")?, 0);
         assert_eq!(count(&fields[0], "(?i)SITE-B")?, 1);
         assert_eq!(count(&fields[1], "^room-\\d+$")?, 3);

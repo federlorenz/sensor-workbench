@@ -2,6 +2,12 @@
 
 A **Map** plot draws readings where they were taken: monitors at their sites, or the route of a personal monitor, coloured by what they measured. Choose **Map** as the plot type under **General**.
 
+![The demo's walk as a track around a park, coloured by PM2.5: low on the paths inside the park, rising to about 25 µg/m³ along its eastern edge beside a busy road.](walk-map.png)
+
+[[demo: Help: Walk map]]
+
+The demo includes a walk around a park with a portable monitor that logs its GPS position with each PM2.5 reading, every 15 seconds. Its map view draws the walk as a track coloured by PM2.5, with a scale bar and a north arrow.
+
 ## Positions
 
 A map needs each reading's longitude and latitude in decimal degrees, as numeric columns:
@@ -83,4 +89,4 @@ Show the map first: the area it shows is what is fetched. To fetch a wider area,
 
 ## Trying it
 
-The demo has no positions. To try a map on it, add two calculated columns that stand in for positions, such as `lon = 0.1 + elapsed / hours(100)` and `lat = 51.5 + col('particle-monitor_Temperature') / 1000`, choose them as longitude and latitude, and colour by PM2.5.
+Open the demo's map view with the button at the top of this page, then try **Points** to see each reading, or **Grid** to average them into cells; draw an overlay or fetch a web map behind the track (see above) to show where it went.

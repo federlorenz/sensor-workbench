@@ -484,7 +484,7 @@ fn adding_metadata_and_deleting_selected_sources_round_trip() -> anyhow::Result<
     let workspace = temp.path().join("cache");
     let config = Config::load(Path::new("demo/schemas.toml"))?;
     let revision = ingest::scan(Path::new("demo/logs"), &workspace, &config)?;
-    assert_eq!(revision.sources.len(), 3);
+    assert_eq!(revision.sources.len(), 4);
     assert!(edit_sources(&workspace, &revision, SourceEdit::AddTag { name: "SITE" }).is_err());
     assert!(edit_sources(&workspace, &revision, SourceEdit::AddTag { name: "Rows" }).is_err());
 
@@ -517,8 +517,13 @@ fn adding_metadata_and_deleting_selected_sources_round_trip() -> anyhow::Result<
     let doc = Document::new(workspace, remaining.id.clone());
     project::save(&path, &doc, &remaining)?;
     let saved = Dataset::open(&path)?;
-    assert_eq!(saved.revision().sources.len(), 1);
-    assert_eq!(saved.revision().sources[0].key, added.sources[1].key);
+    let kept: Vec<_> = saved
+        .revision()
+        .sources
+        .iter()
+        .map(|source| &source.key)
+        .collect();
+    assert_eq!(kept, [&added.sources[1].key, &added.sources[3].key]);
     assert!(saved
         .field_names()
         .iter()

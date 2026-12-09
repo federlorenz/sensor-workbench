@@ -1,0 +1,22 @@
+# A walk with a portable monitor that logs its GPS position with each reading.
+id = "gps-logger"
+version = 1
+timestamp = "time"
+
+[[fields]]
+name = "Latitude"
+source = "latitude"
+kind = "number"
+unit = "°"
+
+[[fields]]
+name = "Longitude"
+source = "longitude"
+kind = "number"
+unit = "°"
+
+[[fields]]
+name = "PM2.5"
+source = "pm2_5"
+kind = "number"
+unit = "µg/m³"

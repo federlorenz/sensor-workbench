@@ -114,26 +114,27 @@ fn running_means_follow_each_source_and_the_filters_above_them() -> anyhow::Resu
     })?;
     history.push(show(&[IDENTIFIER, "timestamp", PM, "pm_15min", "twice"]))?;
     let all = rows(workspace, &revision, &history);
-    assert_eq!(all.len(), 960);
+    assert_eq!(all.len(), 1155);
     let expected = expected_means(&all, 15 * MINUTE);
-    let mut climate = 0;
+    let mut without_pm = 0;
     for (row, expected) in all.iter().zip(&expected) {
         let actual = number(&row[3]);
         assert!(close(actual, *expected), "{row:?}: expected {expected:?}");
-        // The climate monitor has no PM2.5, so no mean either.
+        // The climate and GPS loggers have no particle monitor PM2.5, so no
+        // mean either.
         if expected.is_none() {
-            climate += 1;
+            without_pm += 1;
             assert_eq!(row[3], Value::Missing);
         }
         assert!(close(number(&row[4]), expected.map(|mean| mean * 2.0)));
     }
-    assert_eq!(climate, 80);
+    assert_eq!(without_pm, 80 + 195);
     // A 15-minute window holds five 3-minute readings once it is full.
     let distinct: std::collections::BTreeSet<_> = all
         .iter()
         .map(|row| (row[0].clone(), time(&row[1])))
         .collect();
-    assert_eq!(distinct.len(), 960);
+    assert_eq!(distinct.len(), 1155);
 
     // Sorted by the running mean, the rows come largest first.
     let mut sorted = history.clone();
@@ -210,7 +211,7 @@ fn time_between_readings_and_other_steps_along_the_timeline() -> anyhow::Result<
     for row in &all {
         by_source.entry(row[0].clone()).or_default().push(row);
     }
-    assert_eq!(by_source.len(), 3);
+    assert_eq!(by_source.len(), 4);
     for readings in by_source.values_mut() {
         readings.sort_by_key(|row| time(&row[1]));
         // Each source's first reading has nothing before it.
@@ -379,7 +380,11 @@ fn datetimes_from_windows_are_shown_on_each_sources_clock() -> anyhow::Result<()
                 }
             }
             if let Value::Duration(gap) = row[3] {
-                assert!(gap == 3 * MINUTE || gap == 15 * MINUTE, "{row:?}");
+                // Particle monitors, climate monitor and GPS logger.
+                assert!(
+                    [3 * MINUTE, 15 * MINUTE, MINUTE / 4].contains(&gap),
+                    "{row:?}"
+                );
             }
             if let Some(later) = row.get(4) {
                 assert_eq!(time(later), time(&row[1]) + 60 * MINUTE);

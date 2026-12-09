@@ -36,7 +36,8 @@ and time zones, plots, plot types, panels and combined figures,
 aggregation, and exports and saving.
 **Help → Open demo dataset** opens a small dataset built into the app:
 particle monitors logging PM2.5 every 3 minutes at two sites for a day,
-and a climate logger in an Excel workbook, with saved views (named
+a climate logger in an Excel workbook and a walk with a monitor that logs
+its GPS position, with saved views (named
 "Help: …"), one for each plot type, a panel plot and an edited table, and
 two combined figures (a grid and an overlay with a second Y axis), which
 the guides open from their **Open in the demo** buttons and draw their
