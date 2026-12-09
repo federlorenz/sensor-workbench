@@ -47,6 +47,14 @@ pub(super) const PAGES: &[Page] = &[
         text: include_str!("../../help/values-over-time.md"),
     },
     Page {
+        title: "Joining and matching data",
+        text: include_str!("../../help/combining.md"),
+    },
+    Page {
+        title: "Aggregation",
+        text: include_str!("../../help/aggregation.md"),
+    },
+    Page {
         title: "Time and time zones",
         text: include_str!("../../help/time.md"),
     },
@@ -59,12 +67,12 @@ pub(super) const PAGES: &[Page] = &[
         text: include_str!("../../help/plot-types.md"),
     },
     Page {
-        title: "Panels and combined figures",
-        text: include_str!("../../help/panels-and-figures.md"),
+        title: "Maps",
+        text: include_str!("../../help/maps.md"),
     },
     Page {
-        title: "Aggregation",
-        text: include_str!("../../help/aggregation.md"),
+        title: "Panels and combined figures",
+        text: include_str!("../../help/panels-and-figures.md"),
     },
     Page {
         title: "Exports and saving",
@@ -488,6 +496,42 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn the_maps_page_example_works_on_the_demo() -> anyhow::Result<()> {
+        use sensor_workbench::table_view::{TableHistory, TableLayout};
+        // The calculated stand-ins for positions that **Maps** suggests.
+        let page = PAGES
+            .iter()
+            .find(|page| page.title == "Maps")
+            .expect("a Maps page");
+        let temp = tempfile::tempdir()?;
+        let (document, revision) = sensor_workbench::demo::open(temp.path())?;
+        let settings = TableHistory::new(TableLayout::Full).settings()?;
+        for (target, expression) in [
+            ("lon", "0.1 + elapsed / hours(100)"),
+            ("lat", "51.5 + col('particle-monitor_Temperature') / 1000"),
+        ] {
+            assert!(
+                page.text.contains(&format!("`{target} = {expression}`")),
+                "the page shows {target}"
+            );
+            let preview = sensor_workbench::query::preview_calculation(
+                &document.workspace,
+                &revision,
+                &settings,
+                target,
+                expression,
+                5,
+            )?;
+            assert!(preview.missing < preview.total, "{target}: {preview:?}");
+            for (_, value) in &preview.rows {
+                let degrees: f64 = value.parse()?;
+                assert!((-180.0..=180.0).contains(&degrees), "{target}: {value}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

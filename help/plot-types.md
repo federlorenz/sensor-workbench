@@ -2,6 +2,16 @@
 
 Choose the type under **General**. Each type asks for its own columns there, and has its own options under **Components**. Each example below is a saved view in the demo: open it to see its steps under **History** and change them.
 
+- **Line**: readings or means over time.
+- **Scatter**: one measurement against another, such as a sensor against a reference, with fitted lines and agreement statistics.
+- **Box**: the spread of readings in each category, as boxes or violins.
+- **Bar**: a statistic for each category, with error bars.
+- **Histogram**: how often values occur, as bars, an exceedance curve or a cumulative distribution.
+- **Heatmap**: a statistic in a grid, such as hour of day against site.
+- **Paired**: each pair, such as a household, across conditions, such as before and after.
+- **Events**: readings around each event, such as each time cooking starts.
+- **Map**: readings where they were taken. See **Maps**.
+
 ## Line
 
 Readings over time, or over a number such as elapsed hours or the hour of day. **X axis** takes one or more datetime columns, or numeric ones; **Y axis** one or more numeric columns. Each group, and each Y column, gets its own line.
@@ -30,7 +40,7 @@ One numeric column against another, a marker per reading: for comparing a sensor
 - **1:1 line (Y = X)**: a dashed line where the two agree.
 - **Show → Bland–Altman** plots each point's mean of X and Y against Y − X, with the mean difference (bias) and the limits of agreement (bias ± 1.96 standard deviations).
 - **Write bias, MAE and RMSE of Y − X** lists, for each group, how far Y is from X: the mean difference (bias), the mean absolute difference (MAE) and the root mean square difference (RMSE), in Y's unit. Put the sensor on Y and the reference on X to evaluate a sensor; with **Match readings** the two can come from different monitors.
-- Markers' shape, size and opacity are set under **Style**; translucent markers darken where readings pile up.
+- Markers' shape, size and opacity are set under **Style → Series** (**Marker**, **Marker size**, **Opacity**); translucent markers darken where readings pile up.
 
 ## Box
 
@@ -129,22 +139,4 @@ The demo's events start where PM2.5 first rises above 20 µg/m³ in the evening,
 
 ## Map
 
-Readings at their positions: **Longitude (X axis)** and **Latitude (Y axis)** take numeric columns in decimal degrees, such as a GPS logger's, or a sites table's joined to the readings by **Join table**. **Colour by** colours the marks by a numeric column's values, with a colour bar in place of the legend; left at **None**, each group takes its own colour.
-
-- **Marks → Points**: each reading's point, the highest values on top.
-- **Marks → Tracks**: each source's readings joined in time order, as a route walked with a personal monitor. A gap of more than five times the track's usual interval breaks the line.
-- **Style → Series** sets the points' marker, **Marker size** and **Opacity**, as on a scatter plot; the tracks' **Width**; and the grid cells' **Opacity**.
-- **Marks → Grid**: square cells of a **Cell size** in metres (about 40 across the map when left empty), each coloured by the **Cell statistic** of its readings, or by their count without a colour column.
-- The map keeps its true proportions: a degree of longitude is drawn cos(latitude) as long as a degree of latitude, and the narrower range widens to fill the plot. **Scale bar and north arrow** adds both.
-- Readings without a usable position are left out: missing, outside ±180° and ±90°, or exactly 0, 0, which GPS loggers write before a fix.
-- **Overlays → Add GeoJSON…** draws boundaries, roads or sites from a GeoJSON file beneath the readings, in a colour of your choice. Polygons can be **filled**; points can be **labelled by** one of their properties (their name, if they have one); **Fit map to it** widens the map to show the whole overlay. The shapes are kept in the view, so a saved view draws the same after the file moves.
-- GeoJSON is in longitude and latitude (WGS 84). A file in another coordinate system, such as a national grid in metres, is refused: reproject it first, for example with QGIS or ogr2ogr. Files of more than 250,000 vertices are refused too: simplify them first, for example with mapshaper.
-- **Background image → Add image…** places a basemap, aerial photo or site plan beneath the gridlines, overlays and readings. A GeoTIFF places itself; a PNG, JPEG or TIFF needs a world file beside it (`.pgw`, `.jgw`, `.tfw` or `.wld`), as QGIS writes when you export a map as an image; otherwise type its **West**, **East**, **South** and **North** edges in degrees. Images in longitude and latitude (WGS 84) or Web Mercator (as web maps use) are both placed correctly. **Opacity** fades it, and **Fit map to it** widens the map to show it all.
-- **Credit** writes the image's source on the map, at the bottom right, as most maps' terms ask.
-- The image is kept in the view, scaled to at most 4096 pixels a side, so a saved view draws the same after the file moves.
-- **Web map → Fetch map for the area shown** downloads a street map for exactly the area the map shows, once, when you click it, and adds it as the background with its credit; press **Apply** to keep it. Choose the source:
-  - **OpenStreetMap**: its standard map, credited © OpenStreetMap contributors. Its servers are run by volunteers, so a fetch takes at most 36 tiles, one at a time; fetch only what you need.
-  - **Custom tile address**: a tile service you have a key for, or your institution's tile server, as an address with `{z}`, `{x}` and `{y}` where the zoom level, column and row go (such as `https://tiles.example.org/{z}/{x}/{y}.png?key=…`), with the credit its terms ask for. The address is kept in this computer's settings, not in datasets, so a key in it is not shared.
-- Fetching sends the map's edges, not your readings, to the tile server, which tells it roughly where your readings were taken. This is the only time the app goes online; once fetched, the map is kept in the view and works offline.
-
-The demo has no positions. To try a map, join a table of sites with their latitude and longitude, or calculate columns from your own.
+Readings at their positions, from longitude and latitude columns, as points, as each source's track, or as a grid of cells, coloured by a measurement or by group, at true proportions, with a scale bar. A map can have GeoJSON overlays, such as a study area's boundary, and a background image or a fetched street map. See **Maps**.

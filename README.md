@@ -10,13 +10,33 @@ Point it at a folder of CSV and Excel files from your loggers. It recognises eac
 
 ## Features
 
-- **Scan folders of logfiles.** Each file is matched to a schema by its columns. Folder names become metadata tags, such as site and room.
+**Bring in your data**
+
+- **Scan folders of logfiles.** Each file is matched to a schema by its columns, and folder names become metadata tags, such as site and room. Built-in schemas cover UPAS, PurpleAir, LCM, Lascar and SUMs loggers.
 - **Import a single CSV or Excel file** without a schema. Column types are worked out for you, and identifier and sensor columns split the rows into sources.
-- **Edit source metadata** in a sortable, filterable table, or import and export it as CSV.
-- **Shape tables**: choose columns, filter, sort, calculate new columns, cast types, and aggregate by time window or calendar part.
-- **Plot**: line, scatter, box, bar, histogram, heatmap, paired and event plots, with grouping, panels and combined multi-plot figures. Box and bar plots can combine several category columns, and leave out or reorder categories. Export as PNG or SVG.
-- **Handle time zones properly**: each source keeps its own clock, and tables can show source-local time or UTC.
-- **Keep everything in one portable dataset file** (`.swb`), with every step undoable and saved views reusable on new data.
+- **Check and edit sources**: a sortable, filterable table of sources and their metadata, editable in place or as CSV, and a **summary** of the dataset (time span, monitors, measurements and logging intervals, size on disk) ready to copy into a methods section.
+
+**Shape tables**
+
+- Choose, filter and sort columns, cast types, map values from conditions, and **highlight** columns or the cells that meet a rule.
+- **Calculated columns** from expressions, checked and previewed as you type.
+- **Values over time**: running means and other running statistics over a length of time, changes between readings, cumulative sums and time integrals, along each source's timeline.
+- **Join a table** (such as households with their stove type, or sites with their coordinates) on a key column, and **match readings** from other monitors at about the same time, such as an outdoor monitor beside each indoor one.
+- **Aggregate** by group and time window, calendar part or **event** (each time a reading rises above a level), with means, quantiles, confidence intervals, completeness, and time-weighted means and time above a threshold.
+
+**Plot and map**
+
+- **Line, scatter, box, bar, histogram, heatmap, paired and event plots**, with grouping, panels, reference lines and fully styleable text, colours and markers. Scatter plots fit lines and report bias, MAE and RMSE, with a Bland–Altman view; box plots can be violins; histograms can be exceedance curves or cumulative distributions.
+- **Maps** of readings at their positions, as points, tracks or a grid of cells, coloured by a measurement, at true proportions with a scale bar, with **GeoJSON overlays** and a **background image**: a georeferenced image of your own, or a street map fetched from OpenStreetMap or your own tile server.
+- **Combined figures** that put several plots in a grid or on one set of axes, and **style presets** that give plots and figures the same look.
+
+**Keep, share and reproduce**
+
+- **One portable dataset file** (`.swb`) with the readings, metadata and every view, which opens on any computer without the original files.
+- Every change is an **undoable step**; saved views apply again to new data, and steps can be exported and applied to another dataset.
+- **Export** tables as CSV or Parquet (with typed columns, for Python and R), and plots and figures as PNG or SVG. The command line redraws a paper's tables and figures from the dataset.
+- **Handles time zones properly**: each source keeps its own clock, and tables show source-local time or UTC.
+- **Works offline.** Your data stays in your files; the app goes online only when you ask it to fetch a street map.
 - **Built-in help and a demo dataset**, with an example of every plot type.
 
 ## Download
@@ -49,11 +69,14 @@ Installers for Windows, macOS and Linux are on the [Releases page](https://githu
   - [Sources and metadata](help/sources.md)
   - [Tables](help/tables.md)
   - [Calculated columns](help/calculations.md)
+  - [Values over time](help/values-over-time.md)
+  - [Joining and matching data](help/combining.md)
+  - [Aggregation](help/aggregation.md)
   - [Time and time zones](help/time.md)
   - [Plots](help/plots.md)
   - [Plot types](help/plot-types.md)
+  - [Maps](help/maps.md)
   - [Panels and combined figures](help/panels-and-figures.md)
-  - [Aggregation](help/aggregation.md)
   - [Exports and saving](help/exports.md)
 - **Reference:** [`docs/reference.md`](docs/reference.md) describes every option, file format and setting in detail.
 
