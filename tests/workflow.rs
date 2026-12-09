@@ -731,7 +731,7 @@ fn schema_folder_matches_single_file_import_and_keeps_folder_tags() -> anyhow::R
     let config = Config::load(Path::new("demo/schemas"))?;
     let legacy = Config::load(Path::new("demo/schemas.toml"))?;
     assert_eq!(config.tag_levels, legacy.tag_levels);
-    assert_eq!(config.schemas.len(), 3);
+    assert_eq!(config.schemas.len(), 4);
     let schemas = |config: &Config| {
         let mut schemas = config.schemas.clone();
         schemas.sort_by(|a, b| a.id.cmp(&b.id));
@@ -739,7 +739,7 @@ fn schema_folder_matches_single_file_import_and_keeps_folder_tags() -> anyhow::R
     };
     assert_eq!(schemas(&config), schemas(&legacy));
     let revision = ingest::scan(Path::new("demo/logs"), cache.path(), &config)?;
-    assert_eq!(revision.sources.len(), 3);
+    assert_eq!(revision.sources.len(), 4);
     assert!(revision.issues.is_empty());
     assert!(revision
         .sources
@@ -747,7 +747,7 @@ fn schema_folder_matches_single_file_import_and_keeps_folder_tags() -> anyhow::R
         .all(|source| source.tags.contains_key("site")));
     // The demo SUMs schema is the bundled one, so it is used once.
     let combined = Config::for_scan(Some(Path::new("demo/schemas")), true)?;
-    assert_eq!(combined.schemas.len(), 2 + 7);
+    assert_eq!(combined.schemas.len(), 3 + 7);
     Ok(())
 }
 

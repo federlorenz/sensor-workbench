@@ -2185,7 +2185,12 @@ fn aggregations_give_standard_errors_and_confidence_intervals() -> anyhow::Resul
         Value::Record(number) => *number as f64,
         other => panic!("{other:?}"),
     };
-    for row in &rows {
+    // The walk's GPS logger has no particle monitor readings to aggregate.
+    assert_eq!(rows.last().map(|row| &row[1]), Some(&Value::Missing));
+    for row in rows
+        .iter()
+        .filter(|row| row[0] != Value::Text("walk".into()))
+    {
         let (mean, std, count, se, low, high) = (
             number(&row[1]),
             number(&row[2]),
@@ -2899,15 +2904,16 @@ fn calculations_are_previewed_before_they_are_added() -> anyhow::Result<()> {
     assert_eq!(preview.kind, ColumnKind::Number);
     assert_eq!(preview.rows.len(), 5);
     assert!(preview.context.is_some());
-    let climate_rows = revision
+    // Rows from the climate and GPS loggers have no particle monitor PM2.5.
+    let other_rows = revision
         .sources
         .iter()
-        .filter(|source| source.schema.id == "climate-monitor")
+        .filter(|source| source.schema.id != "particle-monitor")
         .flat_map(|source| &source.shards)
         .map(|shard| shard.rows)
         .sum::<usize>();
-    assert_eq!(preview.total, 960);
-    assert_eq!(preview.missing, climate_rows);
+    assert_eq!(preview.total, 1155);
+    assert_eq!(preview.missing, other_rows);
     // The first value is the first reading doubled.
     let (_, first) = &preview.rows[0];
     assert!(first.parse::<f64>().is_ok(), "{first}");

@@ -26,7 +26,7 @@ fn every_saved_plot_and_figure_is_drawn() -> Result<()> {
         rendered.skipped,
         [("Help: Edited table".to_owned(), "it has no plot".to_owned())]
     );
-    assert_eq!(rendered.written.len(), 13);
+    assert_eq!(rendered.written.len(), 14);
     assert!(rendered
         .written
         .contains(&folder.join("Help_ Figure grid.png")));
@@ -63,7 +63,7 @@ fn every_saved_plot_and_figure_is_drawn() -> Result<()> {
         ExportFormat::Svg,
         None,
     )?;
-    assert_eq!(svgs.written.len(), 13);
+    assert_eq!(svgs.written.len(), 14);
 
     // What cannot be drawn says why, and names the views there are.
     let error = |name: &str, file: &str| {

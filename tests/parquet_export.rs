@@ -34,7 +34,7 @@ fn exported_tables_keep_types_and_values() -> anyhow::Result<()> {
     let path = temp.path().join("table.parquet");
     index.export_parquet(workspace, &revision, &path)?;
     let frame = ParquetReader::new(std::fs::File::open(&path)?).finish()?;
-    assert_eq!(frame.height(), 960);
+    assert_eq!(frame.height(), 1155);
     let types: Vec<DataType> = frame.dtypes();
     assert_eq!(
         types,

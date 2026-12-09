@@ -77,3 +77,27 @@ source = "cooking"
 kind = "number"
 optional = true
 simplified_view = true
+
+# A walk with a portable monitor that logs its GPS position with each reading.
+[[schemas]]
+id = "gps-logger"
+version = 1
+timestamp = "time"
+
+[[schemas.fields]]
+name = "Latitude"
+source = "latitude"
+kind = "number"
+unit = "°"
+
+[[schemas.fields]]
+name = "Longitude"
+source = "longitude"
+kind = "number"
+unit = "°"
+
+[[schemas.fields]]
+name = "PM2.5"
+source = "pm2_5"
+kind = "number"
+unit = "µg/m³"

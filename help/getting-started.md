@@ -23,7 +23,7 @@ Sensor Workbench is for folders of sensor logfiles: CSV and Excel files from log
 
 ## Try it on the demo
 
-The app has a small demo built in: particle monitors logging PM2.5 and temperature every 3 minutes at two sites for a day, and a climate logger at the first site in an Excel workbook. The particle monitors show a daily rise and fall, a short evening peak at both sites, and site-b running a little higher. The demo comes with a saved view for each plot type and two combined figures, and the buttons on these pages open them.
+The app has a small demo built in: particle monitors logging PM2.5 and temperature every 3 minutes at two sites for a day, a climate logger at the first site in an Excel workbook, and a 50-minute walk around a park with a portable monitor that logs its GPS position every 15 seconds. The particle monitors show a daily rise and fall, a short evening peak at both sites, and site-b running a little higher. The demo comes with a saved view for each plot type and two combined figures, and the buttons on these pages open them.
 
 [[demo: Help: PM2.5 by site]]
 
