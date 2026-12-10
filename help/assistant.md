@@ -36,6 +36,23 @@ When a step does not fit, or the reply cannot be read, **Copy problems** copies 
 - **Local server (OpenAI-compatible)**: a model running on your computer, or on a server you trust, through llama.cpp's server, Ollama, LM Studio or another server that answers as OpenAI's API does. Give its **Address** (the buttons fill in each one's usual address) and the **Model**'s name as the server lists it. Nothing leaves the computer the server runs on.
 - **Anthropic API**: Claude models, with an API key. Give the **Model**'s name, and the key in an environment variable named under **API key** (such as `ANTHROPIC_API_KEY`), or for this session only. The app never saves keys.
 
+### Models on this computer
+
+With **Local server** chosen, **Models on this computer** offers three models, chosen for writing steps on an ordinary computer, without a graphics card:
+
+| Model | Download | Memory | |
+|---|---:|---:|---|
+| Qwen3.5 4B | 2.7 GB | about 4 GB | small and quick: a first try |
+| Gemma 4 26B-A4B | 16 GB | about 17 GB | a mixture of experts, fast on a CPU |
+| Qwen3.6 35B-A3B | 21 GB | about 22 GB | a mixture of experts, the strongest of the three |
+
+- **Download** fetches the model from Hugging Face, and the first time llama.cpp's server from its releases on GitHub. A download that stops carries on where it left off with **Resume**, and the model is checked against the checksum Hugging Face gives.
+- **Use** starts llama.cpp's server with the model, with a long enough context and with thinking turned off, and connects the Assistant to it. Loading takes from seconds to minutes. The model stays in memory until **Stop**, or until the app closes, and the server stops with the app.
+- Once a model is chosen, the Assistant section offers **Start** after the app opens again, to load it before asking.
+- **Delete…** removes a model's files.
+
+They are kept in a `local-models` folder in the app's data folder, shown below the list. On a computer without a graphics card the first request reads the whole prompt and takes minutes; later ones reuse its fixed part and take one or two.
+
 Other settings:
 
 - **Corrections**: how many times a reply that does not fit is sent back (2 by default).

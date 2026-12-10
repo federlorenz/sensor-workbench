@@ -431,6 +431,7 @@ mod dataset_dialogs;
 mod exports;
 mod help;
 mod import_form;
+mod local_models_panel;
 mod main_window;
 mod plot_controls;
 mod plot_display;
@@ -606,6 +607,8 @@ struct Desktop {
     preset_form: style_presets::PresetForm,
     show_memory_settings: bool,
     show_assistant_settings: bool,
+    /// Models on this computer, and the server running one.
+    local_models: local_models_panel::LocalModels,
     /// An API key for the assistant's model, kept only while the app runs.
     assistant_key: String,
     /// Whether a view's next step to redo fits, for its history and the
@@ -785,6 +788,7 @@ impl Default for Desktop {
             preset_form: Default::default(),
             show_memory_settings: false,
             show_assistant_settings: false,
+            local_models: Default::default(),
             assistant_key: String::new(),
             redo_check: Default::default(),
             insert_steps: false,
@@ -1642,9 +1646,15 @@ fn browsable_path_input(
 }
 
 impl eframe::App for Desktop {
+    /// A local model's server stops with the app.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.local_models = Default::default();
+    }
+
     fn update(&mut self, ctx: &egui::Context, parent: &mut eframe::Frame) {
         self.poll_scan_progress();
         self.poll();
+        self.poll_local_models();
         if self.job.is_none() {
             // A save that ended otherwise than saved leaves nothing to resume.
             self.saving_form = None;
