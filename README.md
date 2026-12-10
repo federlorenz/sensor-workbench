@@ -118,9 +118,11 @@ sensor-workbench render <dataset.swb> "<saved view>" <figure.png|svg> [--dpi N]
 sensor-workbench render-all <dataset.swb> <folder> [--svg] [--dpi N]
 sensor-workbench summary <dataset.swb>
 sensor-workbench propose <sample.csv> <timestamp-column>
+sensor-workbench eval-prompts <set.toml> <folder>
+sensor-workbench eval-score <set.toml> <folder>|--answers [report.md]
 ```
 
-`render` draws a saved view's plot, or a saved combined figure, exactly as the app's **Export** does. `render-all` draws every one into a folder, each file named after its view. Together with `apply-steps`, a script can rebuild a paper's tables and figures from the dataset. `summary` prints what the dataset holds: time span, monitors and schemas, measurements with units and logging intervals, and size on disk.
+`render` draws a saved view's plot, or a saved combined figure, exactly as the app's **Export** does. `render-all` draws every one into a folder, each file named after its view. Together with `apply-steps`, a script can rebuild a paper's tables and figures from the dataset. `summary` prints what the dataset holds: time span, monitors and schemas, measurements with units and logging intervals, and size on disk. `eval-prompts` and `eval-score` try a chat assistant on a set of requests and score its replies; see [`docs/assistant-eval.md`](docs/assistant-eval.md).
 
 See the [reference](docs/reference.md#command-line) for all commands.
 
