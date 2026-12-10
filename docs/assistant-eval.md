@@ -52,6 +52,18 @@ judges each reply and writes a Markdown report: a table by category of how many 
 
 ## Asking a model from the command line
 
+The app's own local models (see the help on asking an assistant) can be downloaded, listed and served from the command line too:
+
+```bash
+sensor-workbench models                        # the models, and which are downloaded
+sensor-workbench models download qwen3.5-4b    # or gemma4-26b-a4b, qwen3.6-35b-a3b, all
+sensor-workbench models serve qwen3.5-4b       # serve one until Ctrl+C
+sensor-workbench models remove qwen3.5-4b
+sensor-workbench eval-run eval/demo.toml runs/qwen4b --local qwen3.5-4b
+```
+
+`--local ID` starts the model's server for the run, and stops it after. For any other server, or Anthropic's API:
+
 ```bash
 sensor-workbench eval-run eval/demo.toml runs/my-model --url http://localhost:8080/v1 --model my-model
 sensor-workbench eval-run eval/demo.toml runs/claude --anthropic --model MODEL-NAME

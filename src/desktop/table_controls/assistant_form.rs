@@ -40,6 +40,8 @@ pub(super) struct ModelAccess<'a> {
     pub connection: &'a Connection,
     pub key: Option<String>,
     pub style: PromptStyle,
+    /// Whether a local model the app serves is ready.
+    pub local: &'a super::super::local_models_panel::LocalStatus,
 }
 
 struct Asking {
@@ -70,6 +72,8 @@ pub(super) enum Outcome {
     Apply(Vec<TableEdit>),
     /// Go back to just after this many steps.
     UndoTo(usize),
+    /// Start the server with the chosen local model.
+    StartLocal(&'static sensor_workbench::local_models::LocalModel),
 }
 
 impl AssistantForm {
@@ -189,6 +193,10 @@ impl AssistantForm {
         access: Option<ModelAccess>,
         idle: bool,
     ) -> Option<Outcome> {
+        use super::super::local_models_panel::LocalStatus;
+        let local = access
+            .as_ref()
+            .map_or(&LocalStatus::None, |access| access.local);
         let mut outcome = self.collect_answer(view);
         ui.label("Request");
         ui.add(
@@ -214,6 +222,28 @@ impl AssistantForm {
                             "Stopped waiting for the model's answer.".into(),
                             false,
                         ));
+                    }
+                }
+                (Some(_), None) if matches!(local, LocalStatus::Starting(_)) => {
+                    ui.spinner();
+                    if let LocalStatus::Starting(model) = local {
+                        ui.label(format!("Starting {}…", model.name));
+                    }
+                }
+                (Some(_), None) if matches!(local, LocalStatus::Stopped(_)) => {
+                    if let LocalStatus::Stopped(model) = local {
+                        if ui
+                            .button(format!("Start {}", model.name))
+                            .on_hover_text(format!(
+                                "Load {} into memory (about {:.0} GB) to ask it; it stays \
+                                 there until you stop it in Settings → Assistant… or close \
+                                 the app",
+                                model.name, model.size_gb
+                            ))
+                            .clicked()
+                        {
+                            outcome = Some(Outcome::StartLocal(model));
+                        }
                     }
                 }
                 (Some(access), None) => {

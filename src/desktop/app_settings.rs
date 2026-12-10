@@ -29,6 +29,9 @@ pub(super) struct AssistantSettings {
     /// Send the compact prompt, without the plot's styling sections, for
     /// models with little room.
     pub compact_prompt: bool,
+    /// The local model the app serves, when the connection is to it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub local_model: String,
 }
 
 impl AssistantSettings {
@@ -99,20 +102,7 @@ impl AppSettings {
     /// macOS, and `sensor-workbench` in `$XDG_DATA_HOME` (`~/.local/share`)
     /// elsewhere.
     pub fn data_folder() -> Option<PathBuf> {
-        let env = |name| std::env::var_os(name).map(PathBuf::from);
-        if let Some(path) = env("SENSOR_WORKBENCH_DATA") {
-            return Some(path);
-        }
-        Some(if cfg!(target_os = "windows") {
-            env("LOCALAPPDATA")?.join("Sensor Workbench")
-        } else if cfg!(target_os = "macos") {
-            env("HOME")?.join("Library/Application Support/Sensor Workbench")
-        } else {
-            env("XDG_DATA_HOME")
-                .filter(|path| path.is_absolute())
-                .or_else(|| env("HOME").map(|home| home.join(".local/share")))?
-                .join("sensor-workbench")
-        })
+        sensor_workbench::data_folder()
     }
 
     /// Where files the user saves are suggested: their Documents folder,

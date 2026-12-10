@@ -1250,6 +1250,7 @@ impl Desktop {
     }
 
     pub(super) fn table_sidebar(&mut self, ui: &mut egui::Ui) {
+        let local_status = self.local_status();
         let Some(state) = self.active_table_state() else {
             return;
         };
@@ -1302,6 +1303,7 @@ impl Desktop {
                         .filter(|key| !key.is_empty())
                         .or_else(|| assistant_settings.connection.key_from_environment()),
                     style: assistant_settings.style(),
+                    local: &local_status,
                 });
         let mut assistant_outcome = None;
         let mut action = None;
@@ -1954,6 +1956,11 @@ impl Desktop {
                 if let Err(error) = self.apply_proposal(view, steps) {
                     self.show_error(error);
                 }
+                return;
+            }
+            Some(assistant_form::Outcome::StartLocal(model)) => {
+                let ctx = ui.ctx().clone();
+                self.run_local_action(&ctx, super::local_models_panel::LocalAction::Use(model));
                 return;
             }
             Some(assistant_form::Outcome::UndoTo(position)) => {

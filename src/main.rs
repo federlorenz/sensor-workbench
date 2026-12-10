@@ -220,6 +220,7 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        [command, rest @ ..] if command == "models" => local_models_command(rest),
         [command, set, folder, flags @ ..] if command == "eval-run" => {
             use sensor_workbench::assistant::{
                 connection::{Connection, Provider},
@@ -228,6 +229,7 @@ fn main() -> Result<()> {
             let mut connection = Connection::default();
             let mut style = PromptStyle::default();
             let mut again = false;
+            let mut local = None;
             let mut flags = flags.iter();
             while let Some(flag) = flags.next() {
                 let mut value = || flags.next().with_context(|| format!("{flag} needs a value"));
@@ -236,6 +238,12 @@ fn main() -> Result<()> {
                     "--url" => connection.url = value()?.clone(),
                     "--key-variable" => connection.key_variable = value()?.clone(),
                     "--anthropic" => connection.provider = Provider::Anthropic,
+                    "--local" => {
+                        let id = value()?;
+                        local = Some(sensor_workbench::local_models::model(id).with_context(|| {
+                            format!("No local model {id}; `sensor-workbench models` lists them")
+                        })?);
+                    }
                     "--no-constrain" => connection.constrain = false,
                     "--again" => again = true,
                     "--corrections" => {
@@ -256,7 +264,26 @@ fn main() -> Result<()> {
                     _ => bail!("Unknown option {flag} for eval-run"),
                 }
             }
-            ensure!(connection.is_set(), "Name the model with --model");
+            // A local model is served for the run, and stopped after it.
+            let _server = match local {
+                Some(model) => {
+                    let store = sensor_workbench::local_models::Store::default_store()
+                        .context("There is no folder for the app's data")?;
+                    eprintln!("Starting {} …", model.name);
+                    let server = sensor_workbench::local_models::Server::start(
+                        &store,
+                        model,
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )
+                    .with_context(|| {
+                        format!("Download it first: sensor-workbench models download {}", model.id)
+                    })?;
+                    connection = server.connection(&connection);
+                    Some(server)
+                }
+                None => None,
+            };
+            ensure!(connection.is_set(), "Name the model with --model, or use --local ID");
             if connection.provider == Provider::OpenAiCompatible {
                 ensure!(!connection.url.is_empty(), "Give the server's address with --url, such as http://localhost:8080/v1");
             } else if connection.key_variable.is_empty() {
@@ -329,6 +356,104 @@ fn main() -> Result<()> {
             print!("{}", ingest::propose(Path::new(sample), timestamp, Vec::new(), None, ',')?);
             Ok(())
         }
-        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER [--prompt full|bare|compact] | eval-score SET.toml FOLDER|--answers [REPORT.md] | eval-run SET.toml FOLDER --model NAME (--url URL | --anthropic) [--key-variable VAR] [--prompt STYLE] [--corrections N] [--timeout SECONDS] [--no-constrain] [--again]]"),
+        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER [--prompt full|bare|compact] | eval-score SET.toml FOLDER|--answers [REPORT.md] | models [download ID|all | remove ID | serve ID] | eval-run SET.toml FOLDER (--local ID | --model NAME (--url URL | --anthropic)) [--key-variable VAR] [--prompt STYLE] [--corrections N] [--timeout SECONDS] [--no-constrain] [--again]]"),
+    }
+}
+
+/// `models`: list, download, remove or serve the local models.
+fn local_models_command(arguments: &[String]) -> Result<()> {
+    use sensor_workbench::local_models::{
+        self, ModelState, Progress, Server, Sources, Store, MODELS,
+    };
+    use std::{io::Write, sync::atomic::AtomicBool};
+    let store = Store::default_store().context("There is no folder for the app's data")?;
+    let pick = |id: &str| {
+        local_models::model(id)
+            .with_context(|| format!("No local model {id}; `sensor-workbench models` lists them"))
+    };
+    let cancel = AtomicBool::new(false);
+    let mut show = |progress: Progress| {
+        let gb = |bytes: u64| bytes as f64 / 1e9;
+        match progress.total {
+            Some(total) if total > 0 => eprint!(
+                "\r{}: {:.2} of {:.2} GB ({:.0}%)   ",
+                progress.stage,
+                gb(progress.done),
+                gb(total),
+                100.0 * progress.done as f64 / total as f64
+            ),
+            _ => eprint!("\r{} …   ", progress.stage),
+        }
+        let _ = std::io::stderr().flush();
+    };
+    match arguments {
+        [] => {
+            println!("Local models, kept in {}:", store.folder.display());
+            for model in &MODELS {
+                let state = match store.state(model) {
+                    ModelState::Missing => "not downloaded".to_owned(),
+                    ModelState::Partial(bytes) => {
+                        format!("{:.1} GB downloaded so far", bytes as f64 / 1e9)
+                    }
+                    ModelState::Ready(_, bytes) => {
+                        format!("downloaded, {:.1} GB", bytes as f64 / 1e9)
+                    }
+                };
+                println!(
+                    "  {:<16} {} (about {} GB): {state}",
+                    model.id, model.name, model.size_gb
+                );
+                println!("  {:<16} {}", "", model.about);
+            }
+            match store.runtime() {
+                Some((_, release)) => println!("llama.cpp's server: {release}"),
+                None => println!("llama.cpp's server: downloaded with the first model"),
+            }
+            Ok(())
+        }
+        [command, id] if command == "download" => {
+            let models: Vec<_> = if id == "all" {
+                MODELS.iter().collect()
+            } else {
+                vec![pick(id)?]
+            };
+            let sources = Sources::default();
+            // The progress line ends before anything else is said.
+            let result = store.install_runtime(&sources, &mut show, &cancel);
+            eprintln!();
+            result?;
+            for model in models {
+                let result = store.download_model(model, &sources, &mut show, &cancel);
+                eprintln!();
+                result?;
+                println!("{} is downloaded.", model.name);
+            }
+            Ok(())
+        }
+        [command, id] if command == "remove" => {
+            let model = pick(id)?;
+            store.remove(model)?;
+            println!("Deleted {}.", model.name);
+            Ok(())
+        }
+        [command, id] if command == "serve" => {
+            let model = pick(id)?;
+            eprintln!("Starting {} …", model.name);
+            let mut server = Server::start(&store, model, &cancel).with_context(|| {
+                format!(
+                    "Download it first: sensor-workbench models download {}",
+                    model.id
+                )
+            })?;
+            println!(
+                "Serving {} at http://127.0.0.1:{}/v1 as model {}. Press Ctrl+C to stop.",
+                model.name, server.port, model.id
+            );
+            while server.is_running() {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            bail!("The server stopped:\n{}", server.log_tail())
+        }
+        _ => bail!("Use: sensor-workbench models [download ID|all | remove ID | serve ID]"),
     }
 }
