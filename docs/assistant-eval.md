@@ -50,6 +50,22 @@ judges each reply and writes a Markdown report: a table by category of how many 
 
 `eval-score eval/demo.toml --answers` scores the set's own answers, which are all correct for a set that works. The tests run this, so a change to the app that breaks an answer is found.
 
+## Prompt styles
+
+`--prompt STYLE` after the folder writes the prompts in another style, to see what helps an assistant:
+
+| Style | What it holds | Size (demo) |
+|---|---|---:|
+| `full` (the default, and what the app copies) | the whole format of the steps with a description of each step and setting, and a guide to how steps work: the order they apply in, how values and datetimes are written, the columns an aggregation leaves, and that a plot step replaces its section | about 58,000 characters |
+| `compact` | as `full`, without the plot's styling sections (style, look, legend, visual and canvas) | about 45,000 |
+| `bare` | the whole format without its descriptions or the guide: what a schema alone tells an assistant | about 32,000 |
+
+Every style has the instructions, the examples, the help on calculated columns and the view's context. A character is roughly a quarter of a token, so the full prompt is about 15,000 tokens. Score each style's replies into its own folder to compare them:
+
+```bash
+sensor-workbench eval-prompts eval/demo.toml replies-compact --prompt compact
+```
+
 ## A set for your own data
 
 Copy `eval/demo.toml`, and set `dataset` to the path of a saved dataset (`.swb`), relative to the set's file. Write the requests you would make of it in your own words, and the answers as JSON steps. To write an answer, make the view in the app, export its steps (**History → Export steps…**) and copy the `steps` list from the file. Check the set with `eval-score YOUR-SET.toml --answers` before trying assistants on it.

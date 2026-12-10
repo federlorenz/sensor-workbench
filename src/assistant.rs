@@ -58,7 +58,160 @@ const LISTED_VALUES: usize = 12;
 /// Instructions, the reply format and the view's context, ready to give to
 /// an assistant with the user's request.
 pub fn prompt(revision: &Revision, history: &TableHistory, request: &str) -> Result<String> {
-    let format = serde_json::to_string(&reply_format())?;
+    prompt_in_style(revision, history, request, PromptStyle::default())
+}
+
+/// How much of the reply format a prompt explains, to compare what helps
+/// assistants.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromptStyle {
+    /// The whole format with its descriptions, and a guide to how steps
+    /// work. The app copies this one.
+    #[default]
+    Full,
+    /// The whole format, without its descriptions or the guide: what a
+    /// schema alone tells an assistant.
+    Bare,
+    /// The format without the plot's styling sections (style, look,
+    /// legend, visual and canvas), with descriptions and the guide: about a
+    /// fifth shorter, for models with little room.
+    Compact,
+}
+
+impl PromptStyle {
+    pub const ALL: [Self; 3] = [Self::Full, Self::Bare, Self::Compact];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Bare => "bare",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.name() == name)
+    }
+}
+
+/// The plot sections a compact prompt leaves out: how the plot looks, not
+/// what it shows.
+const STYLING_SECTIONS: [&str; 5] = ["style", "look", "legend", "visual", "canvas"];
+
+/// The reply format as a prompt in `style` gives it.
+pub fn reply_format_in_style(style: PromptStyle) -> serde_json::Value {
+    let mut format = reply_format();
+    match style {
+        PromptStyle::Full => {}
+        PromptStyle::Bare => strip_descriptions(&mut format),
+        PromptStyle::Compact => {
+            if let Some(serde_json::Value::Array(sections)) =
+                format.pointer_mut("/$defs/PlotEdit/oneOf")
+            {
+                sections.retain(|section| {
+                    section
+                        .pointer("/properties/section/const")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|name| !STYLING_SECTIONS.contains(&name))
+                });
+            }
+            prune_definitions(&mut format);
+        }
+    }
+    format
+}
+
+fn strip_descriptions(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            object.remove("description");
+            object.values_mut().for_each(strip_descriptions);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_descriptions),
+        _ => {}
+    }
+}
+
+/// Remove the definitions nothing refers to any more.
+fn prune_definitions(format: &mut serde_json::Value) {
+    fn references(value: &serde_json::Value, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(object) => {
+                if let Some(serde_json::Value::String(target)) = object.get("$ref") {
+                    if let Some(name) = target.strip_prefix("#/$defs/") {
+                        found.push(name.to_owned());
+                    }
+                }
+                object.values().for_each(|value| references(value, found));
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|value| references(value, found))
+            }
+            _ => {}
+        }
+    }
+    let Some(definitions) = format.get("$defs").cloned() else {
+        return;
+    };
+    let mut root = format.clone();
+    if let Some(object) = root.as_object_mut() {
+        object.remove("$defs");
+    }
+    let mut reached = BTreeSet::new();
+    let mut pending = Vec::new();
+    references(&root, &mut pending);
+    while let Some(name) = pending.pop() {
+        if reached.insert(name.clone()) {
+            if let Some(definition) = definitions.get(&name) {
+                references(definition, &mut pending);
+            }
+        }
+    }
+    if let Some(serde_json::Value::Object(definitions)) = format.get_mut("$defs") {
+        definitions.retain(|name, _| reached.contains(name));
+    }
+}
+
+/// How steps work, beyond what the format's descriptions say.
+const GUIDE: &str = "\
+- Steps apply in order, each to the table the steps before it made. The \
+view's current steps are listed under \"Steps so far\"; yours are added \
+after them.
+- Name columns exactly as they are listed under \"Columns\", or as your own \
+steps name them. A new column's name must differ from every other column's.
+- Values are written with their type: {\"Text\": \"site-a\"}, \
+{\"Number\": 15.0}, {\"Bool\": true}, {\"Timestamp\": 1767657600000}, \
+{\"Duration\": 3600000}, or \"Missing\" for a blank. A condition's value \
+must have its column's type.
+- Datetimes are milliseconds since 1970-01-01 00:00 on the table's clock: \
+when the table shows each source's local time, write local dates and times \
+as if they were UTC. Durations are in milliseconds.
+- An aggregate step replaces the table with its summary, whose only columns \
+are the group_by columns, then window_start (with time windows), \
+event_start, event_end and event_duration (with events) and the calendar \
+parts (such as hour_of_day), then <value column>_<statistic> for each value \
+column and statistic, such as particle-monitor_PM2.5_mean. The steps after \
+it, plots included, use these names. Give it the table's time basis.
+- A plot step sets one section of the plot's settings and replaces that \
+whole section. The plot draws the table's rows, after its filters and \
+aggregation, so filter or aggregate the table to change what is drawn.
+- Do only what the request asks for. Settings you leave out take their \
+defaults.
+";
+
+/// Instructions, the reply format in `style`, examples and the view's
+/// context, ready to give to an assistant with the user's request.
+pub fn prompt_in_style(
+    revision: &Revision,
+    history: &TableHistory,
+    request: &str,
+    style: PromptStyle,
+) -> Result<String> {
+    let format = serde_json::to_string(&reply_format_in_style(style))?;
+    let guide = match style {
+        PromptStyle::Bare => String::new(),
+        _ => format!("# How steps work\n\n{GUIDE}\n"),
+    };
     Ok(format!(
         "You set up tables and plots in Sensor Workbench, an app for sensor \
          logfiles, by proposing steps for one of its views. The app checks \
@@ -77,6 +230,7 @@ pub fn prompt(revision: &Revision, history: &TableHistory, request: &str) -> Res
          \n\
          {format}\n\
          \n\
+         {guide}\
          # Examples\n\
          \n\
          {}\n\
@@ -235,8 +389,8 @@ fn table_section(
             _ => "Full View (one column for each schema's field)",
         },
         match settings.time_basis {
-            TimeBasis::Utc => "UTC",
-            _ => "each source's local time",
+            TimeBasis::Utc => "UTC (time basis \"utc\")",
+            _ => "each source's local time (time basis \"source_local\")",
         }
     ));
     // Metadata values, from the sources, for the columns that hold them.

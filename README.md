@@ -118,7 +118,7 @@ sensor-workbench render <dataset.swb> "<saved view>" <figure.png|svg> [--dpi N]
 sensor-workbench render-all <dataset.swb> <folder> [--svg] [--dpi N]
 sensor-workbench summary <dataset.swb>
 sensor-workbench propose <sample.csv> <timestamp-column>
-sensor-workbench eval-prompts <set.toml> <folder>
+sensor-workbench eval-prompts <set.toml> <folder> [--prompt full|compact|bare]
 sensor-workbench eval-score <set.toml> <folder>|--answers [report.md]
 ```
 

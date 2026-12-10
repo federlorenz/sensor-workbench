@@ -167,3 +167,69 @@ fn the_prompt_describes_the_view_and_its_examples_apply_to_the_demo() -> anyhow:
     }
     Ok(())
 }
+
+#[test]
+fn prompts_come_in_styles_that_explain_more_or_less() -> anyhow::Result<()> {
+    use assistant::PromptStyle;
+    let temp = tempfile::tempdir()?;
+    let (_document, revision) = demo::open(temp.path())?;
+    let history = TableHistory::new(TableLayout::Full);
+    let prompts: Vec<String> = PromptStyle::ALL
+        .iter()
+        .map(|style| assistant::prompt_in_style(&revision, &history, "Hourly means", *style))
+        .collect::<anyhow::Result<_>>()?;
+    let [full, bare, compact] = &prompts[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        *full,
+        assistant::prompt(&revision, &history, "Hourly means")?
+    );
+    assert!(compact.len() < full.len() && bare.len() < compact.len());
+
+    // The full format describes the steps, and the guide says what the
+    // schema cannot, such as the columns an aggregation leaves.
+    assert!(full.contains("# How steps work") && compact.contains("# How steps work"));
+    assert!(full.contains("then <value column>_<statistic> for each value"));
+    assert!(full.contains("Summarise the table by group and time window"));
+    assert!(full.contains("(time basis \"source_local\")"));
+    // The bare one has the schema alone.
+    assert!(!bare.contains("# How steps work") && !bare.contains("\"description\""));
+
+    for style in PromptStyle::ALL {
+        let format = assistant::reply_format_in_style(style);
+        let text = serde_json::to_string(&format)?;
+        // What only the app makes is not offered.
+        for hidden in ["map_background", "map_overlays", "\"Join\"", "JoinTable"] {
+            assert!(!text.contains(hidden), "{style:?}: {hidden}");
+        }
+        // Every definition referred to is there, and every one is used.
+        let definitions = format["$defs"].as_object().unwrap();
+        for (name, _) in definitions {
+            assert!(
+                text.contains(&format!("\"#/$defs/{name}\"")),
+                "{style:?}: {name} unused"
+            );
+        }
+        for reference in text.split("\"#/$defs/").skip(1) {
+            let name = reference.split('"').next().unwrap();
+            assert!(definitions.contains_key(name), "{style:?}: {name} missing");
+        }
+        let sections: Vec<_> = format["$defs"]["PlotEdit"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|section| section["properties"]["section"]["const"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            sections.contains(&"style"),
+            style != PromptStyle::Compact,
+            "{style:?}"
+        );
+        assert!(sections.contains(&"components") && sections.contains(&"general"));
+    }
+    // A reply with a step left out of the format still reads.
+    let removal = assistant::parse_reply(r#"[{"operation":"remove_filter","index":0}]"#)?;
+    assert_eq!(removal.steps.len(), 1);
+    Ok(())
+}

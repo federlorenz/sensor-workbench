@@ -661,13 +661,20 @@ pub fn append_scan(
     Ok(revision)
 }
 
+/// A value in a table, written with its type, such as `{"Text": "site-a"}`
+/// or `{"Number": 15.0}`.
 #[derive(Clone, Debug, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub enum Value {
+    /// A blank.
     Missing,
     Number(f64),
     Bool(bool),
     Text(String),
+    /// A date and time, in milliseconds since 1970-01-01 00:00, on the
+    /// table's clock: with each source's local time, the local date and time
+    /// counted as if it were UTC.
     Timestamp(i64),
+    /// A whole number, such as a count.
     Record(i64),
     /// A length of time in milliseconds, such as the time since a source's
     /// first reading. It can be negative.
@@ -733,28 +740,46 @@ impl PartialEq for Value {
 
 impl Eq for Value {}
 
+/// A test of one value, such as `{"Gt": {"Number": 15.0}}`. The value
+/// compared must have the column's type. Apart from IsMissing, Range and
+/// Negated, a blank never meets a condition.
 #[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, schemars::JsonSchema)]
 pub enum Condition {
+    /// Equal to.
     Eq(Value),
+    /// Not equal to.
     Ne(Value),
+    /// Less than.
     Lt(Value),
+    /// Less than or equal to.
     Le(Value),
+    /// Greater than.
     Gt(Value),
+    /// Greater than or equal to.
     Ge(Value),
+    /// Equal to one of these.
     In(Vec<Value>),
-    Categories {
-        hidden: BTreeSet<Value>,
-    },
+    /// Any value but these.
+    Categories { hidden: BTreeSet<Value> },
+    /// From `min` to `max`, both included; a null bound is open.
     Range {
         min: Option<Value>,
         max: Option<Value>,
+        /// Whether blanks meet the condition.
         include_missing: bool,
+        /// Compare datetimes by time of day only: the bounds are then
+        /// timestamps from 0 (midnight) to 86 400 000 (the next midnight).
         time_only: bool,
     },
+    /// Text matching a regular expression, case-sensitively.
     Regex(String),
+    /// One of these values.
     SelectedCategories(BTreeSet<Value>),
+    /// The opposite of a condition.
     Negated(Box<Condition>),
+    /// A blank.
     IsMissing,
+    /// Not a blank.
     IsPresent,
 }
 

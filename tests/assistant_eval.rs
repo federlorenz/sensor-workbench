@@ -29,7 +29,7 @@ fn the_sets_own_answers_are_correct() -> anyhow::Result<()> {
         assert_eq!(outcome.verdict, Verdict::Correct, "{outcome:?}");
     }
     // Every request has a prompt that ends with it.
-    let prompts = eval::prompts(&set, &dataset.revision)?;
+    let prompts = eval::prompts(&set, &dataset.revision, Default::default())?;
     assert_eq!(prompts.len(), set.cases.len());
     for ((id, prompt), case) in prompts.iter().zip(&set.cases) {
         assert_eq!(*id, case.id);
