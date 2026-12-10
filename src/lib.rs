@@ -1,3 +1,4 @@
+pub mod assistant;
 mod cadence;
 pub mod calculated;
 pub mod colormap;

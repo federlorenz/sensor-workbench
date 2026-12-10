@@ -23,6 +23,7 @@ The left sidebar's sections each change the table and record a step when you pre
 - **Filters**: keep or remove rows.
 - **Sort**: by one column, rising or falling.
 - **Highlights**: colour a column, or only its cells that meet a rule. See below.
+- **Assistant**: steps proposed by a chat assistant, checked before they apply. See **Asking an assistant for steps**.
 
 Steps apply in the order they were added, each to the table the steps before it made: a filter before an aggregation leaves readings out of it, and one after it removes whole groups.
 

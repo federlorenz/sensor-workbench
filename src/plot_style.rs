@@ -51,6 +51,20 @@ impl Serialize for Color {
     }
 }
 
+impl schemars::JsonSchema for Color {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Color".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+            "description": "A colour such as #1f77b4, with optional alpha digits."
+        })
+    }
+}
+
 impl<'de> Deserialize<'de> for Color {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
@@ -82,6 +96,21 @@ impl Serialize for Width {
     }
 }
 
+impl schemars::JsonSchema for Width {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Width".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "number",
+            "minimum": 0.1,
+            "maximum": 20.0,
+            "description": "A line width in pixels."
+        })
+    }
+}
+
 impl<'de> Deserialize<'de> for Width {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(Self::from_pixels(f64::deserialize(deserializer)?))
@@ -91,7 +120,7 @@ impl<'de> Deserialize<'de> for Width {
 macro_rules! choice {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
         #[serde(rename_all = "snake_case")]
         pub enum $name {
             #[default]
@@ -227,7 +256,7 @@ choice! {
 /// How a series' marks look: its line, markers or filled shapes, and its
 /// legend entry. Unset, each takes the setting for all series, then the
 /// plot type's own.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct SeriesLook {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,7 +303,7 @@ impl SeriesLook {
 
 /// How the series look: a palette and settings for all of them, and each
 /// series' own, by its automatic legend name.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct SeriesStyle {
     #[serde(skip_serializing_if = "is_default")]
@@ -329,7 +358,7 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 
 /// How a piece of text looks. Unset, the font and colour are those of all
 /// text and the size is the component's own.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct TextLook {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -350,7 +379,7 @@ impl TextLook {
 
 /// How a line looks. Unset, it keeps the component's own colour, width and
 /// dash.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct LineLook {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,7 +393,7 @@ pub struct LineLook {
 /// How numbers on an axis are written. Unset, they are rounded to what
 /// tells the ticks apart, with large and small numbers in scientific
 /// notation.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct NumberFormat {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -496,7 +525,7 @@ pub fn unescape(text: &str) -> String {
 }
 
 /// An axis: its line, tick marks, tick labels and title.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct AxisStyle {
     #[serde(skip_serializing_if = "is_default")]
@@ -542,7 +571,7 @@ impl AxisStyle {
     pub const TICK_LENGTH: std::ops::RangeInclusive<u32> = 0..=30;
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct CanvasStyle {
     /// The whole figure's background.
@@ -560,7 +589,7 @@ pub struct CanvasStyle {
 }
 
 /// The font and colour of all text, unless a piece of text sets its own.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct BaseText {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -569,7 +598,7 @@ pub struct BaseText {
     pub color: Option<Color>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct TitleStyle {
     /// The plot's title; empty for none.
@@ -579,7 +608,7 @@ pub struct TitleStyle {
     pub look: TextLook,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct LegendStyle {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -599,7 +628,7 @@ impl LegendStyle {
 
 /// A marker that is not a series' own, such as a box's outliers: its edge,
 /// fill, shape and size.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PointLook {
     /// The edge's colour.
@@ -616,7 +645,7 @@ pub struct PointLook {
 }
 
 /// A box plot's parts besides the box itself, which takes its series' style.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct BoxStyle {
     /// The whiskers and their caps.
@@ -632,7 +661,7 @@ pub struct BoxStyle {
 
 /// A scatter plot's lines besides its points, and the summary of its fits.
 /// A fit or agreement line left without a colour takes its series'.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ScatterStyle {
     #[serde(skip_serializing_if = "is_default")]
@@ -651,7 +680,7 @@ pub struct ScatterStyle {
 }
 
 /// A heatmap's colour bar: its frame and ticks, labels and title.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ColorBarStyle {
     #[serde(skip_serializing_if = "is_default")]
@@ -665,7 +694,7 @@ pub struct ColorBarStyle {
 }
 
 /// A heatmap's cells and colour bar.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct HeatmapStyle {
     /// Unset, the colour map set under Components in older views.
@@ -684,7 +713,7 @@ pub struct HeatmapStyle {
 
 /// Every reference line and range: each keeps its own colour and dash,
 /// set with its value under References.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ReferenceStyle {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -698,7 +727,7 @@ pub struct ReferenceStyle {
 }
 
 /// How every component of a plot looks.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PlotStyle {
     #[serde(skip_serializing_if = "is_default")]

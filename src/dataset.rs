@@ -661,7 +661,7 @@ pub fn append_scan(
     Ok(revision)
 }
 
-#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub enum Value {
     Missing,
     Number(f64),
@@ -733,7 +733,7 @@ impl PartialEq for Value {
 
 impl Eq for Value {}
 
-#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, schemars::JsonSchema)]
 pub enum Condition {
     Eq(Value),
     Ne(Value),

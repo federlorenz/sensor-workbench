@@ -2,7 +2,17 @@
 //! 65 evenly spaced points and interpolated between them.
 
 /// A colour map: low values take the first colour, high values the last.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Colormap {
     /// Perceptually uniform, and readable in greyscale and with colour

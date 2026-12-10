@@ -1,0 +1,512 @@
+//! Steps proposed for a view by an assistant, such as a language model:
+//! what it is told about the view, the format its reply takes, and how the
+//! steps in a reply are checked against the dataset before anything is
+//! applied.
+//!
+//! Nothing here talks to a model. A reply can come from anywhere, including
+//! a chat assistant the user copied the prompt to, and is applied only as
+//! ordinary steps that the user can see, keep or undo.
+use crate::{
+    dataset::FieldKind,
+    dataset::{Condition, Value},
+    line_plot::column_unit,
+    model::Revision,
+    plot_view::{PlotEdit, PlotGeneral, PlotType},
+    query::{table_field_kinds, view_columns},
+    steps::{check_step, plot_issues},
+    table_view::{
+        Aggregation, OwnedFilter, Statistic, TableEdit, TableHistory, TableLayout, TableSettings,
+        TimeBasis, TimeBin, TimeUnit,
+    },
+};
+use anyhow::{bail, Context, Result};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What an assistant replies with: the steps to add to the view, in order,
+/// and a short explanation for the user.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Reply {
+    /// Steps to add after the view's current steps, in order. Empty when
+    /// the request cannot be done with these steps, or needs a question
+    /// answered first.
+    pub steps: Vec<TableEdit>,
+    /// One or two sentences for the user: what the steps do, or why there
+    /// are none.
+    #[serde(default)]
+    pub explanation: String,
+}
+
+/// The format of a reply, as a JSON Schema: every step the view's history
+/// can hold, with its fields and their descriptions.
+pub fn reply_format() -> serde_json::Value {
+    serde_json::to_value(schemars::schema_for!(Reply)).expect("a schema serialises")
+}
+
+/// How calculated column expressions are written, from the help.
+const CALCULATIONS: &str = include_str!("../help/calculations.md");
+
+/// Above this many columns, only those that the request or the view's steps
+/// mention are described; the rest are listed by name.
+const DESCRIBED_COLUMNS: usize = 60;
+/// The most values listed for a metadata column.
+const LISTED_VALUES: usize = 12;
+
+/// Instructions, the reply format and the view's context, ready to give to
+/// an assistant with the user's request.
+pub fn prompt(revision: &Revision, history: &TableHistory, request: &str) -> Result<String> {
+    let format = serde_json::to_string(&reply_format())?;
+    Ok(format!(
+        "You set up tables and plots in Sensor Workbench, an app for sensor \
+         logfiles, by proposing steps for one of its views. The app checks \
+         your steps against the dataset and shows them to the user, who \
+         decides whether to keep them.\n\
+         \n\
+         Reply with one JSON object and nothing else, in this format: \
+         {{\"steps\": [...], \"explanation\": \"...\"}}. Each step is added \
+         after the view's current steps, in order. Use only the columns \
+         listed below, and columns that your own steps add. Keep the \
+         explanation to one or two plain sentences. If the request cannot be \
+         done with these steps, or you need to ask the user something first, \
+         reply with no steps and say why in the explanation.\n\
+         \n\
+         # Reply format (JSON Schema)\n\
+         \n\
+         {format}\n\
+         \n\
+         # Examples\n\
+         \n\
+         {}\n\
+         # Calculated column expressions\n\
+         \n\
+         {CALCULATIONS}\n\
+         {}",
+        examples()?,
+        context(revision, history, request)?
+    ))
+}
+
+/// Example replies, made from real steps so that they always match the
+/// format. The column names are made up.
+fn examples() -> Result<String> {
+    let aggregation = Aggregation {
+        group_by: vec!["site".into()],
+        values: vec!["monitor_PM2.5".into()],
+        statistics: vec![Statistic::Mean],
+        time: Some(TimeBin {
+            field: "timestamp".into(),
+            amount: 1,
+            unit: TimeUnit::Hour,
+        }),
+        calendar: None,
+        completeness: None,
+        events: None,
+        threshold: None,
+        time_basis: TimeBasis::default(),
+        confidence: Aggregation::DEFAULT_CONFIDENCE,
+    };
+    // An aggregation's table has only its output columns.
+    let outputs: Vec<String> = aggregation.output_names().collect();
+    let (start, mean) = (outputs[1].clone(), outputs[2].clone());
+    let examples = [
+        (
+            "Only site-a",
+            Reply {
+                steps: vec![TableEdit::AddFilter {
+                    filter: OwnedFilter {
+                        field: "site".into(),
+                        condition: Condition::Eq(Value::Text("site-a".into())),
+                    },
+                }],
+                explanation: "Keeps the readings from site-a.".into(),
+            },
+        ),
+        (
+            "Hourly mean PM2.5 for each site, as a line plot",
+            Reply {
+                steps: vec![
+                    TableEdit::Aggregate {
+                        specification: aggregation,
+                    },
+                    TableEdit::Plot {
+                        edit: PlotEdit::General {
+                            settings: PlotGeneral {
+                                plot_type: PlotType::Line,
+                                x: vec![start],
+                                y: vec![mean],
+                                ..PlotGeneral::default()
+                            },
+                        },
+                    },
+                    TableEdit::Plot {
+                        edit: PlotEdit::Grouping {
+                            columns: ["site".to_owned()].into(),
+                        },
+                    },
+                ],
+                explanation: format!(
+                    "Averages PM2.5 for each site in hourly windows, then plots the \
+                     means over time with a line for each site. The aggregated \
+                     table's columns are {}.",
+                    outputs.join(", ")
+                ),
+            },
+        ),
+        (
+            "Plot the wind speed",
+            Reply {
+                steps: Vec::new(),
+                explanation: "This view has no wind speed column.".into(),
+            },
+        ),
+    ];
+    let mut text = String::new();
+    for (request, reply) in examples {
+        text.push_str(&format!(
+            "Request: {request}\nReply: {}\n\n",
+            serde_json::to_string(&reply)?
+        ));
+    }
+    Ok(text)
+}
+
+/// What the view holds, for an assistant: the dataset's sources and
+/// metadata, the table's columns with their types and units, the steps so
+/// far and the request.
+pub fn context(revision: &Revision, history: &TableHistory, request: &str) -> Result<String> {
+    let settings = history.settings()?;
+    let mut text = String::new();
+    dataset_section(&mut text, revision);
+    table_section(&mut text, revision, history, &settings, request)?;
+    text.push_str("\n# Request\n\n");
+    text.push_str(request.trim());
+    text.push('\n');
+    Ok(text)
+}
+
+fn dataset_section(text: &mut String, revision: &Revision) {
+    let mut schemas = BTreeMap::<String, usize>::new();
+    for source in &revision.sources {
+        *schemas
+            .entry(format!("{} v{}", source.schema.id, source.schema.version))
+            .or_default() += 1;
+    }
+    let schemas = schemas
+        .iter()
+        .map(|(schema, count)| format!("{schema} ({count})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    text.push_str("# Dataset\n\n");
+    text.push_str(&format!(
+        "{} sources, by schema: {schemas}.\n",
+        revision.sources.len()
+    ));
+    let shards = revision.sources.iter().flat_map(|source| &source.shards);
+    let rows: usize = shards.clone().map(|shard| shard.rows).sum();
+    let start = shards.clone().map(|shard| shard.min).min();
+    let end = shards.map(|shard| shard.max).max();
+    if let (Some(start), Some(end)) = (start.and_then(utc), end.and_then(utc)) {
+        text.push_str(&format!("{rows} readings, from {start} to {end} UTC.\n"));
+    }
+}
+
+fn utc(ms: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+}
+
+fn table_section(
+    text: &mut String,
+    revision: &Revision,
+    history: &TableHistory,
+    settings: &TableSettings,
+    request: &str,
+) -> Result<()> {
+    let fields = view_columns(revision, settings).selected;
+    let kinds = table_field_kinds(revision, settings, &fields)?;
+    text.push_str("\n# Table\n\n");
+    text.push_str(&format!(
+        "The view starts from the {}, and shows time in {}.\n",
+        match settings.layout {
+            TableLayout::Simplified => "Simplified View (one column for each measurement)",
+            _ => "Full View (one column for each schema's field)",
+        },
+        match settings.time_basis {
+            TimeBasis::Utc => "UTC",
+            _ => "each source's local time",
+        }
+    ));
+    // Metadata values, from the sources, for the columns that hold them.
+    let mut values = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for source in &revision.sources {
+        for (tag, value) in &source.tags {
+            values.entry(tag).or_default().insert(value);
+        }
+    }
+    let mentioned = mentioned_columns(&fields, history, request);
+    let described = |field: &String| fields.len() <= DESCRIBED_COLUMNS || mentioned.contains(field);
+    text.push_str(&format!("\nColumns ({}):\n", fields.len()));
+    for (field, kind) in fields.iter().zip(&kinds) {
+        if !described(field) {
+            continue;
+        }
+        let mut line = format!("- `{field}`: {}", kind_name(*kind));
+        if let Some(unit) = column_unit(revision, settings, field).filter(|unit| !unit.is_empty()) {
+            line.push_str(&format!(", in {unit}"));
+        }
+        if let Some(values) = values.get(field.as_str()) {
+            let shown: Vec<_> = values.iter().take(LISTED_VALUES).copied().collect();
+            line.push_str(&format!("; values: {}", shown.join(", ")));
+            if values.len() > shown.len() {
+                line.push_str(&format!(" and {} more", values.len() - shown.len()));
+            }
+        }
+        text.push_str(&line);
+        text.push('\n');
+    }
+    let others: Vec<_> = fields
+        .iter()
+        .filter(|field| !described(field))
+        .map(|field| format!("`{field}`"))
+        .collect();
+    if !others.is_empty() {
+        text.push_str(&format!(
+            "Other columns, by name only: {}\n",
+            others.join(", ")
+        ));
+    }
+    let applied = &history.edits()[..history.cursor()];
+    text.push_str("\n# Steps so far\n\n");
+    if applied.is_empty() {
+        text.push_str("None.\n");
+    }
+    for (index, step) in applied.iter().enumerate() {
+        text.push_str(&format!(
+            "{}. {}: {}\n",
+            index + 1,
+            step.label(),
+            serde_json::to_string(step)?
+        ));
+    }
+    Ok(())
+}
+
+fn kind_name(kind: FieldKind) -> &'static str {
+    match kind {
+        FieldKind::Text => "text",
+        FieldKind::Boolean => "true/false",
+        FieldKind::Number => "number",
+        FieldKind::Timestamp => "date and time",
+        FieldKind::Record => "whole number",
+        FieldKind::Duration => "duration",
+    }
+}
+
+/// Columns whose names share a word with the request or appear in the
+/// view's steps, such as `pm` in "hourly PM2.5" for `particle-monitor_PM2.5`.
+fn mentioned_columns(fields: &[String], history: &TableHistory, request: &str) -> BTreeSet<String> {
+    let words = |text: &str| -> BTreeSet<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| word.len() >= 2)
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let asked = words(request);
+    let steps = serde_json::to_string(&history.edits()[..history.cursor()]).unwrap_or_default();
+    fields
+        .iter()
+        .filter(|field| {
+            steps.contains(&format!("\"{field}\""))
+                || !words(field).is_disjoint(&asked)
+                || field.contains("time")
+        })
+        .cloned()
+        .collect()
+}
+
+/// Read the steps from a reply: a JSON object with `steps`, a list of steps
+/// or a single step, alone or with text and code fences around it, as chat
+/// assistants often add. Every step that cannot be read is reported, with
+/// its position, so that a model can correct them.
+pub fn parse_reply(text: &str) -> Result<Reply> {
+    let start = text
+        .find(['{', '['])
+        .context("The reply has no JSON: expected {\"steps\": [...]}")?;
+    let value = serde_json::Deserializer::from_str(&text[start..])
+        .into_iter::<serde_json::Value>()
+        .next()
+        .context("The reply has no JSON")?
+        .context("The reply's JSON could not be read")?;
+    let (steps, explanation) = match value {
+        serde_json::Value::Array(steps) => (steps, String::new()),
+        serde_json::Value::Object(object) if object.contains_key("operation") => {
+            (vec![serde_json::Value::Object(object)], String::new())
+        }
+        serde_json::Value::Object(mut object) => {
+            let explanation = match object.remove("explanation") {
+                Some(serde_json::Value::String(text)) => text,
+                _ => String::new(),
+            };
+            match object.remove("steps") {
+                Some(serde_json::Value::Array(steps)) => (steps, explanation),
+                None if !explanation.is_empty() => (Vec::new(), explanation),
+                _ => bail!("The reply's JSON has no \"steps\" list"),
+            }
+        }
+        _ => bail!("The reply's JSON is not an object with \"steps\""),
+    };
+    let mut parsed = Vec::new();
+    let mut problems = Vec::new();
+    for (index, step) in steps.into_iter().enumerate() {
+        match serde_json::from_value::<TableEdit>(step) {
+            Ok(step) => parsed.push(step),
+            Err(error) => problems.push(format!("Step {}: {error}", index + 1)),
+        }
+    }
+    if !problems.is_empty() {
+        bail!(
+            "{} of the reply's steps could not be read.\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+    }
+    Ok(Reply {
+        steps: parsed,
+        explanation,
+    })
+}
+
+/// A proposed step after checking.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedStep {
+    pub label: String,
+    pub status: StepStatus,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StepStatus {
+    Fits,
+    /// Why the step does not fit after the steps before it.
+    Fails(String),
+    /// Not checked, because a step before it does not fit.
+    NotChecked,
+}
+
+/// Proposed steps checked against the dataset and the view's steps.
+#[derive(Clone, Debug)]
+pub struct Checked {
+    pub steps: Vec<CheckedStep>,
+    /// The view's history with every proposed step added after its current
+    /// step, when they all fit.
+    pub history: Option<TableHistory>,
+    /// Plot settings that refer to columns the table does not have.
+    pub plot_issues: Vec<String>,
+}
+
+impl Checked {
+    pub fn fits(&self) -> bool {
+        self.history.is_some()
+    }
+
+    /// Why the steps cannot be applied, for the user or for a model to
+    /// correct them: the step that does not fit, and the plot's issues.
+    pub fn problems(&self) -> Option<String> {
+        let mut problems: Vec<String> = self
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, step)| match &step.status {
+                StepStatus::Fails(error) => Some(format!(
+                    "Step {} ({}) does not fit: {error}",
+                    index + 1,
+                    step.label
+                )),
+                _ => None,
+            })
+            .collect();
+        if !self.plot_issues.is_empty() {
+            problems.push(format!("Plot: {}", self.plot_issues.join(" ")));
+        }
+        (!problems.is_empty()).then(|| problems.join("\n"))
+    }
+}
+
+/// Check each proposed step, in order, as it would be added after the
+/// view's current step. Nothing is read from the data, so this is quick.
+pub fn check(history: &TableHistory, revision: &Revision, steps: &[TableEdit]) -> Checked {
+    let mut next = history.clone();
+    let mut checked = Vec::new();
+    let mut failed = false;
+    for step in steps {
+        let status = if failed {
+            StepStatus::NotChecked
+        } else {
+            match check_step(&next, step, revision) {
+                Ok(step) => {
+                    next.push(step).expect("a checked step applies");
+                    StepStatus::Fits
+                }
+                Err(error) => {
+                    failed = true;
+                    StepStatus::Fails(format!("{error:#}"))
+                }
+            }
+        };
+        checked.push(CheckedStep {
+            label: step.label(),
+            status,
+        });
+    }
+    let plot_issues = if failed {
+        Vec::new()
+    } else {
+        plot_issues(&next, revision)
+    };
+    Checked {
+        steps: checked,
+        history: (!failed).then_some(next),
+        plot_issues,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table_view::Sort;
+
+    #[test]
+    fn columns_named_in_the_request_or_the_steps_are_described() -> Result<()> {
+        let fields: Vec<String> = [
+            "timestamp",
+            "site",
+            "upas_PM2.5",
+            "upas_Flow",
+            "purpleair_pm2.5_atm",
+            "lcm_CO",
+            "local_time_offset",
+        ]
+        .map(str::to_owned)
+        .into();
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(TableEdit::Sort {
+            by: Some(Sort {
+                field: "lcm_CO".into(),
+                descending: false,
+            }),
+        })?;
+        let mentioned = mentioned_columns(&fields, &history, "Daily mean PM2.5 by site");
+        assert_eq!(
+            mentioned.into_iter().collect::<Vec<_>>(),
+            [
+                "lcm_CO",
+                "local_time_offset",
+                "purpleair_pm2.5_atm",
+                "site",
+                "timestamp",
+                "upas_PM2.5"
+            ]
+        );
+        Ok(())
+    }
+}

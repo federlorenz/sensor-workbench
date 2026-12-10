@@ -78,6 +78,10 @@ pub(super) const PAGES: &[Page] = &[
         title: "Exports and saving",
         text: include_str!("../../help/exports.md"),
     },
+    Page {
+        title: "Asking an assistant for steps",
+        text: include_str!("../../help/assistant.md"),
+    },
 ];
 
 /// The figures, by file name: the demo's saved views and combined figures

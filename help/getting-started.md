@@ -6,7 +6,7 @@ Sensor Workbench is for folders of sensor logfiles: CSV and Excel files from log
 
 - **The menu bar**: **Dataset** (scan, import a file, open, save, merge, metadata import and export), **Tools** (**Export table…** and **Dataset tools…**), **Settings** and **Help**.
 - **Tabs** under the menu bar: **Sources**, **Help** while these pages are open, one tab for each view or combined figure you open, and **Scan report** after a scan. Double-click a tab to rename it, right-click it for **Duplicate tab**, **Save tab** and **Combine with…**, and close it with its **×**.
-- **The left sidebar** of a view shapes its table: columns, new and calculated columns, values over time, joined tables and matched readings, aggregation, filters, sorting and highlights, with **History** at the bottom. Its icons at the top make, load and save views, undo and redo, export the table as CSV, and switch between table and plot.
+- **The left sidebar** of a view shapes its table: columns, new and calculated columns, values over time, joined tables and matched readings, aggregation, filters, sorting, highlights and steps from an assistant, with **History** at the bottom. Its icons at the top make, load and save views, undo and redo, export the table as CSV, and switch between table and plot.
 - **The middle** shows the table or its plot. The display icon beside **Undo** and **Redo** switches between them.
 - **The right sidebar** sets up the plot, in sections from **General** to **Style**, with the plot's own history. It is there while the table is shown too, so you can set up a plot and then press **Show plot**.
 - **The status bar** at the bottom says what the app is doing and reports problems.

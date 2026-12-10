@@ -40,6 +40,7 @@ ttf-parser = "0.25"
 uuid = "1"
 walkdir = "2"
 ureq = "3"
+schemars = "1"
 
 [profile.dev]
 debug = 0
