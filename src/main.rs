@@ -189,10 +189,60 @@ fn main() -> Result<()> {
             println!("Dataset integrity verified");
             Ok(())
         }
+        [command, set, folder] if command == "eval-prompts" => {
+            use sensor_workbench::assistant::eval;
+            let set_path = Path::new(set);
+            let set = eval::EvalSet::load(set_path)?;
+            let dataset = eval::Dataset::open(&set, set_path)?;
+            let folder = Path::new(folder);
+            std::fs::create_dir_all(folder)
+                .with_context(|| format!("Could not make {}", folder.display()))?;
+            let prompts = eval::prompts(&set, &dataset.revision)?;
+            for (id, prompt) in &prompts {
+                let path = folder.join(format!("{id}.prompt.md"));
+                std::fs::write(&path, prompt)
+                    .with_context(|| format!("Could not write {}", path.display()))?;
+            }
+            println!(
+                "Wrote {} prompts to {}. Put each reply beside its prompt, as ID.reply.txt.",
+                prompts.len(),
+                folder.display()
+            );
+            Ok(())
+        }
+        [command, set, replies, report @ ..] if command == "eval-score" && report.len() <= 1 => {
+            use sensor_workbench::assistant::eval;
+            let set_path = Path::new(set);
+            let set = eval::EvalSet::load(set_path)?;
+            let dataset = eval::Dataset::open(&set, set_path)?;
+            // --answers scores the set's own answers, to check the set.
+            let answers = replies == "--answers";
+            let folder = Path::new(replies);
+            ensure!(answers || folder.is_dir(), "No folder of replies at {}", folder.display());
+            let outcomes = eval::score(&set, dataset.workspace(), &dataset.revision, |case| {
+                if answers {
+                    return Some(case.answer.clone());
+                }
+                eval::reply_file(folder, &case.id).and_then(|path| std::fs::read_to_string(path).ok())
+            })?;
+            let text = eval::report(&outcomes);
+            match report.first() {
+                Some(path) => {
+                    std::fs::write(path, &text).with_context(|| format!("Could not write {path}"))?;
+                    let correct = outcomes
+                        .iter()
+                        .filter(|outcome| outcome.verdict == eval::Verdict::Correct)
+                        .count();
+                    println!("{correct} of {} correct. Wrote the report to {path}", outcomes.len());
+                }
+                None => print!("{text}"),
+            }
+            Ok(())
+        }
         [command, sample, timestamp] if command == "propose" => {
             print!("{}", ingest::propose(Path::new(sample), timestamp, Vec::new(), None, ',')?);
             Ok(())
         }
-        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER]"),
+        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER | eval-score SET.toml FOLDER|--answers [REPORT.md]]"),
     }
 }

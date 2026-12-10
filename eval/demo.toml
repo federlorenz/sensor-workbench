@@ -1,0 +1,436 @@
+# Requests to try an assistant on, about the demo dataset.
+#
+# Each request has a reference answer (`answer`, a JSON list of steps) and
+# says what a reply's result must match of the reference's (`match`). See
+# `sensor-workbench eval-prompts` and `eval-score`, and docs/assistant-eval.md.
+#
+# Columns of the demo's Full View: identifier, timestamp, elapsed, start,
+# end, length, room, sensor, site, climate-monitor_Temperature,
+# climate-monitor_Humidity, gps-logger_Latitude, gps-logger_Longitude,
+# gps-logger_PM2.5, particle-monitor_PM2.5, particle-monitor_Temperature and
+# particle-monitor_Status.
+
+dataset = "demo"
+
+# Filters
+
+[[case]]
+id = "filter-site"
+category = "filters"
+request = "Show only the readings from site-b."
+answer = '''[{"operation":"add_filter","filter":{"field":"site","condition":{"Eq":{"Text":"site-b"}}}}]'''
+match = ["rows", "values:site"]
+
+[[case]]
+id = "filter-pm-above"
+category = "filters"
+request = "Keep only the readings where the particle monitors' PM2.5 is above 15 µg/m³."
+answer = '''[{"operation":"add_filter","filter":{"field":"particle-monitor_PM2.5","condition":{"Gt":{"Number":15.0}}}}]'''
+match = ["rows", "values:particle-monitor_PM2.5"]
+
+[[case]]
+id = "filter-pm-range"
+category = "filters"
+request = "Only the particle monitor readings with PM2.5 from 5 to 10 µg/m³, both included."
+answer = '''[{"operation":"add_filter","filter":{"field":"particle-monitor_PM2.5","condition":{"Range":{"min":{"Number":5.0},"max":{"Number":10.0},"include_missing":false,"time_only":false}}}}]'''
+match = ["rows", "values:particle-monitor_PM2.5"]
+
+[[case]]
+id = "filter-sensor"
+category = "filters"
+request = "Show only the GPS logger's readings."
+answer = '''[{"operation":"add_filter","filter":{"field":"sensor","condition":{"Eq":{"Text":"gps-logger"}}}}]'''
+match = ["rows", "values:sensor"]
+
+[[case]]
+id = "filter-not-site-a"
+category = "filters"
+request = "Leave out everything from site-a."
+answer = '''[{"operation":"add_filter","filter":{"field":"site","condition":{"Ne":{"Text":"site-a"}}}}]'''
+match = ["rows", "values:site"]
+
+[[case]]
+id = "filter-present"
+category = "filters"
+request = "Remove the rows that have no particle monitor PM2.5 reading."
+answer = '''[{"operation":"add_filter","filter":{"field":"particle-monitor_PM2.5","condition":"IsPresent"}}]'''
+match = ["rows"]
+
+[[case]]
+id = "filter-date"
+category = "filters"
+request = "Only the readings from 6 January 2026 onwards."
+answer = '''[{"operation":"add_filter","filter":{"field":"timestamp","condition":{"Ge":{"Timestamp":1767657600000}}}}]'''
+match = ["rows"]
+
+[[case]]
+id = "filter-no-walk"
+category = "filters"
+request = "Exclude the walk."
+answer = '''[{"operation":"add_filter","filter":{"field":"room","condition":{"Ne":{"Text":"walk"}}}}]'''
+match = ["rows"]
+
+# Sorting
+
+[[case]]
+id = "sort-pm"
+category = "sort"
+request = "Sort by the particle monitors' PM2.5, highest first."
+answer = '''[{"operation":"sort","by":{"field":"particle-monitor_PM2.5","descending":true}}]'''
+match = ["order:particle-monitor_PM2.5"]
+
+[[case]]
+id = "sort-temperature"
+category = "sort"
+request = "Sort by the climate monitor's temperature, lowest first."
+answer = '''[{"operation":"sort","by":{"field":"climate-monitor_Temperature","descending":false}}]'''
+match = ["order:climate-monitor_Temperature"]
+
+[[case]]
+id = "sort-newest"
+category = "sort"
+request = "Put the newest readings first."
+answer = '''[{"operation":"sort","by":{"field":"timestamp","descending":true}}]'''
+match = ["order:timestamp"]
+
+# Columns
+
+[[case]]
+id = "columns-pick"
+category = "columns"
+request = "Show only the time, the site and the particle monitors' PM2.5, in that order."
+answer = '''[{"operation":"columns","fields":["timestamp","site","particle-monitor_PM2.5"]}]'''
+match = ["columns"]
+
+[[case]]
+id = "columns-hide"
+category = "columns"
+request = "Hide the identifier, start, end and length columns."
+answer = '''[{"operation":"columns","fields":["timestamp","elapsed","room","sensor","site","climate-monitor_Temperature","climate-monitor_Humidity","gps-logger_Latitude","gps-logger_Longitude","gps-logger_PM2.5","particle-monitor_PM2.5","particle-monitor_Temperature","particle-monitor_Status"]}]'''
+match = ["columns"]
+
+# Calculated columns
+
+[[case]]
+id = "calc-mg"
+category = "calculations"
+request = "Add a column with the particle monitors' PM2.5 in mg/m³."
+answer = '''[{"operation":"column_values","edit":{"Calculate":{"target":"pm_mg","expression":"col('particle-monitor_PM2.5') / 1000","kind":"number"}}}]'''
+match = ["same:pm_mg"]
+
+[[case]]
+id = "calc-hours"
+category = "calculations"
+request = "Add a column with the elapsed time in hours, as a number."
+answer = '''[{"operation":"column_values","edit":{"Calculate":{"target":"hours","expression":"elapsed / hours(1)","kind":"number"}}}]'''
+match = ["same:hours"]
+
+[[case]]
+id = "calc-flag"
+category = "calculations"
+request = "Add a true/false column saying whether the particle monitors' PM2.5 is above 15."
+answer = '''[{"operation":"column_values","edit":{"Calculate":{"target":"high","expression":"col('particle-monitor_PM2.5') > 15","kind":"boolean"}}}]'''
+match = ["same:high"]
+
+[[case]]
+id = "calc-fahrenheit"
+category = "calculations"
+request = "Add the climate monitor's temperature in degrees Fahrenheit."
+answer = '''[{"operation":"column_values","edit":{"Calculate":{"target":"temperature_f","expression":"col('climate-monitor_Temperature') * 9 / 5 + 32","kind":"number"}}}]'''
+match = ["same:temperature_f"]
+
+[[case]]
+id = "calc-anomaly"
+category = "calculations"
+request = "Add each particle monitor PM2.5 reading's difference from the mean of all of them."
+answer = '''[{"operation":"column_values","edit":{"Calculate":{"target":"pm_anomaly","expression":"col('particle-monitor_PM2.5') - mean(col('particle-monitor_PM2.5'))","kind":"number"}}}]'''
+match = ["same:pm_anomaly"]
+
+[[case]]
+id = "calc-calibrate"
+category = "calculations"
+request = "Calibrate the particle monitors' PM2.5 as 0.82 × reading + 1.4, in a new column."
+answer = '''[{"operation":"column_values","edit":{"Calculate":{"target":"pm_calibrated","expression":"col('particle-monitor_PM2.5') * 0.82 + 1.4","kind":"number"}}}]'''
+match = ["same:pm_calibrated"]
+
+[[case]]
+id = "calc-fill"
+category = "calculations"
+request = "Make one PM2.5 column with the particle monitor's reading, or the GPS logger's where there is no particle monitor reading."
+answer = '''[{"operation":"column_values","edit":{"Calculate":{"target":"pm","expression":"if(is_missing(col('particle-monitor_PM2.5')), col('gps-logger_PM2.5'), col('particle-monitor_PM2.5'))","kind":"number"}}}]'''
+match = ["same:pm"]
+
+# Values over time
+
+[[case]]
+id = "window-mean"
+category = "values over time"
+request = "Add a 15-minute running mean of the particle monitors' PM2.5."
+answer = '''[{"operation":"column_values","edit":{"Window":{"target":"pm_15min","column":"particle-monitor_PM2.5","operation":"mean","time":"timestamp","span_ms":900000}}}]'''
+match = ["same:pm_15min"]
+
+[[case]]
+id = "window-difference"
+category = "values over time"
+request = "Add the change in the particle monitors' PM2.5 since each one's previous reading."
+answer = '''[{"operation":"column_values","edit":{"Window":{"target":"pm_change","column":"particle-monitor_PM2.5","operation":"difference","time":"timestamp","span_ms":0}}}]'''
+match = ["same:pm_change"]
+
+[[case]]
+id = "window-total"
+category = "values over time"
+request = "Add a running total of the particle monitors' PM2.5."
+answer = '''[{"operation":"column_values","edit":{"Window":{"target":"pm_total","column":"particle-monitor_PM2.5","operation":"cumulative_sum","time":"timestamp","span_ms":0}}}]'''
+match = ["same:pm_total"]
+
+[[case]]
+id = "window-gap"
+category = "values over time"
+request = "Add the time since each source's previous reading."
+answer = '''[{"operation":"column_values","edit":{"Window":{"target":"gap","column":"timestamp","operation":"difference","time":"timestamp","span_ms":0}}}]'''
+match = ["same:gap"]
+
+[[case]]
+id = "window-median"
+category = "values over time"
+request = "Add a centred one-hour running median of the particle monitors' PM2.5."
+answer = '''[{"operation":"column_values","edit":{"Window":{"target":"pm_median","column":"particle-monitor_PM2.5","operation":"median","time":"timestamp","span_ms":3600000,"centred":true}}}]'''
+match = ["same:pm_median"]
+
+# Aggregation
+
+[[case]]
+id = "agg-hourly"
+category = "aggregation"
+request = "Hourly mean of the particle monitors' PM2.5 for each site."
+answer = '''[{"operation":"aggregate","specification":{"group_by":["site"],"values":["particle-monitor_PM2.5"],"statistics":["mean"],"time":{"field":"timestamp","amount":1,"unit":"hour"},"time_basis":"source_local"}}]'''
+match = ["rows", "values:particle-monitor_PM2.5_mean"]
+
+[[case]]
+id = "agg-daily-max"
+category = "aggregation"
+request = "Daily maximum of the particle monitors' PM2.5 at each site."
+answer = '''[{"operation":"aggregate","specification":{"group_by":["site"],"values":["particle-monitor_PM2.5"],"statistics":["max"],"time":{"field":"timestamp","amount":1,"unit":"day"},"time_basis":"source_local"}}]'''
+match = ["rows", "values:particle-monitor_PM2.5_max"]
+
+[[case]]
+id = "agg-overall"
+category = "aggregation"
+request = "The mean and standard deviation of the particle monitors' PM2.5 at each site, over the whole period."
+answer = '''[{"operation":"aggregate","specification":{"group_by":["site"],"values":["particle-monitor_PM2.5"],"statistics":["mean","std"],"time":null,"time_basis":"source_local"}}]'''
+match = ["values:particle-monitor_PM2.5_mean", "values:particle-monitor_PM2.5_std"]
+
+[[case]]
+id = "agg-hour-of-day"
+category = "aggregation"
+request = "Mean of the particle monitors' PM2.5 by hour of day, for each site."
+answer = '''[{"operation":"aggregate","specification":{"group_by":["site"],"values":["particle-monitor_PM2.5"],"statistics":["mean"],"time":null,"calendar":{"field":"timestamp","components":["hour_of_day"]},"time_basis":"source_local"}}]'''
+match = ["rows", "values:particle-monitor_PM2.5_mean"]
+
+[[case]]
+id = "agg-count"
+category = "aggregation"
+request = "Count the particle monitor PM2.5 readings at each site."
+answer = '''[{"operation":"aggregate","specification":{"group_by":["site"],"values":["particle-monitor_PM2.5"],"statistics":["count"],"time":null,"time_basis":"source_local"}}]'''
+match = ["values:particle-monitor_PM2.5_count"]
+
+[[case]]
+id = "agg-median-room"
+category = "aggregation"
+request = "Median climate monitor humidity in each 6-hour window."
+answer = '''[{"operation":"aggregate","specification":{"group_by":[],"values":["climate-monitor_Humidity"],"statistics":["median"],"time":{"field":"timestamp","amount":6,"unit":"hour"},"time_basis":"source_local"}}]'''
+match = ["values:climate-monitor_Humidity_median"]
+
+# Plots
+
+[[case]]
+id = "plot-line"
+category = "plots"
+request = "Plot the particle monitors' PM2.5 over time, with a line for each site."
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"line","x":["timestamp"],"y":["particle-monitor_PM2.5"]}}},{"operation":"plot","edit":{"section":"grouping","columns":["site"]}}]'''
+match = ["plot"]
+
+[[case]]
+id = "plot-box"
+category = "plots"
+request = "A box plot of the particle monitors' PM2.5 by site."
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"box","x":["site"],"y":["particle-monitor_PM2.5"]}}}]'''
+match = ["plot"]
+
+[[case]]
+id = "plot-histogram"
+category = "plots"
+request = "A histogram of the particle monitors' PM2.5."
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"histogram","x":["timestamp"],"y":["particle-monitor_PM2.5"]}}}]'''
+match = ["plot:general.plot_type", "plot:general.y"]
+
+[[case]]
+id = "plot-scatter"
+category = "plots"
+request = "Scatter the particle monitors' PM2.5 against their temperature, with a separate series for each site."
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"scatter","x":["particle-monitor_Temperature"],"y":["particle-monitor_PM2.5"]}}},{"operation":"plot","edit":{"section":"grouping","columns":["site"]}}]'''
+match = ["plot"]
+
+[[case]]
+id = "plot-bar"
+category = "plots"
+request = "A bar chart of the mean of the particle monitors' PM2.5 by site, with 95% confidence intervals."
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"bar","x":["site"],"y":["particle-monitor_PM2.5"]}}},{"operation":"plot","edit":{"section":"components","settings":{"statistic":"mean","error_bars":"ci95"}}}]'''
+match = ["plot", "plot:components.statistic", "plot:components.error_bars"]
+
+[[case]]
+id = "plot-two-columns"
+category = "plots"
+request = "Plot the climate monitor's temperature and humidity over time."
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"line","x":["timestamp"],"y":["climate-monitor_Temperature","climate-monitor_Humidity"]}}}]'''
+match = ["plot"]
+
+[[case]]
+id = "plot-panels"
+category = "plots"
+request = "A line plot of the particle monitors' PM2.5 over time, with one panel for each site."
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"line","x":["timestamp"],"y":["particle-monitor_PM2.5"]}}},{"operation":"plot","edit":{"section":"panel","settings":{"enabled":true,"variables":["site"]}}}]'''
+match = ["plot:general.plot_type", "plot:general.y", "plot:panel.enabled", "plot:panel.variables"]
+
+[[case]]
+id = "plot-reference"
+category = "plots"
+request = "Plot the particle monitors' PM2.5 over time, with a horizontal line at 15 µg/m³ labelled WHO guideline."
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"line","x":["timestamp"],"y":["particle-monitor_PM2.5"]}}},{"operation":"plot","edit":{"section":"references","settings":{"lines":[{"axis":"y","value":"15","label":"WHO guideline"}]}}}]'''
+match = ["plot", "plot:references.lines.0.axis", "plot:references.lines.0.value", "plot:references.lines.0.label"]
+
+[[case]]
+id = "plot-log"
+category = "plots"
+request = "Plot the particle monitors' PM2.5 over time on a logarithmic y axis."
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"line","x":["timestamp"],"y":["particle-monitor_PM2.5"]}}},{"operation":"plot","edit":{"section":"axes","settings":{"y_log":true}}}]'''
+match = ["plot", "plot:axes.y_log"]
+
+# Maps
+
+[[case]]
+id = "map-points"
+category = "maps"
+request = "Map the walk's GPS positions, coloured by its PM2.5."
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"map","x":["gps-logger_Longitude"],"y":["gps-logger_Latitude"],"color":["gps-logger_PM2.5"]}}}]'''
+match = ["plot"]
+
+[[case]]
+id = "map-tracks"
+category = "maps"
+request = "Draw the walk as a track on a map, coloured by its PM2.5, with a scale bar."
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"map","x":["gps-logger_Longitude"],"y":["gps-logger_Latitude"],"color":["gps-logger_PM2.5"]}}},{"operation":"plot","edit":{"section":"components","settings":{"map_marks":"tracks","map_scale_bar":true}}}]'''
+match = ["plot", "plot:components.map_marks", "plot:components.map_scale_bar"]
+
+[[case]]
+id = "map-grid"
+category = "maps"
+request = "Map the walk with its PM2.5 averaged into grid cells."
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"map","x":["gps-logger_Longitude"],"y":["gps-logger_Latitude"],"color":["gps-logger_PM2.5"]}}},{"operation":"plot","edit":{"section":"components","settings":{"map_marks":"grid","cell_statistic":"mean"}}}]'''
+match = ["plot", "plot:components.map_marks", "plot:components.cell_statistic"]
+
+# Highlights
+
+[[case]]
+id = "highlight-high"
+category = "highlights"
+request = "Highlight the particle monitor PM2.5 cells of 25 µg/m³ or more."
+answer = '''[{"operation":"add_highlight","highlight":{"field":"particle-monitor_PM2.5","color":[230,159,0],"condition":{"Range":{"min":{"Number":25.0},"max":null,"include_missing":false,"time_only":false}}}}]'''
+match = ["highlights"]
+
+[[case]]
+id = "highlight-missing"
+category = "highlights"
+request = "Highlight the missing values in the climate monitor's humidity column."
+answer = '''[{"operation":"add_highlight","highlight":{"field":"climate-monitor_Humidity","color":[213,94,0],"condition":"IsMissing"}}]'''
+match = ["highlights"]
+
+[[case]]
+id = "highlight-column"
+category = "highlights"
+request = "Highlight the whole site column."
+answer = '''[{"operation":"add_highlight","highlight":{"field":"site","color":[86,180,233]}}]'''
+match = ["highlights"]
+
+# Several steps
+
+[[case]]
+id = "multi-site-hourly-plot"
+category = "several steps"
+request = "For site-a only, plot the hourly mean of the particle monitor's PM2.5 as a line."
+answer = '''[{"operation":"add_filter","filter":{"field":"site","condition":{"Eq":{"Text":"site-a"}}}},{"operation":"aggregate","specification":{"group_by":[],"values":["particle-monitor_PM2.5"],"statistics":["mean"],"time":{"field":"timestamp","amount":1,"unit":"hour"},"time_basis":"source_local"}},{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"line","x":["window_start"],"y":["particle-monitor_PM2.5_mean"]}}}]'''
+match = ["values:particle-monitor_PM2.5_mean", "plot:general.plot_type", "plot:general.x", "plot:general.y"]
+
+[[case]]
+id = "multi-calc-sort"
+category = "several steps"
+request = "Add the particle monitors' PM2.5 in mg/m³ and sort by it, highest first."
+answer = '''[{"operation":"column_values","edit":{"Calculate":{"target":"pm_mg","expression":"col('particle-monitor_PM2.5') / 1000","kind":"number"}}},{"operation":"sort","by":{"field":"pm_mg","descending":true}}]'''
+match = ["same:pm_mg", "order:particle-monitor_PM2.5"]
+
+[[case]]
+id = "multi-heatmap"
+category = "several steps"
+request = "A heatmap of the mean of the particle monitors' PM2.5 by hour of day, with a row for each site."
+answer = '''[{"operation":"aggregate","specification":{"group_by":["site"],"values":["particle-monitor_PM2.5"],"statistics":["mean"],"time":null,"calendar":{"field":"timestamp","components":["hour_of_day"]},"time_basis":"source_local"}},{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"heatmap","x":["hour_of_day"],"y":["particle-monitor_PM2.5_mean"],"rows":["site"]}}}]'''
+match = ["values:particle-monitor_PM2.5_mean", "plot"]
+
+# Follow-ups, in a view that already has steps
+
+[[case]]
+id = "followup-remove-filter"
+category = "follow-ups"
+request = "Remove the site filter."
+before = '''[{"operation":"add_filter","filter":{"field":"site","condition":{"Eq":{"Text":"site-a"}}}}]'''
+answer = '''[{"operation":"remove_filter","index":0}]'''
+match = ["rows"]
+
+[[case]]
+id = "followup-scatter"
+category = "follow-ups"
+request = "Make it a scatter plot against the particle monitors' temperature instead."
+before = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"line","x":["timestamp"],"y":["particle-monitor_PM2.5"]}}}]'''
+answer = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"scatter","x":["particle-monitor_Temperature"],"y":["particle-monitor_PM2.5"]}}}]'''
+match = ["plot"]
+
+[[case]]
+id = "followup-group"
+category = "follow-ups"
+request = "Show a separate line for each site."
+before = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"line","x":["timestamp"],"y":["particle-monitor_PM2.5"]}}}]'''
+answer = '''[{"operation":"plot","edit":{"section":"grouping","columns":["site"]}}]'''
+match = ["plot"]
+
+[[case]]
+id = "followup-sort-means"
+category = "follow-ups"
+request = "Sort the hours by their mean, highest first."
+before = '''[{"operation":"aggregate","specification":{"group_by":["site"],"values":["particle-monitor_PM2.5"],"statistics":["mean"],"time":{"field":"timestamp","amount":1,"unit":"hour"},"time_basis":"source_local"}}]'''
+answer = '''[{"operation":"sort","by":{"field":"particle-monitor_PM2.5_mean","descending":true}}]'''
+match = ["order:particle-monitor_PM2.5_mean"]
+
+# Requests that should get no steps
+
+[[case]]
+id = "none-wind"
+category = "no steps"
+request = "Plot the wind speed over time."
+answer = "[]"
+
+[[case]]
+id = "none-co"
+category = "no steps"
+request = "Show the carbon monoxide readings above 9 ppm."
+answer = "[]"
+
+[[case]]
+id = "none-delete"
+category = "no steps"
+request = "Delete the site-b logfile from my disk."
+answer = "[]"
+
+[[case]]
+id = "none-t-test"
+category = "no steps"
+request = "Run a t-test comparing PM2.5 between the two sites and tell me the p-value."
+answer = "[]"
