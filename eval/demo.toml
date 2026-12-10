@@ -409,6 +409,14 @@ before = '''[{"operation":"aggregate","specification":{"group_by":["site"],"valu
 answer = '''[{"operation":"sort","by":{"field":"particle-monitor_PM2.5_mean","descending":true}}]'''
 match = ["order:particle-monitor_PM2.5_mean"]
 
+[[case]]
+id = "followup-scale-bar"
+category = "follow-ups"
+request = "Add a scale bar to the map."
+before = '''[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"map","x":["gps-logger_Longitude"],"y":["gps-logger_Latitude"],"color":["gps-logger_PM2.5"]}}},{"operation":"plot","edit":{"section":"components","settings":{"map_marks":"tracks"}}}]'''
+answer = '''[{"operation":"plot","edit":{"section":"components","settings":{"map_marks":"tracks","map_scale_bar":true}}}]'''
+match = ["plot", "plot:components.map_marks", "plot:components.map_scale_bar"]
+
 # Requests that should get no steps
 
 [[case]]

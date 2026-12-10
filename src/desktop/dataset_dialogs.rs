@@ -751,3 +751,148 @@ impl Desktop {
         }
     }
 }
+
+impl Desktop {
+    /// Settings → Assistant…: the model the Assistant section asks.
+    pub(super) fn assistant_settings(&mut self, ctx: &egui::Context) {
+        use sensor_workbench::assistant::connection::{Provider, ANTHROPIC_URL};
+        if !self.show_assistant_settings {
+            return;
+        }
+        let settings = &mut self.app_settings.assistant;
+        let session_key = &mut self.assistant_key;
+        let modal = egui::Modal::new(egui::Id::new("assistant_settings")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading("Assistant");
+            ui.label(
+                "The Assistant section of a view can ask a language model for steps, which \
+                 the app checks before you apply them. The model is sent the view's columns, \
+                 their types and units, metadata values such as site names, and the view's \
+                 steps: never its readings.",
+            );
+            ui.add_space(6.0);
+            let connection = &mut settings.connection;
+            ui.horizontal(|ui| {
+                for provider in [Provider::OpenAiCompatible, Provider::Anthropic] {
+                    ui.radio_value(&mut connection.provider, provider, provider.label());
+                }
+            });
+            egui::Grid::new("assistant_connection")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Address");
+                    ui.vertical(|ui| {
+                        let hint = match connection.provider {
+                            Provider::OpenAiCompatible => "http://localhost:8080/v1",
+                            Provider::Anthropic => ANTHROPIC_URL,
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut connection.url)
+                                .hint_text(hint)
+                                .desired_width(300.0),
+                        );
+                        if connection.provider == Provider::OpenAiCompatible {
+                            ui.horizontal_wrapped(|ui| {
+                                for (name, url) in [
+                                    ("llama.cpp", "http://localhost:8080/v1"),
+                                    ("Ollama", "http://localhost:11434/v1"),
+                                    ("LM Studio", "http://localhost:1234/v1"),
+                                ] {
+                                    if ui.small_button(name).clicked() {
+                                        connection.url = url.into();
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Model");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut connection.model)
+                            .hint_text("Its name, as the server lists it")
+                            .desired_width(300.0),
+                    );
+                    ui.end_row();
+                    ui.label("API key");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("From the environment variable");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut connection.key_variable)
+                                    .hint_text(match connection.provider {
+                                        Provider::Anthropic => "ANTHROPIC_API_KEY",
+                                        Provider::OpenAiCompatible => "none needed",
+                                    })
+                                    .desired_width(160.0),
+                            );
+                        });
+                        if !connection.key_variable.trim().is_empty() {
+                            ui.weak(if connection.key_from_environment().is_some() {
+                                "It is set."
+                            } else {
+                                "It is not set in the environment the app started in."
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("or for this session only");
+                            ui.add(
+                                egui::TextEdit::singleline(session_key)
+                                    .password(true)
+                                    .desired_width(160.0),
+                            );
+                        });
+                        ui.weak("Keys are never saved by the app.");
+                    });
+                    ui.end_row();
+                    ui.label("Corrections");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut connection.corrections).range(0..=5));
+                        ui.weak("times a reply that does not fit is sent back");
+                    });
+                    ui.end_row();
+                    ui.label("Time limit");
+                    ui.add(
+                        egui::DragValue::new(&mut connection.timeout_seconds)
+                            .range(10..=3600)
+                            .suffix(" s"),
+                    );
+                    ui.end_row();
+                });
+            if connection.provider == Provider::OpenAiCompatible {
+                ui.checkbox(
+                    &mut connection.constrain,
+                    "Ask the server to keep replies to the format (structured output)",
+                );
+            }
+            ui.checkbox(
+                &mut settings.compact_prompt,
+                "Send the compact prompt, without the plot's styling settings",
+            );
+            if settings.connection.provider == Provider::OpenAiCompatible {
+                ui.weak(
+                    "The prompt is about 15,000 tokens (11,000 compact). Give a local model a \
+                     context of at least 32,768 tokens: llama.cpp's server takes -c 32768, \
+                     Ollama the OLLAMA_CONTEXT_LENGTH variable, and LM Studio a context \
+                     length when it loads a model. A shorter context cuts the prompt.",
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let close = ui.button("Close").clicked();
+                if settings.connection.is_set() && ui.button("Disconnect").clicked() {
+                    settings.connection.model.clear();
+                }
+                close
+            })
+            .inner
+        });
+        if modal.inner || modal.should_close() {
+            self.show_assistant_settings = false;
+            if let Err(error) = self.app_settings.save() {
+                self.status = format!("{error:#}");
+                self.error = true;
+            }
+        }
+    }
+}

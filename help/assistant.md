@@ -2,14 +2,21 @@
 
 A chat assistant, such as a language model, can set up a view for you: you describe what you want, and it replies with the steps that do it. The app checks the steps against your data and shows them before anything changes. Kept steps are ordinary steps in the view's history, so you can see, change or undo them like any other.
 
-The app does not connect to an assistant itself yet. You copy a prompt into one, and paste its reply back.
+The app can ask a model itself, one running on your computer or Anthropic's, once it is connected under **Settings → Assistant…**. Without one, you copy a prompt into any chat assistant and paste its reply back.
 
-## Asking
+## Asking a model
 
 1. Open the view, and the **Assistant** section of the left sidebar.
 2. Type your request under **Request**, such as *hourly mean PM2.5 by site, as a line plot*.
-3. Press **Copy prompt**, paste the prompt into the assistant and send it.
-4. Paste the assistant's whole reply under **Reply**, and press **Check steps**. Text and code fences around the steps are fine.
+3. Press **Ask**. A reply whose steps cannot be read or do not fit is sent back with the reasons, for the model to correct, up to twice. The reply appears under **Reply**, with how long it took and how many corrections it needed.
+
+**Show prompt** shows exactly what is sent.
+
+## Asking a chat assistant
+
+1. Type your request, and press **Copy prompt**.
+2. Paste the prompt into the assistant and send it.
+3. Paste the assistant's whole reply under **Reply**, and press **Check steps**. Text and code fences around the steps are fine.
 
 ## Checking and applying
 
@@ -22,6 +29,26 @@ When every step fits, **Apply** adds them after the view's current step, and sho
 
 When a step does not fit, or the reply cannot be read, **Copy problems** copies the reasons as a message asking the assistant to correct its steps. Paste it into the assistant, then paste its new reply.
 
+## Connecting a model
+
+**Settings → Assistant…** chooses the model:
+
+- **Local server (OpenAI-compatible)**: a model running on your computer, or on a server you trust, through llama.cpp's server, Ollama, LM Studio or another server that answers as OpenAI's API does. Give its **Address** (the buttons fill in each one's usual address) and the **Model**'s name as the server lists it. Nothing leaves the computer the server runs on.
+- **Anthropic API**: Claude models, with an API key. Give the **Model**'s name, and the key in an environment variable named under **API key** (such as `ANTHROPIC_API_KEY`), or for this session only. The app never saves keys.
+
+Other settings:
+
+- **Corrections**: how many times a reply that does not fit is sent back (2 by default).
+- **Time limit**: how long to wait for a reply.
+- **Ask the server to keep replies to the format**: for local servers that can (structured output), the reply is held to the format, so it can always be read. Turn it off for a server that refuses it.
+- **Send the compact prompt**: leaves out the plot's styling settings, for models with little room.
+
+The prompt is about 15,000 tokens. A local model needs a context of at least 32,768 tokens, or its server cuts the prompt and the replies go wrong: start llama.cpp's server with `-c 32768`, set Ollama's `OLLAMA_CONTEXT_LENGTH` variable, or choose the context length in LM Studio when it loads the model. The app warns when a server seems to have cut it.
+
+## Plot settings in a reply
+
+A step that sets some of a plot section's settings, such as only a map's scale bar, changes only those, and keeps the rest of the section as it was. The plot type and axes, and the groups, are set whole.
+
 ## What the prompt holds
 
 The prompt describes the view, not your readings:
@@ -31,4 +58,4 @@ The prompt describes the view, not your readings:
 - The view's current steps.
 - Instructions, the format of the steps with a description of each, a short guide to how steps work, examples and the help on calculated columns.
 
-No readings are included. Column names and metadata values can still say something about a study, so think about where you send them.
+No readings are included. Column names and metadata values can still say something about a study, so think about where you send them: a local model keeps them on your computer.

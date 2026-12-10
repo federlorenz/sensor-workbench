@@ -220,6 +220,77 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        [command, set, folder, flags @ ..] if command == "eval-run" => {
+            use sensor_workbench::assistant::{
+                connection::{Connection, Provider},
+                eval, PromptStyle,
+            };
+            let mut connection = Connection::default();
+            let mut style = PromptStyle::default();
+            let mut again = false;
+            let mut flags = flags.iter();
+            while let Some(flag) = flags.next() {
+                let mut value = || flags.next().with_context(|| format!("{flag} needs a value"));
+                match flag.as_str() {
+                    "--model" => connection.model = value()?.clone(),
+                    "--url" => connection.url = value()?.clone(),
+                    "--key-variable" => connection.key_variable = value()?.clone(),
+                    "--anthropic" => connection.provider = Provider::Anthropic,
+                    "--no-constrain" => connection.constrain = false,
+                    "--again" => again = true,
+                    "--corrections" => {
+                        connection.corrections = value()?
+                            .parse()
+                            .context("--corrections takes a whole number")?;
+                    }
+                    "--timeout" => {
+                        connection.timeout_seconds = value()?
+                            .parse()
+                            .context("--timeout takes a number of seconds")?;
+                    }
+                    "--prompt" => {
+                        let name = value()?;
+                        style = PromptStyle::from_name(name)
+                            .with_context(|| format!("--prompt takes full, compact or bare, not {name}"))?;
+                    }
+                    _ => bail!("Unknown option {flag} for eval-run"),
+                }
+            }
+            ensure!(connection.is_set(), "Name the model with --model");
+            if connection.provider == Provider::OpenAiCompatible {
+                ensure!(!connection.url.is_empty(), "Give the server's address with --url, such as http://localhost:8080/v1");
+            } else if connection.key_variable.is_empty() {
+                connection.key_variable = "ANTHROPIC_API_KEY".into();
+            }
+            let key = connection.key_from_environment();
+            ensure!(
+                connection.provider == Provider::OpenAiCompatible || key.is_some(),
+                "Set {} to an Anthropic API key",
+                connection.key_variable
+            );
+            let set_path = Path::new(set);
+            let set = eval::EvalSet::load(set_path)?;
+            let dataset = eval::Dataset::open(&set, set_path)?;
+            let folder = Path::new(folder);
+            eval::run(&set, &dataset.revision, &connection, key.as_deref(), style, folder, again, |line| {
+                println!("{line}");
+            })?;
+            let mut outcomes = eval::score(&set, dataset.workspace(), &dataset.revision, |case| {
+                eval::reply_file(folder, &case.id).and_then(|path| std::fs::read_to_string(path).ok())
+            })?;
+            for outcome in &mut outcomes {
+                outcome.log = eval::run_log(folder, &outcome.id);
+            }
+            let path = folder.join("report.md");
+            std::fs::write(&path, eval::report(&outcomes))
+                .with_context(|| format!("Could not write {}", path.display()))?;
+            let correct = outcomes
+                .iter()
+                .filter(|outcome| outcome.verdict == eval::Verdict::Correct)
+                .count();
+            println!("{correct} of {} correct. Wrote the report to {}", outcomes.len(), path.display());
+            Ok(())
+        }
         [command, set, replies, report @ ..] if command == "eval-score" && report.len() <= 1 => {
             use sensor_workbench::assistant::eval;
             let set_path = Path::new(set);
@@ -229,12 +300,17 @@ fn main() -> Result<()> {
             let answers = replies == "--answers";
             let folder = Path::new(replies);
             ensure!(answers || folder.is_dir(), "No folder of replies at {}", folder.display());
-            let outcomes = eval::score(&set, dataset.workspace(), &dataset.revision, |case| {
+            let mut outcomes = eval::score(&set, dataset.workspace(), &dataset.revision, |case| {
                 if answers {
                     return Some(case.answer.clone());
                 }
                 eval::reply_file(folder, &case.id).and_then(|path| std::fs::read_to_string(path).ok())
             })?;
+            if !answers {
+                for outcome in &mut outcomes {
+                    outcome.log = eval::run_log(folder, &outcome.id);
+                }
+            }
             let text = eval::report(&outcomes);
             match report.first() {
                 Some(path) => {
@@ -253,6 +329,6 @@ fn main() -> Result<()> {
             print!("{}", ingest::propose(Path::new(sample), timestamp, Vec::new(), None, ',')?);
             Ok(())
         }
-        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER [--prompt full|bare|compact] | eval-score SET.toml FOLDER|--answers [REPORT.md]]"),
+        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER [--prompt full|bare|compact] | eval-score SET.toml FOLDER|--answers [REPORT.md] | eval-run SET.toml FOLDER --model NAME (--url URL | --anthropic) [--key-variable VAR] [--prompt STYLE] [--corrections N] [--timeout SECONDS] [--no-constrain] [--again]]"),
     }
 }

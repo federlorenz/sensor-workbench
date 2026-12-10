@@ -34,7 +34,7 @@ Point it at a folder of CSV and Excel files from your loggers. It recognises eac
 
 - **One portable dataset file** (`.swb`) with the readings, metadata and every view, which opens on any computer without the original files.
 - Every change is an **undoable step**; saved views apply again to new data, and steps can be exported and applied to another dataset.
-- **Steps from an assistant:** copy a prompt describing a view into a chat assistant, paste its reply, and the app checks the steps it proposes before applying them.
+- **Steps from an assistant:** ask a language model, on your computer or Anthropic's, for a view's steps, or copy a prompt into any chat assistant and paste its reply; the app checks the steps it proposes before applying them.
 - **Export** tables as CSV or Parquet (with typed columns, for Python and R), and plots and figures as PNG or SVG. The command line redraws a paper's tables and figures from the dataset.
 - **Handles time zones properly**: each source keeps its own clock, and tables show source-local time or UTC.
 - **Works offline.** Your data stays in your files; the app goes online only when you ask it to fetch a street map.
@@ -120,9 +120,10 @@ sensor-workbench summary <dataset.swb>
 sensor-workbench propose <sample.csv> <timestamp-column>
 sensor-workbench eval-prompts <set.toml> <folder> [--prompt full|compact|bare]
 sensor-workbench eval-score <set.toml> <folder>|--answers [report.md]
+sensor-workbench eval-run <set.toml> <folder> --model NAME (--url URL | --anthropic)
 ```
 
-`render` draws a saved view's plot, or a saved combined figure, exactly as the app's **Export** does. `render-all` draws every one into a folder, each file named after its view. Together with `apply-steps`, a script can rebuild a paper's tables and figures from the dataset. `summary` prints what the dataset holds: time span, monitors and schemas, measurements with units and logging intervals, and size on disk. `eval-prompts` and `eval-score` try a chat assistant on a set of requests and score its replies; see [`docs/assistant-eval.md`](docs/assistant-eval.md).
+`render` draws a saved view's plot, or a saved combined figure, exactly as the app's **Export** does. `render-all` draws every one into a folder, each file named after its view. Together with `apply-steps`, a script can rebuild a paper's tables and figures from the dataset. `summary` prints what the dataset holds: time span, monitors and schemas, measurements with units and logging intervals, and size on disk. `eval-prompts`, `eval-score` and `eval-run` try an assistant on a set of requests and score its replies; see [`docs/assistant-eval.md`](docs/assistant-eval.md).
 
 See the [reference](docs/reference.md#command-line) for all commands.
 

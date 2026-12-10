@@ -78,6 +78,11 @@ fn replies_are_judged_by_what_they_make() -> anyhow::Result<()> {
             "none-wind",
             r#"{"steps":[],"explanation":"There is no wind speed column."}"#,
         ),
+        // Only the setting asked for: the map keeps its tracks.
+        (
+            "followup-scale-bar",
+            r#"[{"operation":"plot","edit":{"section":"components","settings":{"map_scale_bar":true}}}]"#,
+        ),
         // Wrong.
         (
             "filter-date",
@@ -127,6 +132,7 @@ fn replies_are_judged_by_what_they_make() -> anyhow::Result<()> {
             "followup-remove-filter",
             "plot-line",
             "none-wind",
+            "followup-scale-bar",
         ],
         Verdict::Correct,
     );

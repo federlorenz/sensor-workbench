@@ -16,6 +16,33 @@ pub(super) struct AppSettings {
     /// datasets, as a custom address may hold a private key.
     #[serde(skip_serializing_if = "MapTileSettings::is_default")]
     pub map_tiles: MapTileSettings,
+    /// The model the Assistant section asks. API keys are never kept here.
+    #[serde(skip_serializing_if = "AssistantSettings::is_default")]
+    pub assistant: AssistantSettings,
+}
+
+/// The model the Assistant section asks, and how.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct AssistantSettings {
+    pub connection: sensor_workbench::assistant::connection::Connection,
+    /// Send the compact prompt, without the plot's styling sections, for
+    /// models with little room.
+    pub compact_prompt: bool,
+}
+
+impl AssistantSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn style(&self) -> sensor_workbench::assistant::PromptStyle {
+        if self.compact_prompt {
+            sensor_workbench::assistant::PromptStyle::Compact
+        } else {
+            sensor_workbench::assistant::PromptStyle::Full
+        }
+    }
 }
 
 /// The web map tiles a map background is fetched from: OpenStreetMap's, or
