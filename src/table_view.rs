@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
+/// A filter: the rows whose value in `field` meets `condition` are kept.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OwnedFilter {
+    /// The column tested.
     pub field: String,
     pub condition: Condition,
 }
@@ -17,7 +19,9 @@ pub struct OwnedFilter {
 /// a condition. Highlights change how the table looks, never what it holds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ColumnHighlight {
+    /// The column coloured.
     pub field: String,
+    /// The colour, as red, green and blue from 0 to 255.
     pub color: [u8; 3],
     /// The cells to colour; None for the whole column.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,9 +47,12 @@ impl ColumnHighlight {
     }
 }
 
+/// Rows in the order of one column's values.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Sort {
+    /// The column sorted by.
     pub field: String,
+    /// Largest or latest first.
     pub descending: bool,
 }
 
@@ -111,38 +118,62 @@ impl ColumnCast {
     }
 }
 
+/// One condition of a Map step.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MapRule {
+    /// The column tested.
     pub field: String,
     pub condition: Condition,
+    /// Join this rule to the ones before it with OR rather than AND. Rules
+    /// joined by AND are grouped first, so `a AND b OR c` is `(a AND b) OR c`.
     pub or: bool,
 }
 
+/// A step that makes a new column, or changes a column's values.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum ColumnEdit {
+    /// A new, empty column, to fill with Map steps.
     Add {
+        /// The new column's name, unlike any other column's.
         name: String,
         kind: ColumnKind,
     },
+    /// Set a column's value where conditions hold, such as `period` to
+    /// `evening` where the hour is from 17 to 22.
     Map {
+        /// The column set, which must exist (see Add); its type must suit
+        /// the values.
         target: String,
+        /// The conditions, at least one.
         rules: Vec<MapRule>,
+        /// The value where the conditions hold.
         when_true: Value,
+        /// The value elsewhere; null leaves other rows as they are.
         otherwise: Option<Value>,
     },
+    /// Change a column's type in place, such as text to numbers.
     Cast {
+        /// The column changed.
         target: String,
         to: ColumnCast,
     },
+    /// A new column worked out from an expression over the other columns,
+    /// row by row; see "Calculated column expressions".
     Calculate {
+        /// The new column's name, unlike any other column's.
         target: String,
+        /// Such as `col('particle-monitor_PM2.5') / 1000` or
+        /// `elapsed / hours(1)`.
         expression: String,
+        /// The result's type. The app works it out again from the
+        /// expression, so it only needs to be a reasonable guess.
         kind: ColumnKind,
     },
     /// A new column worked out at each row from the rows around it in
     /// time: within each source before an aggregation, within each group
     /// after one.
     Window {
+        /// The new column's name, unlike any other column's.
         target: String,
         /// The column read.
         column: String,
@@ -165,6 +196,7 @@ pub enum ColumnEdit {
     /// A new column of readings from other sources at about the same time,
     /// such as an outdoor monitor's PM2.5 beside each indoor reading.
     Match {
+        /// The new column's name, unlike any other column's.
         target: String,
         /// The column read from the other sources' readings.
         column: String,
@@ -182,7 +214,9 @@ pub enum ColumnEdit {
         from: Option<SourceValue>,
     },
     /// Columns brought in from a table, matching its key column to `key`.
-    /// Rows whose key the table lacks get blanks.
+    /// Rows whose key the table lacks get blanks. Made from a file in the
+    /// app, so not offered to assistants.
+    #[schemars(skip)]
     Join {
         /// The view's column matched with the table's key.
         key: String,
@@ -251,7 +285,9 @@ fn default_readings() -> u32 {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum WindowOperation {
-    /// Running statistics over a window of time.
+    /// The running mean over the `span_ms` before each reading (or around
+    /// it, when centred). Median, min, max, sum, count and std are the same
+    /// for their statistics.
     #[default]
     Mean,
     Median,
@@ -393,6 +429,8 @@ impl ColumnEdit {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Statistic {
+    /// Each statistic of each value column becomes a column named
+    /// `<value column>_<statistic>`, such as `particle-monitor_PM2.5_mean`.
     Mean,
     Sum,
     Min,
@@ -524,9 +562,13 @@ impl TimeUnit {
     }
 }
 
+/// Time windows of a fixed length, such as 1 hour or 15 minutes, which
+/// become a `window_start` column.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TimeBin {
+    /// The datetime column the windows follow, usually `timestamp`.
     pub field: String,
+    /// How many units long each window is.
     pub amount: u32,
     pub unit: TimeUnit,
 }
@@ -639,13 +681,18 @@ impl CalendarComponent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CalendarGrouping {
+    /// The datetime column the parts are taken from, usually `timestamp`.
     pub field: String,
+    /// Each becomes a column named as the part, such as `hour_of_day` or
+    /// `weekday` (Monday is 0).
     pub components: Vec<CalendarComponent>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CompletenessScreen {
+    /// The windows checked, such as each day.
     pub interval: TimeBin,
+    /// The share of the expected readings a window needs, in percent.
     pub minimum_percent: u8,
 }
 
@@ -663,7 +710,9 @@ pub const EVENT_DURATION: &str = "event_duration";
 pub struct EventRule {
     /// The column whose readings rise above the level.
     pub column: String,
+    /// The level readings rise above.
     pub level: f64,
+    /// How long readings must stay at or below the level between events.
     pub gap_minutes: u32,
     /// Events shorter than this, from first to last reading above the
     /// level, are left out.
@@ -698,6 +747,7 @@ pub fn heading(field: &str) -> &str {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum TimeBasis {
+    /// Each source's local time, as its logger recorded it.
     #[default]
     SourceLocal,
     Utc,
@@ -716,14 +766,27 @@ impl TimeBasis {
     }
 }
 
+/// Summaries by group and time window, by calendar part or by event. The
+/// table that results has only these columns, in this order: the
+/// `group_by` columns, then `window_start` with `time`, `event_start`,
+/// `event_end` and `event_duration` with `events`, the calendar parts
+/// (such as `hour_of_day`), and a `<value column>_<statistic>` column for
+/// each value and statistic.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Aggregation {
+    /// The columns whose values make the groups, such as `site`; empty for
+    /// one group.
     pub group_by: Vec<String>,
+    /// The numeric (or duration) columns summarised.
     pub values: Vec<String>,
+    /// The statistics worked out for each value column.
     pub statistics: Vec<Statistic>,
+    /// Time windows; null for one row per group (or per calendar part).
     pub time: Option<TimeBin>,
+    /// Calendar parts to group by, such as hour of day across all days.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar: Option<CalendarGrouping>,
+    /// Leave out windows with too few of the readings expected in them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completeness: Option<CompletenessScreen>,
     /// One row per event, such as each time PM2.5 rose above a level, in
@@ -733,7 +796,9 @@ pub struct Aggregation {
     /// The level `time_above` and `pct_above` count readings above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold: Option<f64>,
-    /// Saved aggregations written before time bases were introduced use UTC.
+    /// The clock the windows and calendar parts follow. Give the table's own
+    /// time basis; when left out it is UTC, as in aggregations saved before
+    /// this setting existed.
     #[serde(default = "TimeBasis::legacy_utc")]
     pub time_basis: TimeBasis,
     /// The confidence level of `ci_low` and `ci_high`, in percent.
@@ -900,50 +965,54 @@ impl Aggregation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum TableEdit {
-    ColumnValues {
-        edit: ColumnEdit,
-    },
+    /// Make a new column, or change a column's values: added, mapped, cast,
+    /// calculated, worked out over time, matched from other sources or
+    /// joined from a table.
+    ColumnValues { edit: ColumnEdit },
+    /// Choose the columns the table shows, and their order.
     Columns {
+        /// The columns shown, in order; null for the view's usual columns.
         fields: Option<Vec<String>>,
     },
-    AddFilter {
-        filter: OwnedFilter,
-    },
+    /// Keep only the rows that meet a condition. Filters add up: a row must
+    /// meet all of them.
+    AddFilter { filter: OwnedFilter },
+    /// Replace the filters on one column with this condition, or remove
+    /// them when it is null.
     SetFilter {
         field: String,
         condition: Option<Condition>,
     },
+    /// Remove one filter.
     RemoveFilter {
+        /// The filter's position among the view's filters, from 0.
         index: usize,
         /// The filter removed, recorded when the step is applied, so that a
         /// step redone after others were inserted before it removes the same
         /// filter, wherever it now is. Absent in histories saved before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(skip)]
         filter: Option<OwnedFilter>,
     },
+    /// Remove every filter.
     ClearFilters,
-    TimeBasis {
-        basis: TimeBasis,
-    },
-    Aggregate {
-        specification: Aggregation,
-    },
-    Sort {
-        by: Option<Sort>,
-    },
-    Plot {
-        edit: PlotEdit,
-    },
+    /// Show times in each source's local time or in UTC.
+    TimeBasis { basis: TimeBasis },
+    /// Summarise the table by group and time window, calendar part or
+    /// event. The steps after it work on the summary's columns.
+    Aggregate { specification: Aggregation },
+    /// Sort the rows by a column; null for the table's usual order.
+    Sort { by: Option<Sort> },
+    /// Change one section of the view's plot settings, which replaces that
+    /// whole section.
+    Plot { edit: PlotEdit },
     /// Colour a column, or the cells of it that meet a condition.
-    AddHighlight {
-        highlight: ColumnHighlight,
-    },
+    AddHighlight { highlight: ColumnHighlight },
     /// Remove a highlight, matched by what it is rather than where it is in
     /// the list, so a step redone after others were inserted removes the
     /// same one.
-    RemoveHighlight {
-        highlight: ColumnHighlight,
-    },
+    RemoveHighlight { highlight: ColumnHighlight },
+    /// Remove every highlight.
     ClearHighlights,
 }
 

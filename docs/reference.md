@@ -1778,6 +1778,7 @@ cargo run --locked -- render dataset.swb "PM2.5 by site" figure.png --dpi 300
 cargo run --locked -- render-all dataset.swb figures --svg
 cargo run --locked -- propose demo/logs/site-a/room-1/particles.csv timestamp
 cargo run --locked -- eval-prompts eval/demo.toml replies
+cargo run --locked -- eval-prompts eval/demo.toml replies-compact --prompt compact
 cargo run --locked -- eval-score eval/demo.toml replies report.md
 cargo run --locked -- eval-score eval/demo.toml --answers
 ```
@@ -1790,8 +1791,8 @@ with the failing step and the reason if the steps do not fit the dataset.
 `summary` prints the dataset's summary as **Sources → Summary → Copy
 summary** copies it.
 
-`eval-prompts` writes the prompt for each request in an evaluation set,
-and `eval-score` judges the replies saved beside them and writes a report;
+`eval-prompts` writes the prompt for each request in an evaluation set
+(`--prompt full`, `compact` or `bare` for the prompt's style), and `eval-score` judges the replies saved beside them and writes a report;
 `--answers` scores the set's own answers instead. See
 [Trying assistants on a set of requests](assistant-eval.md).
 

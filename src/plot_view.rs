@@ -356,6 +356,7 @@ pub struct PlotComponents {
     pub marker_size: u32,
     /// Scatter marker opacity, in percent.
     pub marker_opacity: u32,
+    /// How many bins a histogram has.
     pub bins: u32,
     /// Bins, or for each group the share of readings above each value.
     #[serde(skip_serializing_if = "is_bins")]
@@ -365,6 +366,7 @@ pub struct PlotComponents {
     pub basis: HistogramBasis,
     pub statistic: BarStatistic,
     pub error_bars: ErrorBars,
+    /// Stack a bar plot's groups rather than set them side by side.
     pub stacked_bars: bool,
     /// Bars, or a point with its error bar for each category.
     #[serde(skip_serializing_if = "is_default_choice")]
@@ -385,6 +387,7 @@ pub struct PlotComponents {
     /// Draw readings beyond the whiskers, which reach 1.5 times the
     /// interquartile range past the box.
     pub outliers: bool,
+    /// Mark each box's mean.
     pub means: bool,
     /// Draw each box as a violin: the shape of its readings' distribution,
     /// a kernel density estimate, around a slim box.
@@ -425,11 +428,15 @@ pub struct PlotComponents {
     pub map_cell: String,
     /// Draw a scale bar and a north arrow on maps.
     pub map_scale_bar: bool,
-    /// Boundaries, roads and sites drawn beneath a map's readings.
+    /// Boundaries, roads and sites drawn beneath a map's readings. Loaded
+    /// from files in the app, so not offered to assistants.
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(skip)]
     pub map_overlays: Vec<crate::map_overlay::MapOverlay>,
-    /// An image beneath a map's gridlines, overlays and readings.
+    /// An image beneath a map's gridlines, overlays and readings. Loaded
+    /// or fetched in the app, so not offered to assistants.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
     pub map_background: Option<crate::map_background::MapBackground>,
     /// Box and bar categories, by the name the axis shows, in the order
     /// they are drawn; categories not listed follow in their own order.
@@ -603,9 +610,12 @@ impl LegendPosition {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PlotLegend {
+    /// Whether the legend shows.
     pub show: bool,
     pub position: LegendPosition,
+    /// Inside the plot area rather than beside it.
     pub inside: bool,
+    /// How many columns of entries.
     pub columns: u32,
 }
 
@@ -623,11 +633,17 @@ impl Default for PlotLegend {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PlotGeneral {
     pub plot_type: PlotType,
+    /// The X axis: time or a number for line, scatter and events plots; the
+    /// category columns of box and bar plots; a heatmap's columns; a paired
+    /// plot's conditions; a map's longitude. Histograms leave it unused.
     #[serde(default, deserialize_with = "axis_columns")]
     pub x: Vec<String>,
+    /// The numeric columns plotted: each gets its own line, box, bar or
+    /// histogram. A heatmap's coloured values; a map's latitude.
     #[serde(default, deserialize_with = "axis_columns")]
     pub y: Vec<String>,
-    /// A heatmap's row column (its Y axis); `y` holds the values coloured.
+    /// A heatmap's row column (its Y axis), or a paired plot's pairs (one
+    /// line each); `y` holds the values.
     #[serde(
         default,
         deserialize_with = "axis_columns",
@@ -800,8 +816,11 @@ impl Default for PlotCanvas {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PlotAxes {
+    /// The axis titles; empty for the column names (with units).
     pub x_title: String,
     pub y_title: String,
+    /// Axis limits, written as the axis shows them, such as `0`, `2.5` or
+    /// `2026-01-05 12:00`; empty to fit the data.
     pub x_min: String,
     pub x_max: String,
     pub y_min: String,
@@ -974,12 +993,15 @@ choice! {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ReferenceLine {
+    /// `y` for a horizontal line at a Y value, `x` for a vertical one.
     pub axis: ReferenceAxis,
+    /// Where the line is, written as the axis shows it, such as `15`.
     pub value: String,
     /// Empty for a line; a second value for a shaded range.
     pub to: String,
     /// Written beside the line or range in the plot.
     pub label: String,
+    /// The colour, as red, green and blue from 0 to 255.
     pub color: [u8; 3],
     pub style: LineStyle,
 }
@@ -1054,6 +1076,7 @@ impl ReferenceLine {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PlotReferences {
+    /// Every reference line and range of the plot.
     pub lines: Vec<ReferenceLine>,
 }
 
@@ -1096,7 +1119,9 @@ impl PlotReferences {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PlotPanel {
+    /// Whether the plot is split into panels.
     pub enabled: bool,
+    /// The columns whose values each get a panel, such as `site`.
     #[serde(alias = "variable", deserialize_with = "axis_columns", default)]
     pub variables: Vec<String>,
     /// Panels per row, or None to choose the columns that fit the canvas.
@@ -1310,33 +1335,27 @@ impl StylePreset {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "section", rename_all = "snake_case")]
 pub enum PlotEdit {
-    General {
-        settings: PlotGeneral,
-    },
-    Grouping {
-        columns: BTreeSet<String>,
-    },
-    Legend {
-        settings: PlotLegend,
-    },
-    Visual {
-        settings: PlotVisual,
-    },
-    Canvas {
-        settings: PlotCanvas,
-    },
-    Panel {
-        settings: PlotPanel,
-    },
-    Components {
-        settings: Box<PlotComponents>,
-    },
-    Axes {
-        settings: PlotAxes,
-    },
-    References {
-        settings: PlotReferences,
-    },
+    /// The plot type and the columns on its axes.
+    General { settings: PlotGeneral },
+    /// The columns whose values split the readings into groups, each with
+    /// its own line, box, bar or colour, such as `site`.
+    Grouping { columns: BTreeSet<String> },
+    /// Whether and where the legend shows.
+    Legend { settings: PlotLegend },
+    /// Line, marker and fill details.
+    Visual { settings: PlotVisual },
+    /// The figure's size, resolution, title and grid.
+    Canvas { settings: PlotCanvas },
+    /// Small multiples: one panel for each value of the panel columns.
+    Panel { settings: PlotPanel },
+    /// What each plot type shows: statistics, error bars, bins, fits, map
+    /// marks and the like. Settings left out take their defaults.
+    Components { settings: Box<PlotComponents> },
+    /// Axis titles, limits, log scales and shared axes.
+    Axes { settings: PlotAxes },
+    /// Reference lines, such as a guideline level.
+    References { settings: PlotReferences },
+    /// Fonts, colours and line styles of each part of the plot.
     Style {
         style: Box<crate::plot_style::PlotStyle>,
     },

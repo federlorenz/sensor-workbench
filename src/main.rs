@@ -189,23 +189,33 @@ fn main() -> Result<()> {
             println!("Dataset integrity verified");
             Ok(())
         }
-        [command, set, folder] if command == "eval-prompts" => {
-            use sensor_workbench::assistant::eval;
+        [command, set, folder, flags @ ..]
+            if command == "eval-prompts" && (flags.is_empty() || flags.len() == 2 && flags[0] == "--prompt") =>
+        {
+            use sensor_workbench::assistant::{eval, PromptStyle};
+            let style = match flags.get(1) {
+                None => PromptStyle::default(),
+                Some(name) => PromptStyle::from_name(name).with_context(|| {
+                    let names: Vec<_> = PromptStyle::ALL.iter().map(|style| style.name()).collect();
+                    format!("--prompt takes {}, not {name}", names.join(", "))
+                })?,
+            };
             let set_path = Path::new(set);
             let set = eval::EvalSet::load(set_path)?;
             let dataset = eval::Dataset::open(&set, set_path)?;
             let folder = Path::new(folder);
             std::fs::create_dir_all(folder)
                 .with_context(|| format!("Could not make {}", folder.display()))?;
-            let prompts = eval::prompts(&set, &dataset.revision)?;
+            let prompts = eval::prompts(&set, &dataset.revision, style)?;
             for (id, prompt) in &prompts {
                 let path = folder.join(format!("{id}.prompt.md"));
                 std::fs::write(&path, prompt)
                     .with_context(|| format!("Could not write {}", path.display()))?;
             }
             println!(
-                "Wrote {} prompts to {}. Put each reply beside its prompt, as ID.reply.txt.",
+                "Wrote {} {} prompts to {}. Put each reply beside its prompt, as ID.reply.txt.",
                 prompts.len(),
+                style.name(),
                 folder.display()
             );
             Ok(())
@@ -243,6 +253,6 @@ fn main() -> Result<()> {
             print!("{}", ingest::propose(Path::new(sample), timestamp, Vec::new(), None, ',')?);
             Ok(())
         }
-        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER | eval-score SET.toml FOLDER|--answers [REPORT.md]]"),
+        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER [--prompt full|bare|compact] | eval-score SET.toml FOLDER|--answers [REPORT.md]]"),
     }
 }

@@ -29,6 +29,6 @@ The prompt describes the view, not your readings:
 - The number of sources, their schemas, the number of readings and their time range.
 - The table's columns, with their types and units, and the values of metadata columns such as site. Above 60 columns, only those your request or the view's steps mention are described, and the rest are listed by name.
 - The view's current steps.
-- Instructions, the format of the steps, examples and the help on calculated columns.
+- Instructions, the format of the steps with a description of each, a short guide to how steps work, examples and the help on calculated columns.
 
 No readings are included. Column names and metadata values can still say something about a study, so think about where you send them.

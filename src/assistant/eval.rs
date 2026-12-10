@@ -6,7 +6,7 @@
 //!
 //! Replies come from files for now, one per request, written by hand from
 //! any assistant; a model the app talks to can fill them in the same way.
-use super::{check, parse_reply, prompt};
+use super::{check, parse_reply, prompt_in_style, PromptStyle};
 use crate::{
     dataset::{Condition, Value},
     model::Revision,
@@ -122,13 +122,20 @@ fn starting_history(case: &Case, revision: &Revision) -> Result<TableHistory> {
     Ok(history)
 }
 
-/// The prompt for each request, by its name.
-pub fn prompts(set: &EvalSet, revision: &Revision) -> Result<Vec<(String, String)>> {
+/// The prompt for each request in `style`, by the request's name.
+pub fn prompts(
+    set: &EvalSet,
+    revision: &Revision,
+    style: PromptStyle,
+) -> Result<Vec<(String, String)>> {
     set.cases
         .iter()
         .map(|case| {
             let history = starting_history(case, revision)?;
-            Ok((case.id.clone(), prompt(revision, &history, &case.request)?))
+            Ok((
+                case.id.clone(),
+                prompt_in_style(revision, &history, &case.request, style)?,
+            ))
         })
         .collect()
 }
