@@ -6,7 +6,11 @@
 //!
 //! Replies come from files for now, one per request, written by hand from
 //! any assistant; a model the app talks to can fill them in the same way.
-use super::{check, parse_reply, prompt_in_style, PromptStyle};
+use super::{
+    check,
+    connection::{ask_for_steps, Connection},
+    parse_reply, prompt_in_style, steps_for, PromptStyle,
+};
 use crate::{
     dataset::{Condition, Value},
     model::Revision,
@@ -14,7 +18,7 @@ use crate::{
     table_view::{TableEdit, TableHistory, TableLayout},
 };
 use anyhow::{bail, ensure, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 
 /// A set of requests, from a TOML file.
@@ -148,6 +152,125 @@ pub struct Outcome {
     pub verdict: Verdict,
     /// What went wrong, or the assistant's explanation.
     pub note: String,
+    /// How asking the model went, when the app asked it.
+    pub log: Option<RunLog>,
+}
+
+/// How the app asked a model for one request: each round, the first with
+/// the request and the rest with corrections. Kept as `ID.rounds.json`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunLog {
+    pub model: String,
+    pub prompt: String,
+    pub rounds: Vec<RoundLog>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoundLog {
+    pub seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    /// Why the reply could not be used, as sent back to the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problems: Option<String>,
+    pub reply: String,
+}
+
+impl RunLog {
+    pub fn seconds(&self) -> f64 {
+        self.rounds.iter().map(|round| round.seconds).sum()
+    }
+
+    pub fn tokens(&self) -> (u64, u64) {
+        self.rounds.iter().fold((0, 0), |(input, output), round| {
+            (
+                input + round.input_tokens.unwrap_or(0),
+                output + round.output_tokens.unwrap_or(0),
+            )
+        })
+    }
+}
+
+/// The run log of request `id` in `folder`, if the app asked a model.
+pub fn run_log(folder: &Path, id: &str) -> Option<RunLog> {
+    let text = std::fs::read_to_string(folder.join(format!("{id}.rounds.json"))).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Ask a model each request of the set, and save its prompt, its last
+/// reply and the rounds' log in `folder`. Requests that already have a
+/// reply there are skipped, so a run that stopped carries on, unless
+/// `again`. `progress` hears about each request as it is done.
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    set: &EvalSet,
+    revision: &Revision,
+    connection: &Connection,
+    key: Option<&str>,
+    style: PromptStyle,
+    folder: &Path,
+    again: bool,
+    mut progress: impl FnMut(&str),
+) -> Result<()> {
+    std::fs::create_dir_all(folder)
+        .with_context(|| format!("Could not make {}", folder.display()))?;
+    for case in &set.cases {
+        if !again && reply_file(folder, &case.id).is_some() {
+            progress(&format!("{}: already has a reply", case.id));
+            continue;
+        }
+        let history = starting_history(case, revision)?;
+        let prompt = prompt_in_style(revision, &history, &case.request, style)?;
+        std::fs::write(folder.join(format!("{}.prompt.md", case.id)), &prompt)?;
+        let attempt = ask_for_steps(
+            connection,
+            key,
+            revision,
+            &history,
+            &case.request,
+            style,
+            &|| false,
+        )
+        .with_context(|| format!("{}: could not ask the model", case.id))?;
+        let log = RunLog {
+            model: connection.model.clone(),
+            prompt: style.name().to_owned(),
+            rounds: attempt
+                .rounds
+                .iter()
+                .map(|round| RoundLog {
+                    seconds: round.answer.seconds,
+                    input_tokens: round.answer.input_tokens,
+                    output_tokens: round.answer.output_tokens,
+                    problems: round.problems.clone(),
+                    reply: round.answer.text.clone(),
+                })
+                .collect(),
+        };
+        std::fs::write(
+            folder.join(format!("{}.rounds.json", case.id)),
+            serde_json::to_string_pretty(&log)? + "\n",
+        )?;
+        std::fs::write(
+            folder.join(format!("{}.reply.txt", case.id)),
+            attempt.text(),
+        )?;
+        let mut note = format!(
+            "{}: {} round{}, {:.1} s",
+            case.id,
+            log.rounds.len(),
+            if log.rounds.len() == 1 { "" } else { "s" },
+            log.seconds()
+        );
+        if let Some(warning) = attempt.cut_prompt(prompt.len()) {
+            note.push_str(". ");
+            note.push_str(&warning);
+        }
+        progress(&note);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -204,6 +327,7 @@ pub fn score(
             category: case.category.clone(),
             verdict,
             note,
+            log: None,
         });
     }
     Ok(outcomes)
@@ -232,7 +356,7 @@ fn judge(
             (Verdict::Wrong, format!("No steps: {explanation}"))
         });
     }
-    let checked = check(history, revision, &reply.steps);
+    let checked = check(history, revision, &steps_for(history, &reply));
     let Some(candidate) = checked.history else {
         return Ok((
             Verdict::DoesNotFit,
@@ -490,7 +614,33 @@ pub fn report(outcomes: &[Outcome]) -> String {
             .or_default()
             .push(outcome);
     }
+    let logs: Vec<&RunLog> = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.log.as_ref())
+        .collect();
+    let asked = !logs.is_empty();
     let mut text = String::from("# Assistant evaluation\n\n");
+    if asked {
+        let mut models: Vec<String> = logs
+            .iter()
+            .map(|log| format!("{} ({} prompt)", log.model, log.prompt))
+            .collect();
+        models.sort();
+        models.dedup();
+        let (input, output) = logs.iter().fold((0, 0), |(input, output), log| {
+            let (more_in, more_out) = log.tokens();
+            (input + more_in, output + more_out)
+        });
+        let _ = writeln!(
+            text,
+            "Asked {}. {} requests took {:.0} s in all, {} tokens in and {} out.\n",
+            models.join(", "),
+            logs.len(),
+            logs.iter().map(|log| log.seconds()).sum::<f64>(),
+            input,
+            output
+        );
+    }
     let row = |name: &str, outcomes: &[&Outcome]| {
         let count = |test: fn(Verdict) -> bool| {
             outcomes
@@ -499,33 +649,71 @@ pub fn report(outcomes: &[Outcome]) -> String {
                 .count()
         };
         let answered = count(|verdict| verdict != Verdict::Missing);
-        format!(
-            "| {name} | {} | {answered} | {} | {} | {} |\n",
+        let mut row = format!(
+            "| {name} | {} | {answered} | {} | {} | {} |",
             outcomes.len(),
             percent(count(|verdict| verdict >= Verdict::Wrong), answered),
             percent(count(|verdict| verdict == Verdict::Correct), answered),
             percent(count(|verdict| verdict == Verdict::Correct), outcomes.len()),
-        )
+        );
+        if asked {
+            let logs: Vec<&RunLog> = outcomes
+                .iter()
+                .filter_map(|outcome| outcome.log.as_ref())
+                .collect();
+            let mut seconds: Vec<f64> = logs.iter().map(|log| log.seconds()).collect();
+            seconds.sort_by(f64::total_cmp);
+            let rounds: usize = logs.iter().map(|log| log.rounds.len()).sum();
+            let _ = write!(
+                row,
+                " {} | {} |",
+                if logs.is_empty() {
+                    "–".to_owned()
+                } else {
+                    format!("{:.1}", rounds as f64 / logs.len() as f64)
+                },
+                seconds
+                    .get(seconds.len() / 2)
+                    .map_or("–".to_owned(), |median| format!("{median:.1}"))
+            );
+        }
+        row + "\n"
     };
-    text.push_str(
-        "| Category | Requests | Replies | Steps fit | Correct | Correct of all |\n\
-         |---|---:|---:|---:|---:|---:|\n",
-    );
+    text.push_str("| Category | Requests | Replies | Steps fit | Correct | Correct of all |");
+    text.push_str(if asked { " Rounds | Seconds |\n" } else { "\n" });
+    text.push_str("|---|---:|---:|---:|---:|---:|");
+    text.push_str(if asked { "---:|---:|\n" } else { "\n" });
     for (category, outcomes) in &by_category {
         text.push_str(&row(category, outcomes));
     }
     let all: Vec<&Outcome> = outcomes.iter().collect();
     text.push_str(&row("**All**", &all));
-    text.push_str("\n| Request | Category | Verdict | Note |\n|---|---|---|---|\n");
+    if asked {
+        text.push_str(
+            "\nRounds is the mean number of times the model was asked, counting \
+             corrections; Seconds the median time for a request.\n",
+        );
+    }
+    text.push_str("\n| Request | Category | Verdict |");
+    text.push_str(if asked { " Rounds | Seconds |" } else { "" });
+    text.push_str(" Note |\n|---|---|---|");
+    text.push_str(if asked { "---:|---:|" } else { "" });
+    text.push_str("---|\n");
     for outcome in outcomes {
-        let _ = writeln!(
+        let _ = write!(
             text,
-            "| {} | {} | {} | {} |",
+            "| {} | {} | {} |",
             outcome.id,
             outcome.category,
-            outcome.verdict.label(),
-            outcome.note.replace('|', "\\|")
+            outcome.verdict.label()
         );
+        if asked {
+            let _ = match &outcome.log {
+                Some(log) => write!(text, " {} | {:.1} |", log.rounds.len(), log.seconds()),
+                None => write!(text, " – | – |"),
+            };
+        }
+        let _ = writeln!(text, " {} |", outcome.note.replace('|', "\\|"));
     }
     text
 }

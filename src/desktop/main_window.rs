@@ -113,6 +113,10 @@ impl Desktop {
                             self.show_memory_settings = true;
                             ui.close_menu();
                         }
+                        if ui.button("Assistant…").clicked() {
+                            self.show_assistant_settings = true;
+                            ui.close_menu();
+                        }
                         ui.menu_button("UI size", |ui| {
                             for percent in [90, 100, 110, 120, 130, 140, 150] {
                                 let size = percent as f32 / 100.0;

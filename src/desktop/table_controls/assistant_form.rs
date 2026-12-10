@@ -1,24 +1,52 @@
-//! The Assistant section: copy a prompt for an assistant, paste the steps it
-//! replies with, check them against the view and apply them as ordinary
-//! steps.
+//! The Assistant section: ask a model for steps, or copy a prompt for a
+//! chat assistant and paste its reply; then check the steps against the
+//! view and apply them as ordinary steps.
 use eframe::egui;
 use sensor_workbench::{
-    assistant::{self, Checked, Reply, StepStatus},
+    assistant::{
+        self,
+        connection::{ask_for_steps, correction, Attempt, Connection},
+        Checked, PromptStyle, Reply, StepStatus,
+    },
     model::Revision,
     table_view::{TableEdit, TableHistory},
+};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
 };
 
 #[derive(Default)]
 pub(super) struct AssistantForm {
     request: String,
     reply: String,
-    /// The pasted reply's steps, or why it could not be read.
+    /// The reply's steps, or why it could not be read.
     parsed: Option<Result<Reply, String>>,
     /// The steps checked against a view's history, at the position they
     /// were checked at, so they are checked again when the view changes.
     checked: Option<(HistoryPosition, Checked)>,
     /// The steps last applied from a reply, to offer undoing them.
     applied: Option<Applied>,
+    /// A model being asked.
+    asking: Option<Asking>,
+    /// How the last asking went, and whether it is a warning.
+    asked: Option<(String, bool)>,
+    /// The prompt shown in its window, when open.
+    shown_prompt: Option<String>,
+}
+
+/// What the section needs to ask a model.
+pub(super) struct ModelAccess<'a> {
+    pub connection: &'a Connection,
+    pub key: Option<String>,
+    pub style: PromptStyle,
+}
+
+struct Asking {
+    view: u64,
+    model: String,
+    receiver: mpsc::Receiver<anyhow::Result<(Attempt, usize)>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 /// A view, how many steps its history has and how many are applied.
@@ -58,19 +86,110 @@ impl AssistantForm {
         });
     }
 
+    fn start_asking(
+        &mut self,
+        ctx: &egui::Context,
+        view: u64,
+        history: &TableHistory,
+        revision: &Arc<Revision>,
+        access: &ModelAccess,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        let (connection, key, style) =
+            (access.connection.clone(), access.key.clone(), access.style);
+        let (revision, history, request) =
+            (Arc::clone(revision), history.clone(), self.request.clone());
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let prompt = assistant::prompt_in_style(&revision, &history, &request, style)?;
+                let attempt = ask_for_steps(
+                    &connection,
+                    key.as_deref(),
+                    &revision,
+                    &history,
+                    &request,
+                    style,
+                    &|| stop.load(Ordering::Relaxed),
+                )?;
+                Ok((attempt, prompt.len()))
+            })();
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+        self.asked = None;
+        self.asking = Some(Asking {
+            view,
+            model: access.connection.model.trim().to_owned(),
+            receiver,
+            cancelled,
+        });
+    }
+
+    /// Take a finished answer for `view` as the reply.
+    fn collect_answer(&mut self, view: u64) -> Option<Outcome> {
+        let asking = self.asking.as_ref()?;
+        let result = match asking.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("Asking the model stopped"))
+            }
+        };
+        let asking = self.asking.take().unwrap();
+        match result {
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.asked = Some((message.clone(), true));
+                Some(Outcome::Status(message, true))
+            }
+            Ok(_) if asking.view != view => Some(Outcome::Status(
+                "The model's answer came for another view, so it was set aside.".into(),
+                true,
+            )),
+            Ok((attempt, prompt_length)) => {
+                self.reply = attempt.text().to_owned();
+                self.parsed =
+                    Some(assistant::parse_reply(&self.reply).map_err(|error| format!("{error:#}")));
+                self.checked = None;
+                let rounds = attempt.rounds.len();
+                let mut note = format!(
+                    "{} answered in {:.1} s{}",
+                    asking.model,
+                    attempt.seconds(),
+                    match rounds {
+                        1 => String::new(),
+                        2 => ", after 1 correction".into(),
+                        _ => format!(", after {} corrections", rounds - 1),
+                    }
+                );
+                if let (Some(input), Some(output)) = attempt.tokens() {
+                    note.push_str(&format!(", reading {input} tokens and writing {output}"));
+                }
+                note.push('.');
+                let warning = attempt.cut_prompt(prompt_length);
+                if let Some(warning) = &warning {
+                    note.push(' ');
+                    note.push_str(warning);
+                }
+                self.asked = Some((note.clone(), warning.is_some()));
+                Some(Outcome::Status(note, warning.is_some()))
+            }
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
         view: u64,
         history: &TableHistory,
-        revision: &Revision,
+        revision: &Arc<Revision>,
+        access: Option<ModelAccess>,
         idle: bool,
     ) -> Option<Outcome> {
-        let mut outcome = None;
-        ui.weak(
-            "Ask a chat assistant for steps: copy a prompt with your request and this \
-             view's columns and steps, then paste its reply to check and apply.",
-        );
+        let mut outcome = self.collect_answer(view);
         ui.label("Request");
         ui.add(
             egui::TextEdit::multiline(&mut self.request)
@@ -78,29 +197,81 @@ impl AssistantForm {
                 .desired_width(f32::INFINITY)
                 .hint_text("For example: hourly mean PM2.5 by site, as a line plot"),
         );
-        if ui
-            .add_enabled(
-                !self.request.trim().is_empty(),
-                egui::Button::new("Copy prompt"),
-            )
-            .on_hover_text(
-                "Copy instructions, the format of the steps, this view's columns and \
-                 steps, and the request, to paste into an assistant",
-            )
-            .clicked()
-        {
-            outcome = Some(match assistant::prompt(revision, history, &self.request) {
-                Ok(prompt) => {
-                    let message = format!(
-                        "Copied a prompt of {} characters. Paste it into an assistant, \
-                         then paste its reply in the Assistant section.",
-                        prompt.chars().count()
-                    );
-                    ui.ctx().copy_text(prompt);
-                    Outcome::Status(message, false)
+        let has_request = !self.request.trim().is_empty();
+        let style = access
+            .as_ref()
+            .map_or(PromptStyle::default(), |access| access.style);
+        let mut start = false;
+        ui.horizontal_wrapped(|ui| {
+            match (&access, &self.asking) {
+                (_, Some(asking)) => {
+                    ui.spinner();
+                    ui.label(format!("Asking {}…", asking.model));
+                    if ui.button("Cancel").clicked() {
+                        asking.cancelled.store(true, Ordering::Relaxed);
+                        self.asking = None;
+                        outcome = Some(Outcome::Status(
+                            "Stopped waiting for the model's answer.".into(),
+                            false,
+                        ));
+                    }
                 }
-                Err(error) => Outcome::Status(format!("{error:#}"), true),
-            });
+                (Some(access), None) => {
+                    start = ui
+                        .add_enabled(idle && has_request, egui::Button::new("Ask"))
+                        .on_hover_text(format!(
+                            "Ask {} for steps, with this view's columns and steps; \
+                             replies that do not fit are sent back to be corrected",
+                            access.connection.model.trim()
+                        ))
+                        .clicked();
+                }
+                (None, None) => {}
+            }
+            if ui
+                .add_enabled(has_request, egui::Button::new("Copy prompt"))
+                .on_hover_text(
+                    "Copy instructions, the format of the steps, this view's columns and \
+                     steps, and the request, to paste into a chat assistant",
+                )
+                .clicked()
+            {
+                outcome = Some(
+                    match assistant::prompt_in_style(revision, history, &self.request, style) {
+                        Ok(prompt) => {
+                            let message = format!(
+                                "Copied a prompt of {} characters. Paste it into an assistant, \
+                                 then paste its reply in the Assistant section.",
+                                prompt.chars().count()
+                            );
+                            ui.ctx().copy_text(prompt);
+                            Outcome::Status(message, false)
+                        }
+                        Err(error) => Outcome::Status(format!("{error:#}"), true),
+                    },
+                );
+            }
+            if ui
+                .add_enabled(has_request, egui::Button::new("Show prompt"))
+                .on_hover_text("Show what is sent: the prompt, with this view's context")
+                .clicked()
+            {
+                self.shown_prompt =
+                    assistant::prompt_in_style(revision, history, &self.request, style).ok();
+            }
+        });
+        if let (true, Some(access)) = (start, &access) {
+            self.start_asking(ui.ctx(), view, history, revision, access);
+        }
+        if access.is_none() {
+            ui.weak("Settings → Assistant… connects a model to ask from here.");
+        }
+        if let Some((note, warning)) = &self.asked {
+            if *warning {
+                ui.colored_label(ui.visuals().warn_fg_color, note);
+            } else {
+                ui.weak(note);
+            }
         }
         ui.label("Reply");
         // A long reply scrolls, rather than pushing the rest down.
@@ -113,7 +284,7 @@ impl AssistantForm {
                         .code_editor()
                         .desired_rows(4)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Paste the assistant's reply"),
+                        .hint_text("The model's reply, or one pasted from a chat assistant"),
                 )
             })
             .inner;
@@ -121,12 +292,13 @@ impl AssistantForm {
             self.parsed = None;
             self.checked = None;
         }
-        if ui
-            .add_enabled(
-                !self.reply.trim().is_empty(),
-                egui::Button::new("Check steps"),
-            )
-            .clicked()
+        if self.parsed.is_none()
+            && ui
+                .add_enabled(
+                    !self.reply.trim().is_empty(),
+                    egui::Button::new("Check steps"),
+                )
+                .clicked()
         {
             self.parsed =
                 Some(assistant::parse_reply(&self.reply).map_err(|error| format!("{error:#}")));
@@ -147,7 +319,8 @@ impl AssistantForm {
                     .as_ref()
                     .is_none_or(|(checked_at, _)| *checked_at != at)
                 {
-                    self.checked = Some((at, assistant::check(history, revision, &reply.steps)));
+                    let steps = assistant::steps_for(history, reply);
+                    self.checked = Some((at, assistant::check(history, revision, &steps)));
                 }
                 let checked = &self.checked.as_ref().unwrap().1;
                 if !reply.explanation.is_empty() {
@@ -185,7 +358,7 @@ impl AssistantForm {
                         )
                         .clicked()
                 {
-                    outcome = Some(Outcome::Apply(reply.steps.clone()));
+                    outcome = Some(Outcome::Apply(assistant::steps_for(history, reply)));
                 }
             }
         }
@@ -204,7 +377,34 @@ impl AssistantForm {
                 }
             });
         }
+        self.prompt_window(ui.ctx());
         outcome
+    }
+
+    fn prompt_window(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &self.shown_prompt else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("What is sent")
+            .open(&mut open)
+            .default_size([640.0, 480.0])
+            .show(ctx, |ui| {
+                ui.weak(format!(
+                    "{} characters, about {} tokens. The view's columns, metadata values and \
+                     steps are sent, never its readings.",
+                    prompt.chars().count(),
+                    prompt.len() / 4
+                ));
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(prompt.as_str()).monospace()).wrap(),
+                    );
+                });
+            });
+        if !open {
+            self.shown_prompt = None;
+        }
     }
 
     /// While the steps last applied from a reply are the view's last applied
@@ -233,10 +433,7 @@ fn copy_problems(ui: &mut egui::Ui, problems: &str) -> Option<Outcome> {
         .on_hover_text("Copy the problems as a message asking the assistant to correct its steps")
         .clicked()
         .then(|| {
-            ui.ctx().copy_text(format!(
-                "Sensor Workbench could not apply your steps:\n{problems}\n\
-                 Reply again with the corrected JSON object, and nothing else."
-            ));
+            ui.ctx().copy_text(correction(problems));
             Outcome::Status(
                 "Copied the problems. Paste them into the assistant, then paste its new reply."
                     .into(),

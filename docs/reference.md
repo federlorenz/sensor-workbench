@@ -1781,6 +1781,7 @@ cargo run --locked -- eval-prompts eval/demo.toml replies
 cargo run --locked -- eval-prompts eval/demo.toml replies-compact --prompt compact
 cargo run --locked -- eval-score eval/demo.toml replies report.md
 cargo run --locked -- eval-score eval/demo.toml --answers
+cargo run --locked -- eval-run eval/demo.toml runs/local --url http://localhost:8080/v1 --model NAME
 ```
 
 `apply-steps` applies a steps file exported from a view to a dataset (a
@@ -1793,7 +1794,8 @@ summary** copies it.
 
 `eval-prompts` writes the prompt for each request in an evaluation set
 (`--prompt full`, `compact` or `bare` for the prompt's style), and `eval-score` judges the replies saved beside them and writes a report;
-`--answers` scores the set's own answers instead. See
+`--answers` scores the set's own answers instead. `eval-run` asks a model
+each request, as the app's **Ask** does, and scores its replies. See
 [Trying assistants on a set of requests](assistant-eval.md).
 
 `render` draws a saved view to a PNG or SVG file, chosen by the file's

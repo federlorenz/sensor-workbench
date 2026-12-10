@@ -1291,6 +1291,18 @@ impl Desktop {
         let controls = &mut self.table_controls.drafts;
         let highlight_form = &mut self.table_controls.highlight;
         let assistant_form = &mut self.table_controls.assistant;
+        let assistant_settings = &self.app_settings.assistant;
+        let mut assistant_access =
+            assistant_settings
+                .connection
+                .is_set()
+                .then(|| assistant_form::ModelAccess {
+                    connection: &assistant_settings.connection,
+                    key: Some(self.assistant_key.trim().to_owned())
+                        .filter(|key| !key.is_empty())
+                        .or_else(|| assistant_settings.connection.key_from_environment()),
+                    style: assistant_settings.style(),
+                });
         let mut assistant_outcome = None;
         let mut action = None;
         let mut steps_action = None;
@@ -1862,7 +1874,14 @@ impl Desktop {
                     }
                 }
                 Section::Assistant => {
-                    assistant_outcome = assistant_form.show(ui, view, history, revision, idle);
+                    assistant_outcome = assistant_form.show(
+                        ui,
+                        view,
+                        history,
+                        revision,
+                        assistant_access.take(),
+                        idle,
+                    );
                 }
                 Section::History => {
                     if let Some(chosen) =

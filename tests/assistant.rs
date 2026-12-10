@@ -233,3 +233,42 @@ fn prompts_come_in_styles_that_explain_more_or_less() -> anyhow::Result<()> {
     assert_eq!(removal.steps.len(), 1);
     Ok(())
 }
+
+#[test]
+fn plot_settings_a_reply_leaves_out_keep_their_values() -> anyhow::Result<()> {
+    use sensor_workbench::plot_view::MapMarks;
+    let temp = tempfile::tempdir()?;
+    let (_document, revision) = demo::open(temp.path())?;
+    let mut history = TableHistory::new(TableLayout::Full);
+    let before: Vec<TableEdit> = serde_json::from_str(
+        r#"[{"operation":"plot","edit":{"section":"general","settings":{"plot_type":"map","x":["gps-logger_Longitude"],"y":["gps-logger_Latitude"]}}},
+            {"operation":"plot","edit":{"section":"components","settings":{"map_marks":"tracks","bins":30}}},
+            {"operation":"plot","edit":{"section":"axes","settings":{"x_title":"Longitude"}}}]"#,
+    )?;
+    for step in before {
+        history.push(step)?;
+    }
+    let reply = assistant::parse_reply(
+        r#"[{"operation":"plot","edit":{"section":"components","settings":{"map_scale_bar":true}}},
+            {"operation":"plot","edit":{"section":"components","settings":{"bins":10}}},
+            {"operation":"plot","edit":{"section":"general","settings":{"plot_type":"map","x":["gps-logger_Longitude"],"y":["gps-logger_Latitude"],"color":["gps-logger_PM2.5"]}}}]"#,
+    )?;
+    let steps = assistant::steps_for(&history, &reply);
+    let next = assistant::check(&history, &revision, &steps)
+        .history
+        .unwrap();
+    let plot = next.plot_settings();
+    // Each step changed what it gave, and kept the rest, including what the
+    // step before it changed.
+    assert!(plot.components.map_scale_bar);
+    assert_eq!(plot.components.map_marks, MapMarks::Tracks);
+    assert_eq!(plot.components.bins, 10);
+    assert_eq!(plot.axes.x_title, "Longitude");
+    assert_eq!(plot.general.color, ["gps-logger_PM2.5"]);
+    // As read, the steps alone would put the section back to its defaults.
+    let alone = assistant::check(&history, &revision, &reply.steps)
+        .history
+        .unwrap();
+    assert_eq!(alone.plot_settings().components.map_marks, MapMarks::Points);
+    Ok(())
+}

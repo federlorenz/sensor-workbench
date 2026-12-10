@@ -1,0 +1,350 @@
+//! Asking models for steps, against a server on this computer that answers
+//! as an OpenAI-compatible server or Anthropic's API would.
+use sensor_workbench::{
+    assistant::{
+        connection::{ask_for_steps, Connection, Provider},
+        eval, PromptStyle,
+    },
+    demo,
+    table_view::{TableHistory, TableLayout},
+};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+/// A request the server received: its path, headers (lower-case names) and
+/// JSON body.
+#[derive(Clone, Debug)]
+struct Received {
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: serde_json::Value,
+}
+
+type Answerer = dyn Fn(&Received) -> (u16, String) + Send + Sync;
+
+/// A server answering each request with `answer`; returns its address and
+/// the requests it received.
+fn serve(answer: Arc<Answerer>) -> (String, Arc<Mutex<Vec<Received>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&received);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut headers = BTreeMap::new();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+                }
+            }
+            let length: usize = headers
+                .get("content-length")
+                .and_then(|length| length.parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let request = Received {
+                path: line.split_whitespace().nth(1).unwrap_or("").to_owned(),
+                headers,
+                body: serde_json::from_slice(&body).unwrap_or_default(),
+            };
+            seen.lock().unwrap().push(request.clone());
+            let (status, reply) = answer(&request);
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    (format!("http://{address}/v1"), received)
+}
+
+/// An OpenAI-style reply holding `content`.
+fn openai(content: &str, prompt_tokens: u64) -> String {
+    serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": content}}],
+        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 50},
+    })
+    .to_string()
+}
+
+const SORT: &str = r#"{"steps":[{"operation":"sort","by":{"field":"particle-monitor_PM2.5","descending":true}}],"explanation":"Highest first."}"#;
+
+#[test]
+fn replies_that_do_not_fit_are_sent_back_to_be_corrected() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_document, revision) = demo::open(temp.path())?;
+    let history = TableHistory::new(TableLayout::Full);
+    let replies = Arc::new(Mutex::new(vec![
+        "I would sort it.".to_owned(),
+        r#"[{"operation":"sort","by":{"field":"pm25","descending":true}}]"#.to_owned(),
+        SORT.to_owned(),
+    ]));
+    let (url, received) = serve(Arc::new(move |_| {
+        (200, openai(&replies.lock().unwrap().remove(0), 15_000))
+    }));
+    let connection = Connection {
+        url,
+        model: "small-model".into(),
+        ..Connection::default()
+    };
+    let attempt = ask_for_steps(
+        &connection,
+        None,
+        &revision,
+        &history,
+        "Sort by PM2.5, highest first",
+        PromptStyle::Full,
+        &|| false,
+    )?;
+    assert_eq!(attempt.rounds.len(), 3);
+    assert!(attempt.rounds[0]
+        .problems
+        .as_ref()
+        .unwrap()
+        .contains("no JSON"));
+    assert!(attempt.rounds[1]
+        .problems
+        .as_ref()
+        .unwrap()
+        .contains("pm25"));
+    assert_eq!(attempt.rounds[2].problems, None);
+    let (reply, checked) = attempt.reply.as_ref().unwrap();
+    assert!(checked.fits() && reply.explanation == "Highest first.");
+    assert_eq!(attempt.text(), SORT);
+    assert_eq!(attempt.tokens(), (Some(45_000), Some(150)));
+    assert!(attempt.cut_prompt(58_000).is_none());
+
+    let received = received.lock().unwrap();
+    assert!(received
+        .iter()
+        .all(|request| request.path == "/v1/chat/completions"));
+    let first = &received[0].body;
+    assert_eq!(first["model"], "small-model");
+    assert_eq!(first["temperature"], 0);
+    // The part every request shares comes first, as a system message, so a
+    // server can keep it from one request to the next.
+    let messages = first["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "system");
+    assert!(messages[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("# Reply format"));
+    assert!(messages[1]["content"]
+        .as_str()
+        .unwrap()
+        .ends_with("# Request\n\nSort by PM2.5, highest first\n"));
+    // The server is asked to keep to the format.
+    assert_eq!(first["response_format"]["type"], "json_schema");
+    assert!(first["response_format"]["json_schema"]["schema"]["$defs"]["TableEdit"].is_object());
+    // Corrections carry the conversation so far.
+    let third = received[2].body["messages"].as_array().unwrap();
+    assert_eq!(third.len(), 6);
+    assert_eq!(third[2]["content"], "I would sort it.");
+    let correction = third[5]["content"].as_str().unwrap();
+    assert!(
+        correction.starts_with("Sensor Workbench could not apply your steps:\nStep 1 (Sort pm25")
+    );
+    assert!(!received[0].headers.contains_key("authorization"));
+    Ok(())
+}
+
+#[test]
+fn corrections_stop_at_the_connections_limit() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_document, revision) = demo::open(temp.path())?;
+    let history = TableHistory::new(TableLayout::Full);
+    let (url, received) = serve(Arc::new(|_| (200, openai("No idea.", 100))));
+    let connection = Connection {
+        url,
+        model: "m".into(),
+        corrections: 1,
+        constrain: false,
+        key_variable: "SWB_TEST_KEY_THAT_IS_SET".into(),
+        ..Connection::default()
+    };
+    std::env::set_var("SWB_TEST_KEY_THAT_IS_SET", "secret");
+    let key = connection.key_from_environment();
+    let attempt = ask_for_steps(
+        &connection,
+        key.as_deref(),
+        &revision,
+        &history,
+        "Sort",
+        PromptStyle::Compact,
+        &|| false,
+    )?;
+    assert_eq!(attempt.rounds.len(), 2);
+    assert!(attempt.reply.is_none());
+    // A server that read far less than the prompt probably cut it.
+    let warning = attempt.cut_prompt(45_000).unwrap();
+    assert!(warning.starts_with("The model read 100 tokens of a prompt of about 11250"));
+    let received = received.lock().unwrap();
+    assert_eq!(received[0].headers["authorization"], "Bearer secret");
+    assert!(received[0].body.get("response_format").is_none());
+    Ok(())
+}
+
+#[test]
+fn anthropic_is_asked_with_its_key_and_a_cached_system_prompt() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_document, revision) = demo::open(temp.path())?;
+    let history = TableHistory::new(TableLayout::Full);
+    let (url, received) = serve(Arc::new(|request| {
+        if request.headers.get("x-api-key").map(String::as_str) != Some("key-1") {
+            return (
+                401,
+                r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#
+                    .into(),
+            );
+        }
+        (
+            200,
+            serde_json::json!({
+                "content": [{"type": "text", "text": SORT}],
+                "usage": {"input_tokens": 2000, "cache_read_input_tokens": 12000, "output_tokens": 40},
+            })
+            .to_string(),
+        )
+    }));
+    let connection = Connection {
+        provider: Provider::Anthropic,
+        url,
+        model: "claude-model".into(),
+        ..Connection::default()
+    };
+    let ask = |key: Option<&str>| {
+        ask_for_steps(
+            &connection,
+            key,
+            &revision,
+            &history,
+            "Sort by PM2.5",
+            PromptStyle::Full,
+            &|| false,
+        )
+    };
+    let error = ask(None).unwrap_err().to_string();
+    assert!(error.starts_with("Anthropic's API needs a key"), "{error}");
+    let error = ask(Some("wrong")).unwrap_err().to_string();
+    assert!(
+        error.ends_with("answered 401: invalid x-api-key"),
+        "{error}"
+    );
+    let attempt = ask(Some("key-1"))?;
+    assert_eq!(attempt.rounds.len(), 1);
+    assert_eq!(attempt.tokens(), (Some(14_000), Some(40)));
+
+    let received = received.lock().unwrap();
+    let request = received.last().unwrap();
+    assert_eq!(request.path, "/v1/messages");
+    assert_eq!(request.headers["anthropic-version"], "2023-06-01");
+    assert_eq!(request.body["model"], "claude-model");
+    assert_eq!(
+        request.body["system"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    let messages = request.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["role"], "user");
+    assert!(request.body.get("response_format").is_none());
+    Ok(())
+}
+
+#[test]
+fn a_run_asks_each_request_and_reports_rounds_and_time() -> anyhow::Result<()> {
+    let set_path = Path::new("eval/demo.toml");
+    let set = eval::EvalSet::load(set_path)?;
+    // A model that knows the answers: it replies to each request with the
+    // set's answer, but to the first only after a correction.
+    let answers: BTreeMap<String, String> = set
+        .cases
+        .iter()
+        .map(|case| (case.request.clone(), case.answer.clone()))
+        .collect();
+    let (url, _) = serve(Arc::new(move |request| {
+        let messages = request.body["messages"].as_array().unwrap();
+        let view = messages[1]["content"].as_str().unwrap();
+        let asked = view.rsplit("# Request\n\n").next().unwrap().trim_end();
+        let content = if asked == "Show only the readings from site-b." && messages.len() == 2 {
+            "Use a filter.".to_owned()
+        } else {
+            answers[asked].clone()
+        };
+        (200, openai(&content, 15_000))
+    }));
+    let connection = Connection {
+        url,
+        model: "oracle".into(),
+        ..Connection::default()
+    };
+    let dataset = eval::Dataset::open(&set, set_path)?;
+    let folder = tempfile::tempdir()?;
+    let mut lines = Vec::new();
+    eval::run(
+        &set,
+        &dataset.revision,
+        &connection,
+        None,
+        PromptStyle::Full,
+        folder.path(),
+        false,
+        |line| lines.push(line.to_owned()),
+    )?;
+    assert_eq!(lines.len(), set.cases.len());
+    assert!(
+        lines[0].starts_with("filter-site: 2 rounds, "),
+        "{}",
+        lines[0]
+    );
+    let log = eval::run_log(folder.path(), "filter-site").unwrap();
+    assert_eq!(log.model, "oracle");
+    assert!(log.rounds[0].problems.is_some() && log.rounds[1].problems.is_none());
+
+    let mut outcomes = eval::score(&set, dataset.workspace(), &dataset.revision, |case| {
+        eval::reply_file(folder.path(), &case.id)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+    })?;
+    for outcome in &mut outcomes {
+        outcome.log = eval::run_log(folder.path(), &outcome.id);
+    }
+    assert!(outcomes
+        .iter()
+        .all(|outcome| outcome.verdict == eval::Verdict::Correct));
+    let report = eval::report(&outcomes);
+    assert!(report.contains("Asked oracle (full prompt)."), "{report}");
+    assert!(report.contains("| Correct of all | Rounds | Seconds |"));
+    assert!(report.contains("| filter-site | filters | correct | 2 |"));
+
+    // Run again, and requests with replies are skipped.
+    let mut again = Vec::new();
+    eval::run(
+        &set,
+        &dataset.revision,
+        &connection,
+        None,
+        PromptStyle::Full,
+        folder.path(),
+        false,
+        |line| again.push(line.to_owned()),
+    )?;
+    assert!(again
+        .iter()
+        .all(|line| line.ends_with(": already has a reply")));
+    Ok(())
+}

@@ -24,6 +24,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod connection;
 pub mod eval;
 
 /// What an assistant replies with: the steps to add to the view, in order,
@@ -38,6 +39,63 @@ pub struct Reply {
     /// are none.
     #[serde(default)]
     pub explanation: String,
+    /// The steps as the reply wrote them, to tell the plot settings it gave
+    /// from those it left out.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub given: Vec<serde_json::Value>,
+}
+
+/// The reply's steps, with the plot settings a step leaves out kept from
+/// the view: a step that sets some of a plot section's settings changes
+/// only those. The plot type and axes, and the groups, are set whole, as
+/// are the settings of a step read some other way.
+pub fn steps_for(history: &TableHistory, reply: &Reply) -> Vec<TableEdit> {
+    let mut view = history.clone();
+    let mut steps = Vec::new();
+    for (index, step) in reply.steps.iter().enumerate() {
+        let step = match (step, reply.given.get(index)) {
+            (TableEdit::Plot { edit }, Some(given)) => {
+                with_current_settings(edit, given, &view.plot_settings())
+                    .unwrap_or_else(|| step.clone())
+            }
+            _ => step.clone(),
+        };
+        // Later steps build on this one; past one that does not fit, the
+        // rest are as given, for the check to report.
+        let _ = view.push(step.clone());
+        steps.push(step);
+    }
+    steps
+}
+
+/// A plot step's section with the settings the reply gave laid over the
+/// view's current ones.
+fn with_current_settings(
+    edit: &PlotEdit,
+    given: &serde_json::Value,
+    plot: &crate::plot_view::PlotSettings,
+) -> Option<TableEdit> {
+    let (key, current) = match edit {
+        PlotEdit::Legend { .. } => ("settings", serde_json::to_value(&plot.legend)),
+        PlotEdit::Visual { .. } => ("settings", serde_json::to_value(&plot.visual)),
+        PlotEdit::Canvas { .. } => ("settings", serde_json::to_value(&plot.canvas)),
+        PlotEdit::Panel { .. } => ("settings", serde_json::to_value(&plot.panel)),
+        PlotEdit::Components { .. } => ("settings", serde_json::to_value(&plot.components)),
+        PlotEdit::Axes { .. } => ("settings", serde_json::to_value(&plot.axes)),
+        PlotEdit::References { .. } => ("settings", serde_json::to_value(&plot.references)),
+        PlotEdit::Style { .. } => ("style", serde_json::to_value(&plot.style)),
+        _ => return None,
+    };
+    let mut section = current.ok()?;
+    let given_edit = given.get("edit")?;
+    for (name, value) in given_edit.get(key)?.as_object()? {
+        section.as_object_mut()?.insert(name.clone(), value.clone());
+    }
+    let mut edit = given_edit.clone();
+    *edit.get_mut(key)? = section;
+    let edit = serde_json::from_value(edit).ok()?;
+    Some(TableEdit::Plot { edit })
 }
 
 /// The format of a reply, as a JSON Schema: every step the view's history
@@ -207,12 +265,31 @@ pub fn prompt_in_style(
     request: &str,
     style: PromptStyle,
 ) -> Result<String> {
+    let parts = prompt_parts(revision, history, request, style)?;
+    Ok(parts.fixed + &parts.view)
+}
+
+/// A prompt in two parts: what is the same for every request in a style,
+/// which servers can keep from one request to the next, and the view's
+/// context with the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptParts {
+    pub fixed: String,
+    pub view: String,
+}
+
+pub fn prompt_parts(
+    revision: &Revision,
+    history: &TableHistory,
+    request: &str,
+    style: PromptStyle,
+) -> Result<PromptParts> {
     let format = serde_json::to_string(&reply_format_in_style(style))?;
     let guide = match style {
         PromptStyle::Bare => String::new(),
         _ => format!("# How steps work\n\n{GUIDE}\n"),
     };
-    Ok(format!(
+    let fixed = format!(
         "You set up tables and plots in Sensor Workbench, an app for sensor \
          logfiles, by proposing steps for one of its views. The app checks \
          your steps against the dataset and shows them to the user, who \
@@ -236,11 +313,13 @@ pub fn prompt_in_style(
          {}\n\
          # Calculated column expressions\n\
          \n\
-         {CALCULATIONS}\n\
-         {}",
+         {CALCULATIONS}\n",
         examples()?,
-        context(revision, history, request)?
-    ))
+    );
+    Ok(PromptParts {
+        fixed,
+        view: context(revision, history, request)?,
+    })
 }
 
 /// Example replies, made from real steps so that they always match the
@@ -276,6 +355,7 @@ fn examples() -> Result<String> {
                     },
                 }],
                 explanation: "Keeps the readings from site-a.".into(),
+                ..Reply::default()
             },
         ),
         (
@@ -307,6 +387,7 @@ fn examples() -> Result<String> {
                      table's columns are {}.",
                     outputs.join(", ")
                 ),
+                ..Reply::default()
             },
         ),
         (
@@ -314,6 +395,7 @@ fn examples() -> Result<String> {
             Reply {
                 steps: Vec::new(),
                 explanation: "This view has no wind speed column.".into(),
+                ..Reply::default()
             },
         ),
     ];
@@ -514,8 +596,8 @@ pub fn parse_reply(text: &str) -> Result<Reply> {
     };
     let mut parsed = Vec::new();
     let mut problems = Vec::new();
-    for (index, step) in steps.into_iter().enumerate() {
-        match serde_json::from_value::<TableEdit>(step) {
+    for (index, step) in steps.iter().enumerate() {
+        match serde_json::from_value::<TableEdit>(step.clone()) {
             Ok(step) => parsed.push(step),
             Err(error) => problems.push(format!("Step {}: {error}", index + 1)),
         }
@@ -530,6 +612,7 @@ pub fn parse_reply(text: &str) -> Result<Reply> {
     Ok(Reply {
         steps: parsed,
         explanation,
+        given: steps,
     })
 }
 

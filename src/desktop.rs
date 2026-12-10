@@ -605,6 +605,9 @@ struct Desktop {
     style_presets: style_presets::StylePresets,
     preset_form: style_presets::PresetForm,
     show_memory_settings: bool,
+    show_assistant_settings: bool,
+    /// An API key for the assistant's model, kept only while the app runs.
+    assistant_key: String,
     /// Whether a view's next step to redo fits, for its history and the
     /// source revision; checked once per change, not every frame.
     redo_check: std::cell::RefCell<Option<(u64, table_controls::RedoBlock)>>,
@@ -781,6 +784,8 @@ impl Default for Desktop {
             style_presets: Default::default(),
             preset_form: Default::default(),
             show_memory_settings: false,
+            show_assistant_settings: false,
+            assistant_key: String::new(),
             redo_check: Default::default(),
             insert_steps: false,
             renaming: None,
@@ -1705,6 +1710,7 @@ impl eframe::App for Desktop {
         self.show_attention_dialog(ctx);
         self.processor_dialog(ctx);
         self.memory_settings(ctx);
+        self.assistant_settings(ctx);
         self.about_dialog(ctx);
     }
 }

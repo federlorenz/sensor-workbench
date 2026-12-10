@@ -50,6 +50,19 @@ judges each reply and writes a Markdown report: a table by category of how many 
 
 `eval-score eval/demo.toml --answers` scores the set's own answers, which are all correct for a set that works. The tests run this, so a change to the app that breaks an answer is found.
 
+## Asking a model from the command line
+
+```bash
+sensor-workbench eval-run eval/demo.toml runs/my-model --url http://localhost:8080/v1 --model my-model
+sensor-workbench eval-run eval/demo.toml runs/claude --anthropic --model MODEL-NAME
+```
+
+asks the model each request, as the app's **Ask** does: replies that cannot be read or do not fit are sent back to be corrected (`--corrections N`, 2 by default). It saves each request's prompt, the model's last reply as `ID.reply.txt` and a log of each round as `ID.rounds.json` (time, tokens, the problems sent back and each reply), then scores them into `report.md`, which adds the mean number of rounds and the median time for each category. Requests that already have a reply are skipped, so a run that stopped carries on where it left off; `--again` asks them all again.
+
+- `--url` is the address of an OpenAI-compatible server (llama.cpp's server, Ollama, LM Studio), and `--anthropic` uses Anthropic's API with the key in `ANTHROPIC_API_KEY`, or in the variable `--key-variable` names.
+- `--prompt full|compact|bare` chooses the prompt's style, `--no-constrain` stops asking a local server to keep replies to the format, and `--timeout SECONDS` limits each reply (300 by default).
+- The run prints a line for each request, with a warning when a local server read far fewer tokens than the prompt holds: its context is too short, and it cut the prompt.
+
 ## Prompt styles
 
 `--prompt STYLE` after the folder writes the prompts in another style, to see what helps an assistant:
