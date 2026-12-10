@@ -25,7 +25,7 @@ const MERCATOR_RADIUS: f64 = 6_378_137.0;
 const MERCATOR_LIMIT: f64 = 20_037_508.342_789_244;
 
 /// An image placed on the map.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MapBackground {
     /// The file it was read from, for the record.
     pub file: String,
@@ -62,6 +62,19 @@ impl PartialEq for BackgroundImage {
 impl Serialize for BackgroundImage {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(&self.png))
+    }
+}
+
+impl schemars::JsonSchema for BackgroundImage {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "BackgroundImage".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "description": "A PNG image, base64-encoded."
+        })
     }
 }
 

@@ -24,6 +24,7 @@ use std::{
 };
 
 mod aggregate;
+mod assistant_form;
 mod column_edits;
 mod join_form;
 mod match_form;
@@ -94,6 +95,7 @@ enum Section {
     Filters,
     Sort,
     Highlights,
+    Assistant,
     History,
 }
 
@@ -118,7 +120,7 @@ impl Section {
         })
     }
 
-    const TABS: [(Self, &'static str, SidebarTabColor); 13] = [
+    const TABS: [(Self, &'static str, SidebarTabColor); 14] = [
         (Self::Columns, "Columns", SidebarTabColor::Green),
         (Self::AddColumn, "Add column", SidebarTabColor::Teal),
         (Self::MapValues, "Map column values", SidebarTabColor::Amber),
@@ -143,6 +145,7 @@ impl Section {
         (Self::Filters, "Filters", SidebarTabColor::Purple),
         (Self::Sort, "Sort", SidebarTabColor::Amber),
         (Self::Highlights, "Highlights", SidebarTabColor::Green),
+        (Self::Assistant, "Assistant", SidebarTabColor::Purple),
         (Self::History, "History", SidebarTabColor::Blue),
     ];
 }
@@ -155,6 +158,7 @@ pub(super) struct Controls {
     drafts: Drafts,
     inactive_drafts: BTreeMap<u64, Drafts>,
     highlight: HighlightForm,
+    assistant: assistant_form::AssistantForm,
 }
 
 /// Which cells of a column a new highlight colours.
@@ -1286,6 +1290,8 @@ impl Desktop {
         let mut expanded = self.table_controls.section;
         let controls = &mut self.table_controls.drafts;
         let highlight_form = &mut self.table_controls.highlight;
+        let assistant_form = &mut self.table_controls.assistant;
+        let mut assistant_outcome = None;
         let mut action = None;
         let mut steps_action = None;
         let mut column_edit = None;
@@ -1855,6 +1861,9 @@ impl Desktop {
                         }
                     }
                 }
+                Section::Assistant => {
+                    assistant_outcome = assistant_form.show(ui, view, history, revision, idle);
+                }
                 Section::History => {
                     if let Some(chosen) =
                         show_history(ui, history, &blocked, idle, &mut self.insert_steps)
@@ -1916,11 +1925,74 @@ impl Desktop {
             self.run_steps_action(view, steps);
             return;
         }
+        match assistant_outcome {
+            None => {}
+            Some(assistant_form::Outcome::Status(message, error)) => {
+                self.status = message;
+                self.error = error;
+            }
+            Some(assistant_form::Outcome::Apply(steps)) => {
+                if let Err(error) = self.apply_proposal(view, steps) {
+                    self.show_error(error);
+                }
+                return;
+            }
+            Some(assistant_form::Outcome::UndoTo(position)) => {
+                if let Err(error) = self.apply_table_action(view, Action::JumpTo(position)) {
+                    self.show_error(error);
+                }
+                // Going back opens the section of the step gone to; the
+                // Assistant section stays open instead.
+                self.table_controls.section = Some(Section::Assistant);
+                return;
+            }
+        }
         if let Some(action) = action {
             if let Err(error) = self.apply_table_action(view, action) {
                 self.show_error(error);
             }
         }
+    }
+
+    /// Add steps proposed by an assistant after the view's current step,
+    /// checked again against the view as it is now.
+    pub(super) fn apply_proposal(&mut self, view: u64, steps: Vec<TableEdit>) -> Result<()> {
+        let revision = self.revision.clone().context("Open a dataset first")?;
+        let history = self
+            .document
+            .as_ref()
+            .and_then(|doc| doc.table_history(view))
+            .cloned()
+            .context("Open a table view first")?;
+        let checked = sensor_workbench::assistant::check(&history, &revision, &steps);
+        let Some(next) = checked.history.clone() else {
+            anyhow::bail!("{}", checked.problems().unwrap_or_default());
+        };
+        let count = steps.len();
+        let mut controls = super::plot_controls::Controls::new(next.plot_settings());
+        controls.keep_selection(self.plot_controls.get(&view));
+        self.plot_controls.insert(view, controls);
+        self.plot_generation = self.plot_generation.wrapping_add(1);
+        self.table_controls.assistant.applied(view, &next, count);
+        self.install_table_history(view, next, DraftsUpdate::Keep)?;
+        // Steps that set up a plot show it.
+        let plotted = steps
+            .iter()
+            .any(|step| matches!(step, TableEdit::Plot { .. }));
+        if plotted && self.selectable_display_view() == Some(view) {
+            self.view_displays.insert(view, ViewDisplay::Plot);
+            self.hide_table_display();
+        }
+        self.error = !checked.plot_issues.is_empty();
+        self.status = format!(
+            "Applied {count} step{} from the assistant's reply.",
+            if count == 1 { "" } else { "s" }
+        );
+        if self.error {
+            self.status.push_str(" Plot: ");
+            self.status.push_str(&checked.plot_issues.join(" "));
+        }
+        Ok(())
     }
 
     /// Whether the view's next step to redo no longer fits, and why.
@@ -2366,6 +2438,109 @@ mod tests {
         model::{Document, ViewPane},
         table_view::TableLayout,
     };
+
+    #[test]
+    fn proposed_steps_apply_after_the_current_step_and_undo_together() -> Result<()> {
+        use sensor_workbench::plot_view::{PlotEdit, PlotGeneral, PlotType};
+        let temp = tempfile::tempdir()?;
+        let (mut doc, revision) = sensor_workbench::demo::open(temp.path())?;
+        let view = doc.add_table(TableLayout::Full)?;
+        let sort = TableEdit::Sort {
+            by: Some(Sort {
+                field: "site".into(),
+                descending: false,
+            }),
+        };
+        doc.table_history_mut(view)?.push(sort.clone())?;
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision);
+        desktop.document.as_mut().unwrap().select_view(view);
+        desktop.activate_view();
+        let plot = TableEdit::Plot {
+            edit: PlotEdit::General {
+                settings: PlotGeneral {
+                    plot_type: PlotType::Line,
+                    x: vec!["timestamp".into()],
+                    y: vec!["particle-monitor_PM2.5".into()],
+                    ..PlotGeneral::default()
+                },
+            },
+        };
+        let filter = TableEdit::AddFilter {
+            filter: OwnedFilter {
+                field: "site".into(),
+                condition: Condition::Eq(Value::Text("site-a".into())),
+            },
+        };
+        desktop.apply_proposal(view, vec![filter.clone(), plot.clone()])?;
+        let history = desktop
+            .document
+            .as_ref()
+            .unwrap()
+            .table_history(view)
+            .unwrap();
+        assert_eq!(history.edits(), [sort.clone(), filter.clone(), plot]);
+        assert_eq!(
+            desktop.status,
+            "Applied 2 steps from the assistant's reply."
+        );
+        assert!(!desktop.error);
+        // A plot step shows the plot, and the plot's controls start again
+        // from its settings.
+        assert_eq!(desktop.view_displays.get(&view), Some(&ViewDisplay::Plot));
+        assert!(desktop.plot_controls.contains_key(&view));
+
+        // Undoing them goes back to the step before.
+        let applied = desktop
+            .table_controls
+            .assistant
+            .applied_before(view, history);
+        assert_eq!(applied, Some(1));
+        desktop.apply_table_action(view, Action::JumpTo(1))?;
+        let history = desktop
+            .document
+            .as_ref()
+            .unwrap()
+            .table_history(view)
+            .unwrap();
+        assert_eq!(history.cursor(), 1);
+        assert_eq!(
+            desktop
+                .table_controls
+                .assistant
+                .applied_before(view, history),
+            None
+        );
+
+        // Steps that do not fit are not applied.
+        let error = desktop
+            .apply_proposal(
+                view,
+                vec![
+                    filter,
+                    TableEdit::Sort {
+                        by: Some(Sort {
+                            field: "wind".into(),
+                            descending: false,
+                        }),
+                    },
+                ],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Step 2 (Sort wind (ascending)) does not fit"),
+            "{error}"
+        );
+        let history = desktop
+            .document
+            .as_ref()
+            .unwrap()
+            .table_history(view)
+            .unwrap();
+        assert_eq!(history.cursor(), 1);
+        Ok(())
+    }
 
     #[test]
     fn active_table_state_is_reused_until_the_history_or_view_changes() -> Result<()> {

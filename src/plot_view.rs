@@ -3,7 +3,9 @@ use crate::dataset::FieldKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum PlotType {
     #[default]
@@ -98,7 +100,7 @@ pub fn heatmap_axis(kind: FieldKind) -> bool {
 macro_rules! choice {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
         #[serde(rename_all = "snake_case")]
         pub enum $name {
             #[default]
@@ -152,7 +154,7 @@ choice! {
 }
 
 /// How an events plot finds its events and draws the readings around them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct EventSettings {
     pub source: EventSource,
@@ -347,7 +349,7 @@ fn is_bins(view: &HistogramView) -> bool {
 }
 
 /// Settings for the marks of each plot type.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PlotComponents {
     /// Scatter marker radius in reference pixels.
@@ -557,7 +559,9 @@ pub fn numerical(kind: FieldKind) -> bool {
     )
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum LegendPosition {
     Left,
@@ -597,7 +601,7 @@ impl LegendPosition {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PlotLegend {
     pub show: bool,
     pub position: LegendPosition,
@@ -616,7 +620,7 @@ impl Default for PlotLegend {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PlotGeneral {
     pub plot_type: PlotType,
     #[serde(default, deserialize_with = "axis_columns")]
@@ -670,7 +674,9 @@ where
         .collect())
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum PlotFont {
     #[default]
@@ -701,7 +707,7 @@ impl PlotFont {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PlotVisual {
     pub width: u32,
@@ -772,7 +778,7 @@ impl PlotVisual {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PlotCanvas {
     pub background: [u8; 3],
@@ -791,7 +797,7 @@ impl Default for PlotCanvas {
 }
 
 /// Axis titles and limits. Empty text keeps the automatic title or limit.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PlotAxes {
     pub x_title: String,
@@ -965,7 +971,7 @@ choice! {
 /// A line at a fixed value, such as a guideline level, or with a second
 /// value a shaded range between the two. Values are typed as axis limits are:
 /// numbers, or dates and times on a time X axis.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ReferenceLine {
     pub axis: ReferenceAxis,
@@ -1045,7 +1051,7 @@ impl ReferenceLine {
 }
 
 /// Lines and ranges drawn at fixed values on every panel.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PlotReferences {
     pub lines: Vec<ReferenceLine>,
@@ -1087,7 +1093,7 @@ impl PlotReferences {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct PlotPanel {
     pub enabled: bool,
@@ -1105,7 +1111,7 @@ pub struct PlotPanel {
 /// A panel in a designed order: by its grouping values, with a title of
 /// its own if one was typed. Orders saved before panels had values name
 /// them by title.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum PanelRef {
     Values {
@@ -1252,7 +1258,7 @@ impl PlotSettings {
 /// A plot's look, kept under a name to give other plots and figures the
 /// same look: its style, without the words that belong to one plot, its
 /// canvas, and its size, resolution and text sizes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct StylePreset {
     pub style: crate::plot_style::PlotStyle,
     pub visual: PlotVisual,
@@ -1301,7 +1307,7 @@ impl StylePreset {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "section", rename_all = "snake_case")]
 pub enum PlotEdit {
     General {

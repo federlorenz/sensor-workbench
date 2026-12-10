@@ -15,7 +15,7 @@ pub const MAX_VERTICES: usize = 250_000;
 pub type Position = [f64; 2];
 
 /// A GeoJSON file's shapes, with how to draw them.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MapOverlay {
     /// The file it was read from, for the record.
     pub file: String,
@@ -37,7 +37,7 @@ pub struct MapOverlay {
 impl Eq for MapOverlay {}
 
 /// What an overlay draws, in degrees.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OverlayShapes {
     /// Polygons, each an outer ring and any holes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -49,7 +49,7 @@ pub struct OverlayShapes {
 }
 
 /// A point with its text properties, any of which can label it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OverlayPoint {
     pub at: Position,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

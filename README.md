@@ -34,6 +34,7 @@ Point it at a folder of CSV and Excel files from your loggers. It recognises eac
 
 - **One portable dataset file** (`.swb`) with the readings, metadata and every view, which opens on any computer without the original files.
 - Every change is an **undoable step**; saved views apply again to new data, and steps can be exported and applied to another dataset.
+- **Steps from an assistant:** copy a prompt describing a view into a chat assistant, paste its reply, and the app checks the steps it proposes before applying them.
 - **Export** tables as CSV or Parquet (with typed columns, for Python and R), and plots and figures as PNG or SVG. The command line redraws a paper's tables and figures from the dataset.
 - **Handles time zones properly**: each source keeps its own clock, and tables show source-local time or UTC.
 - **Works offline.** Your data stays in your files; the app goes online only when you ask it to fetch a street map.
@@ -78,6 +79,7 @@ Installers for Windows, macOS and Linux are on the [Releases page](https://githu
   - [Maps](help/maps.md)
   - [Panels and combined figures](help/panels-and-figures.md)
   - [Exports and saving](help/exports.md)
+  - [Asking an assistant for steps](help/assistant.md)
 - **Reference:** [`docs/reference.md`](docs/reference.md) describes every option, file format and setting in detail.
 
 ## Supported loggers

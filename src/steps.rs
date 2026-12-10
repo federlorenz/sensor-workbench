@@ -131,10 +131,22 @@ pub fn apply(steps: &Steps, revision: &Revision) -> Applied {
             }
         }
     }
-    // Only a plot the steps set up is checked: a view without plot steps has
-    // no axes to report on.
+    let plot_issues = plot_issues(&history, revision);
+    Applied {
+        history,
+        applied,
+        total: steps.steps.len(),
+        failure,
+        plot_issues,
+    }
+}
+
+/// Plot settings that refer to columns the history's table does not have.
+/// Only a plot the steps set up is checked: a view without plot steps has
+/// no axes to report on.
+pub(crate) fn plot_issues(history: &TableHistory, revision: &Revision) -> Vec<String> {
     let plot = history.plot_settings();
-    let plot_issues = (plot.general != Default::default())
+    (plot.general != Default::default())
         .then(|| history.settings().ok())
         .flatten()
         .and_then(|settings| {
@@ -143,14 +155,7 @@ pub fn apply(steps: &Steps, revision: &Revision) -> Applied {
             let issues = validate_plot(&fields, &kinds, &plot);
             Some(issues.general.into_iter().chain(issues.grouping).collect())
         })
-        .unwrap_or_default();
-    Applied {
-        history,
-        applied,
-        total: steps.steps.len(),
-        failure,
-        plot_issues,
-    }
+        .unwrap_or_default()
 }
 
 /// Check the history's next step against the dataset, as Redo applies it:
@@ -188,7 +193,11 @@ pub fn redo_steps(
 
 /// A step checked against the dataset's columns and the history's applied
 /// steps, with a calculation's result type worked out again.
-fn check_step(history: &TableHistory, step: &TableEdit, revision: &Revision) -> Result<TableEdit> {
+pub(crate) fn check_step(
+    history: &TableHistory,
+    step: &TableEdit,
+    revision: &Revision,
+) -> Result<TableEdit> {
     let settings = history.settings()?;
     // A calculation's result type is worked out from the columns it reads,
     // which may differ in this dataset.
