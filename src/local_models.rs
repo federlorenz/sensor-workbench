@@ -201,7 +201,7 @@ impl Store {
             .then(|| (server, release.trim().to_owned()))
     }
 
-    /// Download llama.cpp's latest release for this computer, unless one is
+    /// Download llama.cpp's latest build for this computer, unless one is
     /// installed, and return its server.
     pub fn install_runtime(
         &self,
@@ -217,26 +217,30 @@ impl Store {
              it yourself and use its address instead",
         )?;
         progress(Progress {
-            stage: "Finding llama.cpp's latest release".into(),
+            stage: "Finding llama.cpp's latest build".into(),
             done: 0,
             total: None,
         });
+        // GitHub's "latest" release is llama.cpp's latest numbered version,
+        // such as v1.1.1, which has no ready-made servers: those come with
+        // its builds, such as b12977, released several times a day. So the
+        // newest release that has one for this computer is taken.
         let url = format!(
-            "{}/repos/ggml-org/llama.cpp/releases/latest",
+            "{}/repos/ggml-org/llama.cpp/releases?per_page={RELEASES_SEARCHED}",
             sources.github_api
         );
-        let release: serde_json::Value = serde_json::from_str(&get_text(&url)?)
-            .with_context(|| format!("{url} sent something other than a release"))?;
+        let releases: serde_json::Value = serde_json::from_str(&get_text(&url)?)
+            .with_context(|| format!("{url} sent something other than a list of releases"))?;
+        let (release, asset) = pick_release(&releases, suffixes).with_context(|| {
+            format!(
+                "None of llama.cpp's {RELEASES_SEARCHED} latest releases has a file ending in {}",
+                suffixes.join(" or ")
+            )
+        })?;
         let tag = release["tag_name"]
             .as_str()
             .context("The release has no name")?
             .to_owned();
-        let asset = pick_asset(&release, suffixes).with_context(|| {
-            format!(
-                "llama.cpp's release {tag} has no file ending in {}",
-                suffixes.join(" or ")
-            )
-        })?;
         let name = asset["name"].as_str().unwrap_or_default().to_owned();
         let download = asset["browser_download_url"]
             .as_str()
@@ -364,6 +368,22 @@ fn release_suffixes() -> Option<&'static [&'static str]> {
         ("windows", "aarch64") => &["-bin-win-cpu-arm64.zip"],
         _ => return None,
     })
+}
+
+/// How many of llama.cpp's latest releases are searched for a server.
+const RELEASES_SEARCHED: usize = 30;
+
+/// The newest release, of those listed newest first, with a server for
+/// this computer, and that file. Drafts are passed over.
+fn pick_release<'a>(
+    releases: &'a serde_json::Value,
+    suffixes: &[&str],
+) -> Option<(&'a serde_json::Value, &'a serde_json::Value)> {
+    releases
+        .as_array()?
+        .iter()
+        .filter(|release| release["draft"] != true)
+        .find_map(|release| Some((release, pick_asset(release, suffixes)?)))
 }
 
 fn pick_asset<'a>(
@@ -926,6 +946,26 @@ mod tests {
         if let Some(suffixes) = release_suffixes() {
             assert!(pick(suffixes).is_some());
         }
+    }
+
+    #[test]
+    fn the_newest_build_with_a_server_is_chosen_over_a_numbered_version() {
+        // llama.cpp's numbered versions come without servers; its builds,
+        // listed among them, have them.
+        let releases = serde_json::json!([
+            {"tag_name": "b12990", "draft": true,
+             "assets": [{"name": "llama-b12990-bin-ubuntu-x64.tar.gz"}]},
+            {"tag_name": "v1.1.1", "assets": []},
+            {"tag_name": "b12977", "assets": [
+                {"name": "llama-b12977-bin-ubuntu-vulkan-x64.tar.gz"},
+                {"name": "llama-b12977-bin-ubuntu-x64.tar.gz"},
+            ]},
+            {"tag_name": "b12976", "assets": [{"name": "llama-b12976-bin-ubuntu-x64.tar.gz"}]},
+        ]);
+        let (release, asset) = pick_release(&releases, &["-bin-ubuntu-x64.tar.gz"]).unwrap();
+        assert_eq!(release["tag_name"], "b12977");
+        assert_eq!(asset["name"], "llama-b12977-bin-ubuntu-x64.tar.gz");
+        assert!(pick_release(&releases, &["-bin-win-cpu-x64.zip"]).is_none());
     }
 
     #[test]
