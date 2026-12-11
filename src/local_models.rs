@@ -29,13 +29,19 @@ pub struct LocalModel {
     pub about: &'static str,
     /// The Hugging Face repository of its GGUF files.
     pub repository: &'static str,
-    /// The quantisation, as the files are named: `NAME-Q4_K_M.gguf`.
-    pub quantisation: &'static str,
+    /// The quantisations to take, in order of preference, as the files are
+    /// named: `NAME-Q4_K_M.gguf`, `NAME-UD-Q4_K_M.gguf`. Repositories differ
+    /// in which they publish: Unsloth's larger ones have only their own
+    /// dynamic (UD) quantisations.
+    pub quantisations: &'static [&'static str],
     /// About how much it downloads, and how much memory it needs, in GB.
     pub size_gb: f64,
     /// More arguments for llama.cpp's server, such as to turn thinking off.
     pub arguments: &'static [&'static str],
 }
+
+/// About 4.5 bits a weight: the usual balance of size and quality.
+const FOUR_BIT: &[&str] = &["Q4_K_M", "UD-Q4_K_M", "UD-Q4_K_XL"];
 
 /// Turns off Qwen's thinking, which on a CPU adds minutes to each reply.
 const QWEN_NO_THINKING: &[&str] = &["--chat-template-kwargs", r#"{"enable_thinking":false}"#];
@@ -47,7 +53,7 @@ pub const MODELS: [LocalModel; 3] = [
         name: "Qwen3.5 4B",
         about: "Small and quick: a first try, and the small model to compare with.",
         repository: "unsloth/Qwen3.5-4B-GGUF",
-        quantisation: "Q4_K_M",
+        quantisations: FOUR_BIT,
         size_gb: 2.7,
         arguments: QWEN_NO_THINKING,
     },
@@ -55,20 +61,20 @@ pub const MODELS: [LocalModel; 3] = [
         id: "gemma4-26b-a4b",
         name: "Gemma 4 26B-A4B",
         about: "Mixture of experts using about 4B parameters per word: \
-                fast on a CPU. Needs about 16 GB of memory.",
+                fast on a CPU. Needs about 18 GB of memory.",
         repository: "unsloth/gemma-4-26B-A4B-it-GGUF",
-        quantisation: "Q4_K_M",
-        size_gb: 16.0,
+        quantisations: FOUR_BIT,
+        size_gb: 16.9,
         arguments: &[],
     },
     LocalModel {
         id: "qwen3.6-35b-a3b",
         name: "Qwen3.6 35B-A3B",
         about: "Mixture of experts using about 3B parameters per word: the \
-                strongest of the three. Needs about 22 GB of memory.",
+                strongest of the three. Needs about 23 GB of memory.",
         repository: "unsloth/Qwen3.6-35B-A3B-GGUF",
-        quantisation: "Q4_K_M",
-        size_gb: 21.2,
+        quantisations: FOUR_BIT,
+        size_gb: 22.1,
         arguments: QWEN_NO_THINKING,
     },
 ];
@@ -309,12 +315,17 @@ impl Store {
         );
         let tree: serde_json::Value = serde_json::from_str(&get_text(&url)?)
             .with_context(|| format!("{url} sent something other than a list of files"))?;
-        let files = pick_model_files(&tree, model.quantisation).with_context(|| {
-            format!(
-                "{} has no {} GGUF file",
-                model.repository, model.quantisation
-            )
-        })?;
+        let files = model
+            .quantisations
+            .iter()
+            .find_map(|quantisation| pick_model_files(&tree, quantisation))
+            .with_context(|| {
+                format!(
+                    "{} has no {} GGUF file",
+                    model.repository,
+                    model.quantisations.join(", ")
+                )
+            })?;
         let folder = self.model_folder(model);
         std::fs::create_dir_all(&folder)
             .with_context(|| format!("Could not make {}", folder.display()))?;
@@ -882,6 +893,30 @@ mod windows_job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_quantisation_a_repository_has_is_taken() {
+        // As in Unsloth's Qwen3.6 35B-A3B repository: no plain Q4_K_M.
+        let unsloth = serde_json::json!([
+            {"type": "file", "path": "Qwen3.6-35B-A3B-Q8_0.gguf", "size": 1},
+            {"type": "file", "path": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", "size": 2},
+            {"type": "file", "path": "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf", "size": 3},
+            {"type": "file", "path": "mmproj-BF16.gguf", "size": 4},
+        ]);
+        let plain = serde_json::json!([
+            {"type": "file", "path": "M-Q4_K_M.gguf", "size": 1},
+            {"type": "file", "path": "M-UD-Q4_K_M.gguf", "size": 2},
+        ]);
+        let first = |tree: &serde_json::Value| {
+            FOUR_BIT
+                .iter()
+                .find_map(|quantisation| pick_model_files(tree, quantisation))
+                .map(|files| files[0].path.clone())
+        };
+        assert_eq!(first(&unsloth).unwrap(), "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf");
+        assert_eq!(first(&plain).unwrap(), "M-Q4_K_M.gguf");
+        assert!(MODELS.iter().all(|model| model.quantisations == FOUR_BIT));
+    }
 
     #[test]
     fn model_files_are_picked_by_their_quantisation() {
