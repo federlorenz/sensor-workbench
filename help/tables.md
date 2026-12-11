@@ -23,6 +23,7 @@ The left sidebar's sections each change the table and record a step when you pre
 - **Filters**: keep or remove rows.
 - **Sort**: by one column, rising or falling.
 - **Highlights**: colour a column, or only its cells that meet a rule. See below.
+- **Info**: a note on what the view shows, above its table and plot. See below.
 - **Assistant**: steps proposed by a chat assistant, checked before they apply. See **Asking an assistant for steps**.
 
 Steps apply in the order they were added, each to the table the steps before it made: a filter before an aggregation leaves readings out of it, and one after it removes whole groups.
@@ -49,6 +50,14 @@ Choose a column in **Filters**, then how to match it. **Positive** keeps the row
 Press **Add highlight**. Add several to a column for bands, such as amber from `35` and red from `250`: where highlights overlap, the one added later shows. **Remove** or **Clear highlights** takes them away.
 
 Highlights change only how the table looks: they keep every row, and plots and exports ignore them. Each is a step in **History**, so it can be undone, and is saved with the view and the dataset. A highlight on a column the table no longer has, such as one renamed by an aggregation, waits in the list, greyed, until the column is back.
+
+## Info text
+
+**Info** keeps a note with the view: what it shows, how it was made, what to look for. Type it and press **Set info**. It shows above the view's table and its plot as an **Info** region that opens and closes with a click on its heading. **Revert** goes back to the text set, and **Clear info** removes it.
+
+Like a highlight, the info text is a step in **History**: undo goes back to the text before, and it is saved with the view and the dataset, and written in the view's JSON as `{"operation": "info", "text": "…"}`. It changes nothing in the table.
+
+The dataset has info text of its own: **New → Info View** opens it in an **Info** tab beside the views. Type notes on the dataset, such as where and when the readings were collected, and press **Save info** (or Ctrl+Enter). **Revert** goes back to the text saved. Saved info is part of the dataset, kept in its file when the dataset is saved; text typed and not saved is dropped when the tab closes.
 
 ## An example
 

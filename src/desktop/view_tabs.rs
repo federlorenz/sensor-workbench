@@ -26,6 +26,14 @@ impl Desktop {
                     }
                 });
             }
+            if self.info_open {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.tab, Tab::Info, "Info");
+                    if ui.small_button("×").on_hover_text("Close Info").clicked() {
+                        changed |= self.close_info();
+                    }
+                });
+            }
             if self.help_open {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Help, "Help");
