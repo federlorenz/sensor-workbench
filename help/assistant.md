@@ -43,8 +43,8 @@ With **Local server** chosen, **Models on this computer** offers three models, c
 | Model | Download | Memory | |
 |---|---:|---:|---|
 | Qwen3.5 4B | 2.7 GB | about 4 GB | small and quick: a first try |
-| Gemma 4 26B-A4B | 16 GB | about 17 GB | a mixture of experts, fast on a CPU |
-| Qwen3.6 35B-A3B | 21 GB | about 22 GB | a mixture of experts, the strongest of the three |
+| Gemma 4 26B-A4B | 17 GB | about 18 GB | a mixture of experts, fast on a CPU |
+| Qwen3.6 35B-A3B | 22 GB | about 23 GB | a mixture of experts, the strongest of the three |
 
 - **Download** fetches the model from Hugging Face, and the first time llama.cpp's server from its releases on GitHub. A download that stops carries on where it left off with **Resume**, and the model is checked against the checksum Hugging Face gives.
 - **Use** starts llama.cpp's server with the model, with a long enough context and with thinking turned off, and connects the Assistant to it. Loading takes from seconds to minutes. The model stays in memory until **Stop**, or until the app closes, and the server stops with the app.

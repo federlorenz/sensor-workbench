@@ -231,8 +231,11 @@ pub(super) fn local_models_ui(ui: &mut egui::Ui, local: &mut LocalModels) -> Opt
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(250.0);
-                    ui.label(model.name)
-                        .on_hover_text(format!("{} ({})", model.repository, model.quantisation));
+                    ui.label(model.name).on_hover_text(format!(
+                        "{} ({})",
+                        model.repository,
+                        model.quantisations.join(" or ")
+                    ));
                     ui.add(
                         egui::Label::new(egui::RichText::new(model.about).weak().small()).wrap(),
                     );
