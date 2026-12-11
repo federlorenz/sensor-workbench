@@ -179,7 +179,7 @@ fn a_damaged_download_is_thrown_away() -> anyhow::Result<()> {
 }
 
 #[test]
-fn llama_cpp_is_installed_from_its_latest_release() -> anyhow::Result<()> {
+fn llama_cpp_is_installed_from_its_latest_build() -> anyhow::Result<()> {
     // An archive as llama.cpp packs it, with the server in a folder.
     let mut archive = Vec::new();
     {
@@ -230,11 +230,16 @@ fn llama_cpp_is_installed_from_its_latest_release() -> anyhow::Result<()> {
                     "browser_download_url": format!("{address}/download/{name}"),
                 }));
             }
+            // Newest first, as GitHub lists them: a numbered version
+            // without servers, then the build with them.
             files.insert(
-                "/repos/ggml-org/llama.cpp/releases/latest".to_owned(),
-                serde_json::json!({"tag_name": "b9000", "assets": assets})
-                    .to_string()
-                    .into_bytes(),
+                "/repos/ggml-org/llama.cpp/releases?per_page=30".to_owned(),
+                serde_json::json!([
+                    {"tag_name": "v1.1.1", "assets": []},
+                    {"tag_name": "b9000", "assets": assets},
+                ])
+                .to_string()
+                .into_bytes(),
             );
             files
         },
