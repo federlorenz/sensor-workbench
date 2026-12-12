@@ -2942,3 +2942,77 @@ fn calculations_are_previewed_before_they_are_added() -> anyhow::Result<()> {
     assert!(format!("{error:#}").contains("nowhere"), "{error:#}");
     Ok(())
 }
+
+#[test]
+fn dataset_and_view_info_texts_are_saved_with_the_dataset() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let revision = ingest::scan(
+        Path::new("demo/logs"),
+        temp.path(),
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let mut doc = Document::new(temp.path().into(), revision.id.clone());
+    // A document without info writes none, and one written before info
+    // existed reads as having none.
+    let json = serde_json::to_value(&doc)?;
+    assert!(json.get("info").is_none());
+    assert_eq!(serde_json::from_value::<Document>(json)?.info(), "");
+    assert!(doc.set_info("\n  Two sites, March 2024.\nPM2.5 in µg/m³.  \n"));
+    assert!(!doc.set_info("Two sites, March 2024.\nPM2.5 in µg/m³."));
+    assert_eq!(doc.info(), "Two sites, March 2024.\nPM2.5 in µg/m³.");
+
+    // A view's info text is a step: the latest one up to the history's
+    // position, kept without changing the table.
+    let view = doc.add_view(ViewPane::Table)?;
+    let history = doc.table_history_mut(view)?;
+    assert_eq!(history.info(), "");
+    let note = TableEdit::Info {
+        text: "Hourly means per site.".into(),
+    };
+    assert!(!note.changes_table());
+    assert_eq!(note.label(), "Set info");
+    history.push(note.clone())?;
+    history.push(TableEdit::Sort {
+        by: Some(Sort {
+            field: "site".into(),
+            descending: false,
+        }),
+    })?;
+    history.push(TableEdit::Info {
+        text: "Hourly means per site, sorted.".into(),
+    })?;
+    assert_eq!(history.info(), "Hourly means per site, sorted.");
+    history.undo();
+    assert_eq!(history.info(), "Hourly means per site.");
+    history.redo();
+    let cleared = TableEdit::Info {
+        text: String::new(),
+    };
+    assert_eq!(cleared.label(), "Clear info");
+    history.push(cleared)?;
+    assert_eq!(history.info(), "");
+    history.undo();
+    // In JSON, like every other step.
+    assert_eq!(
+        serde_json::to_value(&note)?,
+        serde_json::json!({"operation": "info", "text": "Hourly means per site."})
+    );
+    assert_eq!(
+        serde_json::from_str::<TableEdit>(r#"{"operation":"info","text":"From JSON"}"#)?,
+        TableEdit::Info {
+            text: "From JSON".into()
+        }
+    );
+    doc.save_table(view, "Hourly", false)?;
+
+    let path = temp.path().join("info.swb");
+    project::save(&path, &doc, &revision)?;
+    let (mut reopened, _, _workspace) = project::open(&path)?;
+    assert_eq!(reopened.info(), "Two sites, March 2024.\nPM2.5 in µg/m³.");
+    let view = reopened.load_table("Hourly")?;
+    assert_eq!(
+        reopened.table_history(view).unwrap().info(),
+        "Hourly means per site, sorted."
+    );
+    Ok(())
+}

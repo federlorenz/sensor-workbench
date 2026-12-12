@@ -282,6 +282,8 @@ enum Tab {
     ScanReport,
     /// The help pages, while Help → Help… has them open.
     Help,
+    /// The dataset's info text, while New view → Info View has it open.
+    Info,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -431,6 +433,7 @@ mod dataset_dialogs;
 mod exports;
 mod help;
 mod import_form;
+mod info_tab;
 mod local_models_panel;
 mod main_window;
 mod plot_controls;
@@ -551,6 +554,9 @@ struct Desktop {
     /// The help pages are open as a tab, at `help_page`.
     help_open: bool,
     help_page: usize,
+    /// The dataset's info text is open as a tab, as typed in it.
+    info_open: bool,
+    info_text: String,
     import_form: import_form::ImportForm,
     /// The demo view to show once the demo dataset has opened.
     demo_view: Option<String>,
@@ -735,6 +741,8 @@ impl Default for Desktop {
             import_again: false,
             help_open: false,
             help_page: 0,
+            info_open: false,
+            info_text: String::new(),
             import_form: Default::default(),
             demo_view: None,
             document_path: "sensor-view.json".into(),
@@ -862,6 +870,13 @@ impl Desktop {
             self.project_workspace = None;
         }
         self.sources_open = true;
+        if self
+            .document
+            .as_ref()
+            .is_none_or(|open| open.workspace != doc.workspace)
+        {
+            self.close_info();
+        }
         self.revision_cache = doc.workspace.clone();
         self.document = Some(doc);
         self.status = format!("{} imported records", imported_row_count(&revision));
@@ -996,6 +1011,7 @@ impl Desktop {
         self.operation_log.clear();
         self.source_table = source_table::SourcesTable::default();
         self.sources_open = false;
+        self.close_info();
         self.sources_sidebar = Some(SourcesSidebar::Summary);
         self.view_name.clear();
         self.tab = Tab::Empty;
@@ -1036,6 +1052,8 @@ impl Desktop {
                 self.view_name.clear();
                 if self.sources_open {
                     Tab::Sources
+                } else if self.info_open {
+                    Tab::Info
                 } else {
                     Tab::Empty
                 }
@@ -1971,6 +1989,59 @@ mod table_tests {
         app.tab = Tab::Sources;
         assert!(!app.close_help());
         assert!(app.tab == Tab::Sources);
+    }
+
+    #[test]
+    fn the_dataset_info_opens_as_a_tab_and_is_saved_with_the_dataset() -> Result<()> {
+        use sensor_workbench::demo;
+        let ctx = egui::Context::default();
+        let mut app = Desktop::default();
+        app.open_info();
+        assert!(!app.info_open, "Info needs an open dataset");
+        app.open_demo(&ctx, Some(demo::TABLE_VIEW.into()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.job.is_some() && std::time::Instant::now() < deadline {
+            app.poll();
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.demo_is_open(), "{}", app.status);
+        assert!(!app.has_unsaved_changes());
+
+        app.open_info();
+        assert!(app.info_open && app.tab == Tab::Info && app.info_text.is_empty());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.info_tab(ui));
+        });
+        // Typed text is only a draft until saved.
+        app.info_text = "  Demo logs from two sites.\nPM2.5 in µg/m³.\n\n".into();
+        assert_eq!(app.document.as_ref().unwrap().info(), "");
+        app.save_info();
+        let doc = app.document.as_ref().unwrap();
+        assert_eq!(doc.info(), "Demo logs from two sites.\nPM2.5 in µg/m³.");
+        assert_eq!(app.info_text, doc.info());
+        assert_eq!(app.status, "Dataset info saved.");
+        // The info is part of what a dataset save keeps.
+        assert!(app.has_unsaved_changes());
+        let form = project::saved_form(doc, app.revision.as_ref().unwrap())?;
+        assert_eq!(form[0]["info"], doc.info());
+
+        // Closing the tab drops a draft; opening it again starts from the
+        // saved text.
+        app.info_text.push_str(" Draft");
+        assert!(app.close_info());
+        app.activate_view();
+        assert!(app.tab == Tab::Table && !app.info_open);
+        app.open_info();
+        assert_eq!(app.info_text, "Demo logs from two sites.\nPM2.5 in µg/m³.");
+        // Saving an empty text clears it.
+        app.info_text.clear();
+        app.save_info();
+        assert_eq!(app.document.as_ref().unwrap().info(), "");
+        assert_eq!(app.status, "Dataset info cleared.");
+        // Closing the dataset closes the tab.
+        app.close_dataset();
+        assert!(!app.info_open && app.tab == Tab::Empty);
+        Ok(())
     }
 
     #[test]

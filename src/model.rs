@@ -1982,6 +1982,10 @@ pub struct Document {
     figure_histories: BTreeMap<u64, crate::combined::FigureHistory>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     saved_figures: BTreeMap<String, crate::combined::FigureHistory>,
+    /// The dataset's info text: notes on what it holds and where it came
+    /// from, shown in the Info tab.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    info: String,
 }
 
 impl Document {
@@ -2001,7 +2005,24 @@ impl Document {
             saved_coverage_settings: BTreeMap::new(),
             figure_histories: BTreeMap::new(),
             saved_figures: BTreeMap::new(),
+            info: String::new(),
         }
+    }
+
+    /// The dataset's info text; empty when none was saved.
+    pub fn info(&self) -> &str {
+        &self.info
+    }
+
+    /// Keep `text` as the dataset's info text, without the blank lines and
+    /// spaces around it. Returns whether it changed.
+    pub fn set_info(&mut self, text: &str) -> bool {
+        let text = text.trim();
+        if self.info == text {
+            return false;
+        }
+        self.info = text.to_owned();
+        true
     }
 
     pub(crate) fn validate(&self) -> Result<()> {

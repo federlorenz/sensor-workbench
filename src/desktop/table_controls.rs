@@ -95,6 +95,7 @@ enum Section {
     Filters,
     Sort,
     Highlights,
+    Info,
     Assistant,
     History,
 }
@@ -116,11 +117,12 @@ impl Section {
             StepSection::Aggregate => Self::Aggregate,
             StepSection::Sort => Self::Sort,
             StepSection::Highlights => Self::Highlights,
+            StepSection::Info => Self::Info,
             _ => return None,
         })
     }
 
-    const TABS: [(Self, &'static str, SidebarTabColor); 14] = [
+    const TABS: [(Self, &'static str, SidebarTabColor); 15] = [
         (Self::Columns, "Columns", SidebarTabColor::Green),
         (Self::AddColumn, "Add column", SidebarTabColor::Teal),
         (Self::MapValues, "Map column values", SidebarTabColor::Amber),
@@ -145,6 +147,7 @@ impl Section {
         (Self::Filters, "Filters", SidebarTabColor::Purple),
         (Self::Sort, "Sort", SidebarTabColor::Amber),
         (Self::Highlights, "Highlights", SidebarTabColor::Green),
+        (Self::Info, "Info", SidebarTabColor::Blue),
         (Self::Assistant, "Assistant", SidebarTabColor::Purple),
         (Self::History, "History", SidebarTabColor::Blue),
     ];
@@ -158,7 +161,27 @@ pub(super) struct Controls {
     drafts: Drafts,
     inactive_drafts: BTreeMap<u64, Drafts>,
     highlight: HighlightForm,
+    info: InfoForm,
     assistant: assistant_form::AssistantForm,
+}
+
+/// The Info section's text, as typed: it starts from the view's info text
+/// and starts again from it when that changes, by Set, undo or another view.
+#[derive(Default)]
+struct InfoForm {
+    view: u64,
+    shown: String,
+    text: String,
+}
+
+impl InfoForm {
+    fn follow(&mut self, view: u64, info: &str) {
+        if self.view != view || self.shown != info {
+            self.view = view;
+            info.clone_into(&mut self.shown);
+            info.clone_into(&mut self.text);
+        }
+    }
 }
 
 /// Which cells of a column a new highlight colours.
@@ -1100,37 +1123,52 @@ impl Desktop {
             ui.set_width(280.0);
             if matches!(dialog, ViewDialog::New) {
                 ui.heading("New view");
-                for (label, pane, layout) in [
-                    ("Full View", Some(ViewPane::Table), Some(TableLayout::Full)),
-                    (
-                        "Simplified View",
-                        Some(ViewPane::Table),
-                        Some(TableLayout::Simplified),
-                    ),
-                    ("Sources View", None, None),
-                    ("Coverages View", Some(ViewPane::Coverage), None),
-                    ("Combined figure…", Some(ViewPane::Combined), None),
+                /// What an entry of New view opens.
+                #[derive(Clone, Copy, PartialEq)]
+                enum NewView {
+                    Table(TableLayout),
+                    Sources,
+                    Info,
+                    Pane(ViewPane),
+                }
+                for (label, entry) in [
+                    ("Full View", NewView::Table(TableLayout::Full)),
+                    ("Simplified View", NewView::Table(TableLayout::Simplified)),
+                    ("Sources View", NewView::Sources),
+                    ("Info View", NewView::Info),
+                    ("Coverages View", NewView::Pane(ViewPane::Coverage)),
+                    ("Combined figure…", NewView::Pane(ViewPane::Combined)),
                 ] {
-                    let sources = pane.is_none();
-                    let enabled = if sources {
+                    let enabled = if entry == NewView::Sources {
                         self.revision.is_some()
                     } else {
                         self.document.is_some()
                     };
-                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                        if pane == Some(ViewPane::Combined) {
-                            self.open_combine_dialog(None);
-                            return true;
-                        }
-                        if sources {
-                            self.sources_open = true;
-                            self.tab = Tab::Sources;
-                            return true;
-                        }
-                        let doc = self.document.as_mut().unwrap();
-                        let result = match layout {
-                            Some(layout) => doc.add_table(layout),
-                            None => doc.add_view(pane.unwrap()),
+                    let button = ui.add_enabled(enabled, egui::Button::new(label));
+                    let button = if entry == NewView::Info {
+                        button.on_hover_text("The dataset’s info text, to read and change")
+                    } else {
+                        button
+                    };
+                    if button.clicked() {
+                        let result = match entry {
+                            NewView::Pane(ViewPane::Combined) => {
+                                self.open_combine_dialog(None);
+                                return true;
+                            }
+                            NewView::Info => {
+                                self.open_info();
+                                return true;
+                            }
+                            NewView::Sources => {
+                                self.sources_open = true;
+                                self.tab = Tab::Sources;
+                                return true;
+                            }
+                            NewView::Table(layout) => {
+                                self.document.as_mut().unwrap().add_table(layout)
+                            }
+                            NewView::Pane(pane) => self.document.as_mut().unwrap().add_view(pane),
                         };
                         match result {
                             Ok(_) => activate = true,
@@ -1291,6 +1329,8 @@ impl Desktop {
         let mut expanded = self.table_controls.section;
         let controls = &mut self.table_controls.drafts;
         let highlight_form = &mut self.table_controls.highlight;
+        let info_form = &mut self.table_controls.info;
+        info_form.follow(view, history.info());
         let assistant_form = &mut self.table_controls.assistant;
         let assistant_settings = &self.app_settings.assistant;
         let mut assistant_access =
@@ -1875,6 +1915,47 @@ impl Desktop {
                         }
                     }
                 }
+                Section::Info => {
+                    ui.weak("A note on what this view shows, kept with its steps and shown above its table and plot.");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut info_form.text)
+                            .id_salt("table_info_text")
+                            .hint_text("What the view shows, how it was made, what to look for…")
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY),
+                    );
+                    let changed = info_form.text.trim() != info_form.shown;
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(changed, egui::Button::new("Set info"))
+                            .on_hover_text("Add a step that sets the view’s info text")
+                            .clicked()
+                        {
+                            action = Some(Action::Edit(TableEdit::Info {
+                                text: info_form.text.trim().to_owned(),
+                            }));
+                        }
+                        if ui
+                            .add_enabled(changed, egui::Button::new("Revert"))
+                            .on_hover_text("Go back to the info text set")
+                            .clicked()
+                        {
+                            info_form.text.clone_from(&info_form.shown);
+                        }
+                        if ui
+                            .add_enabled(
+                                !info_form.shown.is_empty(),
+                                egui::Button::new("Clear info"),
+                            )
+                            .on_hover_text("Add a step that removes the view’s info text")
+                            .clicked()
+                        {
+                            action = Some(Action::Edit(TableEdit::Info {
+                                text: String::new(),
+                            }));
+                        }
+                    });
+                }
                 Section::Assistant => {
                     assistant_outcome = assistant_form.show(
                         ui,
@@ -2211,11 +2292,18 @@ impl Desktop {
             }
             *self.document.as_mut().unwrap().table_history_mut(view)? = history;
             self.status = placed.unwrap_or_else(|| "Plot settings updated.".into());
-        } else if edit.is_highlight() {
-            // The grid reads the highlights from the history; the table's
-            // rows stay as they are.
+        } else if !edit.changes_table() {
+            // The grid reads the highlights, and the view its info text, from
+            // the history; the table's rows stay as they are.
             *self.document.as_mut().unwrap().table_history_mut(view)? = history;
-            self.status = placed.unwrap_or_else(|| "Highlights updated.".into());
+            self.status = placed.unwrap_or_else(|| {
+                if edit.is_highlight() {
+                    "Highlights updated."
+                } else {
+                    "Info updated."
+                }
+                .into()
+            });
         } else {
             // Only the applied section's form is cleared; others keep their
             // inputs.
@@ -2601,6 +2689,80 @@ mod tests {
         let other = desktop.active_table_state().unwrap();
         assert_eq!(other.settings.layout, TableLayout::Legacy);
         assert!(other.settings.sort.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_views_info_text_is_a_step_shown_above_its_table_and_plot() -> Result<()> {
+        use sensor_workbench::{ingest, model::Config};
+        use std::path::Path;
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("cache");
+        let config = Config::load(Path::new("demo/schemas.toml"))?;
+        let revision = ingest::scan(Path::new("demo/logs"), &workspace, &config)?;
+        let mut doc = Document::new(workspace.clone(), revision.id.clone());
+        let view = doc.add_table(TableLayout::Full)?;
+        let mut desktop = Desktop::default();
+        desktop.start_document(doc, revision);
+        let info = |desktop: &Desktop| {
+            desktop
+                .document
+                .as_ref()
+                .unwrap()
+                .table_history(view)
+                .unwrap()
+                .info()
+                .to_owned()
+        };
+        let frame = |desktop: &mut Desktop| {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    desktop.table_sidebar(ui);
+                    desktop.view_info(ui);
+                });
+            });
+        };
+        frame(&mut desktop);
+        assert_eq!(desktop.table_controls.info.text, "");
+        let session = desktop.table_session;
+
+        desktop.apply_table_action(
+            view,
+            Action::Edit(TableEdit::Info {
+                text: "Readings from the demo logs.".into(),
+            }),
+        )?;
+        assert_eq!(desktop.status, "Info updated.");
+        assert_eq!(
+            desktop.table_session, session,
+            "the table is not prepared again"
+        );
+        assert_eq!(info(&desktop), "Readings from the demo logs.");
+        let history = desktop
+            .document
+            .as_ref()
+            .unwrap()
+            .table_history(view)
+            .unwrap();
+        assert_eq!(history.context(0).unwrap().section, StepSection::Info);
+        // The section's text follows the view's info text, also on undo.
+        frame(&mut desktop);
+        assert_eq!(
+            desktop.table_controls.info.text,
+            "Readings from the demo logs."
+        );
+        desktop.table_controls.info.text.push_str(" Draft");
+        frame(&mut desktop);
+        assert_eq!(
+            desktop.table_controls.info.text,
+            "Readings from the demo logs. Draft"
+        );
+        desktop.apply_table_action(view, Action::Undo)?;
+        assert_eq!(info(&desktop), "");
+        frame(&mut desktop);
+        assert_eq!(desktop.table_controls.info.text, "");
         Ok(())
     }
 

@@ -1014,6 +1014,9 @@ pub enum TableEdit {
     RemoveHighlight { highlight: ColumnHighlight },
     /// Remove every highlight.
     ClearHighlights,
+    /// Set the view's info text, a note shown above its table and plot that
+    /// says what the view shows; an empty text removes it.
+    Info { text: String },
 }
 
 impl TableEdit {
@@ -1027,6 +1030,7 @@ impl TableEdit {
                 | Self::AddHighlight { .. }
                 | Self::RemoveHighlight { .. }
                 | Self::ClearHighlights
+                | Self::Info { .. }
         )
     }
 
@@ -1081,6 +1085,8 @@ impl TableEdit {
                 format!("Remove highlight on {}", highlight.field)
             }
             Self::ClearHighlights => "Clear highlights".into(),
+            Self::Info { text } if text.trim().is_empty() => "Clear info".into(),
+            Self::Info { .. } => "Set info".into(),
         }
     }
 }
@@ -1191,6 +1197,7 @@ pub enum StepSection {
     Filters,
     Sort,
     Highlights,
+    Info,
     PlotGeneral,
     PlotGrouping,
     PlotAxes,
@@ -1228,6 +1235,7 @@ impl StepSection {
             TableEdit::AddHighlight { .. }
             | TableEdit::RemoveHighlight { .. }
             | TableEdit::ClearHighlights => Self::Highlights,
+            TableEdit::Info { .. } => Self::Info,
             TableEdit::Plot { edit } => match edit {
                 PlotEdit::General { .. } => Self::PlotGeneral,
                 PlotEdit::Grouping { .. } => Self::PlotGrouping,
@@ -1547,6 +1555,18 @@ impl TableHistory {
         highlights
     }
 
+    /// The view's info text: the latest Info step's, or empty.
+    pub fn info(&self) -> &str {
+        self.edits[..self.cursor]
+            .iter()
+            .rev()
+            .find_map(|edit| match edit {
+                TableEdit::Info { text } => Some(text.trim()),
+                _ => None,
+            })
+            .unwrap_or("")
+    }
+
     fn replay(&self, through: usize) -> Result<TableSettings> {
         let mut settings = TableSettings {
             layout: self.layout,
@@ -1677,7 +1697,8 @@ fn apply(settings: &mut TableSettings, edit: &TableEdit) -> Result<()> {
                 regex::Regex::new(pattern).context("Invalid regular expression")?;
             }
         }
-        TableEdit::RemoveHighlight { .. } | TableEdit::ClearHighlights => {}
+        TableEdit::RemoveHighlight { .. } | TableEdit::ClearHighlights | TableEdit::Info { .. } => {
+        }
     }
     Ok(())
 }

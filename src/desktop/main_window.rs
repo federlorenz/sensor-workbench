@@ -241,7 +241,7 @@ impl Desktop {
             self.left_sidebar_open = !self.left_sidebar_open;
         }
         // Help has nothing to set up, so its pages take the room.
-        if self.tab != Tab::Help
+        if !matches!(self.tab, Tab::Help | Tab::Info)
             && show_sidebar(ctx, false, self.right_sidebar_open, modal_open, |ui| {
                 // Plot settings beside the table too, to set up a plot
                 // before showing it.
@@ -300,11 +300,15 @@ impl Desktop {
                             Tab::Sources => "Sources",
                             Tab::ScanReport => "Scan report",
                             Tab::Help => "Help",
+                            Tab::Info => "Dataset info",
                             _ => self.view_name.as_str(),
                         };
                         if !title.is_empty() {
                             ui.heading(title);
                             ui.separator();
+                        }
+                        if self.tab == Tab::Table {
+                            self.view_info(ui);
                         }
                         match self.tab {
                             Tab::Empty => {}
@@ -321,6 +325,7 @@ impl Desktop {
                             Tab::Sources => self.sources(ui),
                             Tab::ScanReport => self.report(ui),
                             Tab::Help => self.help_tab(ui, ctx),
+                            Tab::Info => self.info_tab(ui),
                         }
                     },
                 );
