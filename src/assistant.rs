@@ -24,6 +24,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod analysis;
 pub mod connection;
 pub mod eval;
 
@@ -423,7 +424,7 @@ pub fn context(revision: &Revision, history: &TableHistory, request: &str) -> Re
     Ok(text)
 }
 
-fn dataset_section(text: &mut String, revision: &Revision) {
+pub(crate) fn dataset_section(text: &mut String, revision: &Revision) {
     let mut schemas = BTreeMap::<String, usize>::new();
     for source in &revision.sources {
         *schemas
@@ -475,6 +476,35 @@ fn table_section(
             _ => "each source's local time (time basis \"source_local\")",
         }
     ));
+    let mentioned = mentioned_columns(&fields, history, request);
+    columns_section(text, revision, settings, &fields, &kinds, &mentioned);
+    let applied = &history.edits()[..history.cursor()];
+    text.push_str("\n# Steps so far\n\n");
+    if applied.is_empty() {
+        text.push_str("None.\n");
+    }
+    for (index, step) in applied.iter().enumerate() {
+        text.push_str(&format!(
+            "{}. {}: {}\n",
+            index + 1,
+            step.label(),
+            serde_json::to_string(step)?
+        ));
+    }
+    Ok(())
+}
+
+/// The table's columns, with their types, units and metadata values. Above
+/// [`DESCRIBED_COLUMNS`] columns, only those in `mentioned` are described,
+/// and the rest are listed by name.
+pub(crate) fn columns_section(
+    text: &mut String,
+    revision: &Revision,
+    settings: &TableSettings,
+    fields: &[String],
+    kinds: &[FieldKind],
+    mentioned: &BTreeSet<String>,
+) {
     // Metadata values, from the sources, for the columns that hold them.
     let mut values = BTreeMap::<&str, BTreeSet<&str>>::new();
     for source in &revision.sources {
@@ -482,10 +512,9 @@ fn table_section(
             values.entry(tag).or_default().insert(value);
         }
     }
-    let mentioned = mentioned_columns(&fields, history, request);
     let described = |field: &String| fields.len() <= DESCRIBED_COLUMNS || mentioned.contains(field);
     text.push_str(&format!("\nColumns ({}):\n", fields.len()));
-    for (field, kind) in fields.iter().zip(&kinds) {
+    for (field, kind) in fields.iter().zip(kinds) {
         if !described(field) {
             continue;
         }
@@ -514,20 +543,6 @@ fn table_section(
             others.join(", ")
         ));
     }
-    let applied = &history.edits()[..history.cursor()];
-    text.push_str("\n# Steps so far\n\n");
-    if applied.is_empty() {
-        text.push_str("None.\n");
-    }
-    for (index, step) in applied.iter().enumerate() {
-        text.push_str(&format!(
-            "{}. {}: {}\n",
-            index + 1,
-            step.label(),
-            serde_json::to_string(step)?
-        ));
-    }
-    Ok(())
 }
 
 fn kind_name(kind: FieldKind) -> &'static str {
@@ -543,7 +558,11 @@ fn kind_name(kind: FieldKind) -> &'static str {
 
 /// Columns whose names share a word with the request or appear in the
 /// view's steps, such as `pm` in "hourly PM2.5" for `particle-monitor_PM2.5`.
-fn mentioned_columns(fields: &[String], history: &TableHistory, request: &str) -> BTreeSet<String> {
+pub(crate) fn mentioned_columns(
+    fields: &[String],
+    history: &TableHistory,
+    request: &str,
+) -> BTreeSet<String> {
     let words = |text: &str| -> BTreeSet<String> {
         text.split(|c: char| !c.is_alphanumeric())
             .filter(|word| word.len() >= 2)

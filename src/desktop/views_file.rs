@@ -109,58 +109,67 @@ impl Desktop {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("Could not read {}", path.display()))?;
         let views = Views::from_json(&text)?;
+        let file = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        self.open_views(&views, &file)?;
+        Ok(())
+    }
+
+    /// Open each of `views` as a new view, with the steps that apply to this
+    /// dataset, show the first, and report on each; `from` says where they
+    /// came from. Returns each view's new ID, if it could be made.
+    pub(super) fn open_views(&mut self, views: &Views, from: &str) -> Result<Vec<Option<u64>>> {
         let revision = self.revision.clone().context("Open a dataset first")?;
         let doc = self.document.as_mut().context("Open a dataset first")?;
-        let applied = view_bundle::apply(&views, &revision, |name| doc.table_view_named(name));
-        let mut first = None;
-        let mut made = 0;
+        let applied = view_bundle::apply(views, &revision, |name| doc.table_view_named(name));
+        let mut ids = Vec::new();
         let mut report = Vec::new();
         for view in &applied {
             let mut summary = view.summary();
+            let mut id = None;
             if let Some(history) = view.history() {
-                let id = doc.add_named_table(&view.name, history.clone())?;
-                first.get_or_insert(id);
-                made += 1;
+                let new = doc.add_named_table(&view.name, history.clone())?;
+                id = Some(new);
                 let name = doc
                     .views()
                     .into_iter()
-                    .find(|(view, _, _)| *view == id)
+                    .find(|(view, _, _)| *view == new)
                     .map(|(_, name, _)| name)
                     .unwrap_or_default();
                 if name != view.name {
                     summary.push_str(&format!(" Opened as “{name}”."));
                 }
             }
+            ids.push(id);
             report.push(ImportedView {
                 summary,
                 complete: view.is_complete(),
             });
         }
-        if let Some(first) = first {
-            doc.select_view(first);
+        let made = ids.iter().flatten().count();
+        if let Some(first) = ids.iter().flatten().next() {
+            doc.select_view(*first);
             self.activate_view();
             self.table_session = self.table_session.wrapping_add(1);
         }
         let complete = applied.iter().all(|view| view.is_complete());
         self.error = !complete;
         self.status = format!(
-            "Imported {made} of {} view{} from {}.",
+            "Opened {made} of {} view{} from {from}.",
             applied.len(),
             if applied.len() == 1 { "" } else { "s" },
-            path.file_name().map_or_else(
-                || path.display().to_string(),
-                |name| name.to_string_lossy().into_owned()
-            ),
         );
         if !complete {
             self.status
                 .push_str(" Some views could not be made in full.");
         }
         self.views_report = Some(report);
-        Ok(())
+        Ok(ids)
     }
 
-    /// The Export views and Imported views dialogs, while open.
+    /// The Export views and Opened views dialogs, while open.
     pub(super) fn views_dialogs(&mut self, ctx: &egui::Context, parent: &eframe::Frame) {
         if let Some(mut choices) = self.views_export.take() {
             let mut export = false;
@@ -226,7 +235,7 @@ impl Desktop {
         }
         if let Some(report) = &self.views_report {
             let modal = egui::Modal::new(egui::Id::new("views_report")).show(ctx, |ui| {
-                ui.heading("Imported views");
+                ui.heading("Opened views");
                 egui::ScrollArea::vertical()
                     .max_height(360.0)
                     .show(ui, |ui| {
@@ -353,7 +362,7 @@ mod tests {
         assert!(app.error);
         assert!(
             app.status
-                .starts_with("Imported 3 of 4 views from views.json."),
+                .starts_with("Opened 3 of 4 views from views.json."),
             "{}",
             app.status
         );

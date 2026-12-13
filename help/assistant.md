@@ -76,3 +76,14 @@ The prompt describes the view, not your readings:
 - Instructions, the format of the steps with a description of each, a short guide to how steps work, examples and the help on calculated columns.
 
 No readings are included. Column names and metadata values can still say something about a study, so think about where you send them: a local model keeps them on your computer.
+
+## Planning views of the whole dataset
+
+**Tools → Analysis assistant…** asks a different question: which views would answer a question about the whole dataset, such as *an overview of what this dataset holds and how complete it is* or *how do the sites compare through the day*. The assistant proposes a plan, a list of views, and you choose which to open.
+
+1. Describe the dataset in its **Info** tab (**New → Info View**, or **Edit info** in the window): what it holds, how and where it was collected, how sources and metadata columns relate, and what you want to learn. The assistant reads this, with the columns, so the better the description, the better the plan.
+2. Type the request, and press **Ask**, or **Copy prompt** for a chat assistant and paste its reply under **Reply**, then press **Read plan**.
+3. The plan shows each view with its name, layout, **Info** text and **Request**. Change any of them, and untick views you do not want. The plan's **Notes** say what the views cannot show, such as statistical tests to run in other software: **Add to dataset info** keeps them.
+4. **Open views** opens each ticked view with its info text as its first step. Its request waits in the view's **Assistant** section: press **Ask** there for its steps, then check and apply them as usual.
+
+A planned view can start from another view, taking its steps first: one of the dataset's views, such as one with columns joined from a file, or an earlier view of the plan. The plan's prompt describes the dataset's info text, its sources and time range, the columns of the Full and Simplified Views, and its open and saved table views with their steps and info, never its readings.

@@ -451,6 +451,7 @@ mod table_controls;
 mod table_grid;
 mod table_rows;
 use table_rows::*;
+mod analysis_window;
 mod view_tabs;
 mod views_file;
 // The renderer lives in the library, so the command line can draw plots
@@ -583,6 +584,11 @@ struct Desktop {
     /// What became of each imported view, until closed.
     views_report: Option<Vec<views_file::ImportedView>>,
     views_path: String,
+    /// Tools → Analysis assistant….
+    analysis: analysis_window::AnalysisWindow,
+    /// Requests from an analysis plan, by view, for the view's Assistant
+    /// section to take when it is next shown.
+    planned_requests: BTreeMap<u64, String>,
     revision: Option<Arc<Revision>>,
     summary_cache: Option<sources_summary::SummaryCache>,
     revision_cache: PathBuf,
@@ -772,6 +778,8 @@ impl Default for Desktop {
             views_export: None,
             views_report: None,
             views_path: "sensor-views.json".into(),
+            analysis: Default::default(),
+            planned_requests: BTreeMap::new(),
             revision: None,
             summary_cache: None,
             revision_cache: PathBuf::new(),
@@ -1747,6 +1755,7 @@ impl eframe::App for Desktop {
         self.central_view(ctx, modal_open, display);
         self.tool_dialogs(ctx, parent);
         self.views_dialogs(ctx, parent);
+        self.analysis_window(ctx);
         self.view_dialog(ctx);
         self.combine_dialog(ctx);
         self.source_table_modal(ctx);
