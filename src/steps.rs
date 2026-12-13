@@ -91,6 +91,7 @@ impl Applied {
     /// One line on what was applied, for a status bar or the command line.
     pub fn summary(&self) -> String {
         let mut summary = match &self.failure {
+            None if self.total == 1 => "Applied the step.".to_owned(),
             None => format!("Applied all {} steps.", self.total),
             Some(failure) => format!(
                 "Applied {} of {} steps. {failure}",
@@ -109,15 +110,33 @@ impl Applied {
 /// and the steps before it. Nothing is read from the data, so this is quick;
 /// aggregations run when the table or plot is shown.
 pub fn apply(steps: &Steps, revision: &Revision) -> Applied {
-    let mut history = TableHistory::new(steps.layout);
+    apply_after(
+        TableHistory::new(steps.layout),
+        &steps.steps,
+        &steps.contexts,
+        revision,
+    )
+}
+
+/// Apply steps after the applied steps of `history`, as [`apply`] does;
+/// `contexts` are the new steps' own, in their order. Undone steps of
+/// `history` are dropped first.
+pub fn apply_after(
+    mut history: TableHistory,
+    steps: &[TableEdit],
+    contexts: &[StepContext],
+    revision: &Revision,
+) -> Applied {
+    history.break_history();
+    let start = history.cursor();
     let mut failure = None;
     let mut applied = 0;
-    for (index, step) in steps.steps.iter().enumerate() {
+    for (index, step) in steps.iter().enumerate() {
         match check_step(&history, step, revision) {
             Ok(step) => {
                 history.push(step).expect("a checked step applies");
-                if let Some(context) = steps.contexts.get(index) {
-                    history.set_view(index, context.view);
+                if let Some(context) = contexts.get(index) {
+                    history.set_view(start + index, context.view);
                 }
                 applied += 1;
             }
@@ -135,7 +154,7 @@ pub fn apply(steps: &Steps, revision: &Revision) -> Applied {
     Applied {
         history,
         applied,
-        total: steps.steps.len(),
+        total: steps.len(),
         failure,
         plot_issues,
     }

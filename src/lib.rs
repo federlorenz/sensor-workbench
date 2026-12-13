@@ -28,6 +28,7 @@ pub mod scatter_fit;
 pub mod steps;
 pub mod summary;
 pub mod upas;
+pub mod view_bundle;
 
 pub mod table_view;
 

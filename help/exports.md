@@ -37,4 +37,34 @@ To analyse further in R or Python, export the aggregated view rather than every 
 
 **Export steps…** under a view's **History** writes its table and plot steps to a JSON file. **Import steps…** applies them to a new view of the open dataset, such as next month's data or another site's: each step is checked against the dataset's columns, and if one doesn't fit, the steps before it are kept and the status bar says which step and why. Combined figures have their own **Export steps…** and **Import steps…**.
 
+## Exporting and importing views
+
+**Dataset → Export views…** writes several table views to one JSON file, each with its name and its table and plot steps, info text included. Tick the views to export: open views, and saved views that are not open. **Dataset → Import views…** (or **Import steps…** with a views file) opens each view of the file as a new view of the dataset, checking its steps as **Import steps…** does, and then lists what became of each view. A view whose name is taken opens as "Name (2)".
+
+A views file looks like this:
+
+```json
+{
+  "format": "sensor-workbench-views",
+  "version": 1,
+  "views": [
+    {
+      "name": "Mean PM2.5 by site",
+      "layout": "simplified",
+      "steps": [
+        {"operation": "info", "text": "Mean PM2.5 at each site, with its 95% CI."},
+        …
+      ]
+    },
+    {
+      "name": "Mean PM2.5 by site, mornings",
+      "start_from": "Mean PM2.5 by site",
+      "steps": [ … ]
+    }
+  ]
+}
+```
+
+`layout` is `full` or `simplified`. A view with `start_from` begins with the applied steps of another view, and takes its layout: an earlier view of the file, or else a table view of the dataset, open or saved. This lets a file build on a view made in the app, such as one that joins a table of households, which a file cannot hold. Exported views list all their steps and leave `start_from` out.
+
 > Exports use the settings as applied: press **Apply** first if you have changed a section.

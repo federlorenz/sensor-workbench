@@ -61,6 +61,28 @@ impl Desktop {
                             }
                         }
                         ui.separator();
+                        for (label, request, hover) in [
+                            (
+                                "Export views…",
+                                views_file::ViewsRequest::Export,
+                                "Write table views, with their steps, to a JSON file",
+                            ),
+                            (
+                                "Import views…",
+                                views_file::ViewsRequest::Import,
+                                "Open the views of a JSON views file as new views",
+                            ),
+                        ] {
+                            if ui
+                                .add_enabled(metadata_enabled, egui::Button::new(label))
+                                .on_hover_text(hover)
+                                .clicked()
+                            {
+                                self.views_request = Some(request);
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
                         if ui
                             .add_enabled(
                                 self.job.is_none() && self.revision.is_some(),

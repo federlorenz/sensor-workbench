@@ -37,7 +37,7 @@ Every change to a view, from a filter to a plot's legend, is a **step**. Nothing
 - **History** lists the steps: click one to go back to just before it, or × to remove it. **Redo all** brings back every undone step.
 - After an **Undo**, a new step replaces the next one and keeps those after it, so you can change a step in the middle and keep the rest.
 - **Break history** makes the current state the first step, for a long history you no longer need.
-- **Export steps…** writes a view's steps to a file, and **Import steps…** applies them to another dataset with the same columns: a way to repeat an analysis on new data.
+- **Export steps…** writes a view's steps to a file, and **Import steps…** applies them to another dataset with the same columns: a way to repeat an analysis on new data. **Dataset → Export views…** and **Import views…** do the same for several views at once.
 
 ## Saving and coming back
 
