@@ -77,6 +77,16 @@ pub(super) enum Outcome {
 }
 
 impl AssistantForm {
+    /// Put a request in the form, as an analysis plan leaves it for a view,
+    /// clearing the reply to it.
+    pub(super) fn set_request(&mut self, request: String) {
+        self.request = request;
+        self.reply.clear();
+        self.parsed = None;
+        self.checked = None;
+        self.asked = None;
+    }
+
     /// Note the steps a reply added, once they are in the view's history.
     /// The reply's check is cleared, so its steps are not applied twice.
     pub(super) fn applied(&mut self, view: u64, history: &TableHistory, count: usize) {

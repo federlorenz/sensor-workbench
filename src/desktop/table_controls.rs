@@ -1336,6 +1336,10 @@ impl Desktop {
         let info_form = &mut self.table_controls.info;
         info_form.follow(view, history.info());
         let assistant_form = &mut self.table_controls.assistant;
+        if let Some(request) = self.planned_requests.remove(&view) {
+            assistant_form.set_request(request);
+            expanded = Some(Section::Assistant);
+        }
         let assistant_settings = &self.app_settings.assistant;
         let mut assistant_access =
             assistant_settings

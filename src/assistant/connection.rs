@@ -292,15 +292,16 @@ pub struct Round {
     pub problems: Option<String>,
 }
 
-/// What asking came to: each round, and the last reply read with its check.
+/// What asking came to: each round, and what was read from the last reply:
+/// by default the reply with its steps checked.
 #[derive(Clone, Debug)]
-pub struct Attempt {
+pub struct Attempt<T = (Reply, Checked)> {
     pub rounds: Vec<Round>,
-    /// The last reply, if it could be read, with its steps checked.
-    pub reply: Option<(Reply, Checked)>,
+    /// What the last reply held, if it could be read.
+    pub reply: Option<T>,
 }
 
-impl Attempt {
+impl<T> Attempt<T> {
     /// The last answer's text.
     pub fn text(&self) -> &str {
         self.rounds.last().map_or("", |round| &round.answer.text)
@@ -353,7 +354,7 @@ pub fn ask_for_steps(
 ) -> Result<Attempt> {
     let parts = prompt_parts(revision, history, request, style)?;
     let format = reply_format_in_style(style);
-    let mut messages = vec![
+    let messages = vec![
         Message {
             role: Role::System,
             text: parts.fixed,
@@ -363,37 +364,63 @@ pub fn ask_for_steps(
             text: parts.view,
         },
     ];
-    let mut attempt = Attempt {
-        rounds: Vec::new(),
-        reply: None,
-    };
-    loop {
-        ensure!(!cancelled(), "Asking the model was cancelled");
-        let answer = connection.ask(key, &messages, Some(&format))?;
-        let (problems, reply) = match parse_reply(&answer.text) {
+    converse(
+        connection,
+        key,
+        messages,
+        &format,
+        |text| match parse_reply(text) {
             Err(error) => (Some(format!("{error:#}")), None),
             Ok(reply) => {
                 let checked = check(history, revision, &steps_for(history, &reply));
                 (checked.problems(), Some((reply, checked)))
             }
-        };
+        },
+        correction,
+        cancelled,
+    )
+}
+
+/// Ask the model, and send back each answer that `read` finds problems
+/// with, in the message `correct` makes of them, up to the connection's
+/// number of corrections. `read` gives an answer's problems, if any, and
+/// what was read from it, if anything; the last answer's is returned with
+/// every round. `cancelled` is checked between rounds.
+pub fn converse<T>(
+    connection: &Connection,
+    key: Option<&str>,
+    mut messages: Vec<Message>,
+    format: &serde_json::Value,
+    read: impl Fn(&str) -> (Option<String>, Option<T>),
+    correct: impl Fn(&str) -> String,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Attempt<T>> {
+    let mut rounds = Vec::new();
+    loop {
+        ensure!(!cancelled(), "Asking the model was cancelled");
+        let answer = connection.ask(key, &messages, Some(format))?;
+        let (problems, result) = read(&answer.text);
         messages.push(Message {
             role: Role::Assistant,
             text: answer.text.clone(),
         });
-        attempt.rounds.push(Round {
+        rounds.push(Round {
             answer,
             problems: problems.clone(),
         });
-        attempt.reply = reply;
         match problems {
-            Some(problems) if attempt.rounds.len() <= connection.corrections as usize => {
+            Some(problems) if rounds.len() <= connection.corrections as usize => {
                 messages.push(Message {
                     role: Role::User,
-                    text: correction(&problems),
+                    text: correct(&problems),
                 });
             }
-            _ => return Ok(attempt),
+            _ => {
+                return Ok(Attempt {
+                    rounds,
+                    reply: result,
+                })
+            }
         }
     }
 }

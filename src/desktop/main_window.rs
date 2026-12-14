@@ -102,6 +102,20 @@ impl Desktop {
                             }
                             if ui
                                 .add_enabled(
+                                    self.document.is_some(),
+                                    egui::Button::new("Analysis assistant…"),
+                                )
+                                .on_hover_text(
+                                    "Ask which views would answer a question about the \
+                                     whole dataset",
+                                )
+                                .clicked()
+                            {
+                                self.analysis.open = true;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
                                     self.tab == Tab::Table,
                                     egui::Button::new("Export table…"),
                                 )
