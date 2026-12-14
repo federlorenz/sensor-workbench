@@ -724,6 +724,10 @@ impl Desktop {
         if self.import_figure_steps(&text, path)? {
             return Ok(());
         }
+        // A views file opens each of its views.
+        if sensor_workbench::view_bundle::Views::is_views_file(&text) {
+            return self.import_views(path);
+        }
         let steps = sensor_workbench::steps::Steps::from_json(&text)?;
         let revision = self.revision.clone().context("Open a dataset first")?;
         let applied = sensor_workbench::steps::apply(&steps, &revision);

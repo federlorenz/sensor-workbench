@@ -452,6 +452,7 @@ mod table_grid;
 mod table_rows;
 use table_rows::*;
 mod view_tabs;
+mod views_file;
 // The renderer lives in the library, so the command line can draw plots
 // too; the app reaches its parts under their old names.
 use sensor_workbench::render::plot_fonts;
@@ -575,6 +576,13 @@ struct Desktop {
     upas_path: String,
     metadata_path: String,
     metadata_request: Option<MetadataRequest>,
+    /// Dataset → Export views… / Import views…, to run with the window.
+    views_request: Option<views_file::ViewsRequest>,
+    /// The table views offered by Export views, while it is open.
+    views_export: Option<Vec<views_file::ExportChoice>>,
+    /// What became of each imported view, until closed.
+    views_report: Option<Vec<views_file::ImportedView>>,
+    views_path: String,
     revision: Option<Arc<Revision>>,
     summary_cache: Option<sources_summary::SummaryCache>,
     revision_cache: PathBuf,
@@ -760,6 +768,10 @@ impl Default for Desktop {
             upas_path: "filter_summary.csv".into(),
             metadata_path: "sensor-metadata.csv".into(),
             metadata_request: None,
+            views_request: None,
+            views_export: None,
+            views_report: None,
+            views_path: "sensor-views.json".into(),
             revision: None,
             summary_cache: None,
             revision_cache: PathBuf::new(),
@@ -1701,6 +1713,8 @@ impl eframe::App for Desktop {
             || self.attention.is_some()
             || self.show_dataset_tools
             || self.show_table_export
+            || self.views_export.is_some()
+            || self.views_report.is_some()
             || self.table_controls.dialog.is_some()
             || self.figures.dialog.is_some()
             || self.source_table.modal_open();
@@ -1711,6 +1725,9 @@ impl eframe::App for Desktop {
             Some(MetadataRequest::Import) => self.import_metadata(parent),
             Some(MetadataRequest::Evaluate) => self.evaluate_columns(ctx),
             None => {}
+        }
+        if let Some(request) = self.views_request.take() {
+            self.run_views_request(request, parent);
         }
         egui::TopBottomPanel::top("top_sidebar").show(ctx, |ui| {
             ui.add_enabled_ui(self.job.is_none() && !modal_open, |ui| self.view_tabs(ui));
@@ -1729,6 +1746,7 @@ impl eframe::App for Desktop {
         }
         self.central_view(ctx, modal_open, display);
         self.tool_dialogs(ctx, parent);
+        self.views_dialogs(ctx, parent);
         self.view_dialog(ctx);
         self.combine_dialog(ctx);
         self.source_table_modal(ctx);

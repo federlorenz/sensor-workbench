@@ -2399,6 +2399,49 @@ impl Document {
         self.add_numbered_view(pane, label)
     }
 
+    /// A table view's applied steps, by name: an open view's, or else a
+    /// saved view's.
+    pub fn table_view_named(&self, name: &str) -> Option<crate::table_view::TableHistory> {
+        self.views()
+            .into_iter()
+            .filter(|(_, view, pane)| view == name && *pane == ViewPane::Table)
+            .find_map(|(id, _, _)| self.table_histories.get(&id))
+            .or_else(|| self.saved_tables.get(name))
+            .cloned()
+    }
+
+    /// Open a table view with these steps, named `name`, or "name (2)"… when
+    /// an open view has that name; select it.
+    pub fn add_named_table(
+        &mut self,
+        name: &str,
+        history: crate::table_view::TableHistory,
+    ) -> Result<u64> {
+        let views = self.views();
+        let name = crate::view_bundle::unique_name(name.trim(), |name| {
+            views.iter().any(|view| view.1 == name)
+        });
+        let id = self.add_named_view(ViewPane::Table, &name)?;
+        self.table_histories.insert(id, history);
+        Ok(id)
+    }
+
+    /// Keep these steps as a saved table view named `name`, or "name (2)"…
+    /// when a saved view has that name. Returns the name used.
+    pub fn add_new_saved_table(
+        &mut self,
+        name: &str,
+        history: crate::table_view::TableHistory,
+    ) -> Result<String> {
+        let name = name.trim();
+        ensure!(!name.is_empty(), "Enter a view name");
+        let name = crate::view_bundle::unique_name(name, |name| {
+            self.saved_view_names().any(|saved| saved == name)
+        });
+        self.saved_tables.insert(name.clone(), history);
+        Ok(name)
+    }
+
     pub fn add_table(&mut self, layout: crate::table_view::TableLayout) -> Result<u64> {
         use crate::table_view::{TableHistory, TableLayout};
         let label = match layout {

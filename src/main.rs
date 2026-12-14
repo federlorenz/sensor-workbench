@@ -142,6 +142,47 @@ fn main() -> Result<()> {
             println!("Wrote {} rows to {}", index.row_count(), output.display());
             Ok(())
         }
+        [command, dataset, output] if command == "export-views" => {
+            let (doc, _revision, _workspace) = project::open_document(Path::new(dataset))?;
+            let views = sensor_workbench::view_bundle::Views::new(
+                doc.saved_table_names()
+                    .filter_map(|name| {
+                        doc.saved_table(name)
+                            .map(|history| sensor_workbench::view_bundle::View::from_history(name, history))
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            std::fs::write(output, views.to_json()?)
+                .with_context(|| format!("Could not write {output}"))?;
+            println!("Wrote {} views to {output}", views.views.len());
+            Ok(())
+        }
+        [command, dataset, views, output] if command == "import-views" => {
+            let text = std::fs::read_to_string(views)
+                .with_context(|| format!("Could not read views file {views}"))?;
+            let views = sensor_workbench::view_bundle::Views::from_json(&text)?;
+            let (mut doc, revision, _workspace) = project::open_document(Path::new(dataset))?;
+            let applied = sensor_workbench::view_bundle::apply(&views, &revision, |name| {
+                doc.table_view_named(name)
+            });
+            let mut made = 0;
+            for view in &applied {
+                eprintln!("{}", view.summary());
+                if let Some(history) = view.history() {
+                    let name = doc.add_new_saved_table(&view.name, history.clone())?;
+                    if name != view.name {
+                        eprintln!("“{}” is saved as “{name}”: the dataset has a view of that name.", view.name);
+                    }
+                    made += 1;
+                }
+            }
+            project::save(Path::new(output), &doc, &revision)?;
+            println!(
+                "Saved {made} of {} views in {output}",
+                applied.len()
+            );
+            Ok(())
+        }
         [command, dataset, view, output, flags @ ..] if command == "render" => {
             let options = RenderOptions::parse(flags, false)?;
             let (doc, revision, _workspace) = project::open_document(Path::new(dataset))?;
@@ -356,7 +397,7 @@ fn main() -> Result<()> {
             print!("{}", ingest::propose(Path::new(sample), timestamp, Vec::new(), None, ',')?);
             Ok(())
         }
-        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER [--prompt full|bare|compact] | eval-score SET.toml FOLDER|--answers [REPORT.md] | models [download ID|all | remove ID | serve ID] | eval-run SET.toml FOLDER (--local ID | --model NAME (--url URL | --anthropic)) [--key-variable VAR] [--prompt STYLE] [--corrections N] [--timeout SECONDS] [--no-constrain] [--again]]"),
+        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | export-views DATASET.swb VIEWS.json | import-views DATASET VIEWS.json OUTPUT.swb | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER [--prompt full|bare|compact] | eval-score SET.toml FOLDER|--answers [REPORT.md] | models [download ID|all | remove ID | serve ID] | eval-run SET.toml FOLDER (--local ID | --model NAME (--url URL | --anthropic)) [--key-variable VAR] [--prompt STYLE] [--corrections N] [--timeout SECONDS] [--no-constrain] [--again]]"),
     }
 }
 

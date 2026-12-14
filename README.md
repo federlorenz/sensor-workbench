@@ -114,6 +114,8 @@ The same binary can scan and export without the window:
 sensor-workbench scan <logs-folder> <schemas> <cache-folder> <dataset.swb>
 sensor-workbench export <dataset.swb> <records.csv>
 sensor-workbench apply-steps <dataset.swb> <steps.json> <table.csv|table.parquet>
+sensor-workbench export-views <dataset.swb> <views.json>
+sensor-workbench import-views <dataset.swb> <views.json> <output.swb>
 sensor-workbench render <dataset.swb> "<saved view>" <figure.png|svg> [--dpi N]
 sensor-workbench render-all <dataset.swb> <folder> [--svg] [--dpi N]
 sensor-workbench summary <dataset.swb>
@@ -124,7 +126,7 @@ sensor-workbench models [download ID|all | serve ID | remove ID]
 sensor-workbench eval-run <set.toml> <folder> (--local ID | --model NAME (--url URL | --anthropic))
 ```
 
-`render` draws a saved view's plot, or a saved combined figure, exactly as the app's **Export** does. `render-all` draws every one into a folder, each file named after its view. Together with `apply-steps`, a script can rebuild a paper's tables and figures from the dataset. `summary` prints what the dataset holds: time span, monitors and schemas, measurements with units and logging intervals, and size on disk. `eval-prompts`, `eval-score` and `eval-run` try an assistant on a set of requests and score its replies; see [`docs/assistant-eval.md`](docs/assistant-eval.md).
+`render` draws a saved view's plot, or a saved combined figure, exactly as the app's **Export** does. `render-all` draws every one into a folder, each file named after its view. `export-views` writes the dataset's saved table views to a views file, and `import-views` adds a views file's views to a copy of the dataset as saved views, saying what became of each. Together with `apply-steps` and `import-views`, a script can rebuild a paper's tables and figures from the dataset. `summary` prints what the dataset holds: time span, monitors and schemas, measurements with units and logging intervals, and size on disk. `eval-prompts`, `eval-score` and `eval-run` try an assistant on a set of requests and score its replies; see [`docs/assistant-eval.md`](docs/assistant-eval.md).
 
 See the [reference](docs/reference.md#command-line) for all commands.
 

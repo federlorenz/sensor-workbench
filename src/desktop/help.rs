@@ -168,6 +168,8 @@ pub(super) enum Block {
     Demo(String),
     /// A button opening **Import CSV or Excel…** with a demo file.
     Import(String),
+    /// Lines between ``` fences, shown as they are in a fixed-width font.
+    Code(String),
 }
 
 /// The blocks of a page's text.
@@ -194,7 +196,16 @@ pub(super) fn parse(text: &str) -> Vec<Block> {
             }
             text
         };
-        let block = if let Some(rest) = trimmed.strip_prefix("### ") {
+        let block = if trimmed.starts_with("```") {
+            let mut code = Vec::new();
+            for next in lines.by_ref() {
+                if next.trim_start().starts_with("```") {
+                    break;
+                }
+                code.push(next);
+            }
+            Block::Code(code.join("\n"))
+        } else if let Some(rest) = trimmed.strip_prefix("### ") {
             Block::Heading(3, rest.into())
         } else if let Some(rest) = trimmed.strip_prefix("## ") {
             Block::Heading(2, rest.into())
@@ -230,7 +241,8 @@ pub(super) fn parse(text: &str) -> Vec<Block> {
 }
 
 fn is_block_start(line: &str) -> bool {
-    line.starts_with('#')
+    line.starts_with("```")
+        || line.starts_with('#')
         || line.starts_with("- ")
         || line.starts_with("> ")
         || numbered(line).is_some()
@@ -351,6 +363,15 @@ pub(super) fn show(ui: &mut egui::Ui, text: &str) -> Option<Action> {
                     });
                 ui.add_space(6.0);
             }
+            Block::Code(code) => {
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().extreme_bg_color)
+                    .show(ui, |ui| {
+                        ui.set_width(width - 16.0);
+                        ui.label(egui::RichText::new(code).monospace());
+                    });
+                ui.add_space(6.0);
+            }
             Block::Figure { caption, file } => {
                 match FIGURES
                     .iter()
@@ -455,7 +476,8 @@ mod tests {
         let blocks = parse(
             "# Title\n\nFirst line\nsecond line.\n\n- One\n  continued\n- Two\n\
              1. Step one\n2. Step two\n> A tip\n> on two lines\n\
-             ![A figure](pm25-by-site.png)\n[[demo: Help: PM2.5 by site]]\n## Next\n",
+             ![A figure](pm25-by-site.png)\n[[demo: Help: PM2.5 by site]]\n\
+             Before code\n```json\n{\n  \"a\": 1\n\n}\n```\n## Next\n",
         );
         assert_eq!(
             blocks,
@@ -472,6 +494,8 @@ mod tests {
                     file: "pm25-by-site.png".into(),
                 },
                 Block::Demo("Help: PM2.5 by site".into()),
+                Block::Paragraph("Before code".into()),
+                Block::Code("{\n  \"a\": 1\n\n}".into()),
                 Block::Heading(2, "Next".into()),
             ]
         );
