@@ -501,3 +501,148 @@ fn a_plans_views_are_made_in_order_each_from_its_own_request() -> anyhow::Result
     assert_eq!(count.get(), 2);
     Ok(())
 }
+
+#[test]
+fn a_plan_run_asks_for_plans_makes_their_views_and_reports() -> anyhow::Result<()> {
+    use sensor_workbench::assistant::plan_eval::{self, PlanSet, PlanVerdict};
+    let set_path = Path::new("eval/plans-demo.toml");
+    let set = PlanSet::load(set_path)?;
+    let dataset = eval::Dataset::open_named(&set.dataset, set_path)?;
+    // Each question's prompt holds the set's description of the demo.
+    let prompts = plan_eval::prompts(&set, &dataset)?;
+    assert_eq!(prompts.len(), set.cases.len());
+    assert!(prompts[0]
+        .1
+        .contains("Readings from two homes, site-a and site-b"));
+
+    const PM: &str = "particle-monitor_PM2.5";
+    let plan = serde_json::json!({
+        "explanation": "Hourly means by site.",
+        "notes": "",
+        "views": [{"name": "Hourly by site", "layout": "full",
+                   "info": "Hourly mean PM2.5 at each site.",
+                   "request": format!("Aggregate {PM} by site in 1-hour windows with the mean, as a line plot.")}]
+    })
+    .to_string();
+    let steps = format!(
+        r#"{{"steps":[{{"operation":"aggregate","specification":{{"group_by":["site"],
+        "values":["{PM}"],"statistics":["mean"],"time":{{"field":"timestamp","amount":1,
+        "unit":"hour"}},"confidence":95,"time_basis":"source_local"}}}},
+        {{"operation":"plot","edit":{{"section":"general","settings":{{"plot_type":"line",
+        "x":["window_start"],"y":["{PM}_mean"]}}}}}}],"explanation":"Hourly means."}}"#
+    );
+    let (url, received) = serve(Arc::new(move |request| {
+        let system = request.body["messages"][0]["content"]
+            .as_str()
+            .unwrap_or_default();
+        let reply = if system.starts_with("You plan analyses") {
+            plan.clone()
+        } else {
+            steps.clone()
+        };
+        (200, openai(&reply, 15_000))
+    }));
+    let connection = Connection {
+        url,
+        model: "m".into(),
+        corrections: 0,
+        constrain: false,
+        ..Connection::default()
+    };
+    let folder = tempfile::tempdir()?;
+    let mut lines = Vec::new();
+    plan_eval::run(
+        &set,
+        &dataset,
+        &connection,
+        None,
+        PromptStyle::Compact,
+        folder.path(),
+        false,
+        true,
+        |line| lines.push(line.to_owned()),
+    )?;
+    // One plan and one view's steps for each question.
+    assert_eq!(received.lock().unwrap().len(), 2 * set.cases.len());
+    assert!(
+        lines[0].starts_with("overview: a plan in 1 round"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].starts_with("  Hourly by site: Applied all 2 steps."),
+        "{lines:?}"
+    );
+    for file in [
+        "prompt.md",
+        "plan.txt",
+        "plan.rounds.json",
+        "views.json",
+        "views.log.json",
+    ] {
+        assert!(
+            folder.path().join(format!("overview.{file}")).is_file(),
+            "{file}"
+        );
+    }
+
+    let mut outcomes = plan_eval::score(
+        &set,
+        &dataset,
+        |case| {
+            plan_eval::plan_file(folder.path(), &case.id)
+                .and_then(|path| std::fs::read_to_string(path).ok())
+        },
+        |case| plan_eval::made_views(folder.path(), &case.id),
+    )?;
+    plan_eval::attach_logs(&mut outcomes, folder.path());
+    let verdicts: BTreeMap<&str, PlanVerdict> = outcomes
+        .iter()
+        .map(|outcome| (outcome.id.as_str(), outcome.verdict))
+        .collect();
+    // One view is too few for an overview; it has no completeness, scatter
+    // plot or map; and the wind question should get no views.
+    assert_eq!(verdicts["overview"], PlanVerdict::WrongSize);
+    assert_eq!(verdicts["sites-through-the-day"], PlanVerdict::Good);
+    assert_eq!(verdicts["pm-and-temperature"], PlanVerdict::Misses);
+    assert_eq!(verdicts["wind"], PlanVerdict::WrongSize);
+    let walk = outcomes
+        .iter()
+        .find(|outcome| outcome.id == "walk")
+        .unwrap();
+    assert_eq!(walk.judged_on_made, Some(true));
+    assert!(
+        walk.note
+            .starts_with("No view makes column gps-logger_PM2.5"),
+        "{}",
+        walk.note
+    );
+    let report = plan_eval::report(&outcomes);
+    assert!(report.contains("Asked m for 6 plans"), "{report}");
+    assert!(report.contains("Made 6 views from the plans"), "{report}");
+    assert!(
+        report.contains("| sites-through-the-day | compare | good | 1 | 1 of 1 |"),
+        "{report}"
+    );
+
+    // A second run skips what is done.
+    let mut lines = Vec::new();
+    plan_eval::run(
+        &set,
+        &dataset,
+        &connection,
+        None,
+        PromptStyle::Compact,
+        folder.path(),
+        false,
+        true,
+        |line| lines.push(line.to_owned()),
+    )?;
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.ends_with("already has a plan")),
+        "{lines:?}"
+    );
+    assert_eq!(received.lock().unwrap().len(), 2 * set.cases.len());
+    Ok(())
+}

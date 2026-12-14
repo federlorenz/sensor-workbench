@@ -263,79 +263,10 @@ fn main() -> Result<()> {
         }
         [command, rest @ ..] if command == "models" => local_models_command(rest),
         [command, set, folder, flags @ ..] if command == "eval-run" => {
-            use sensor_workbench::assistant::{
-                connection::{Connection, Provider},
-                eval, PromptStyle,
-            };
-            let mut connection = Connection::default();
-            let mut style = PromptStyle::default();
-            let mut again = false;
-            let mut local = None;
-            let mut flags = flags.iter();
-            while let Some(flag) = flags.next() {
-                let mut value = || flags.next().with_context(|| format!("{flag} needs a value"));
-                match flag.as_str() {
-                    "--model" => connection.model = value()?.clone(),
-                    "--url" => connection.url = value()?.clone(),
-                    "--key-variable" => connection.key_variable = value()?.clone(),
-                    "--anthropic" => connection.provider = Provider::Anthropic,
-                    "--local" => {
-                        let id = value()?;
-                        local = Some(sensor_workbench::local_models::model(id).with_context(|| {
-                            format!("No local model {id}; `sensor-workbench models` lists them")
-                        })?);
-                    }
-                    "--no-constrain" => connection.constrain = false,
-                    "--again" => again = true,
-                    "--corrections" => {
-                        connection.corrections = value()?
-                            .parse()
-                            .context("--corrections takes a whole number")?;
-                    }
-                    "--timeout" => {
-                        connection.timeout_seconds = value()?
-                            .parse()
-                            .context("--timeout takes a number of seconds")?;
-                    }
-                    "--prompt" => {
-                        let name = value()?;
-                        style = PromptStyle::from_name(name)
-                            .with_context(|| format!("--prompt takes full, compact or bare, not {name}"))?;
-                    }
-                    _ => bail!("Unknown option {flag} for eval-run"),
-                }
-            }
-            // A local model is served for the run, and stopped after it.
-            let _server = match local {
-                Some(model) => {
-                    let store = sensor_workbench::local_models::Store::default_store()
-                        .context("There is no folder for the app's data")?;
-                    eprintln!("Starting {} …", model.name);
-                    let server = sensor_workbench::local_models::Server::start(
-                        &store,
-                        model,
-                        &std::sync::atomic::AtomicBool::new(false),
-                    )
-                    .with_context(|| {
-                        format!("Download it first: sensor-workbench models download {}", model.id)
-                    })?;
-                    connection = server.connection(&connection);
-                    Some(server)
-                }
-                None => None,
-            };
-            ensure!(connection.is_set(), "Name the model with --model, or use --local ID");
-            if connection.provider == Provider::OpenAiCompatible {
-                ensure!(!connection.url.is_empty(), "Give the server's address with --url, such as http://localhost:8080/v1");
-            } else if connection.key_variable.is_empty() {
-                connection.key_variable = "ANTHROPIC_API_KEY".into();
-            }
-            let key = connection.key_from_environment();
-            ensure!(
-                connection.provider == Provider::OpenAiCompatible || key.is_some(),
-                "Set {} to an Anthropic API key",
-                connection.key_variable
-            );
+            use sensor_workbench::assistant::eval;
+            let options = ModelOptions::parse(flags, "eval-run", false)?;
+            let (connection, key, _server) = options.connect()?;
+            let (style, again) = (options.style, options.again);
             let set_path = Path::new(set);
             let set = eval::EvalSet::load(set_path)?;
             let dataset = eval::Dataset::open(&set, set_path)?;
@@ -393,11 +324,69 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        [command, set, folder] if command == "eval-plan-prompts" => {
+            use sensor_workbench::assistant::{eval, plan_eval};
+            let set_path = Path::new(set);
+            let set = plan_eval::PlanSet::load(set_path)?;
+            let dataset = eval::Dataset::open_named(&set.dataset, set_path)?;
+            let folder = Path::new(folder);
+            std::fs::create_dir_all(folder)
+                .with_context(|| format!("Could not make {}", folder.display()))?;
+            let prompts = plan_eval::prompts(&set, &dataset)?;
+            for (id, prompt) in &prompts {
+                let path = folder.join(format!("{id}.prompt.md"));
+                std::fs::write(&path, prompt)
+                    .with_context(|| format!("Could not write {}", path.display()))?;
+            }
+            println!(
+                "Wrote {} plan prompts to {}. Put each reply beside its prompt, as ID.plan.txt.",
+                prompts.len(),
+                folder.display()
+            );
+            Ok(())
+        }
+        [command, set, folder, flags @ ..] if command == "eval-plan-run" => {
+            use sensor_workbench::assistant::{eval, plan_eval};
+            let options = ModelOptions::parse(flags, "eval-plan-run", true)?;
+            let (connection, key, _server) = options.connect()?;
+            let set_path = Path::new(set);
+            let set = plan_eval::PlanSet::load(set_path)?;
+            let dataset = eval::Dataset::open_named(&set.dataset, set_path)?;
+            let folder = Path::new(folder);
+            plan_eval::run(
+                &set,
+                &dataset,
+                &connection,
+                key.as_deref(),
+                options.style,
+                folder,
+                options.again,
+                options.make,
+                |line| println!("{line}"),
+            )?;
+            write_plan_report(&set, &dataset, folder, &folder.join("report.md"))
+        }
+        [command, set, folder, report @ ..] if command == "eval-plan-score" && report.len() <= 1 => {
+            use sensor_workbench::assistant::{eval, plan_eval};
+            let set_path = Path::new(set);
+            let set = plan_eval::PlanSet::load(set_path)?;
+            let dataset = eval::Dataset::open_named(&set.dataset, set_path)?;
+            let folder = Path::new(folder);
+            ensure!(folder.is_dir(), "No folder of plans at {}", folder.display());
+            match report.first() {
+                Some(path) => write_plan_report(&set, &dataset, folder, Path::new(path)),
+                None => {
+                    let outcomes = plan_outcomes(&set, &dataset, folder)?;
+                    print!("{}", plan_eval::report(&outcomes));
+                    Ok(())
+                }
+            }
+        }
         [command, sample, timestamp] if command == "propose" => {
             print!("{}", ingest::propose(Path::new(sample), timestamp, Vec::new(), None, ',')?);
             Ok(())
         }
-        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | export-views DATASET.swb VIEWS.json | import-views DATASET VIEWS.json OUTPUT.swb | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER [--prompt full|bare|compact] | eval-score SET.toml FOLDER|--answers [REPORT.md] | models [download ID|all | remove ID | serve ID] | eval-run SET.toml FOLDER (--local ID | --model NAME (--url URL | --anthropic)) [--key-variable VAR] [--prompt STYLE] [--corrections N] [--timeout SECONDS] [--no-constrain] [--again]]"),
+        _ => bail!("Usage: sensor-workbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | export-views DATASET.swb VIEWS.json | import-views DATASET VIEWS.json OUTPUT.swb | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER [--prompt full|bare|compact] | eval-score SET.toml FOLDER|--answers [REPORT.md] | models [download ID|all | remove ID | serve ID] | eval-run SET.toml FOLDER (--local ID | --model NAME (--url URL | --anthropic)) [--key-variable VAR] [--prompt STYLE] [--corrections N] [--timeout SECONDS] [--no-constrain] [--again] | eval-plan-prompts SET.toml FOLDER | eval-plan-run SET.toml FOLDER (model options as eval-run) [--make] | eval-plan-score SET.toml FOLDER [REPORT.md]]"),
     }
 }
 
@@ -497,4 +486,169 @@ fn local_models_command(arguments: &[String]) -> Result<()> {
         }
         _ => bail!("Use: sensor-workbench models [download ID|all | remove ID | serve ID]"),
     }
+}
+
+/// The options eval-run and eval-plan-run take to reach a model.
+struct ModelOptions {
+    connection: sensor_workbench::assistant::connection::Connection,
+    style: sensor_workbench::assistant::PromptStyle,
+    again: bool,
+    /// eval-plan-run's --make: make the plans' views too.
+    make: bool,
+    local: Option<&'static sensor_workbench::local_models::LocalModel>,
+}
+
+impl ModelOptions {
+    fn parse(flags: &[String], command: &str, takes_make: bool) -> Result<Self> {
+        use sensor_workbench::assistant::{
+            connection::{Connection, Provider},
+            PromptStyle,
+        };
+        let mut options = Self {
+            connection: Connection::default(),
+            style: PromptStyle::default(),
+            again: false,
+            make: false,
+            local: None,
+        };
+        let connection = &mut options.connection;
+        let mut flags = flags.iter();
+        while let Some(flag) = flags.next() {
+            let mut value = || {
+                flags
+                    .next()
+                    .with_context(|| format!("{flag} needs a value"))
+            };
+            match flag.as_str() {
+                "--model" => connection.model = value()?.clone(),
+                "--url" => connection.url = value()?.clone(),
+                "--key-variable" => connection.key_variable = value()?.clone(),
+                "--anthropic" => connection.provider = Provider::Anthropic,
+                "--local" => {
+                    let id = value()?;
+                    options.local =
+                        Some(sensor_workbench::local_models::model(id).with_context(|| {
+                            format!("No local model {id}; `sensor-workbench models` lists them")
+                        })?);
+                }
+                "--no-constrain" => connection.constrain = false,
+                "--again" => options.again = true,
+                "--make" if takes_make => options.make = true,
+                "--corrections" => {
+                    connection.corrections = value()?
+                        .parse()
+                        .context("--corrections takes a whole number")?;
+                }
+                "--timeout" => {
+                    connection.timeout_seconds = value()?
+                        .parse()
+                        .context("--timeout takes a number of seconds")?;
+                }
+                "--prompt" => {
+                    let name = value()?;
+                    options.style = PromptStyle::from_name(name).with_context(|| {
+                        format!("--prompt takes full, compact or bare, not {name}")
+                    })?;
+                }
+                _ => bail!("Unknown option {flag} for {command}"),
+            }
+        }
+        Ok(options)
+    }
+
+    /// The connection to ask, its key, and a local model's server, which
+    /// is served for as long as it is kept.
+    fn connect(
+        &self,
+    ) -> Result<(
+        sensor_workbench::assistant::connection::Connection,
+        Option<String>,
+        Option<sensor_workbench::local_models::Server>,
+    )> {
+        use sensor_workbench::assistant::connection::Provider;
+        let mut connection = self.connection.clone();
+        let server = match self.local {
+            Some(model) => {
+                let store = sensor_workbench::local_models::Store::default_store()
+                    .context("There is no folder for the app's data")?;
+                eprintln!("Starting {} …", model.name);
+                let server = sensor_workbench::local_models::Server::start(
+                    &store,
+                    model,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .with_context(|| {
+                    format!(
+                        "Download it first: sensor-workbench models download {}",
+                        model.id
+                    )
+                })?;
+                connection = server.connection(&connection);
+                Some(server)
+            }
+            None => None,
+        };
+        ensure!(
+            connection.is_set(),
+            "Name the model with --model, or use --local ID"
+        );
+        if connection.provider == Provider::OpenAiCompatible {
+            ensure!(
+                !connection.url.is_empty(),
+                "Give the server's address with --url, such as http://localhost:8080/v1"
+            );
+        } else if connection.key_variable.is_empty() {
+            connection.key_variable = "ANTHROPIC_API_KEY".into();
+        }
+        let key = connection.key_from_environment();
+        ensure!(
+            connection.provider == Provider::OpenAiCompatible || key.is_some(),
+            "Set {} to an Anthropic API key",
+            connection.key_variable
+        );
+        Ok((connection, key, server))
+    }
+}
+
+/// Score the plans in `folder`, on the views made from them where there
+/// are some, with the run's logs.
+fn plan_outcomes(
+    set: &sensor_workbench::assistant::plan_eval::PlanSet,
+    dataset: &sensor_workbench::assistant::eval::Dataset,
+    folder: &Path,
+) -> Result<Vec<sensor_workbench::assistant::plan_eval::PlanOutcome>> {
+    use sensor_workbench::assistant::plan_eval;
+    let mut outcomes = plan_eval::score(
+        set,
+        dataset,
+        |case| {
+            plan_eval::plan_file(folder, &case.id)
+                .and_then(|path| std::fs::read_to_string(path).ok())
+        },
+        |case| plan_eval::made_views(folder, &case.id),
+    )?;
+    plan_eval::attach_logs(&mut outcomes, folder);
+    Ok(outcomes)
+}
+
+fn write_plan_report(
+    set: &sensor_workbench::assistant::plan_eval::PlanSet,
+    dataset: &sensor_workbench::assistant::eval::Dataset,
+    folder: &Path,
+    path: &Path,
+) -> Result<()> {
+    use sensor_workbench::assistant::plan_eval;
+    let outcomes = plan_outcomes(set, dataset, folder)?;
+    std::fs::write(path, plan_eval::report(&outcomes))
+        .with_context(|| format!("Could not write {}", path.display()))?;
+    let good = outcomes
+        .iter()
+        .filter(|outcome| outcome.verdict == plan_eval::PlanVerdict::Good)
+        .count();
+    println!(
+        "{good} of {} plans good. Wrote the report to {}",
+        outcomes.len(),
+        path.display()
+    );
+    Ok(())
 }

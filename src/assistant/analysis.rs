@@ -566,6 +566,8 @@ pub struct MadeView {
     pub complete: bool,
     /// The view's request, to ask again by hand when it was not complete.
     pub request: String,
+    /// How long asking for its steps took, in seconds.
+    pub seconds: f64,
 }
 
 /// Make each view of the plan, in order: start it from the dataset's view
@@ -616,6 +618,7 @@ pub fn make_views(
                 made: false,
                 complete: false,
                 request: view.request.trim().to_owned(),
+                seconds: 0.0,
             });
             continue;
         };
@@ -628,6 +631,7 @@ pub fn make_views(
         let asked = super::connection::ask_for_steps(
             connection, key, revision, &history, request, style, cancelled,
         );
+        let seconds = asked.as_ref().map_or(0.0, |attempt| attempt.seconds());
         let (history, summary, complete) = match asked {
             Err(_) if cancelled() => anyhow::bail!("Making the views was cancelled"),
             Err(error) => (
@@ -683,6 +687,7 @@ pub fn make_views(
             made: true,
             complete,
             request: request.to_owned(),
+            seconds,
         };
         made(view.clone());
         views.push(view);

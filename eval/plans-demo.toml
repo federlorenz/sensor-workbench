@@ -1,0 +1,75 @@
+# Questions about the whole demo dataset, to try the Analysis assistant on.
+#
+# A plan has no single right answer, so each question says what a good plan
+# does instead: how many views it has (`min_views`, `max_views`), which
+# columns (`uses`), plot types (`plots`) and statistics (`statistics`) some
+# view must use, or that the dataset cannot answer it (`none`). Plans are
+# judged on the views made from them when `eval-plan-run --make` made them,
+# and otherwise on the words of their views' requests. See
+# docs/assistant-eval.md.
+#
+# The demo: two sites, site-a and site-b, each with a particle monitor in
+# room-1 logging PM2.5 and temperature every 3 minutes for a day; a climate
+# monitor beside site-a's (temperature and humidity); and a GPS logger with
+# its own PM2.5 sensor, carried on a walk from site-a.
+
+dataset = "demo"
+
+info = """
+Readings from two homes, site-a and site-b, over one day in January 2026.
+Each home has a particle monitor in its main room (room-1) logging PM2.5 and
+its own temperature every 3 minutes. Site-a also has a climate monitor in
+room-1 (temperature and humidity), and a GPS logger with a PM2.5 sensor was
+carried on a walk from site-a. Sources are tagged by site and room; the
+walk's room tag is "walk".
+"""
+
+[[case]]
+id = "overview"
+category = "overview"
+request = "Give me an overview of what this dataset holds and how complete it is."
+min_views = 2
+max_views = 10
+uses = ["particle-monitor_PM2.5"]
+statistics = ["completeness"]
+
+[[case]]
+id = "sites-through-the-day"
+category = "compare"
+request = "How does indoor PM2.5 compare between the two homes through the day?"
+min_views = 1
+max_views = 6
+uses = ["particle-monitor_PM2.5", "site"]
+statistics = ["mean"]
+
+[[case]]
+id = "pm-and-temperature"
+category = "relationships"
+request = "Is indoor PM2.5 related to room temperature?"
+min_views = 1
+max_views = 5
+uses = ["particle-monitor_PM2.5", "particle-monitor_Temperature"]
+plots = ["scatter"]
+
+[[case]]
+id = "walk"
+category = "places"
+request = "Where on the walk was PM2.5 highest?"
+min_views = 1
+max_views = 4
+uses = ["gps-logger_PM2.5", "gps-logger_Latitude", "gps-logger_Longitude"]
+plots = ["map"]
+
+[[case]]
+id = "peaks"
+category = "events"
+request = "How often, and for how long, did PM2.5 rise above 15 µg/m³ in each home?"
+min_views = 1
+max_views = 5
+uses = ["particle-monitor_PM2.5", "site"]
+
+[[case]]
+id = "wind"
+category = "cannot"
+request = "How did wind speed outside affect PM2.5 indoors?"
+none = true
