@@ -24,6 +24,16 @@ pub(super) struct ImportedView {
     complete: bool,
 }
 
+impl ImportedView {
+    pub(super) fn new(summary: String, complete: bool) -> Self {
+        Self { summary, complete }
+    }
+
+    pub(super) fn is_complete(&self) -> bool {
+        self.complete
+    }
+}
+
 impl Desktop {
     pub(super) fn run_views_request(&mut self, request: ViewsRequest, parent: &eframe::Frame) {
         match request {

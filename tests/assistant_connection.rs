@@ -348,3 +348,156 @@ fn a_run_asks_each_request_and_reports_rounds_and_time() -> anyhow::Result<()> {
         .all(|line| line.ends_with(": already has a reply")));
     Ok(())
 }
+
+#[test]
+fn a_plans_views_are_made_in_order_each_from_its_own_request() -> anyhow::Result<()> {
+    use sensor_workbench::assistant::analysis::{make_views, Plan, PlanLayout, PlannedView};
+    use sensor_workbench::table_view::TableEdit;
+    let temp = tempfile::tempdir()?;
+    let (document, revision) = demo::open(temp.path())?;
+    const PM: &str = "particle-monitor_PM2.5";
+    let hourly = format!(
+        r#"{{"steps":[{{"operation":"aggregate","specification":{{"group_by":["site"],
+        "values":["{PM}"],"statistics":["mean"],"time":{{"field":"timestamp","amount":1,
+        "unit":"hour"}},"confidence":95,"time_basis":"source_local"}}}}],
+        "explanation":"Hourly means."}}"#
+    );
+    // Sorting by the mean works only on the hourly view's columns.
+    let sort = format!(
+        r#"{{"steps":[{{"operation":"sort","by":{{"field":"{PM}_mean","descending":true}}}}],
+        "explanation":"Highest first."}}"#
+    );
+    let partly = format!(
+        r#"{{"steps":[{{"operation":"sort","by":{{"field":"{PM}","descending":true}}}},
+        {{"operation":"sort","by":{{"field":"wind","descending":true}}}}]}}"#
+    );
+    let (url, received) = serve(Arc::new(move |request| {
+        let asked = request.body["messages"][1]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let reply = if asked.ends_with("REQUEST-HOURLY\n") {
+            hourly.clone()
+        } else if asked.ends_with("REQUEST-SORT\n") {
+            sort.clone()
+        } else if asked.ends_with("REQUEST-PARTLY\n") {
+            partly.clone()
+        } else if asked.ends_with("REQUEST-FAILS\n") {
+            return (500, "{}".into());
+        } else {
+            r#"{"steps":[],"explanation":"The dataset has no wind readings."}"#.into()
+        };
+        (200, openai(&reply, 15_000))
+    }));
+    let connection = Connection {
+        url,
+        model: "m".into(),
+        corrections: 0,
+        constrain: false,
+        ..Connection::default()
+    };
+    let planned = |name: &str, start_from: Option<&str>, request: &str| PlannedView {
+        name: name.into(),
+        layout: Some(PlanLayout::Full),
+        start_from: start_from.map(Into::into),
+        info: format!("About {name}."),
+        request: request.into(),
+    };
+    let plan = Plan {
+        views: vec![
+            planned("Hourly", None, "REQUEST-HOURLY"),
+            planned("Hourly, highest first", Some("Hourly"), "REQUEST-SORT"),
+            planned("Demo hours", Some(demo::HOURLY_VIEW), "REQUEST-SORT"),
+            planned("Partly", None, "REQUEST-PARTLY"),
+            planned("Wind", None, "REQUEST-WIND"),
+            planned("Unreachable", None, "REQUEST-FAILS"),
+            planned("Lost", Some("Nowhere"), "REQUEST-SORT"),
+        ],
+        ..Plan::default()
+    };
+    let mut made = Vec::new();
+    make_views(
+        &connection,
+        None,
+        &revision,
+        &plan,
+        |name| document.table_view_named(name),
+        PromptStyle::Compact,
+        &|| false,
+        |view| made.push(view),
+    )?;
+    let summaries: Vec<&str> = made.iter().map(|view| view.summary.as_str()).collect();
+    assert_eq!(made.len(), 7, "{summaries:#?}");
+
+    // Each view has its info text first, then the steps that fit.
+    let hourly = &made[0].history;
+    assert_eq!(hourly.cursor(), 2);
+    assert_eq!(
+        hourly.edits()[0],
+        TableEdit::Info {
+            text: "About Hourly.".into()
+        }
+    );
+    assert!(made[0].complete);
+    assert!(
+        made[0]
+            .summary
+            .starts_with("Hourly: Applied the step. Asked in"),
+        "{}",
+        made[0].summary
+    );
+    // A view starting from an earlier one has its steps, as made.
+    let sorted = &made[1].history;
+    assert_eq!(sorted.cursor(), 4);
+    assert_eq!(&sorted.edits()[..2], &hourly.edits()[..2]);
+    assert_eq!(sorted.info(), "About Hourly, highest first.");
+    assert!(made[1].complete, "{}", made[1].summary);
+    // And one starting from the dataset's view, its steps.
+    let demo_hours = &made[2].history;
+    let saved = document.saved_table(demo::HOURLY_VIEW).unwrap();
+    assert_eq!(
+        &demo_hours.edits()[..saved.cursor()],
+        &saved.edits()[..saved.cursor()]
+    );
+    assert!(made[2].complete, "{}", made[2].summary);
+    // Steps up to one that does not fit are kept.
+    assert_eq!(made[3].history.cursor(), 2);
+    assert!(!made[3].complete);
+    assert!(
+        made[3]
+            .summary
+            .starts_with("Partly: Applied 1 of 2 steps. Step 2 (Sort"),
+        "{}",
+        made[3].summary
+    );
+    assert_eq!(
+        made[4].summary,
+        "Wind: made without steps. The dataset has no wind readings."
+    );
+    assert_eq!(made[4].history.cursor(), 1);
+    assert!(made[5]
+        .summary
+        .starts_with("Unreachable: made without steps. Asking failed:"));
+    assert_eq!(made[5].request, "REQUEST-FAILS");
+    assert!(made[6].summary.starts_with("Lost: not made."));
+    assert!(made[..6].iter().all(|view| view.made) && !made[6].made);
+    // Each view was asked once, with its request.
+    assert_eq!(received.lock().unwrap().len(), 6);
+
+    // Cancelling stops before the next view.
+    let count = std::cell::Cell::new(0);
+    let error = make_views(
+        &connection,
+        None,
+        &revision,
+        &plan,
+        |name| document.table_view_named(name),
+        PromptStyle::Compact,
+        &|| count.get() >= 2,
+        |_| count.set(count.get() + 1),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Making the views was cancelled");
+    assert_eq!(count.get(), 2);
+    Ok(())
+}
