@@ -124,9 +124,12 @@ sensor-workbench eval-prompts <set.toml> <folder> [--prompt full|compact|bare]
 sensor-workbench eval-score <set.toml> <folder>|--answers [report.md]
 sensor-workbench models [download ID|all | serve ID | remove ID]
 sensor-workbench eval-run <set.toml> <folder> (--local ID | --model NAME (--url URL | --anthropic))
+sensor-workbench eval-plan-prompts <plans.toml> <folder>
+sensor-workbench eval-plan-run <plans.toml> <folder> (--local ID | --model NAME (--url URL | --anthropic)) [--make]
+sensor-workbench eval-plan-score <plans.toml> <folder> [report.md]
 ```
 
-`render` draws a saved view's plot, or a saved combined figure, exactly as the app's **Export** does. `render-all` draws every one into a folder, each file named after its view. `export-views` writes the dataset's saved table views to a views file, and `import-views` adds a views file's views to a copy of the dataset as saved views, saying what became of each. Together with `apply-steps` and `import-views`, a script can rebuild a paper's tables and figures from the dataset. `summary` prints what the dataset holds: time span, monitors and schemas, measurements with units and logging intervals, and size on disk. `eval-prompts`, `eval-score` and `eval-run` try an assistant on a set of requests and score its replies; see [`docs/assistant-eval.md`](docs/assistant-eval.md).
+`render` draws a saved view's plot, or a saved combined figure, exactly as the app's **Export** does. `render-all` draws every one into a folder, each file named after its view. `export-views` writes the dataset's saved table views to a views file, and `import-views` adds a views file's views to a copy of the dataset as saved views, saying what became of each. Together with `apply-steps` and `import-views`, a script can rebuild a paper's tables and figures from the dataset. `summary` prints what the dataset holds: time span, monitors and schemas, measurements with units and logging intervals, and size on disk. `eval-prompts`, `eval-score` and `eval-run` try an assistant on a set of requests and score its replies, and the `eval-plan-` commands do the same for the Analysis assistant's plans; see [`docs/assistant-eval.md`](docs/assistant-eval.md).
 
 See the [reference](docs/reference.md#command-line) for all commands.
 

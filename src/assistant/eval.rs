@@ -738,7 +738,13 @@ impl Dataset {
     /// Open the demo, or the dataset at the path the set gives, relative to
     /// the set's file.
     pub fn open(set: &EvalSet, set_path: &Path) -> Result<Self> {
-        if set.dataset == "demo" {
+        Self::open_named(&set.dataset, set_path)
+    }
+
+    /// Open the demo, or the dataset at path `dataset`, relative to the
+    /// set's file at `set_path`.
+    pub fn open_named(dataset: &str, set_path: &Path) -> Result<Self> {
+        if dataset == "demo" {
             let folder = tempfile::tempdir()?;
             let (document, revision) = crate::demo::open(folder.path())?;
             return Ok(Self {
@@ -748,10 +754,7 @@ impl Dataset {
                 _workspace: None,
             });
         }
-        let path = set_path
-            .parent()
-            .unwrap_or(Path::new(""))
-            .join(&set.dataset);
+        let path = set_path.parent().unwrap_or(Path::new("")).join(dataset);
         let (document, revision, workspace) = crate::project::open_document(&path)
             .with_context(|| format!("Could not open the set's dataset {}", path.display()))?;
         Ok(Self {

@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod analysis;
 pub mod connection;
 pub mod eval;
+pub mod plan_eval;
 
 /// What an assistant replies with: the steps to add to the view, in order,
 /// and a short explanation for the user.

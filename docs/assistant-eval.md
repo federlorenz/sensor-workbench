@@ -91,6 +91,44 @@ Every style has the instructions, the examples, the help on calculated columns a
 sensor-workbench eval-prompts eval/demo.toml replies-compact --prompt compact
 ```
 
+## Trying the Analysis assistant
+
+**Tools → Analysis assistant…** answers a different kind of question: which views would answer a question about the whole dataset. A plan has no single right answer, so `eval/plans-demo.toml` says what a good plan does instead:
+
+- `request`: the question, as a user would ask it.
+- `info` (for the set, or for one question): the dataset's info text, which the assistant reads.
+- `min_views`, `max_views`: how many views a good plan has (1 to 12 by default).
+- `uses`: columns some view must use, by their exact names.
+- `plots`: plot types some view must draw, such as `line`, `scatter` or `map`.
+- `statistics`: statistics some view must work out, such as `mean` or `completeness`.
+- `none = true`: the dataset cannot answer the question, so a good plan has no views and says why.
+
+```bash
+sensor-workbench eval-plan-run eval/plans-demo.toml runs/plans-qwen --local qwen3.6-35b-a3b --make
+sensor-workbench eval-plan-run eval/plans-demo.toml runs/plans-claude --anthropic --model MODEL-NAME --make
+```
+
+asks the model for each question's plan, as the window's **Ask** does, with plans that cannot be read or have problems sent back to be corrected. It takes the same options as `eval-run`. With `--make`, it then makes each plan's views as **Make views** does, asking for each view's steps in turn. It saves, for each question:
+
+- `ID.prompt.md`, the plan's prompt; `ID.plan.txt`, the last reply; and `ID.plan.rounds.json`, each round's time, tokens, problems and reply.
+- With `--make`: `ID.views.json`, the views made, as a views file that **Dataset → Import views…** opens; and `ID.views.log.json`, what became of each view and how long its steps took.
+
+Questions that already have a plan, and views with `--make`, are skipped, so a run that stopped carries on; `--again` asks again. The run ends by scoring the plans into `report.md`.
+
+The verdicts:
+
+- **good**: the plan has the right number of views, and they use every column, plot type and statistic expected; or, for a question the dataset cannot answer, it has no views.
+- **misses**: a column, plot type or statistic expected is not used. With `--make` this is judged on the steps of the views made; without, on the words of the views' requests, which is looser.
+- **wrong size**: too few or too many views, or views for a question it should have declined, or none for one it should not.
+- **problems**: the plan has problems the app would send back, such as a view with no request.
+- **unreadable**, and **no plan**.
+
+The report also says how many views were made in full, with every step asked for, how long the plans and the views took, and lists each view not made in full with the reason. Making views asks once a view, so a run of the six demo questions with `--make` asks about 20 to 50 times: with a local model on a computer without a graphics card, expect it to take an hour or more.
+
+To try a chat assistant by hand, `eval-plan-prompts eval/plans-demo.toml plans` writes each question's prompt; save each reply beside it as `ID.plan.txt`, and score them with `eval-plan-score eval/plans-demo.toml plans [report.md]`. To try views made by hand, export them from the app with **Dataset → Export views…** as `ID.views.json`.
+
+For your own data, copy `eval/plans-demo.toml`, set `dataset` to the path of a saved dataset, describe it in `info`, and write the questions you would ask with what a good plan must use.
+
 ## A set for your own data
 
 Copy `eval/demo.toml`, and set `dataset` to the path of a saved dataset (`.swb`), relative to the set's file. Write the requests you would make of it in your own words, and the answers as JSON steps. To write an answer, make the view in the app, export its steps (**History → Export steps…**) and copy the `steps` list from the file. Check the set with `eval-score YOUR-SET.toml --answers` before trying assistants on it.
