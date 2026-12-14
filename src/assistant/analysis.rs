@@ -551,6 +551,145 @@ pub fn ask_for_plan(
     )
 }
 
+/// A planned view as made: its steps, and what became of asking for them.
+#[derive(Clone, Debug)]
+pub struct MadeView {
+    pub name: String,
+    /// The view it started from, its info text and the steps that fit.
+    pub history: TableHistory,
+    /// One line on the view, such as "Daily: Applied all 3 steps (12.0 s)."
+    pub summary: String,
+    /// Whether the view could be made at all: false when the view it
+    /// starts from is missing.
+    pub made: bool,
+    /// Whether every step asked for was made, and the plot has no issues.
+    pub complete: bool,
+    /// The view's request, to ask again by hand when it was not complete.
+    pub request: String,
+}
+
+/// Make each view of the plan, in order: start it from the dataset's view
+/// `dataset_view` finds, or from an earlier view of the plan as made, or
+/// from its layout; add its info text; then ask the model for steps for its
+/// request, and keep those that fit. `made` is told of each view as it is
+/// made. Stops with an error when `cancelled`; a view whose asking fails is
+/// made without steps, and the rest go on.
+#[allow(clippy::too_many_arguments)]
+pub fn make_views(
+    connection: &super::connection::Connection,
+    key: Option<&str>,
+    revision: &Revision,
+    plan: &Plan,
+    dataset_view: impl Fn(&str) -> Option<TableHistory>,
+    style: super::PromptStyle,
+    cancelled: &dyn Fn() -> bool,
+    mut made: impl FnMut(MadeView),
+) -> Result<()> {
+    let mut views: Vec<MadeView> = Vec::new();
+    for view in &plan.views {
+        anyhow::ensure!(!cancelled(), "Making the views was cancelled");
+        let name = view.name.trim().to_owned();
+        let base = view
+            .start_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|base| !base.is_empty());
+        let start = match base {
+            None => Some(TableHistory::new(
+                view.layout.map_or(TableLayout::Full, Into::into),
+            )),
+            Some(base) => views
+                .iter()
+                .find(|made| made.name == base)
+                .map(|made| made.history.clone())
+                .or_else(|| dataset_view(base)),
+        };
+        let Some(mut history) = start else {
+            let base = base.unwrap_or_default();
+            made(MadeView {
+                name: name.clone(),
+                history: TableHistory::new(TableLayout::Full),
+                summary: format!(
+                    "{name}: not made. It starts from view “{base}”, which is not a view \
+                     of the dataset or an earlier view of the plan."
+                ),
+                made: false,
+                complete: false,
+                request: view.request.trim().to_owned(),
+            });
+            continue;
+        };
+        history.break_history();
+        let info = view.info.trim();
+        if !info.is_empty() {
+            history.push(TableEdit::Info { text: info.into() })?;
+        }
+        let request = view.request.trim();
+        let asked = super::connection::ask_for_steps(
+            connection, key, revision, &history, request, style, cancelled,
+        );
+        let (history, summary, complete) = match asked {
+            Err(_) if cancelled() => anyhow::bail!("Making the views was cancelled"),
+            Err(error) => (
+                history,
+                format!("{name}: made without steps. Asking failed: {error:#}"),
+                false,
+            ),
+            Ok(attempt) => {
+                let seconds = attempt.seconds();
+                match attempt.reply {
+                    None => (
+                        history,
+                        format!(
+                            "{name}: made without steps. The reply could not be read: {}",
+                            attempt
+                                .rounds
+                                .last()
+                                .and_then(|round| round.problems.clone())
+                                .unwrap_or_default()
+                        ),
+                        false,
+                    ),
+                    Some((reply, _)) if reply.steps.is_empty() => (
+                        history,
+                        format!(
+                            "{name}: made without steps. {}",
+                            match reply.explanation.trim() {
+                                "" => "The model proposed none.",
+                                explanation => explanation,
+                            }
+                        ),
+                        false,
+                    ),
+                    Some((reply, _)) => {
+                        let steps = super::steps_for(&history, &reply);
+                        let applied = crate::steps::apply_after(history, &steps, &[], revision);
+                        let complete = applied.is_complete() && applied.plot_issues.is_empty();
+                        let summary = applied.summary();
+                        let stop = if summary.ends_with('.') { "" } else { "." };
+                        (
+                            applied.history.clone(),
+                            format!("{name}: {summary}{stop} Asked in {seconds:.1} s."),
+                            complete,
+                        )
+                    }
+                }
+            }
+        };
+        let view = MadeView {
+            name,
+            history,
+            summary,
+            made: true,
+            complete,
+            request: request.to_owned(),
+        };
+        made(view.clone());
+        views.push(view);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

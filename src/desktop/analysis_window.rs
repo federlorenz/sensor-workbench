@@ -4,7 +4,7 @@
 //! plan's request waiting in its Assistant section.
 use super::*;
 use sensor_workbench::assistant::{
-    analysis::{self, Plan, PlanLayout, PlannedView},
+    analysis::{self, MadeView, Plan, PlanLayout, PlannedView},
     connection::Attempt,
 };
 use std::sync::{
@@ -29,6 +29,29 @@ pub(super) struct AnalysisWindow {
     shown_prompt: Option<String>,
     /// Close the Reply section on the next frame, once a model's plan is in.
     fold_reply: bool,
+    /// The plan's views being made, in the background.
+    making: Option<Making>,
+}
+
+/// Views being made from a plan: each is opened as it is made.
+struct Making {
+    model: String,
+    receiver: mpsc::Receiver<MakeEvent>,
+    cancelled: Arc<AtomicBool>,
+    /// The dataset the views are for.
+    revision: Arc<Revision>,
+    /// The plan's views being made, by their place in the plan.
+    indices: Vec<usize>,
+    done: usize,
+    /// How many views were opened.
+    opened: usize,
+    report: Vec<super::views_file::ImportedView>,
+    first: Option<u64>,
+}
+
+enum MakeEvent {
+    Made(MadeView),
+    Finished(Result<()>),
 }
 
 struct EditedPlan {
@@ -69,6 +92,7 @@ struct Asking {
 impl Desktop {
     /// Tools → Analysis assistant….
     pub(super) fn analysis_window(&mut self, ctx: &egui::Context) {
+        self.collect_made_views();
         if !self.analysis.open {
             return;
         }
@@ -177,7 +201,10 @@ impl Desktop {
                 }
                 (None, _) if connected => {
                     start = ui
-                        .add_enabled(has_request, egui::Button::new("Ask"))
+                        .add_enabled(
+                            has_request && self.analysis.making.is_none(),
+                            egui::Button::new("Ask"),
+                        )
                         .on_hover_text(format!(
                             "Ask {} for a plan; plans that cannot be read or have problems \
                              are sent back to be corrected",
@@ -253,7 +280,7 @@ impl Desktop {
                     });
                 if ui
                     .add_enabled(
-                        !self.analysis.reply.trim().is_empty(),
+                        !self.analysis.reply.trim().is_empty() && self.analysis.making.is_none(),
                         egui::Button::new("Read plan"),
                     )
                     .on_hover_text("Read the plan in the reply, replacing the one below")
@@ -430,19 +457,55 @@ impl Desktop {
             ui.colored_label(ui.visuals().warn_fg_color, problems);
         }
         let count = edited.ticked.iter().filter(|ticked| **ticked).count();
-        let open = ui
-            .add_enabled(
-                count > 0 && self.job.is_none(),
-                egui::Button::new(format!(
-                    "Open {count} view{}",
-                    if count == 1 { "" } else { "s" }
-                )),
-            )
-            .on_hover_text(
-                "Open each ticked view with its info text. Its request waits in the view's \
-                 Assistant section, to ask for its steps.",
-            )
-            .clicked();
+        let views = format!("{count} view{}", if count == 1 { "" } else { "s" });
+        let idle = self.job.is_none() && self.analysis.making.is_none();
+        let connected = self.app_settings.assistant.connection.is_set();
+        let mut open = false;
+        let mut make = false;
+        if let Some(making) = &self.analysis.making {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(format!(
+                    "Making views with {}: {} of {} done…",
+                    making.model,
+                    making.done,
+                    making.indices.len()
+                ));
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("Stop after the view being made; views made so far stay")
+                    .clicked()
+                {
+                    making.cancelled.store(true, Ordering::Relaxed);
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if connected {
+                    make = ui
+                        .add_enabled(
+                            count > 0 && idle,
+                            egui::Button::new(format!("Make {views}")),
+                        )
+                        .on_hover_text(
+                            "Make each ticked view in turn: its info text, then the steps the \
+                             model proposes for its request, keeping those that fit. Views \
+                             open as they are made.",
+                        )
+                        .clicked();
+                }
+                open = ui
+                    .add_enabled(
+                        count > 0 && idle,
+                        egui::Button::new(format!("Open {views}")),
+                    )
+                    .on_hover_text(
+                        "Open each ticked view with only its info text. Its request waits in \
+                         the view's Assistant section, to ask for its steps there.",
+                    )
+                    .clicked();
+            });
+        }
         if add_notes {
             self.add_notes_to_info();
         }
@@ -450,6 +513,10 @@ impl Desktop {
             if let Err(error) = self.open_plan() {
                 self.show_error(error);
             }
+        }
+        if make {
+            let ctx = ui.ctx().clone();
+            self.make_plan(&ctx);
         }
     }
 
@@ -500,6 +567,177 @@ impl Desktop {
             }
         }
         Ok(())
+    }
+
+    /// Make the ticked views of the plan in the background, asking the
+    /// model for each one's steps in turn.
+    pub(super) fn make_plan(&mut self, ctx: &egui::Context) {
+        let (Some(doc), Some(revision), Some(edited)) =
+            (&self.document, self.revision.clone(), &self.analysis.plan)
+        else {
+            return;
+        };
+        let plan = edited.chosen();
+        let indices: Vec<usize> = edited
+            .ticked
+            .iter()
+            .enumerate()
+            .filter(|(_, ticked)| **ticked)
+            .map(|(index, _)| index)
+            .collect();
+        let dataset_views = analysis::dataset_views(doc);
+        let settings = &self.app_settings.assistant;
+        let connection = settings.connection.clone();
+        let style = settings.style();
+        let key = Some(self.assistant_key.trim().to_owned())
+            .filter(|key| !key.is_empty())
+            .or_else(|| connection.key_from_environment());
+        let (sender, receiver) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        let model = connection.model.trim().to_owned();
+        let thread_revision = Arc::clone(&revision);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = analysis::make_views(
+                &connection,
+                key.as_deref(),
+                &thread_revision,
+                &plan,
+                |name| {
+                    dataset_views
+                        .iter()
+                        .find(|(view, _)| view == name)
+                        .map(|(_, history)| history.clone())
+                },
+                style,
+                &|| stop.load(Ordering::Relaxed),
+                |view| {
+                    let _ = sender.send(MakeEvent::Made(view));
+                    ctx.request_repaint();
+                },
+            );
+            let _ = sender.send(MakeEvent::Finished(result));
+            ctx.request_repaint();
+        });
+        self.status = format!("Making {} views with {model}…", indices.len());
+        self.error = false;
+        self.analysis.making = Some(Making {
+            model,
+            receiver,
+            cancelled,
+            revision,
+            indices,
+            done: 0,
+            opened: 0,
+            report: Vec::new(),
+            first: None,
+        });
+    }
+
+    /// Open each view made since the last frame, and finish when all are.
+    fn collect_made_views(&mut self) {
+        loop {
+            let Some(making) = &mut self.analysis.making else {
+                return;
+            };
+            let same_dataset = self
+                .revision
+                .as_ref()
+                .is_some_and(|revision| Arc::ptr_eq(revision, &making.revision));
+            if !same_dataset {
+                // The dataset was closed or replaced: its views are not wanted.
+                making.cancelled.store(true, Ordering::Relaxed);
+                self.analysis.making = None;
+                return;
+            }
+            let event = match making.receiver.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    MakeEvent::Finished(Err(anyhow::anyhow!("Making the views stopped")))
+                }
+            };
+            match event {
+                MakeEvent::Made(view) => {
+                    let index = making.indices.get(making.done).copied();
+                    making.done += 1;
+                    let mut summary = view.summary.clone();
+                    let doc = self.document.as_mut().expect("the dataset is open");
+                    if view.made {
+                        // Views open behind the one shown, which stays.
+                        let shown = doc.active_view();
+                        match doc.add_named_table(&view.name, view.history.clone()) {
+                            Ok(id) => {
+                                making.first.get_or_insert(id);
+                                making.opened += 1;
+                                let name = doc
+                                    .views()
+                                    .into_iter()
+                                    .find(|(found, _, _)| *found == id)
+                                    .map(|(_, name, _)| name)
+                                    .unwrap_or_default();
+                                if name != view.name {
+                                    summary.push_str(&format!(" Opened as “{name}”."));
+                                }
+                                if !view.complete {
+                                    self.planned_requests.insert(id, view.request.clone());
+                                }
+                            }
+                            Err(error) => summary = format!("{}: {error:#}", view.name),
+                        }
+                        doc.select_view(shown);
+                    }
+                    if let (Some(index), Some(edited)) = (index, &mut self.analysis.plan) {
+                        if view.made {
+                            if let Some(ticked) = edited.ticked.get_mut(index) {
+                                *ticked = false;
+                            }
+                        }
+                    }
+                    let complete = view.complete;
+                    let making = self.analysis.making.as_mut().unwrap();
+                    making
+                        .report
+                        .push(super::views_file::ImportedView::new(summary, complete));
+                    self.status = format!(
+                        "Making views with {}: {} of {} done…",
+                        making.model,
+                        making.done,
+                        making.indices.len()
+                    );
+                }
+                MakeEvent::Finished(result) => {
+                    let making = self.analysis.making.take().unwrap();
+                    let total = making.indices.len();
+                    let made = making.opened;
+                    let complete = making
+                        .report
+                        .iter()
+                        .filter(|line| line.is_complete())
+                        .count();
+                    if let Some(first) = making.first {
+                        if let Some(doc) = &mut self.document {
+                            doc.select_view(first);
+                        }
+                        self.activate_view();
+                        self.table_session = self.table_session.wrapping_add(1);
+                    }
+                    self.status = match &result {
+                        Ok(()) => format!(
+                            "Made {made} of {total} views; {complete} in full. Views not made \
+                             in full have their request in their Assistant section."
+                        ),
+                        Err(error) => format!("{error:#}. Made {made} of {total} views."),
+                    };
+                    self.error = result.is_err() || complete < total;
+                    if !making.report.is_empty() {
+                        self.views_report = Some(making.report);
+                    }
+                    return;
+                }
+            }
+        }
     }
 
     fn analysis_prompt_window(&mut self, ctx: &egui::Context) {
@@ -588,7 +826,7 @@ fn planned_view_editor(ui: &mut egui::Ui, index: usize, view: &mut PlannedView, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sensor_workbench::demo;
+    use sensor_workbench::{demo, table_view::TableEdit};
 
     fn demo_app() -> Desktop {
         let ctx = egui::Context::default();
@@ -699,6 +937,136 @@ mod tests {
             .unwrap()
             .starts_with("The reply has no JSON"));
         assert!(app.analysis.plan.is_some());
+        Ok(())
+    }
+
+    /// A server answering every request as an OpenAI-compatible model with
+    /// `reply`; returns its address.
+    fn serve(reply: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let answer = serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": reply}}],
+                    "usage": {"prompt_tokens": 15000, "completion_tokens": 50},
+                })
+                .to_string();
+                let mut stream = stream;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            }
+        });
+        format!("http://{address}/v1")
+    }
+
+    #[test]
+    fn made_views_open_in_turn_with_their_steps_behind_the_view_shown() -> Result<()> {
+        const HOURLY: &str = r#"{"steps":[{"operation":"aggregate","specification":{
+            "group_by":["site"],"values":["particle-monitor_PM2.5"],"statistics":["mean"],
+            "time":{"field":"timestamp","amount":1,"unit":"hour"},"confidence":95,
+            "time_basis":"source_local"}}],"explanation":"Hourly means."}"#;
+        let mut app = demo_app();
+        app.app_settings.assistant.connection =
+            sensor_workbench::assistant::connection::Connection {
+                url: serve(HOURLY),
+                model: "fake".into(),
+                constrain: false,
+                corrections: 0,
+                ..Default::default()
+            };
+        let planned = |name: &str, start_from: Option<&str>| PlannedView {
+            name: name.into(),
+            layout: Some(PlanLayout::Full),
+            start_from: start_from.map(Into::into),
+            info: format!("About {name}."),
+            request: "Hourly means by site.".into(),
+        };
+        app.analysis.plan = Some(EditedPlan::new(Plan {
+            views: vec![
+                planned("Hourly", None),
+                planned("Skipped", None),
+                // The reply's aggregation does not fit after another one.
+                planned("Hourly again", Some("Hourly")),
+                planned("Lost", Some("Nowhere")),
+            ],
+            ..Plan::default()
+        }));
+        app.analysis.plan.as_mut().unwrap().ticked[1] = false;
+        let shown = app.document.as_ref().unwrap().active_view();
+        let before = app.document.as_ref().unwrap().views().len();
+        let ctx = egui::Context::default();
+        app.make_plan(&ctx);
+        assert!(app.analysis.making.is_some());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.analysis.making.is_some() && std::time::Instant::now() < deadline {
+            // While views are made, the view shown stays.
+            if app
+                .analysis
+                .making
+                .as_ref()
+                .is_some_and(|making| making.opened == 1)
+            {
+                assert_eq!(app.document.as_ref().unwrap().active_view(), shown);
+            }
+            app.collect_made_views();
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.analysis.making.is_none(), "{}", app.status);
+        let doc = app.document.as_ref().unwrap();
+        let views = doc.views();
+        let opened: Vec<_> = views[before..]
+            .iter()
+            .map(|(_, name, _)| name.as_str())
+            .collect();
+        assert_eq!(opened, ["Hourly", "Hourly again"]);
+        let (hourly, again) = (views[before].0, views[before + 1].0);
+        let history = doc.table_history(hourly).unwrap();
+        assert_eq!(history.cursor(), 2);
+        assert_eq!(history.info(), "About Hourly.");
+        assert!(matches!(history.edits()[1], TableEdit::Aggregate { .. }));
+        // The second starts from the first as made; its own step did not fit.
+        let history = doc.table_history(again).unwrap();
+        assert_eq!(history.cursor(), 3);
+        assert_eq!(history.info(), "About Hourly again.");
+        // The first view made is shown once all are.
+        assert_eq!(doc.active_view(), hourly);
+        // A view not made in full has its request waiting.
+        assert!(!app.planned_requests.contains_key(&hourly));
+        assert_eq!(
+            app.planned_requests.get(&again).map(String::as_str),
+            Some("Hourly means by site.")
+        );
+        assert_eq!(
+            app.analysis.plan.as_ref().unwrap().ticked,
+            [false, false, false, true]
+        );
+        assert!(
+            app.status.starts_with("Made 2 of 3 views; 1 in full."),
+            "{}",
+            app.status
+        );
+        let report = app.views_report.as_ref().unwrap();
+        assert_eq!(report.len(), 3);
+        assert!(report[0].is_complete() && !report[1].is_complete());
         Ok(())
     }
 }
