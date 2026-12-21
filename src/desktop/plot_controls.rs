@@ -156,6 +156,40 @@ impl Section {
 }
 
 impl Controls {
+    /// Whether `section`'s inputs differ from the settings applied.
+    pub(super) fn unapplied(&self, section: Section) -> bool {
+        let (draft, applied) = (&self.draft, &self.applied);
+        match section {
+            Section::General => draft.general != applied.general,
+            Section::Grouping => draft.groups != applied.groups,
+            Section::Axes => draft.axes != applied.axes,
+            Section::References => draft.references != applied.references,
+            Section::Legend => draft.legend != applied.legend,
+            Section::Visual => draft.visual != applied.visual,
+            Section::Canvas => draft.canvas != applied.canvas,
+            Section::Components => draft.components != applied.components,
+            Section::Panel => draft.panel != applied.panel,
+            Section::Style => draft.style != applied.style,
+        }
+    }
+
+    /// Put `section`'s inputs back as applied.
+    pub(super) fn discard(&mut self, section: Section) {
+        let (draft, applied) = (&mut self.draft, &self.applied);
+        match section {
+            Section::General => draft.general.clone_from(&applied.general),
+            Section::Grouping => draft.groups.clone_from(&applied.groups),
+            Section::Axes => draft.axes.clone_from(&applied.axes),
+            Section::References => draft.references.clone_from(&applied.references),
+            Section::Legend => draft.legend.clone_from(&applied.legend),
+            Section::Visual => draft.visual.clone_from(&applied.visual),
+            Section::Canvas => draft.canvas.clone_from(&applied.canvas),
+            Section::Components => draft.components.clone_from(&applied.components),
+            Section::Panel => draft.panel.clone_from(&applied.panel),
+            Section::Style => draft.style.clone_from(&applied.style),
+        }
+    }
+
     pub(super) fn new(settings: PlotSettings) -> Self {
         Self {
             draft: settings.clone(),
@@ -1763,38 +1797,85 @@ impl Desktop {
                     })
                     .flatten()
             });
+        let tabs = [
+            (
+                General,
+                "General",
+                if plot_issues.general.is_empty() {
+                    Teal
+                } else {
+                    Red
+                },
+            ),
+            (
+                Grouping,
+                "Grouping",
+                if plot_issues.grouping.is_empty() {
+                    Purple
+                } else {
+                    Red
+                },
+            ),
+            (Axes, "Axes", Green),
+            (References, "Reference lines", Amber),
+            (Legend, "Legend", Amber),
+            (Visual, "Visual", Teal),
+            (Canvas, "Canvas", Blue),
+            (Components, "Components", Blue),
+            (Panel, "Panel", Teal),
+            (Style, "Style", Purple),
+        ];
+        // What each section holds: the plot type, the grouping columns, or
+        // how many of the applied steps it made.
+        let mut steps = std::collections::HashMap::<Section, usize>::new();
+        for edit in &history.edits()[..history.cursor()] {
+            if let TableEdit::Plot { edit } = edit {
+                *steps.entry(Section::of(edit)).or_default() += 1;
+            }
+        }
+        let unapplied: Vec<(Section, &str)> = tabs
+            .iter()
+            .filter(|(section, ..)| controls.unapplied(*section))
+            .map(|&(section, label, _)| (section, label))
+            .collect();
+        let (open, discard) = super::unapplied_bar(ui, "plot", &unapplied);
+        if let Some(section) = open {
+            self.plot_section = Some(section);
+        }
+        if discard {
+            for (section, _) in &unapplied {
+                controls.discard(*section);
+            }
+        }
+        let note = |section: Section| match section {
+            General if !controls.applied.general.y.is_empty() => {
+                Some(controls.applied.general.plot_type.label().to_owned())
+            }
+            Grouping if !controls.applied.groups.is_empty() => Some(
+                controls
+                    .applied
+                    .groups
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            _ => super::count_note(steps.get(&section).copied().unwrap_or(0)),
+        };
+        let headers: Vec<super::SidebarSection<Section>> = tabs
+            .into_iter()
+            .map(|tab| {
+                let section = tab.0;
+                super::SidebarSection::from(tab)
+                    .note(note(section))
+                    .unapplied(controls.unapplied(section))
+            })
+            .collect();
         sidebar_sections(
             ui,
             ("plot_sections", view),
             &mut self.plot_section,
-            [
-                (
-                    General,
-                    "General",
-                    if plot_issues.general.is_empty() {
-                        Teal
-                    } else {
-                        Red
-                    },
-                ),
-                (
-                    Grouping,
-                    "Grouping",
-                    if plot_issues.grouping.is_empty() {
-                        Purple
-                    } else {
-                        Red
-                    },
-                ),
-                (Axes, "Axes", Green),
-                (References, "Reference lines", Amber),
-                (Legend, "Legend", Amber),
-                (Visual, "Visual", Teal),
-                (Canvas, "Canvas", Blue),
-                (Components, "Components", Blue),
-                (Panel, "Panel", Teal),
-                (Style, "Style", Purple),
-            ],
+            headers,
             |ui, section| {
                 let problems = match section {
                     General => &plot_issues.general[..],
@@ -2176,6 +2257,36 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sections_with_changes_not_applied_are_found_and_discarded() {
+        let mut controls = Controls::new(PlotSettings::default());
+        let sections = [
+            Section::General,
+            Section::Grouping,
+            Section::Axes,
+            Section::References,
+            Section::Legend,
+            Section::Visual,
+            Section::Canvas,
+            Section::Components,
+            Section::Panel,
+            Section::Style,
+        ];
+        assert!(!sections.iter().any(|&section| controls.unapplied(section)));
+        controls.draft.legend.show = !controls.draft.legend.show;
+        controls.draft.groups.insert("site".into());
+        let unapplied = sections
+            .iter()
+            .filter(|&&section| controls.unapplied(section))
+            .count();
+        assert_eq!(unapplied, 2);
+        assert!(controls.unapplied(Section::Legend) && controls.unapplied(Section::Grouping));
+        controls.discard(Section::Legend);
+        assert!(!controls.unapplied(Section::Legend) && controls.unapplied(Section::Grouping));
+        controls.discard(Section::Grouping);
+        assert_eq!(controls.draft, controls.applied);
+    }
 
     #[test]
     fn mixed_history_restores_plot_controls_and_round_trips_saved_views() -> anyhow::Result<()> {

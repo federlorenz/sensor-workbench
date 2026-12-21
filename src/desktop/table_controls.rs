@@ -1399,11 +1399,38 @@ impl Desktop {
         if basis != settings.time_basis {
             action = Some(Action::Edit(TableEdit::TimeBasis { basis }));
         }
+        // What each section holds: how many of the applied steps it made,
+        // the columns shown of those there are, and the steps applied.
+        let mut steps = std::collections::HashMap::<Section, usize>::new();
+        for index in 0..history.cursor() {
+            if let Some(section) = history
+                .context(index)
+                .and_then(|context| Section::of(context.section))
+            {
+                *steps.entry(section).or_default() += 1;
+            }
+        }
+        let headers = Section::TABS.map(|tab| {
+            let section = tab.0;
+            let note = match section {
+                Section::Columns => Some(format!(
+                    "{} of {}",
+                    column_options.selected.len(),
+                    fields.len()
+                )),
+                Section::History if history.cursor() < history.edits().len() => {
+                    Some(format!("{} of {}", history.cursor(), history.edits().len()))
+                }
+                Section::History => super::count_note(history.cursor()),
+                _ => super::count_note(steps.get(&section).copied().unwrap_or(0)),
+            };
+            super::SidebarSection::from(tab).note(note)
+        });
         sidebar_sections(
             ui,
             ("table_sections", view),
             &mut expanded,
-            Section::TABS,
+            headers,
             |ui, section| match section {
                 Section::Columns => {
                     if ui.button("Select all").clicked() {

@@ -76,6 +76,34 @@ struct FigureControls {
 }
 
 impl FigureControls {
+    /// Whether `section`'s inputs differ from the settings applied.
+    fn unapplied(&self, section: FigureSection) -> bool {
+        let (draft, applied) = (&self.draft, &self.applied);
+        match section {
+            FigureSection::Parts => draft.parts != applied.parts,
+            FigureSection::Options => draft.options != applied.options,
+            FigureSection::Legend => draft.legend != applied.legend,
+            FigureSection::Visual => draft.visual != applied.visual,
+            FigureSection::Canvas => draft.canvas != applied.canvas,
+            FigureSection::Style => draft.style != applied.style,
+            FigureSection::Export | FigureSection::History => false,
+        }
+    }
+
+    /// Put `section`'s inputs back as applied.
+    fn discard(&mut self, section: FigureSection) {
+        let (draft, applied) = (&mut self.draft, &self.applied);
+        match section {
+            FigureSection::Parts => draft.parts.clone_from(&applied.parts),
+            FigureSection::Options => draft.options.clone_from(&applied.options),
+            FigureSection::Legend => draft.legend.clone_from(&applied.legend),
+            FigureSection::Visual => draft.visual.clone_from(&applied.visual),
+            FigureSection::Canvas => draft.canvas.clone_from(&applied.canvas),
+            FigureSection::Style => draft.style.clone_from(&applied.style),
+            FigureSection::Export | FigureSection::History => {}
+        }
+    }
+
     fn new(settings: FigureSettings) -> Self {
         Self {
             draft: settings.clone(),
@@ -950,15 +978,54 @@ impl Desktop {
                     .collect()
             })
             .unwrap_or_default();
+        // What each section holds, and the changes not yet applied.
+        let unapplied: Vec<(FigureSection, &str)> = sections
+            .iter()
+            .filter(|(section, ..)| controls.unapplied(*section))
+            .map(|&(section, label, _)| (section, label))
+            .collect();
+        let expanded = if with_settings {
+            &mut figures.section
+        } else {
+            &mut figures.layout_section
+        };
+        let side = if with_settings {
+            "figure look"
+        } else {
+            "figure layout"
+        };
+        let (open, discard) = super::unapplied_bar(ui, side, &unapplied);
+        if open.is_some() {
+            *expanded = open;
+        }
+        if discard {
+            for (section, _) in &unapplied {
+                controls.discard(*section);
+            }
+        }
+        let headers: Vec<super::SidebarSection<FigureSection>> = sections
+            .into_iter()
+            .map(|tab| {
+                let section = tab.0;
+                let note = match section {
+                    Parts => super::count_note(controls.applied.parts.part_count())
+                        .map(|count| format!("{count} plots")),
+                    History if history.cursor() < history.edits().len() => {
+                        Some(format!("{} of {}", history.cursor(), history.edits().len()))
+                    }
+                    History => super::count_note(history.cursor()),
+                    _ => None,
+                };
+                super::SidebarSection::from(tab)
+                    .note(note)
+                    .unapplied(controls.unapplied(section))
+            })
+            .collect();
         sidebar_sections(
             ui,
             ("figure_sections", view, with_settings),
-            if with_settings {
-                &mut figures.section
-            } else {
-                &mut figures.layout_section
-            },
-            sections,
+            expanded,
+            headers,
             |ui, section| match section {
                 Parts => {
                     let parts = &mut controls.draft.parts;
@@ -1869,6 +1936,17 @@ fn figure_history(ui: &mut egui::Ui, history: &FigureHistory, idle: bool) -> Opt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn figure_sections_with_changes_not_applied_are_found_and_discarded() {
+        let mut controls = FigureControls::new(FigureSettings::default());
+        controls.draft.canvas.major_grid = !controls.draft.canvas.major_grid;
+        assert!(controls.unapplied(FigureSection::Canvas));
+        assert!(!controls.unapplied(FigureSection::Parts));
+        assert!(!controls.unapplied(FigureSection::History));
+        controls.discard(FigureSection::Canvas);
+        assert!(controls.draft == controls.applied);
+    }
     use super::*;
     use crate::{
         combined::{FigureOptions, FigureParts},

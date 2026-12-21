@@ -214,12 +214,95 @@ enum SidebarTabColor {
     Red,
 }
 
+/// A sidebar section's header: its name and colour, what it holds, and
+/// whether its inputs have changes not yet applied.
+struct SidebarSection<T> {
+    id: T,
+    label: &'static str,
+    color: SidebarTabColor,
+    /// Shown after the name, as in "Filters · 2".
+    note: Option<String>,
+    unapplied: bool,
+}
+
+impl<T> From<(T, &'static str, SidebarTabColor)> for SidebarSection<T> {
+    fn from((id, label, color): (T, &'static str, SidebarTabColor)) -> Self {
+        Self {
+            id,
+            label,
+            color,
+            note: None,
+            unapplied: false,
+        }
+    }
+}
+
+impl<T> SidebarSection<T> {
+    fn note(mut self, note: Option<String>) -> Self {
+        self.note = note;
+        self
+    }
+
+    fn unapplied(mut self, unapplied: bool) -> Self {
+        self.unapplied = unapplied;
+        self
+    }
+}
+
+/// How many: `None` for none, so a header shows a count only when there is one.
+fn count_note(count: usize) -> Option<String> {
+    (count > 0).then(|| count.to_string())
+}
+
+/// The bar at the bottom of a sidebar while sections have changes not yet
+/// applied: a button for each, which opens it to apply there, and Discard,
+/// which puts them back as applied. Returns the section to open and whether
+/// Discard was pressed.
+fn unapplied_bar<T: Copy>(
+    ui: &mut egui::Ui,
+    id: &str,
+    unapplied: &[(T, &str)],
+) -> (Option<T>, bool) {
+    let mut open = None;
+    let mut discard = false;
+    if unapplied.is_empty() {
+        return (open, discard);
+    }
+    egui::TopBottomPanel::bottom(egui::Id::new(("unapplied_bar", id)))
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)))
+        .show_inside(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // The sections' dot, drawn: the fonts have no bullet.
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot.center(), 3.5, ui.visuals().warn_fg_color);
+                ui.colored_label(ui.visuals().warn_fg_color, "Not applied:");
+                for (section, label) in unapplied {
+                    if ui
+                        .small_button(*label)
+                        .on_hover_text("Open the section to apply its changes")
+                        .clicked()
+                    {
+                        open = Some(*section);
+                    }
+                }
+                discard = ui
+                    .small_button("Discard")
+                    .on_hover_text("Put these sections back as applied")
+                    .clicked();
+            });
+        });
+    (open, discard)
+}
+
 fn sidebar_tab(
     ui: &mut egui::Ui,
     width: f32,
     label: &str,
     selected: bool,
     color: SidebarTabColor,
+    unapplied: bool,
 ) -> bool {
     use SidebarTabColor::*;
     let (inactive, active, accent) = match (ui.visuals().dark_mode, color) {
@@ -272,6 +355,16 @@ fn sidebar_tab(
         points.into_iter().map(|point| center + point).collect(),
         egui::Stroke::new(1.0_f32, accent),
     ));
+    if unapplied {
+        let dot = egui::pos2(response.rect.right() - 10.0, response.rect.center().y);
+        ui.painter()
+            .circle_filled(dot, 3.5, ui.visuals().warn_fg_color);
+    }
+    let response = if unapplied {
+        response.on_hover_text("Changes in this section are not applied yet")
+    } else {
+        response
+    };
     response.clicked()
 }
 
@@ -279,14 +372,20 @@ fn sidebar_sections<T: Copy + Eq + std::hash::Hash>(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
     expanded: &mut Option<T>,
-    sections: impl IntoIterator<Item = (T, &'static str, SidebarTabColor)>,
+    sections: impl IntoIterator<Item = impl Into<SidebarSection<T>>>,
     mut body: impl FnMut(&mut egui::Ui, T),
 ) {
     let width = ui.available_width();
     egui::ScrollArea::vertical().id_salt(id).show(ui, |ui| {
-        for (section, label, color) in sections {
+        for header in sections {
+            let header = header.into();
+            let section = header.id;
             let open = *expanded == Some(section);
-            if sidebar_tab(ui, width, label, open, color) {
+            let label = match &header.note {
+                Some(note) => format!("{} · {note}", header.label),
+                None => header.label.to_owned(),
+            };
+            if sidebar_tab(ui, width, &label, open, header.color, header.unapplied) {
                 *expanded = (!open).then_some(section);
             }
             if *expanded == Some(section) {

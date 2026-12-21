@@ -513,7 +513,13 @@ mod sidebar_tests {
         let mut app = Desktop::default();
         let left = f32::from(app.app_settings.sidebars.left_width);
         let right = f32::from(app.app_settings.sidebars.right_width);
-        for tab in [Tab::Sources, Tab::ScanReport, Tab::Coverage, Tab::Help, Tab::Empty] {
+        for tab in [
+            Tab::Sources,
+            Tab::ScanReport,
+            Tab::Coverage,
+            Tab::Help,
+            Tab::Empty,
+        ] {
             app.tab = tab;
             let width = central_width(&mut app, ViewDisplay::Nothing);
             assert!((width - (1200.0 - left)).abs() < 2.0, "{width}");
