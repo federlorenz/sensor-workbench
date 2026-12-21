@@ -1,0 +1,30 @@
+[package]
+name = "odk-workbench"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Forms and submissions from ODK Central, in Sensor Workbench's tables and plots"
+authors = ["federlorenz"]
+license = "MIT"
+repository = "https://github.com/federlorenz/sensor-workbench"
+
+[[bin]]
+name = "odk-workbench"
+path = "src/main.rs"
+
+[dependencies]
+sensor-workbench = { path = ".." }
+anyhow = "1"
+calamine = { version = "0.38", features = ["dates"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
+csv = "1"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+quick-xml = "0.42"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.34", features = ["bundled"] }
