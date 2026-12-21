@@ -1,7 +1,7 @@
 //! Dataset → Export views… and Import views…: several table views as one
 //! JSON file.
 use super::*;
-use sensor_workbench::view_bundle::{self, View, Views};
+use crate::view_bundle::{self, View, Views};
 
 /// What Dataset → Export views… / Import views… asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,7 +273,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sensor_workbench::{demo, table_view::TableEdit};
+    use crate::{demo, table_view::TableEdit};
 
     fn demo_app() -> Desktop {
         let ctx = egui::Context::default();

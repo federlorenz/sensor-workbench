@@ -1,8 +1,7 @@
 //! The Assistant section: ask a model for steps, or copy a prompt for a
 //! chat assistant and paste its reply; then check the steps against the
 //! view and apply them as ordinary steps.
-use eframe::egui;
-use sensor_workbench::{
+use crate::{
     assistant::{
         self,
         connection::{ask_for_steps, correction, Attempt, Connection},
@@ -11,6 +10,7 @@ use sensor_workbench::{
     model::Revision,
     table_view::{TableEdit, TableHistory},
 };
+use eframe::egui;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
@@ -73,7 +73,7 @@ pub(super) enum Outcome {
     /// Go back to just after this many steps.
     UndoTo(usize),
     /// Start the server with the chosen local model.
-    StartLocal(&'static sensor_workbench::local_models::LocalModel),
+    StartLocal(&'static crate::local_models::LocalModel),
 }
 
 impl AssistantForm {

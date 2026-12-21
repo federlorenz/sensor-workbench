@@ -1,8 +1,8 @@
 //! The schemas built into the app, listed from the scan form: each one's
 //! columns, and a copy to save as the start of a custom schema.
 use super::{app_settings, choose_path, Desktop, PathDialog};
+use crate::model::{Config, Kind, MetadataColumn};
 use eframe::egui;
-use sensor_workbench::model::{Config, Kind, MetadataColumn};
 
 /// The bundled schemas by name and version, such as "lascar v1, lcm v1, …",
 /// for the scan form's hover text.

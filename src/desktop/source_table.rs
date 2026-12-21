@@ -1,8 +1,5 @@
 use super::{Desktop, SourcesSidebar, TABLE_ROW_HEIGHT};
-use anyhow::{ensure, Context, Result};
-use eframe::egui;
-use egui_extras::{Column, TableBuilder};
-use sensor_workbench::{
+use crate::{
     dataset::{edit_sources, SourceEdit},
     model::{
         parse_metadata_number, parse_time, time_label, Kind, MetadataReading, Revision, Source,
@@ -10,6 +7,9 @@ use sensor_workbench::{
     },
     records,
 };
+use anyhow::{ensure, Context, Result};
+use eframe::egui;
+use egui_extras::{Column, TableBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -89,7 +89,7 @@ impl SourceCell {
             | Self::Unreadable(text, _) => text.clone(),
             Self::Rows(rows) => rows.to_string(),
             Self::Timestamp(time) => time_label(*time),
-            Self::Length(millis) => sensor_workbench::duration::display(*millis),
+            Self::Length(millis) => crate::duration::display(*millis),
         }
     }
 
@@ -338,11 +338,11 @@ impl RangeInput {
                     parse_source_literal(field, input)?
                 }
                 Field::Tag(_, TagKind::Datetime) => SourceCell::Datetime(
-                    sensor_workbench::model::parse_utc_range_bound(input, upper, false)?,
+                    crate::model::parse_utc_range_bound(input, upper, false)?,
                     input.to_owned(),
                 ),
                 Field::Start | Field::End => SourceCell::Timestamp(
-                    sensor_workbench::model::parse_utc_range_bound(input, upper, self.time_only)?,
+                    crate::model::parse_utc_range_bound(input, upper, self.time_only)?,
                 ),
                 _ => anyhow::bail!("Range filtering is unavailable for this column"),
             }))
@@ -394,7 +394,7 @@ pub(super) struct SourcesTable {
     ranges: BTreeMap<Field, RangeInput>,
     selected: BTreeSet<String>,
     column_name: String,
-    column_kind: Option<sensor_workbench::model::Kind>,
+    column_kind: Option<crate::model::Kind>,
     column_error: Option<String>,
     editor: Option<CellEditor>,
     dialog: Option<Dialog>,
@@ -493,7 +493,7 @@ impl Desktop {
         {
             self.source_table.column_error = None;
         }
-        use sensor_workbench::model::Kind;
+        use crate::model::Kind;
         ui.label("Datatype");
         let kind = &mut self.source_table.column_kind;
         ui.horizontal_wrapped(|ui| {

@@ -1,8 +1,8 @@
 //! The **Design panels** window: how many columns a panel grid has, the
 //! order its panels (and any blank cells) fill it in, and their titles.
 use super::super::plot_render::{auto_panel_columns, LayoutSpace};
+use crate::plot_view::{arrange_panels, PanelKey, PanelRef, PlotPanel};
 use eframe::egui;
-use sensor_workbench::plot_view::{arrange_panels, PanelKey, PanelRef, PlotPanel};
 
 /// A panel in the designed grid, with the title typed for it (empty for
 /// its own).

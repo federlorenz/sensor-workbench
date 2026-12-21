@@ -2,7 +2,7 @@
 //! going back to a view shows it at once rather than preparing it again.
 //! They share a memory cap; the least recently used goes first, and one that
 //! would take more than half the cap is not kept.
-use sensor_workbench::{plot_view::PlotSettings, table_view::TableSettings};
+use crate::{plot_view::PlotSettings, table_view::TableSettings};
 use std::collections::BTreeMap;
 
 /// A background view's table, or its plot.

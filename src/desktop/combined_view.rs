@@ -15,9 +15,7 @@ use super::{
     },
     sidebar_sections, Desktop, SidebarTabColor, Tab,
 };
-use anyhow::{Context, Result};
-use eframe::egui;
-use sensor_workbench::{
+use crate::{
     combined::{
         overlay_plan, FigureEdit, FigureHistory, FigureMode, FigurePart, FigureSettings,
         FigureSteps, PartAxes, PartLabels, PartX, MAX_COLUMNS,
@@ -28,6 +26,8 @@ use sensor_workbench::{
     records::ReadCancellation,
     table_view::{TableEdit, TableLayout},
 };
+use anyhow::{Context, Result};
+use eframe::egui;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -374,7 +374,7 @@ pub(in crate::desktop) fn prepare_part(
 fn schema_axes(
     revision: &Revision,
     title: &str,
-    history: &sensor_workbench::table_view::TableHistory,
+    history: &crate::table_view::TableHistory,
 ) -> Option<std::result::Result<PartAxes, String>> {
     let table = history.settings().ok()?;
     let plot = history.plot_settings();
@@ -389,12 +389,11 @@ fn schema_axes(
     let x = if general.plot_type == PlotType::Bar {
         PartX::Categories(general.x.first().cloned().unwrap_or_default())
     } else {
-        let kinds =
-            sensor_workbench::query::table_field_kinds(revision, &table, &general.x).ok()?;
+        let kinds = crate::query::table_field_kinds(revision, &table, &general.x).ok()?;
         if !kinds.is_empty()
             && kinds
                 .iter()
-                .all(|kind| *kind == sensor_workbench::dataset::FieldKind::Timestamp)
+                .all(|kind| *kind == crate::dataset::FieldKind::Timestamp)
         {
             PartX::Time
         } else {
@@ -586,7 +585,7 @@ impl Desktop {
             })
             .collect::<Result<Vec<_>>>()?;
         let count = parts.len();
-        let options = sensor_workbench::combined::FigureOptions {
+        let options = crate::combined::FigureOptions {
             mode: dialog.mode,
             different_x: dialog.mode == FigureMode::Overlay && dialog.different_x,
             ..Default::default()
@@ -959,7 +958,7 @@ impl Desktop {
                                     ui.horizontal(|ui| {
                                         ui.label(format!(
                                             "({})",
-                                            sensor_workbench::combined::part_letter(letter)
+                                            crate::combined::part_letter(letter)
                                         ));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut part.title)
@@ -1320,17 +1319,17 @@ impl Desktop {
                         bar_points: components(&|part| {
                             part.settings.general.plot_type == PlotType::Bar
                                 && part.settings.components.bar_style
-                                    == sensor_workbench::plot_view::BarStyle::Points
+                                    == crate::plot_view::BarStyle::Points
                         }),
                         map_points: components(&|part| {
                             part.settings.general.plot_type == PlotType::Map
                                 && part.settings.components.map_marks
-                                    == sensor_workbench::plot_view::MapMarks::Points
+                                    == crate::plot_view::MapMarks::Points
                         }),
                         map_tracks: components(&|part| {
                             part.settings.general.plot_type == PlotType::Map
                                 && part.settings.components.map_marks
-                                    == sensor_workbench::plot_view::MapMarks::Tracks
+                                    == crate::plot_view::MapMarks::Tracks
                         }),
                         // A figure's tick labels are worded by typing them.
                         x_ticks: &[],
@@ -1594,8 +1593,8 @@ impl Desktop {
 /// had, so they match it.
 fn layout_sketch(
     ui: &mut egui::Ui,
-    parts: &mut sensor_workbench::combined::FigureParts,
-    visual: &sensor_workbench::plot_view::PlotVisual,
+    parts: &mut crate::combined::FigureParts,
+    visual: &crate::plot_view::PlotVisual,
     legend: Option<LegendPosition>,
     space: Option<LayoutSpace>,
 ) {
@@ -1724,7 +1723,7 @@ fn layout_sketch(
                 painter.text(
                     cell_rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    format!("({})", sensor_workbench::combined::part_letter(letter)),
+                    format!("({})", crate::combined::part_letter(letter)),
                     egui::FontId::proportional(11.0),
                     ui.visuals().strong_text_color(),
                 );
@@ -1745,7 +1744,7 @@ fn layout_sketch(
 }
 
 fn records_check() -> Result<()> {
-    sensor_workbench::records::check_cancelled()
+    crate::records::check_cancelled()
 }
 
 fn poll_export(figures: &mut Figures) {
@@ -1838,7 +1837,7 @@ fn figure_history(ui: &mut egui::Ui, history: &FigureHistory, idle: bool) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sensor_workbench::{
+    use crate::{
         combined::{FigureOptions, FigureParts},
         ingest,
         model::Config,
@@ -2137,7 +2136,7 @@ mod tests {
     /// before any data is read.
     #[test]
     fn the_combine_dialog_checks_overlays_from_the_schema() -> Result<()> {
-        use sensor_workbench::combined::{overlay_plan, PartX};
+        use crate::combined::{overlay_plan, PartX};
         let temp = tempfile::tempdir()?;
         let workspace = temp.path().join("cache");
         let revision = ingest::scan(
@@ -2184,7 +2183,7 @@ mod tests {
         let mut history = part("Rooms", PlotType::Line, "timestamp").history()?;
         history.push(TableEdit::Plot {
             edit: PlotEdit::Panel {
-                settings: sensor_workbench::plot_view::PlotPanel {
+                settings: crate::plot_view::PlotPanel {
                     enabled: true,
                     variables: vec!["identifier".into()],
                     columns: None,
@@ -2215,7 +2214,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_figures() -> Result<()> {
-        use sensor_workbench::{
+        use crate::{
             project,
             query::forget_cached_aggregations,
             table_view::{

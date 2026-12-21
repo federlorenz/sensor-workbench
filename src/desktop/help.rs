@@ -89,67 +89,67 @@ pub(super) const PAGES: &[Page] = &[
 pub(super) const FIGURES: &[(&str, &str, &[u8])] = &[
     (
         "pm25-by-site.png",
-        sensor_workbench::demo::LINE_VIEW,
+        crate::demo::LINE_VIEW,
         include_bytes!("../../help/figures/pm25-by-site.png"),
     ),
     (
         "hourly-means.png",
-        sensor_workbench::demo::HOURLY_VIEW,
+        crate::demo::HOURLY_VIEW,
         include_bytes!("../../help/figures/hourly-means.png"),
     ),
     (
         "scatter.png",
-        sensor_workbench::demo::SCATTER_VIEW,
+        crate::demo::SCATTER_VIEW,
         include_bytes!("../../help/figures/scatter.png"),
     ),
     (
         "pm25-distribution.png",
-        sensor_workbench::demo::BOX_VIEW,
+        crate::demo::BOX_VIEW,
         include_bytes!("../../help/figures/pm25-distribution.png"),
     ),
     (
         "bar.png",
-        sensor_workbench::demo::BAR_VIEW,
+        crate::demo::BAR_VIEW,
         include_bytes!("../../help/figures/bar.png"),
     ),
     (
         "histogram.png",
-        sensor_workbench::demo::HISTOGRAM_VIEW,
+        crate::demo::HISTOGRAM_VIEW,
         include_bytes!("../../help/figures/histogram.png"),
     ),
     (
         "heatmap.png",
-        sensor_workbench::demo::HEATMAP_VIEW,
+        crate::demo::HEATMAP_VIEW,
         include_bytes!("../../help/figures/heatmap.png"),
     ),
     (
         "paired.png",
-        sensor_workbench::demo::PAIRED_VIEW,
+        crate::demo::PAIRED_VIEW,
         include_bytes!("../../help/figures/paired.png"),
     ),
     (
         "events.png",
-        sensor_workbench::demo::EVENTS_VIEW,
+        crate::demo::EVENTS_VIEW,
         include_bytes!("../../help/figures/events.png"),
     ),
     (
         "panels.png",
-        sensor_workbench::demo::PANEL_VIEW,
+        crate::demo::PANEL_VIEW,
         include_bytes!("../../help/figures/panels.png"),
     ),
     (
         "walk-map.png",
-        sensor_workbench::demo::MAP_VIEW,
+        crate::demo::MAP_VIEW,
         include_bytes!("../../help/figures/walk-map.png"),
     ),
     (
         "figure-grid.png",
-        sensor_workbench::demo::GRID_FIGURE,
+        crate::demo::GRID_FIGURE,
         include_bytes!("../../help/figures/figure-grid.png"),
     ),
     (
         "figure-overlay.png",
-        sensor_workbench::demo::OVERLAY_FIGURE,
+        crate::demo::OVERLAY_FIGURE,
         include_bytes!("../../help/figures/figure-overlay.png"),
     ),
 ];
@@ -543,14 +543,10 @@ mod tests {
     /// every import button a demo file.
     #[test]
     fn pages_refer_only_to_figures_and_views_that_exist() -> anyhow::Result<()> {
-        let views: Vec<_> = sensor_workbench::demo::views()?
+        let views: Vec<_> = crate::demo::views()?
             .into_iter()
             .map(|(name, _)| name)
-            .chain(
-                sensor_workbench::demo::figures()?
-                    .into_iter()
-                    .map(|(name, _)| name),
-            )
+            .chain(crate::demo::figures()?.into_iter().map(|(name, _)| name))
             .collect();
         let mut used = std::collections::BTreeSet::new();
         for page in PAGES {
@@ -574,9 +570,7 @@ mod tests {
                         assert!(views.contains(&view.as_str()), "{}: {view}", page.title)
                     }
                     Block::Import(file) => assert!(
-                        sensor_workbench::demo::IMPORTS
-                            .iter()
-                            .any(|(name, _)| *name == file),
+                        crate::demo::IMPORTS.iter().any(|(name, _)| *name == file),
                         "{}: {file}",
                         page.title
                     ),
@@ -594,7 +588,7 @@ mod tests {
     #[test]
     fn help_figures_are_the_demo_views_as_drawn() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
-        let (mut document, revision) = sensor_workbench::demo::open(temp.path())?;
+        let (mut document, revision) = crate::demo::open(temp.path())?;
         let write = std::env::var_os("HELP_FIGURES_WRITE").is_some();
         for (file, view, bytes) in FIGURES {
             let id = document.load_view(view)?;

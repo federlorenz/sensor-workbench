@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn shortcuts_undo_redo_save_and_open() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let (mut document, revision) = sensor_workbench::demo::open(temp.path())?;
+        let (mut document, revision) = crate::demo::open(temp.path())?;
         let view = document.load_view("Help: Mean PM2.5 by site")?;
         let steps = document.table_history(view).unwrap().edits().len();
         assert!(steps > 1);

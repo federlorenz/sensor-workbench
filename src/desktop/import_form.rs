@@ -1,14 +1,14 @@
 //! **Dataset → Import CSV or Excel…**: read one file, show each column's
 //! inferred type and role to correct, then import it as a scan would.
 use super::{browsable_path_input, browse_path, Desktop, Finished, PathDialog};
-use anyhow::Context;
-use eframe::egui;
-use sensor_workbench::ingest::{
+use crate::ingest::{
     table_import::{
         self, ColumnType, ImportFile, ImportPlan, ImportSettings, Inspection, Layout, Role,
     },
     ScanCancellation,
 };
+use anyhow::Context;
+use eframe::egui;
 use std::{path::PathBuf, sync::Arc};
 
 /// What the import screen holds between frames.

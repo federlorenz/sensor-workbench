@@ -1,8 +1,6 @@
 use super::column_picker;
 use super::TableVersion;
-use anyhow::{ensure, Context, Result};
-use eframe::egui;
-use sensor_workbench::{
+use crate::{
     dataset::{Condition, FieldKind, Value},
     model::{is_reserved_metadata_name, Revision},
     query::{parse_table_literal, table_field_kind},
@@ -11,10 +9,12 @@ use sensor_workbench::{
         WindowOperation, WINDOW_START,
     },
 };
-use sensor_workbench::{
+use crate::{
     query::{preview_calculation, table_calculation_kind, CalculationPreview},
     records::ReadCancellation,
 };
+use anyhow::{ensure, Context, Result};
+use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::sync::{mpsc, Arc};
 
@@ -117,7 +117,7 @@ pub(super) struct TableContext<'a> {
     pub columns: &'a [String],
     pub workspace: &'a std::path::Path,
     /// Kept alive while a preview reads the dataset.
-    pub keep_alive: Option<Arc<sensor_workbench::project::ProjectWorkspace>>,
+    pub keep_alive: Option<Arc<crate::project::ProjectWorkspace>>,
 }
 
 /// How an expression names a column: bare when it is a plain name the
@@ -537,9 +537,7 @@ impl ColumnControls {
         let readable: Vec<&String> = options
             .columns
             .iter()
-            .filter(|(_, kind)| {
-                sensor_workbench::query::window_output_kind(form.operation, *kind).is_ok()
-            })
+            .filter(|(_, kind)| crate::query::window_output_kind(form.operation, *kind).is_ok())
             .map(|(name, _)| name)
             .collect();
         if !form.column.is_empty() && !readable.iter().any(|name| **name == form.column) {

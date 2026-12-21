@@ -3,14 +3,14 @@
 use super::column_edits::TableContext;
 use super::column_picker;
 use super::TableVersion;
-use anyhow::{Context, Result};
-use eframe::egui;
-use sensor_workbench::{
+use crate::{
     lookup::LookupFile,
     query::{join_matches, JoinMatches},
     records::ReadCancellation,
     table_view::ColumnEdit,
 };
+use anyhow::{Context, Result};
+use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::sync::{mpsc, Arc};
 

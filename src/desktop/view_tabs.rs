@@ -197,7 +197,7 @@ impl Desktop {
         let Some(doc) = self.document.as_mut() else {
             return false;
         };
-        let name_of = |doc: &sensor_workbench::model::Document, id: u64| {
+        let name_of = |doc: &crate::model::Document, id: u64| {
             doc.views()
                 .into_iter()
                 .find(|(view, _, _)| *view == id)

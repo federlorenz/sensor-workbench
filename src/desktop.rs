@@ -1,11 +1,11 @@
-use anyhow::{Context, Result};
-use eframe::egui::{self, Color32, TextStyle};
-use sensor_workbench::{
+use crate::{
     dataset::{FieldKind, SourceEdit},
     ingest, metadata,
     model::*,
     project, records, upas, Dataset,
 };
+use anyhow::{Context, Result};
+use eframe::egui::{self, Color32, TextStyle};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
@@ -403,23 +403,23 @@ enum Finished {
     Exported(PathBuf),
     TablePrepared(
         table_controls::TableVersion,
-        Result<sensor_workbench::query::ViewIndex>,
+        Result<crate::query::ViewIndex>,
     ),
     TableEdited(
         table_controls::TableVersion,
-        sensor_workbench::table_view::TableHistory,
-        sensor_workbench::query::ViewIndex,
+        crate::table_view::TableHistory,
+        crate::query::ViewIndex,
     ),
     TableCategories(
         table_controls::TableVersion,
         String,
-        Result<Vec<sensor_workbench::dataset::Value>>,
+        Result<Vec<crate::dataset::Value>>,
     ),
     UpasLoaded(BTreeMap<String, upas::FilterSummary>),
     UpasSaved(usize),
     ColumnsEvaluated {
         revision: String,
-        evaluation: sensor_workbench::calculated::Evaluation,
+        evaluation: crate::calculated::Evaluation,
         unread: Option<String>,
     },
 }
@@ -456,7 +456,7 @@ mod view_tabs;
 mod views_file;
 // The renderer lives in the library, so the command line can draw plots
 // too; the app reaches its parts under their old names.
-use sensor_workbench::render::plot_fonts;
+use crate::render::plot_fonts;
 
 struct AttentionForm {
     input: ScanInput,
@@ -877,7 +877,7 @@ impl Desktop {
             .as_ref()
             .is_none_or(|open| open.id != revision.id)
         {
-            sensor_workbench::query::forget_cached_aggregations();
+            crate::query::forget_cached_aggregations();
         }
         self.latest_scan = None;
         self.plot_section = None;
@@ -935,9 +935,9 @@ impl Desktop {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Unsaved::OpenDemo => {
-                let folder = sensor_workbench::demo::folder();
+                let folder = crate::demo::folder();
                 self.run(ctx, "Opening the demo dataset…", move || {
-                    let (doc, revision) = sensor_workbench::demo::open(&folder)?;
+                    let (doc, revision) = crate::demo::open(&folder)?;
                     Ok(Finished::Opened(doc, Box::new(revision), None))
                 });
             }
@@ -946,7 +946,7 @@ impl Desktop {
 
     /// Whether the open dataset is the built-in demo.
     fn demo_is_open(&self) -> bool {
-        let cache = sensor_workbench::demo::folder().join("cache");
+        let cache = crate::demo::folder().join("cache");
         self.document
             .as_ref()
             .zip(cache.canonicalize().ok())
@@ -1003,7 +1003,7 @@ impl Desktop {
     }
 
     fn close_dataset(&mut self) {
-        sensor_workbench::query::forget_cached_aggregations();
+        crate::query::forget_cached_aggregations();
         self.saved_form = None;
         // Figures and shared plots are of the closed data.
         self.figures = combined_view::Figures::default();
@@ -1384,8 +1384,7 @@ impl Desktop {
         let view = doc.active_view();
         matches!(
             doc.table_history(view)?.layout(),
-            sensor_workbench::table_view::TableLayout::Full
-                | sensor_workbench::table_view::TableLayout::Simplified
+            crate::table_view::TableLayout::Full | crate::table_view::TableLayout::Simplified
         )
         .then_some(view)
     }
@@ -1843,8 +1842,7 @@ impl Desktop {
                 self.open_demo(ctx, (!view.is_empty()).then_some(view));
             }
             Some(help::Action::ImportDemo(file)) => {
-                match sensor_workbench::demo::import_file(&sensor_workbench::demo::folder(), &file)
-                {
+                match crate::demo::import_file(&crate::demo::folder(), &file) {
                     Ok(path) => {
                         self.import_form.path = path.to_string_lossy().into_owned();
                         self.dataset_dialog = Some(DatasetDialog::Import);
@@ -1864,7 +1862,7 @@ mod table_tests {
 
     #[test]
     fn tabs_rename_duplicate_and_save_from_their_menu() -> Result<()> {
-        use sensor_workbench::table_view::{Sort, TableEdit, TableLayout};
+        use crate::table_view::{Sort, TableEdit, TableLayout};
         let temp = tempfile::tempdir()?;
         let mut doc = Document::new(temp.path().to_path_buf(), "revision".into());
         let view = doc.add_table(TableLayout::Simplified)?;
@@ -1926,7 +1924,7 @@ mod table_tests {
         app.use_user_folders();
         std::env::remove_var("SENSOR_WORKBENCH_DATA");
         assert_eq!(Path::new(&app.cache), data.path().join("cache"));
-        let demo = sensor_workbench::demo::folder();
+        let demo = crate::demo::folder();
         assert_eq!(Path::new(&app.root), demo.join("logs"));
         assert_eq!(Path::new(&app.schemas), demo.join("schemas.toml"));
         assert!(!app.schema_folder);
@@ -1943,7 +1941,7 @@ mod table_tests {
 
     #[test]
     fn a_table_exports_to_csv_and_shows_plot_settings_beside_it() {
-        use sensor_workbench::demo;
+        use crate::demo;
         let ctx = egui::Context::default();
         let mut app = Desktop::default();
         app.open_demo(&ctx, Some(demo::TABLE_VIEW.into()));
@@ -1993,7 +1991,7 @@ mod table_tests {
         assert!(!app.help_open && app.tab == Tab::Empty);
 
         // A demo button leaves the tab open behind the view it opens.
-        use sensor_workbench::demo;
+        use crate::demo;
         let ctx = egui::Context::default();
         app.open_help();
         app.help_page = 3;
@@ -2020,7 +2018,7 @@ mod table_tests {
 
     #[test]
     fn the_dataset_info_opens_as_a_tab_and_is_saved_with_the_dataset() -> Result<()> {
-        use sensor_workbench::demo;
+        use crate::demo;
         let ctx = egui::Context::default();
         let mut app = Desktop::default();
         app.open_info();
@@ -2073,7 +2071,7 @@ mod table_tests {
 
     #[test]
     fn the_demo_opens_at_a_help_view_and_shows_others_without_reopening() -> Result<()> {
-        use sensor_workbench::demo;
+        use crate::demo;
         let ctx = egui::Context::default();
         let mut app = Desktop::default();
         let wait = |app: &mut Desktop| {
@@ -2214,7 +2212,7 @@ mod table_tests {
         let config = Config::load(Path::new("demo/schemas.toml"))?;
         let revision = ingest::scan(&root, &cache, &config)?;
         let mut document = Document::new(cache.canonicalize()?, revision.id.clone());
-        let table = document.add_table(sensor_workbench::table_view::TableLayout::Full)?;
+        let table = document.add_table(crate::table_view::TableLayout::Full)?;
         document.save_view(table, "Measurements", false)?;
         let coverage = document.add_view(ViewPane::Coverage)?;
         document.save_view(coverage, "Saved coverage", false)?;

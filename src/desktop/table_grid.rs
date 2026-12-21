@@ -1,7 +1,7 @@
 use super::{table_controls::heading, RowCache, TableRange, TABLE_ROW_HEIGHT};
+use crate::{dataset::FieldKind, model::IDENTIFIER, table_view::ColumnHighlight};
 use eframe::egui::{self, pos2, Rect};
 use egui_extras::{Column, TableBuilder};
-use sensor_workbench::{dataset::FieldKind, model::IDENTIFIER, table_view::ColumnHighlight};
 
 const TYPE_HEIGHT: f32 = 18.0;
 const HEADER_HEIGHT: f32 = 25.0;
@@ -91,7 +91,7 @@ impl TableGrid {
         let mut edges = vec![0.0];
         for &name in names {
             let width = match name {
-                "timestamp" | "timestamp_utc" | sensor_workbench::table_view::WINDOW_START => 180.0,
+                "timestamp" | "timestamp_utc" | crate::table_view::WINDOW_START => 180.0,
                 "source" | "Source" => 240.0,
                 "length" => 138.0,
                 IDENTIFIER => 290.0,

@@ -9,9 +9,7 @@ use super::{
     table_controls::heading,
     Desktop,
 };
-use anyhow::{Context, Result};
-use eframe::egui;
-use sensor_workbench::{
+use crate::{
     coverage::{compute, Coverage, CoverageSettings},
     model::{Revision, ELAPSED},
     plot_style::PlotStyle,
@@ -20,6 +18,8 @@ use sensor_workbench::{
     records::ReadCancellation,
     table_view::{TableHistory, TableLayout, TimeBasis, TimeUnit},
 };
+use anyhow::{Context, Result};
+use eframe::egui;
 use std::{
     collections::BTreeSet,
     path::PathBuf,
@@ -147,7 +147,7 @@ fn measurements(revision: &Revision) -> Vec<String> {
     fields
         .into_iter()
         .zip(kinds)
-        .filter(|(_, kind)| *kind == sensor_workbench::dataset::FieldKind::Number)
+        .filter(|(_, kind)| *kind == crate::dataset::FieldKind::Number)
         .map(|(field, _)| field)
         .collect()
 }
@@ -450,14 +450,14 @@ impl Desktop {
                     .unwrap_or(-1.0)
                     .total_cmp(&b.percent.unwrap_or(-1.0)),
                 SortBy::Complete => {
-                    let share = |monitor: &sensor_workbench::coverage::MonitorCoverage| {
+                    let share = |monitor: &crate::coverage::MonitorCoverage| {
                         let (windows, complete) = monitor.windows(minimum);
                         complete as f64 / windows.max(1) as f64
                     };
                     share(a).total_cmp(&share(b))
                 }
                 SortBy::LongestGap => {
-                    let length = |monitor: &sensor_workbench::coverage::MonitorCoverage| {
+                    let length = |monitor: &crate::coverage::MonitorCoverage| {
                         monitor.longest_gap.map_or(0, |(start, end)| end - start)
                     };
                     length(a).cmp(&length(b))
@@ -896,7 +896,7 @@ mod tests {
         assert_eq!(length(45_000), "45 s");
         assert_eq!(length(400), "400 ms");
     }
-    use sensor_workbench::{ingest, model::Config};
+    use crate::{ingest, model::Config};
     use std::path::Path;
 
     #[test]

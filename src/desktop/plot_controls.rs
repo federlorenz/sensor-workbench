@@ -6,11 +6,8 @@ use super::{
     table_controls::{heading, history_buttons, show_history, steps_buttons, Action},
     Desktop, SidebarTabColor,
 };
-use anyhow::Result;
-use eframe::egui;
-use panel_designer::{Outcome, PanelDesigner};
-use sensor_workbench::map_tiles::TileSource;
-use sensor_workbench::{
+use crate::map_tiles::TileSource;
+use crate::{
     dataset::FieldKind,
     line_plot::{band_issue, validate_plot},
     map_background::MapBackground,
@@ -24,6 +21,9 @@ use sensor_workbench::{
     },
     table_view::TableEdit,
 };
+use anyhow::Result;
+use eframe::egui;
+use panel_designer::{Outcome, PanelDesigner};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
@@ -750,8 +750,7 @@ impl MapTiles {
         let ctx = ctx.clone();
         let host = source.host().to_owned();
         std::thread::spawn(move || {
-            let result =
-                sensor_workbench::map_tiles::fetch(&source, window.bounds, window.width, &stop);
+            let result = crate::map_tiles::fetch(&source, window.bounds, window.width, &stop);
             let _ = sender.send(result);
             ctx.request_repaint();
         });
@@ -2201,7 +2200,7 @@ mod tests {
 
     #[test]
     fn mixed_history_restores_plot_controls_and_round_trips_saved_views() -> anyhow::Result<()> {
-        use sensor_workbench::{
+        use crate::{
             ingest,
             model::{Config, Document},
             plot_view::PlotGeneral,
@@ -2355,7 +2354,7 @@ mod tests {
             dpi: 144,
             resize_preview: false,
             width: 800,
-            font: sensor_workbench::plot_view::PlotFont::Arial,
+            font: crate::plot_view::PlotFont::Arial,
             ..PlotVisual::default()
         };
         let plot_generation = desktop.plot_generation;
@@ -2417,7 +2416,7 @@ mod tests {
         desktop.apply_table_action(loaded, Action::Redo)?;
         assert_eq!(desktop.plot_controls[&loaded].draft.axes, axes);
 
-        let canvas = sensor_workbench::plot_view::PlotCanvas {
+        let canvas = crate::plot_view::PlotCanvas {
             background: [230, 240, 250],
             major_grid: false,
             minor_grid: true,
@@ -2445,11 +2444,11 @@ mod tests {
             unreachable!()
         };
         assert_eq!(legacy.variables, ["timestamp"]);
-        let legacy_empty: sensor_workbench::plot_view::PlotPanel =
+        let legacy_empty: crate::plot_view::PlotPanel =
             serde_json::from_str(r#"{"enabled":false,"variable":null}"#)?;
         assert!(legacy_empty.variables.is_empty());
 
-        let panel = sensor_workbench::plot_view::PlotPanel {
+        let panel = crate::plot_view::PlotPanel {
             enabled: true,
             variables: vec!["timestamp".into()],
             ..Default::default()

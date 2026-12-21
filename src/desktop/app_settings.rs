@@ -25,7 +25,7 @@ pub(super) struct AppSettings {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct AssistantSettings {
-    pub connection: sensor_workbench::assistant::connection::Connection,
+    pub connection: crate::assistant::connection::Connection,
     /// Send the compact prompt, without the plot's styling sections, for
     /// models with little room.
     pub compact_prompt: bool,
@@ -39,11 +39,11 @@ impl AssistantSettings {
         *self == Self::default()
     }
 
-    pub fn style(&self) -> sensor_workbench::assistant::PromptStyle {
+    pub fn style(&self) -> crate::assistant::PromptStyle {
         if self.compact_prompt {
-            sensor_workbench::assistant::PromptStyle::Compact
+            crate::assistant::PromptStyle::Compact
         } else {
-            sensor_workbench::assistant::PromptStyle::Full
+            crate::assistant::PromptStyle::Full
         }
     }
 }
@@ -66,11 +66,11 @@ impl MapTileSettings {
     }
 
     /// The source to fetch from, or why the custom one cannot be used.
-    pub fn source(&self) -> Result<sensor_workbench::map_tiles::TileSource> {
+    pub fn source(&self) -> Result<crate::map_tiles::TileSource> {
         if self.custom {
-            sensor_workbench::map_tiles::TileSource::custom(&self.url, &self.credit)
+            crate::map_tiles::TileSource::custom(&self.url, &self.credit)
         } else {
-            Ok(sensor_workbench::map_tiles::TileSource::openstreetmap())
+            Ok(crate::map_tiles::TileSource::openstreetmap())
         }
     }
 }
@@ -102,7 +102,7 @@ impl AppSettings {
     /// macOS, and `sensor-workbench` in `$XDG_DATA_HOME` (`~/.local/share`)
     /// elsewhere.
     pub fn data_folder() -> Option<PathBuf> {
-        sensor_workbench::data_folder()
+        crate::data_folder()
     }
 
     /// Where files the user saves are suggested: their Documents folder,
@@ -188,7 +188,7 @@ mod tests {
         assert_eq!(tiles.map_tiles.source()?.host(), "tiles.example.org");
         assert_eq!(
             AppSettings::default().map_tiles.source()?,
-            sensor_workbench::map_tiles::TileSource::openstreetmap()
+            crate::map_tiles::TileSource::openstreetmap()
         );
         Ok(())
     }

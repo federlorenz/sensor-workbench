@@ -1,7 +1,7 @@
 //! **Sources → Summary**: the dataset at a glance, and the metadata values
 //! that can't be read.
 use super::*;
-use sensor_workbench::summary::{count as plural, DatasetSummary, DiskUsage};
+use crate::summary::{count as plural, DatasetSummary, DiskUsage};
 
 /// The summary worked out for one revision, kept until the revision changes.
 pub(super) struct SummaryCache {
@@ -45,7 +45,7 @@ impl Desktop {
             ui.add_space(4.0);
             ui.weak("Logged without gaps")
                 .on_hover_text("The sources' lengths added up: logging time, leaving out gaps.");
-            ui.label(sensor_workbench::duration::display(summary.logged_ms));
+            ui.label(crate::duration::display(summary.logged_ms));
         }
         if summary.untimed > 0 {
             ui.add_space(4.0);

@@ -2,9 +2,7 @@
 //! suggested models and llama.cpp's server, and start and stop the server
 //! with one of them, which the Assistant then asks.
 use super::*;
-use sensor_workbench::local_models::{
-    self, LocalModel, ModelState, Progress, Server, Sources, Store, MODELS,
-};
+use crate::local_models::{self, LocalModel, ModelState, Progress, Server, Sources, Store, MODELS};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
@@ -74,7 +72,7 @@ impl Desktop {
     /// The local model the Assistant's connection names, if any.
     pub(super) fn local_model_chosen(&self) -> Option<&'static LocalModel> {
         let connection = &self.app_settings.assistant.connection;
-        (connection.provider == sensor_workbench::assistant::connection::Provider::OpenAiCompatible)
+        (connection.provider == crate::assistant::connection::Provider::OpenAiCompatible)
             .then(|| local_models::model(connection.model.trim()))
             .flatten()
             .filter(|model| self.app_settings.assistant.local_model == model.id)
