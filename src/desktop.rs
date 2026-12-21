@@ -139,21 +139,33 @@ const COLLAPSED_SIDEBAR_WIDTH: f32 = SIDEBAR_BUTTON_WIDTH + 2.0 * COLLAPSED_SIDE
 const CENTRAL_MARGIN: i8 = 12;
 const CENTRAL_MIN_WIDTH: f32 = 2.0 * CENTRAL_MARGIN as f32 + 8.0;
 
+/// What a sidebar's frame did: whether its arrow was pressed, and its width
+/// when open.
+struct SidebarFrame {
+    toggled: bool,
+    width: f32,
+}
+
+/// A sidebar: its arrow, and `content` with whether it is open. Collapsed,
+/// `content` draws its rail of sections and returns whether one was chosen,
+/// which opens the sidebar.
 fn show_sidebar(
     ctx: &egui::Context,
     left: bool,
     open: bool,
+    width: f32,
     modal_open: bool,
-    content: impl FnOnce(&mut egui::Ui),
-) -> bool {
+    content: impl FnOnce(&mut egui::Ui, bool) -> bool,
+) -> SidebarFrame {
     // Using distinct IDs preserves the expanded width when the narrow rail is shown.
     let side = if left { "left" } else { "right" };
     let id = egui::Id::new(("sidebar", side, open));
     let panel = if left {
-        egui::SidePanel::left(id).default_width(195.0)
+        egui::SidePanel::left(id)
     } else {
-        egui::SidePanel::right(id).default_width(325.0)
-    };
+        egui::SidePanel::right(id)
+    }
+    .default_width(width);
     // Leave space for the other arrow and the central frame even at maximum width.
     let reserved = CENTRAL_MIN_WIDTH + if left { SIDEBAR_MIN_WIDTH } else { 0.0 };
     let max_width = (ctx.available_rect().width() - reserved).max(SIDEBAR_MIN_WIDTH);
@@ -164,34 +176,49 @@ fn show_sidebar(
             egui::Frame::side_top_panel(&ctx.style()).inner_margin(COLLAPSED_SIDEBAR_PADDING),
         )
     };
-    panel
-        .resizable(open && !modal_open)
-        .show(ctx, |ui| {
-            ui.set_min_width(ui.available_width());
-            let arrow = if left == open { "◀" } else { "▶" };
-            let action = if open { "Collapse" } else { "Expand" };
-            let toggled = ui
-                .scope(|ui| {
-                    ui.spacing_mut().button_padding.x = 4.0;
-                    let arrow = egui::RichText::new(arrow).size(10.0);
-                    let button = egui::Button::new(arrow)
-                        .small()
-                        .min_size(egui::vec2(SIDEBAR_BUTTON_WIDTH, 0.0));
-                    ui.add_enabled(!modal_open, button)
-                        .on_hover_text(format!("{action} {side} sidebar"))
-                        .clicked()
-                })
-                .inner;
-            if open {
-                // Keep wide controls from expanding the panel past the dragged divider.
-                let bounds = ui.available_rect_before_wrap();
-                let mut body = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
-                body.set_clip_rect(ui.clip_rect().intersect(bounds));
-                content(&mut body);
-            }
+    let shown = panel.resizable(open && !modal_open).show(ctx, |ui| {
+        ui.set_min_width(ui.available_width());
+        let arrow = if left == open { "◀" } else { "▶" };
+        let action = if open { "Collapse" } else { "Expand" };
+        let toggled = ui
+            .scope(|ui| {
+                ui.spacing_mut().button_padding.x = 4.0;
+                let arrow = egui::RichText::new(arrow).size(10.0);
+                let button = egui::Button::new(arrow)
+                    .small()
+                    .min_size(egui::vec2(SIDEBAR_BUTTON_WIDTH, 0.0));
+                let shortcut = if left {
+                    &shortcuts::TOGGLE_LEFT_SIDEBAR
+                } else {
+                    &shortcuts::TOGGLE_RIGHT_SIDEBAR
+                };
+                ui.add_enabled(!modal_open, button)
+                    .on_hover_text(shortcuts::with_shortcut(
+                        ui.ctx(),
+                        &format!("{action} {side} sidebar"),
+                        shortcut,
+                    ))
+                    .clicked()
+            })
+            .inner;
+        if open {
+            // Keep wide controls from expanding the panel past the dragged divider.
+            let bounds = ui.available_rect_before_wrap();
+            let mut body = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            body.set_clip_rect(ui.clip_rect().intersect(bounds));
+            content(&mut body, true);
             toggled
-        })
-        .inner
+        } else {
+            let chosen = ui
+                .add_enabled_ui(!modal_open, |ui| content(ui, false))
+                .inner;
+            toggled || chosen
+        }
+    });
+    SidebarFrame {
+        toggled: shown.inner,
+        width: shown.response.rect.width(),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -204,15 +231,155 @@ enum SidebarTabColor {
     Red,
 }
 
+/// A search field at the top of a list of columns in a drop-down. It is
+/// empty and takes the keyboard each time the list opens. Returns the
+/// search, in lower case.
+fn column_search(ui: &mut egui::Ui, id: impl std::hash::Hash) -> String {
+    let id = egui::Id::new(("column_search", id));
+    let pass = ui.ctx().cumulative_pass_nr();
+    // The list was not drawn in the last pass: it has just opened.
+    let opened = ui
+        .data(|data| data.get_temp::<u64>(id.with("pass")))
+        .is_none_or(|last| last + 2 < pass);
+    let mut search = if opened {
+        String::new()
+    } else {
+        ui.data(|data| data.get_temp::<String>(id).unwrap_or_default())
+    };
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut search)
+            .hint_text("Search columns")
+            .desired_width(f32::INFINITY),
+    );
+    if opened {
+        response.request_focus();
+    }
+    ui.data_mut(|data| {
+        data.insert_temp(id.with("pass"), pass);
+        data.insert_temp(id, search.clone());
+    });
+    search.trim().to_lowercase()
+}
+
+/// Whether column `field`, shown as `shown`, matches a [`column_search`].
+fn column_matches(search: &str, field: &str, shown: &str) -> bool {
+    search.is_empty()
+        || field.to_lowercase().contains(search)
+        || shown.to_lowercase().contains(search)
+}
+
+/// A sidebar section's header: its name and colour, what it holds, and
+/// whether its inputs have changes not yet applied.
+struct SidebarSection<T> {
+    id: T,
+    label: &'static str,
+    color: SidebarTabColor,
+    /// Shown after the name, as in "Filters · 2".
+    note: Option<String>,
+    unapplied: bool,
+    /// The heading of the group it starts or belongs to, shown above the
+    /// group's first section.
+    group: Option<&'static str>,
+}
+
+impl<T> From<(T, &'static str, SidebarTabColor)> for SidebarSection<T> {
+    fn from((id, label, color): (T, &'static str, SidebarTabColor)) -> Self {
+        Self {
+            id,
+            label,
+            color,
+            note: None,
+            unapplied: false,
+            group: None,
+        }
+    }
+}
+
+impl<T> SidebarSection<T> {
+    fn note(mut self, note: Option<String>) -> Self {
+        self.note = note;
+        self
+    }
+
+    fn unapplied(mut self, unapplied: bool) -> Self {
+        self.unapplied = unapplied;
+        self
+    }
+
+    fn group(mut self, group: &'static str) -> Self {
+        self.group = Some(group);
+        self
+    }
+}
+
+/// How many: `None` for none, so a header shows a count only when there is one.
+fn count_note(count: usize) -> Option<String> {
+    (count > 0).then(|| count.to_string())
+}
+
+/// The bar at the bottom of a sidebar while sections have changes not yet
+/// applied: a button for each, which opens it to apply there, and Discard,
+/// which puts them back as applied. Returns the section to open and whether
+/// Discard was pressed.
+fn unapplied_bar<T: Copy>(
+    ui: &mut egui::Ui,
+    id: &str,
+    unapplied: &[(T, &str)],
+) -> (Option<T>, bool) {
+    let mut open = None;
+    let mut discard = false;
+    if unapplied.is_empty() {
+        return (open, discard);
+    }
+    egui::TopBottomPanel::bottom(egui::Id::new(("unapplied_bar", id)))
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)))
+        .show_inside(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // The sections' dot, drawn: the fonts have no bullet.
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot.center(), 3.5, ui.visuals().warn_fg_color);
+                ui.colored_label(ui.visuals().warn_fg_color, "Not applied:");
+                for (section, label) in unapplied {
+                    if ui
+                        .small_button(*label)
+                        .on_hover_text("Open the section to apply its changes")
+                        .clicked()
+                    {
+                        open = Some(*section);
+                    }
+                }
+                discard = ui
+                    .small_button("Discard")
+                    .on_hover_text("Put these sections back as applied")
+                    .clicked();
+            });
+        });
+    (open, discard)
+}
+
 fn sidebar_tab(
     ui: &mut egui::Ui,
     width: f32,
     label: &str,
     selected: bool,
     color: SidebarTabColor,
+    unapplied: bool,
 ) -> bool {
+    let (inactive, active, accent) = tab_palette(ui.visuals().dark_mode, color);
+    let rgb = |(r, g, b)| Color32::from_rgb(r, g, b);
+    let fill = rgb(if selected { active } else { inactive });
+    let accent = rgb(accent);
+    sidebar_tab_drawn(ui, width, label, selected, fill, accent, unapplied)
+}
+
+type Rgb = (u8, u8, u8);
+
+/// A section colour's fill when closed, when open, and its text.
+fn tab_palette(dark: bool, color: SidebarTabColor) -> (Rgb, Rgb, Rgb) {
     use SidebarTabColor::*;
-    let (inactive, active, accent) = match (ui.visuals().dark_mode, color) {
+    match (dark, color) {
         (true, Teal) => ((34, 55, 61), (30, 79, 90), (120, 207, 219)),
         (true, Purple) => ((57, 44, 69), (82, 56, 102), (211, 172, 237)),
         (true, Green) => ((41, 57, 46), (45, 81, 57), (161, 221, 173)),
@@ -225,10 +392,18 @@ fn sidebar_tab(
         (false, Amber) => ((249, 238, 222), (239, 219, 191), (117, 72, 31)),
         (false, Red) => ((251, 228, 231), (250, 211, 217), (143, 53, 67)),
         (false, Blue) => ((230, 237, 250), (204, 220, 247), (45, 75, 134)),
-    };
-    let rgb = |(r, g, b)| Color32::from_rgb(r, g, b);
-    let fill = rgb(if selected { active } else { inactive });
-    let accent = rgb(accent);
+    }
+}
+
+fn sidebar_tab_drawn(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    selected: bool,
+    fill: Color32,
+    accent: Color32,
+    unapplied: bool,
+) -> bool {
     let response = ui
         .scope(|ui| {
             ui.spacing_mut().button_padding.x = 16.0;
@@ -262,29 +437,165 @@ fn sidebar_tab(
         points.into_iter().map(|point| center + point).collect(),
         egui::Stroke::new(1.0_f32, accent),
     ));
+    if unapplied {
+        let dot = egui::pos2(response.rect.right() - 10.0, response.rect.center().y);
+        ui.painter()
+            .circle_filled(dot, 3.5, ui.visuals().warn_fg_color);
+    }
+    let response = if unapplied {
+        response.on_hover_text("Changes in this section are not applied yet")
+    } else {
+        response
+    };
     response.clicked()
 }
 
-fn sidebar_sections<T: Copy + Eq + std::hash::Hash>(
+/// A section's two letters on a collapsed sidebar.
+fn rail_label(label: &str) -> String {
+    match label {
+        "Map column values" => "Mp",
+        "Cast column values" => "Cs",
+        "Values over time" => "Vt",
+        "Match readings" => "Mr",
+        "Highlights" => "Hl",
+        "History" => "Hi",
+        "Reference lines" => "Rl",
+        "Canvas" => "Cv",
+        "Components" => "Cp",
+        "Plots and layout" => "Pl",
+        _ => return label.chars().take(2).collect(),
+    }
+    .to_owned()
+}
+
+/// A collapsed sidebar's sections: a small button for each, in its colour,
+/// with two letters and its name on hover, and the dot of changes not yet
+/// applied. Returns the section clicked, to open the sidebar at.
+fn section_rail<T: Copy>(
+    ui: &mut egui::Ui,
+    sections: &[(T, &'static str, SidebarTabColor)],
+    unapplied: impl Fn(T) -> bool,
+) -> Option<T> {
+    let mut chosen = None;
+    ui.add_space(6.0);
+    ui.spacing_mut().item_spacing.y = 3.0;
+    for &(section, label, color) in sections {
+        let (inactive, _, accent) = tab_palette(ui.visuals().dark_mode, color);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(SIDEBAR_BUTTON_WIDTH, 21.0), egui::Sense::click());
+        let fill = Color32::from_rgb(inactive.0, inactive.1, inactive.2);
+        let text = Color32::from_rgb(accent.0, accent.1, accent.2);
+        let painter = ui.painter();
+        painter.rect_filled(rect, 3.0, fill);
+        if response.hovered() {
+            painter.rect_stroke(
+                rect,
+                3.0,
+                egui::Stroke::new(1.0_f32, text),
+                egui::StrokeKind::Inside,
+            );
+        }
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            rail_label(label),
+            egui::FontId::proportional(9.5),
+            text,
+        );
+        if unapplied(section) {
+            painter.circle_filled(
+                rect.right_top() + egui::vec2(-3.0, 3.0),
+                2.5,
+                ui.visuals().warn_fg_color,
+            );
+        }
+        if response.on_hover_text(label).clicked() {
+            chosen = Some(section);
+        }
+    }
+    chosen
+}
+
+/// A section's header clicked: open it and close the others, or with
+/// `several` (Ctrl or Cmd held) open it beside them; close it if open.
+fn toggle_section<T: Copy + PartialEq>(
+    expanded: &mut Option<T>,
+    kept: &mut Vec<T>,
+    section: T,
+    several: bool,
+) {
+    let open = *expanded == Some(section) || kept.contains(&section);
+    match (open, several) {
+        (false, true) => {
+            if let Some(current) = expanded.replace(section) {
+                if !kept.contains(&current) {
+                    kept.push(current);
+                }
+            }
+        }
+        (false, false) => {
+            *expanded = Some(section);
+            kept.clear();
+        }
+        (true, _) => {
+            kept.retain(|&kept| kept != section);
+            if *expanded == Some(section) {
+                *expanded = kept.pop();
+            }
+        }
+    }
+}
+
+/// The sections of a sidebar, each under its header, with the group
+/// headings between them. A click opens a section and closes the others;
+/// Ctrl-click (Cmd-click on a Mac) opens or closes one and leaves the rest.
+/// `expanded` is the section opened last; the others kept open are in the
+/// sidebar's memory.
+fn sidebar_sections<T: Copy + Eq + std::hash::Hash + Send + Sync + 'static>(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
     expanded: &mut Option<T>,
-    sections: impl IntoIterator<Item = (T, &'static str, SidebarTabColor)>,
+    sections: impl IntoIterator<Item = impl Into<SidebarSection<T>>>,
     mut body: impl FnMut(&mut egui::Ui, T),
 ) {
     let width = ui.available_width();
+    let id = egui::Id::new(id);
+    let kept_id = id.with("kept_open");
+    let mut kept: Vec<T> = ui.data(|data| data.get_temp(kept_id).unwrap_or_default());
     egui::ScrollArea::vertical().id_salt(id).show(ui, |ui| {
-        for (section, label, color) in sections {
-            let open = *expanded == Some(section);
-            if sidebar_tab(ui, width, label, open, color) {
-                *expanded = (!open).then_some(section);
+        let mut group = None;
+        for header in sections {
+            let header = header.into();
+            if header.group.is_some() && header.group != group {
+                group = header.group;
+                ui.add_space(if ui.min_rect().height() > 0.0 {
+                    6.0
+                } else {
+                    0.0
+                });
+                ui.label(
+                    egui::RichText::new(header.group.unwrap_or_default().to_uppercase())
+                        .small()
+                        .weak(),
+                );
             }
-            if *expanded == Some(section) {
+            let section = header.id;
+            let open = *expanded == Some(section) || kept.contains(&section);
+            let label = match &header.note {
+                Some(note) => format!("{} · {note}", header.label),
+                None => header.label.to_owned(),
+            };
+            if sidebar_tab(ui, width, &label, open, header.color, header.unapplied) {
+                let several = ui.input(|input| input.modifiers.command);
+                toggle_section(expanded, &mut kept, section, several);
+            }
+            if *expanded == Some(section) || kept.contains(&section) {
                 ui.push_id(section, |ui| body(ui, section));
                 ui.add_space(4.0);
             }
         }
     });
+    ui.data_mut(|data| data.insert_temp(kept_id, kept));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -555,6 +866,8 @@ struct Desktop {
     /// The running app's words, and its menus, tabs and windows.
     words: AppWords,
     extension: Option<Box<dyn Extension>>,
+    /// Whether the sidebars' widths changed since the settings were saved.
+    sidebars_changed: bool,
     scan_progress: Option<Receiver<ingest::ScanProgress>>,
     scan_cancellation: Option<Arc<ingest::ScanCancellation>>,
     /// Set by a running scan that asks which processors to use.
@@ -650,8 +963,6 @@ struct Desktop {
     operation_started: Option<(String, std::time::Instant)>,
     operation_log: VecDeque<String>,
     query_job: Option<Arc<records::ReadCancellation>>,
-    left_sidebar_open: bool,
-    right_sidebar_open: bool,
     plot_section: Option<plot_controls::Section>,
     plot_controls: BTreeMap<u64, plot_controls::Controls>,
     plot_display: plot_display::PlotDisplay,
@@ -766,6 +1077,7 @@ impl Default for Desktop {
         Self {
             words: AppWords::default(),
             extension: None,
+            sidebars_changed: false,
             scan_progress: None,
             scan_cancellation: None,
             processor_choice: Arc::default(),
@@ -843,8 +1155,6 @@ impl Default for Desktop {
             operation_started: None,
             operation_log: VecDeque::new(),
             query_job: None,
-            left_sidebar_open: true,
-            right_sidebar_open: true,
             plot_section: None,
             plot_controls: BTreeMap::new(),
             plot_display: plot_display::PlotDisplay::default(),
@@ -1727,6 +2037,10 @@ fn browsable_path_input(
 impl eframe::App for Desktop {
     /// A local model's server stops with the app.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // The sidebars as left, for next time.
+        if self.sidebars_changed {
+            let _ = self.app_settings.save();
+        }
         self.local_models = Default::default();
     }
 

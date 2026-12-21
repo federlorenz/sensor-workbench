@@ -122,35 +122,50 @@ impl Section {
         })
     }
 
-    const TABS: [(Self, &'static str, SidebarTabColor); 15] = [
-        (Self::Columns, "Columns", SidebarTabColor::Green),
-        (Self::AddColumn, "Add column", SidebarTabColor::Teal),
-        (Self::MapValues, "Map column values", SidebarTabColor::Amber),
-        (
-            Self::CalculateValues,
-            "Calculate column values",
-            SidebarTabColor::Blue,
-        ),
-        (
-            Self::CastValues,
-            "Cast column values",
-            SidebarTabColor::Green,
-        ),
-        (
-            Self::WindowValues,
-            "Values over time",
-            SidebarTabColor::Purple,
-        ),
-        (Self::JoinTable, "Join table", SidebarTabColor::Amber),
-        (Self::MatchReadings, "Match readings", SidebarTabColor::Teal),
-        (Self::Aggregate, "Aggregate", SidebarTabColor::Teal),
-        (Self::Filters, "Filters", SidebarTabColor::Purple),
-        (Self::Sort, "Sort", SidebarTabColor::Amber),
-        (Self::Highlights, "Highlights", SidebarTabColor::Green),
-        (Self::Info, "Info", SidebarTabColor::Blue),
-        (Self::Assistant, "Assistant", SidebarTabColor::Purple),
-        (Self::History, "History", SidebarTabColor::Blue),
-    ];
+    /// The sections in order, each coloured by its group (see [`Self::group`]).
+    const TABS: [(Self, &'static str, SidebarTabColor); 15] = {
+        use SidebarTabColor::*;
+        [
+            (Self::Columns, "Columns", Teal),
+            (Self::AddColumn, "Add column", Teal),
+            (Self::MapValues, "Map column values", Teal),
+            (Self::CalculateValues, "Calculate column values", Teal),
+            (Self::CastValues, "Cast column values", Teal),
+            (Self::WindowValues, "Values over time", Purple),
+            (Self::JoinTable, "Join table", Purple),
+            (Self::MatchReadings, "Match readings", Purple),
+            (Self::Aggregate, "Aggregate", Amber),
+            (Self::Filters, "Filters", Amber),
+            (Self::Sort, "Sort", Amber),
+            (Self::Highlights, "Highlights", Green),
+            (Self::Info, "Info", Green),
+            (Self::Assistant, "Assistant", Blue),
+            (Self::History, "History", Blue),
+        ]
+    };
+
+    /// The group the section is listed under.
+    fn group(self) -> &'static str {
+        match self {
+            Self::Columns
+            | Self::AddColumn
+            | Self::MapValues
+            | Self::CalculateValues
+            | Self::CastValues => "Columns",
+            Self::WindowValues | Self::JoinTable | Self::MatchReadings => {
+                "Over time and other tables"
+            }
+            Self::Aggregate | Self::Filters | Self::Sort => "Rows",
+            Self::Highlights | Self::Info => "Look",
+            Self::Assistant | Self::History => "Steps",
+        }
+    }
+}
+
+/// The table sections' names, in order.
+#[cfg(test)]
+pub(super) fn section_labels() -> [&'static str; 15] {
+    Section::TABS.map(|tab| tab.1)
 }
 
 #[derive(Default)]
@@ -252,6 +267,9 @@ struct HighlightForm {
 struct Drafts {
     column_order: Vec<String>,
     columns: BTreeSet<String>,
+    /// The Columns section's search: only matching columns are listed.
+    #[serde(skip)]
+    column_search: String,
     filter_field: String,
     #[serde(skip)]
     filter_kind: Option<FieldKind>,
@@ -1291,6 +1309,16 @@ impl Desktop {
         }
     }
 
+    /// The collapsed left sidebar beside a view: a button for each table
+    /// section. Returns whether one was chosen, to open the sidebar at.
+    pub(super) fn table_rail(&mut self, ui: &mut egui::Ui) -> bool {
+        let chosen = super::section_rail(ui, &Section::TABS, |_| false);
+        if chosen.is_some() {
+            self.table_controls.section = chosen;
+        }
+        chosen.is_some()
+    }
+
     pub(super) fn table_sidebar(&mut self, ui: &mut egui::Ui) {
         let local_status = self.local_status();
         let Some(state) = self.active_table_state() else {
@@ -1399,67 +1427,138 @@ impl Desktop {
         if basis != settings.time_basis {
             action = Some(Action::Edit(TableEdit::TimeBasis { basis }));
         }
+        // What each section holds: how many of the applied steps it made,
+        // the columns shown of those there are, and the steps applied.
+        let mut steps = std::collections::HashMap::<Section, usize>::new();
+        for index in 0..history.cursor() {
+            if let Some(section) = history
+                .context(index)
+                .and_then(|context| Section::of(context.section))
+            {
+                *steps.entry(section).or_default() += 1;
+            }
+        }
+        let headers = Section::TABS.map(|tab| {
+            let section = tab.0;
+            let note = match section {
+                Section::Columns => Some(format!(
+                    "{} of {}",
+                    column_options.selected.len(),
+                    fields.len()
+                )),
+                Section::History if history.cursor() < history.edits().len() => {
+                    Some(format!("{} of {}", history.cursor(), history.edits().len()))
+                }
+                Section::History => super::count_note(history.cursor()),
+                _ => super::count_note(steps.get(&section).copied().unwrap_or(0)),
+            };
+            super::SidebarSection::from(tab)
+                .note(note)
+                .group(section.group())
+        });
         sidebar_sections(
             ui,
             ("table_sections", view),
             &mut expanded,
-            Section::TABS,
+            headers,
             |ui, section| match section {
                 Section::Columns => {
-                    if ui.button("Select all").clicked() {
-                        controls.columns = fields.iter().cloned().collect();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut controls.column_search)
+                            .hint_text("Search columns")
+                            .desired_width(ui.available_width() - 8.0),
+                    );
+                    let search = controls.column_search.trim().to_lowercase();
+                    // The columns listed: all, or those matching the search.
+                    let listed: Vec<usize> = (0..controls.column_order.len())
+                        .filter(|&index| {
+                            let field = &controls.column_order[index];
+                            super::column_matches(&search, field, heading(field))
+                        })
+                        .collect();
+                    let (all, none) = if search.is_empty() {
+                        ("Select all", "Select none")
+                    } else {
+                        ("Select matches", "Clear matches")
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(all).clicked() {
+                            for &index in &listed {
+                                controls
+                                    .columns
+                                    .insert(controls.column_order[index].clone());
+                            }
+                        }
+                        if ui.button(none).clicked() {
+                            for &index in &listed {
+                                controls.columns.remove(&controls.column_order[index]);
+                            }
+                        }
+                    });
+                    if listed.is_empty() {
+                        ui.weak("No column matches.");
                     }
-                    if ui.button("Select none").clicked() {
-                        controls.columns.clear();
-                    }
-                    let mut swap = None;
-                    let count = controls.column_order.len();
+                    let mut moved = None;
                     let row_height = ui.spacing().interact_size.y;
                     egui::ScrollArea::vertical()
                         .id_salt("table_column_choices")
-                        .max_height(155.0)
-                        .show_rows(ui, row_height, count, |ui, range| {
+                        .max_height(260.0)
+                        .show_rows(ui, row_height, listed.len(), |ui, range| {
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            for index in range {
+                            for &index in &listed[range] {
                                 let field = &controls.column_order[index];
-                                ui.push_id(field, |ui| {
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add_enabled(index > 0, egui::Button::new("Up").small())
-                                            .on_hover_text("Move column up")
-                                            .clicked()
-                                        {
-                                            swap = Some((index, index - 1));
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                index + 1 < count,
-                                                egui::Button::new("Down").small(),
+                                let row = ui
+                                    .push_id(field, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.dnd_drag_source(
+                                                ui.id().with("drag"),
+                                                index,
+                                                drag_handle,
                                             )
-                                            .on_hover_text("Move column down")
-                                            .clicked()
-                                        {
-                                            swap = Some((index, index + 1));
-                                        }
-                                        let mut selected = controls.columns.contains(field);
-                                        let label = heading(field);
-                                        if ui
-                                            .checkbox(&mut selected, label)
-                                            .on_hover_text(label)
-                                            .changed()
-                                        {
-                                            if selected {
-                                                controls.columns.insert(field.clone());
-                                            } else {
-                                                controls.columns.remove(field);
+                                            .response
+                                            .on_hover_text("Drag to move the column");
+                                            let mut selected = controls.columns.contains(field);
+                                            let label = heading(field);
+                                            if ui
+                                                .checkbox(&mut selected, label)
+                                                .on_hover_text(label)
+                                                .changed()
+                                            {
+                                                if selected {
+                                                    controls.columns.insert(field.clone());
+                                                } else {
+                                                    controls.columns.remove(field);
+                                                }
                                             }
-                                        }
+                                        })
+                                        .response
                                     })
-                                });
+                                    .inner;
+                                // Where a dragged column would go: a line at
+                                // this row's top when it moves up, its
+                                // bottom when it moves down.
+                                if let Some(from) = row.dnd_hover_payload::<usize>() {
+                                    let y = if *from > index {
+                                        row.rect.top()
+                                    } else {
+                                        row.rect.bottom()
+                                    };
+                                    ui.painter().hline(
+                                        row.rect.x_range(),
+                                        y,
+                                        egui::Stroke::new(
+                                            2.0_f32,
+                                            ui.visuals().selection.stroke.color,
+                                        ),
+                                    );
+                                }
+                                if let Some(from) = row.dnd_release_payload::<usize>() {
+                                    moved = Some((*from, index));
+                                }
                             }
                         });
-                    if let Some((from, to)) = swap {
-                        controls.column_order.swap(from, to);
+                    if let Some((from, to)) = moved {
+                        move_item(&mut controls.column_order, from, to);
                     }
                     if ui
                         .add_enabled(
@@ -2487,7 +2586,11 @@ fn column_picker<'a>(
             heading(current)
         })
         .show_ui(ui, |ui| {
+            let search = super::column_search(ui, id);
             for field in fields {
+                if !super::column_matches(&search, field, heading(field)) {
+                    continue;
+                }
                 let selected = current == field;
                 if ui.selectable_label(selected, heading(field)).clicked() && !selected {
                     current.clone_from(field);
@@ -2496,6 +2599,36 @@ fn column_picker<'a>(
             }
         });
     changed
+}
+
+/// The handle a column is dragged by: three short lines.
+fn drag_handle(ui: &mut egui::Ui) {
+    let size = egui::vec2(12.0, ui.spacing().interact_size.y);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let color = if response.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    for offset in [-4.0, 0.0, 4.0] {
+        let y = rect.center().y + offset;
+        ui.painter().hline(
+            rect.left() + 1.0..=rect.right() - 1.0,
+            y,
+            egui::Stroke::new(1.5_f32, color),
+        );
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+}
+
+/// Move the item at `from` to `to`, shifting those between.
+pub(super) fn move_item<T>(items: &mut Vec<T>, from: usize, to: usize) {
+    if from < items.len() && to < items.len() && from != to {
+        let item = items.remove(from);
+        items.insert(to, item);
+    }
 }
 
 fn filter_label(filter: &OwnedFilter) -> String {

@@ -4,7 +4,9 @@ Every view can also be shown as a plot: use the display icon beside **Undo** and
 
 ## Making a plot
 
-The right sidebar sets up the plot, one section at a time, whether the table or the plot is shown: with the table shown, set the plot up and press **Show plot** at the top of the sidebar to see it. Each section has its own **Apply**, and each applied section is a step, so **Undo** reaches it and a saved view keeps it.
+The right sidebar sets up the plot, one section at a time, whether the table or the plot is shown: with the table shown, set the plot up and press **Show plot** at the top of the sidebar to see it. Each section has its own **Apply**, and each applied section is a step, so **Undo** reaches it and a saved view keeps it. A section with changes not yet applied has a dot on its header, and the bar at the bottom of the sidebar lists it until you apply or discard them.
+
+Lists of columns, here and in the table's sections, start with a search field: type part of a name to narrow a long list.
 
 1. **General**: the plot type, and its axes: the X and Y columns, or the columns each type asks for. A section that can't draw says what is missing, such as "Select a datetime X column".
 2. **Grouping**: columns whose values give each group its own colour and legend entry, such as `site`. Several columns give one group per combination.
@@ -26,7 +28,8 @@ The right sidebar sets up the plot, one section at a time, whether the table or 
 - **Components**: what the plot type draws beyond its basic marks: bands around lines, fitted lines and agreement statistics, histogram bins and views, error bars, box outliers and violins, event windows, and a map's marks, overlays and background.
 - **Panel**: split the plot into panels. See **Panels and combined figures**.
 - **Style**: how every part looks: fonts, sizes and colours of text, axis titles and tick labels, number and date formats, the palette, each series' colour, line, marker and legend name, and the parts of each plot type.
-- **History**: the view's steps, shared with the left sidebar.
+
+The view's steps, table and plot alike, are in **History** in the left sidebar.
 
 ## Axis limits
 

@@ -188,12 +188,18 @@ demo's views or how plots are drawn, draw them again with
    Linux, `~/Library/Application Support/Sensor Workbench` on macOS,
    `%APPDATA%\Sensor Workbench` on Windows, or the file named by
    `SENSOR_WORKBENCH_SETTINGS`). The right sidebar shows the
-   **General**, **Grouping**, **Axes**, **Reference lines**, **Legend**, **Visual**, **Canvas**, **Components**, **Panel**, **Style**, and **History**
-   sections, in **Table** mode as well as **Plot** mode; with the table shown,
+   **General** and **Grouping** (What is plotted), **Axes**, **Reference
+   lines** and **Legend** (Axes and legend), and **Visual**, **Canvas**,
+   **Components**, **Panel** and **Style** (Look) sections, in **Table** mode
+   as well as **Plot** mode; with the table shown,
    **Show plot** at its top switches to the plot. Use **General** to choose a plot type and
    axes from the active view's columns. Use **Grouping** to select any of
    those columns. Use **Apply** in each plot section to commit its settings.
-   Both sidebars show the same **History** and share **Undo** and **Redo**.
+   **History**, **Undo** and **Redo** are the view's, table and plot steps
+   alike, in the left sidebar. A plot section whose inputs differ from what
+   is applied has a dot on its header; the bar at the bottom of the sidebar
+   lists them, each button opening its section to apply it there with its
+   own checks, and **Discard** puts them back as applied.
    **Export steps…** under **History** saves the view's applied table and
    plot steps, in order, as a JSON steps file, with each step's sidebar
    section and view (`contexts`); undone steps and sidebar inputs are left
@@ -593,8 +599,10 @@ demo's views or how plots are drawn, draw them again with
    duplicated by **Duplicate tab**, and is not changed by later edits to
    the view. **Refresh** on a plot copies the steps of the open view of the
    same name again, to pick up its changes; apply to keep them.
-   A figure has its own sections in the right sidebar, each with its own
-   Apply and a step in **History**:
+   A figure has its own sections, each with its own Apply and a step in
+   **History**: **Plots and layout** and **History** in the left sidebar,
+   and the look (**Options**, **Legend**, **Visual**, **Canvas**, **Style**
+   and **Export**) in the right one, each side keeping its own open section:
    - **Plots and layout**: **Columns** (**Automatic**, the columns whose
      cells come closest to Matplotlib's 4:3, or **Fixed**), and the plots in
      the order they fill the grid, left to right and then down, as
@@ -833,8 +841,13 @@ demo's views or how plots are drawn, draw them again with
    Only visible rows are rendered, using 18-point rows.
    Use **Columns**, **Filters**, and **Sort** in the table's left sidebar to configure
    the view. The column selector in a Simplified Table lists only columns in
-   that preset. Use the **Up** and **Down** buttons in **Columns**, then **Apply columns**,
-   to change their order. In **Filters**, choose one of the displayed columns.
+   that preset. Drag a column by its handle in **Columns**, then press **Apply
+   columns**, to change their order; the search box lists only the columns
+   whose name, or name as shown (Datetime for `timestamp`), contains its
+   text, and **Select matches** and **Clear matches** tick or untick those.
+   Every drop-down list of columns (filters, sort, the other steps' column
+   choices, the plot's axes and grouping, **Insert column**) starts with a
+   search field, empty and focused each time it opens. In **Filters**, choose one of the displayed columns.
    Text categories load automatically from the rows currently in the table.
    You can also match text with a regular expression or set inclusive numerical
    or datetime bounds in the selected column's clock. Datetime filters accept time-of-day bounds, and
@@ -875,7 +888,7 @@ demo's views or how plots are drawn, draw them again with
    change after undoing replaces the next undone step: go back to step 7,
    change it, and the change becomes step 7 while steps 8 onwards stay, to
    be redone on top of it. With **Insert step** ticked (under **History** on
-   either sidebar; one setting for both) the change is inserted as step 7
+   the left sidebar) the change is inserted as step 7
    instead, and the old step 7 stays as step 8. The hint below the box, and
    the status bar after applying, say which happened.
    **Redo** redoes the next step and **Redo all** redoes them in order to
@@ -883,7 +896,7 @@ demo's views or how plots are drawn, draw them again with
    steps before it, as importing steps checks them, with a calculation's
    result type worked out again; a step that no longer fits (such as a sort
    by a column an inserted aggregation removed) is not applied, and redoing
-   stops there. That step is shown in red in **History** on both sidebars
+   stops there. That step is shown in red in **History**
    with the reason, **Redo** and **Redo all** are unavailable and their
    tooltips give the reason, and the status bar repeats it. The step stays
    in the history: once a later change makes it fit again (say, a
@@ -1198,7 +1211,15 @@ it are kept as written and listed under **Needs attention**.
 The **New** icon in the left sidebar opens a Full View, Simplified View,
 Sources View, or Coverages View. Click a view tab to activate it, or **×**
 to close it. Click a sidebar section header to expand its controls and
-collapse the other section. Click the expanded header to close it.
+collapse the other sections; click an expanded header to close it.
+Ctrl-click (Cmd-click on macOS) a header to open or close that section
+alone, leaving the others open. Table sections are listed under **Columns**,
+**Over time and other tables**, **Rows**, **Look** and **Steps**, each
+group in its own colour. A header says what the section holds: the columns
+shown (**Columns · 12 of 40**), the plot type (**General · Line**), the
+grouping columns, a figure's plots, the steps applied (**History · 5**, or
+**5 of 7** with undone steps), or how many applied steps the section made
+(**Filters · 2**).
 The Sources sidebar has
 **Summary**, **Delete sources**, **Add column**, and **Map column values**.
 **Summary** describes the whole dataset, regardless of the table's filters:
@@ -1249,7 +1270,15 @@ the whole value, `(?i)` to ignore case); missing values never match. Set a value
 either keep or set the value for other sources. The operation evaluates all
 sources against their original values, regardless of the table filters.
 Drag either sidebar's inner edge to resize it. The arrow at the top of each
-sidebar collapses it and reopens it at its previous width when space allows.
+sidebar collapses it and reopens it at its previous width when space allows;
+**Ctrl+B** does so for the left sidebar and **Ctrl+Shift+B** for the right
+one (Cmd on macOS). A collapsed sidebar beside a view or figure shows a
+button for each of its sections, with two letters, its name on hover and the
+dot of unapplied changes; a click opens the sidebar at that section. The
+widths and open state are kept in `settings.toml` (under `[sidebars]`):
+saved when a sidebar opens or closes, and on quitting after a resize. The
+left sidebar starts 260 points wide and the right one 325. The right
+sidebar shows only beside a view or a combined figure.
 **Activity** controls the scan and operation log.
 Older table views display imported
 records without applying historical analysis settings.

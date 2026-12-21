@@ -11,7 +11,7 @@ Large tables stay fast: only the rows on screen are read, and the view is prepar
 
 The left sidebar's sections each change the table and record a step when you press **Apply**:
 
-- **Columns**: tick the columns to show, and use **Up** and **Down** to order them.
+- **Columns**: tick the columns to show, and drag a column by its handle to move it. Type in the search box to list only the columns whose names match; **Select all** and **Select none** then become **Select matches** and **Clear matches**.
 - **Add column**: an empty text, number, true/false, datetime or duration column, to fill with **Map column values**.
 - **Map column values**: set a column's values where conditions hold, such as `period = evening` where the hour is from 17 to 22.
 - **Calculate column values**: a new column from an expression over the others. See **Calculated columns**.

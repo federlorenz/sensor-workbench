@@ -48,6 +48,29 @@ pub(super) enum FigureSection {
 }
 
 impl FigureSection {
+    /// The left sidebar's sections.
+    pub(super) const LAYOUT_TABS: [(Self, &'static str, SidebarTabColor); 2] = [
+        (Self::Parts, "Plots and layout", SidebarTabColor::Teal),
+        (Self::History, "History", SidebarTabColor::Blue),
+    ];
+    /// The right sidebar's sections: the figure's look.
+    pub(super) const LOOK_TABS: [(Self, &'static str, SidebarTabColor); 6] = {
+        use SidebarTabColor::*;
+        [
+            (Self::Options, "Options", Purple),
+            (Self::Legend, "Legend", Green),
+            (Self::Visual, "Visual", Purple),
+            (Self::Canvas, "Canvas", Purple),
+            (Self::Style, "Style", Purple),
+            (Self::Export, "Export", Amber),
+        ]
+    };
+
+    /// Whether the section is in the left sidebar.
+    pub(super) fn is_layout(self) -> bool {
+        matches!(self, Self::Parts | Self::History)
+    }
+
     fn of(edit: &FigureEdit) -> Self {
         match edit {
             FigureEdit::Parts { .. } => Self::Parts,
@@ -71,6 +94,34 @@ struct FigureControls {
 }
 
 impl FigureControls {
+    /// Whether `section`'s inputs differ from the settings applied.
+    fn unapplied(&self, section: FigureSection) -> bool {
+        let (draft, applied) = (&self.draft, &self.applied);
+        match section {
+            FigureSection::Parts => draft.parts != applied.parts,
+            FigureSection::Options => draft.options != applied.options,
+            FigureSection::Legend => draft.legend != applied.legend,
+            FigureSection::Visual => draft.visual != applied.visual,
+            FigureSection::Canvas => draft.canvas != applied.canvas,
+            FigureSection::Style => draft.style != applied.style,
+            FigureSection::Export | FigureSection::History => false,
+        }
+    }
+
+    /// Put `section`'s inputs back as applied.
+    fn discard(&mut self, section: FigureSection) {
+        let (draft, applied) = (&mut self.draft, &self.applied);
+        match section {
+            FigureSection::Parts => draft.parts.clone_from(&applied.parts),
+            FigureSection::Options => draft.options.clone_from(&applied.options),
+            FigureSection::Legend => draft.legend.clone_from(&applied.legend),
+            FigureSection::Visual => draft.visual.clone_from(&applied.visual),
+            FigureSection::Canvas => draft.canvas.clone_from(&applied.canvas),
+            FigureSection::Style => draft.style.clone_from(&applied.style),
+            FigureSection::Export | FigureSection::History => {}
+        }
+    }
+
     fn new(settings: FigureSettings) -> Self {
         Self {
             draft: settings.clone(),
@@ -176,10 +227,26 @@ impl Drop for Pending {
     }
 }
 
+impl Figures {
+    /// Open `section` in the sidebar that has it: plots and layout and the
+    /// history on the left, the look on the right.
+    pub(super) fn open_section(&mut self, section: FigureSection) {
+        if section.is_layout() {
+            self.layout_section = Some(section);
+        } else {
+            self.section = Some(section);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Figures {
     controls: BTreeMap<u64, FigureControls>,
+    /// The open section of the right sidebar: the figure's look.
     pub(super) section: Option<FigureSection>,
+    /// The open section of the left sidebar: its plots and layout, and its
+    /// history.
+    pub(super) layout_section: Option<FigureSection>,
     pub(super) dialog: Option<CombineDialog>,
     view: Option<u64>,
     cache: Vec<CachedPart>,
@@ -598,7 +665,7 @@ impl Desktop {
             .map(|(_, name, _)| name)
             .unwrap_or_default();
         self.activate_view();
-        self.figures.section = Some(FigureSection::Parts);
+        self.figures.open_section(FigureSection::Parts);
         self.status = format!("Combined {count} plots as “{name}”.");
         self.error = false;
         Ok(())
@@ -679,7 +746,12 @@ impl Desktop {
         }
         if let Some(edit) = &shown {
             edit.apply(draft);
-            self.figures.section = Some(FigureSection::of(edit));
+            let section = FigureSection::of(edit);
+            if section.is_layout() {
+                self.figures.layout_section = Some(section);
+            } else {
+                self.figures.section = Some(section);
+            }
         }
         controls.refresh_problem = None;
         Ok(())
@@ -835,9 +907,28 @@ impl Desktop {
     }
 
     /// The figure's settings in sections, and its history.
+    /// A collapsed sidebar beside a figure: a button for each of its
+    /// sections there. Returns whether one was chosen, to open the sidebar at.
+    pub(super) fn figure_rail(&mut self, ui: &mut egui::Ui, look: bool) -> bool {
+        let sections: &[(FigureSection, &'static str, SidebarTabColor)] = if look {
+            &FigureSection::LOOK_TABS
+        } else {
+            &FigureSection::LAYOUT_TABS
+        };
+        let controls = self
+            .figure_view()
+            .and_then(|view| self.figures.controls.get(&view));
+        let chosen = super::section_rail(ui, sections, |section| {
+            controls.is_some_and(|controls| controls.unapplied(section))
+        });
+        if let Some(section) = chosen {
+            self.figures.open_section(section);
+        }
+        chosen.is_some()
+    }
+
     pub(super) fn figure_sidebar(&mut self, ui: &mut egui::Ui, with_settings: bool) {
         use FigureSection::*;
-        use SidebarTabColor::*;
         let Some(view) = self.figure_view() else {
             return;
         };
@@ -889,19 +980,12 @@ impl Desktop {
         let mut action = None;
         let mut steps = None;
         let mut export_format = None;
-        let sections: Vec<(FigureSection, &'static str, SidebarTabColor)> = if with_settings {
-            vec![
-                (Parts, "Plots and layout", Teal),
-                (Options, "Options", Purple),
-                (Legend, "Legend", Amber),
-                (Visual, "Visual", Blue),
-                (Canvas, "Canvas", Green),
-                (Style, "Style", Purple),
-                (Export, "Export", Teal),
-                (History, "History", Amber),
-            ]
+        // The left sidebar has the figure's plots and layout and its
+        // history; the right one its look.
+        let sections: &[(FigureSection, &'static str, SidebarTabColor)] = if with_settings {
+            &FigureSection::LOOK_TABS
         } else {
-            vec![(History, "History", Amber)]
+            &FigureSection::LAYOUT_TABS
         };
         let doc_views: Vec<(String, Option<Vec<TableEdit>>, TableLayout)> = self
             .document
@@ -921,11 +1005,55 @@ impl Desktop {
                     .collect()
             })
             .unwrap_or_default();
+        // What each section holds, and the changes not yet applied.
+        let unapplied: Vec<(FigureSection, &str)> = sections
+            .iter()
+            .filter(|(section, ..)| controls.unapplied(*section))
+            .map(|&(section, label, _)| (section, label))
+            .collect();
+        let expanded = if with_settings {
+            &mut figures.section
+        } else {
+            &mut figures.layout_section
+        };
+        let side = if with_settings {
+            "figure look"
+        } else {
+            "figure layout"
+        };
+        let (open, discard) = super::unapplied_bar(ui, side, &unapplied);
+        if open.is_some() {
+            *expanded = open;
+        }
+        if discard {
+            for (section, _) in &unapplied {
+                controls.discard(*section);
+            }
+        }
+        let headers: Vec<super::SidebarSection<FigureSection>> = sections
+            .iter()
+            .copied()
+            .map(|tab| {
+                let section = tab.0;
+                let note = match section {
+                    Parts => super::count_note(controls.applied.parts.part_count())
+                        .map(|count| format!("{count} plots")),
+                    History if history.cursor() < history.edits().len() => {
+                        Some(format!("{} of {}", history.cursor(), history.edits().len()))
+                    }
+                    History => super::count_note(history.cursor()),
+                    _ => None,
+                };
+                super::SidebarSection::from(tab)
+                    .note(note)
+                    .unapplied(controls.unapplied(section))
+            })
+            .collect();
         sidebar_sections(
             ui,
             ("figure_sections", view, with_settings),
-            &mut figures.section,
-            sections,
+            expanded,
+            headers,
             |ui, section| match section {
                 Parts => {
                     let parts = &mut controls.draft.parts;
@@ -1836,6 +1964,17 @@ fn figure_history(ui: &mut egui::Ui, history: &FigureHistory, idle: bool) -> Opt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn figure_sections_with_changes_not_applied_are_found_and_discarded() {
+        let mut controls = FigureControls::new(FigureSettings::default());
+        controls.draft.canvas.major_grid = !controls.draft.canvas.major_grid;
+        assert!(controls.unapplied(FigureSection::Canvas));
+        assert!(!controls.unapplied(FigureSection::Parts));
+        assert!(!controls.unapplied(FigureSection::History));
+        controls.discard(FigureSection::Canvas);
+        assert!(controls.draft == controls.applied);
+    }
     use super::*;
     use crate::{
         combined::{FigureOptions, FigureParts},

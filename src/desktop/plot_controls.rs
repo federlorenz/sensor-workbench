@@ -3,7 +3,7 @@ use super::{
     plot_display::PlotDisplay,
     plot_render::ExportFormat,
     sidebar_sections,
-    table_controls::{heading, history_buttons, show_history, steps_buttons, Action},
+    table_controls::{heading, Action},
     Desktop, SidebarTabColor,
 };
 use crate::map_tiles::TileSource;
@@ -45,7 +45,6 @@ pub(super) enum Section {
     Components,
     Panel,
     Style,
-    History,
 }
 
 fn legend_controls(ui: &mut egui::Ui, legend: &mut PlotLegend) {
@@ -156,7 +155,69 @@ impl Section {
     }
 }
 
+impl Section {
+    /// The sections in order, each coloured by its group (see [`Self::group`]).
+    pub(super) const TABS: [(Self, &'static str, SidebarTabColor); 10] = {
+        use SidebarTabColor::*;
+        [
+            (Self::General, "General", Teal),
+            (Self::Grouping, "Grouping", Teal),
+            (Self::Axes, "Axes", Green),
+            (Self::References, "Reference lines", Green),
+            (Self::Legend, "Legend", Green),
+            (Self::Visual, "Visual", Purple),
+            (Self::Canvas, "Canvas", Purple),
+            (Self::Components, "Components", Purple),
+            (Self::Panel, "Panel", Purple),
+            (Self::Style, "Style", Purple),
+        ]
+    };
+
+    /// The group the section is listed under.
+    pub(super) fn group(self) -> &'static str {
+        match self {
+            Self::General | Self::Grouping => "What is plotted",
+            Self::Axes | Self::References | Self::Legend => "Axes and legend",
+            Self::Visual | Self::Canvas | Self::Components | Self::Panel | Self::Style => "Look",
+        }
+    }
+}
+
 impl Controls {
+    /// Whether `section`'s inputs differ from the settings applied.
+    pub(super) fn unapplied(&self, section: Section) -> bool {
+        let (draft, applied) = (&self.draft, &self.applied);
+        match section {
+            Section::General => draft.general != applied.general,
+            Section::Grouping => draft.groups != applied.groups,
+            Section::Axes => draft.axes != applied.axes,
+            Section::References => draft.references != applied.references,
+            Section::Legend => draft.legend != applied.legend,
+            Section::Visual => draft.visual != applied.visual,
+            Section::Canvas => draft.canvas != applied.canvas,
+            Section::Components => draft.components != applied.components,
+            Section::Panel => draft.panel != applied.panel,
+            Section::Style => draft.style != applied.style,
+        }
+    }
+
+    /// Put `section`'s inputs back as applied.
+    pub(super) fn discard(&mut self, section: Section) {
+        let (draft, applied) = (&mut self.draft, &self.applied);
+        match section {
+            Section::General => draft.general.clone_from(&applied.general),
+            Section::Grouping => draft.groups.clone_from(&applied.groups),
+            Section::Axes => draft.axes.clone_from(&applied.axes),
+            Section::References => draft.references.clone_from(&applied.references),
+            Section::Legend => draft.legend.clone_from(&applied.legend),
+            Section::Visual => draft.visual.clone_from(&applied.visual),
+            Section::Canvas => draft.canvas.clone_from(&applied.canvas),
+            Section::Components => draft.components.clone_from(&applied.components),
+            Section::Panel => draft.panel.clone_from(&applied.panel),
+            Section::Style => draft.style.clone_from(&applied.style),
+        }
+    }
+
     pub(super) fn new(settings: PlotSettings) -> Self {
         Self {
             draft: settings.clone(),
@@ -476,10 +537,14 @@ fn optional_picker<'a>(
     egui::ComboBox::from_id_salt(label)
         .selected_text(caption)
         .show_ui(ui, |ui| {
-            if ui.selectable_label(selected.is_empty(), "None").clicked() {
+            let search = super::column_search(ui, label);
+            if search.is_empty() && ui.selectable_label(selected.is_empty(), "None").clicked() {
                 selected.clear();
             }
             for field in choices {
+                if !super::column_matches(&search, field, heading(field)) {
+                    continue;
+                }
                 let chosen = selected.first() == Some(field);
                 if ui.selectable_label(chosen, heading(field)).clicked() {
                     *selected = vec![field.clone()];
@@ -502,7 +567,11 @@ fn required_picker<'a>(
     egui::ComboBox::from_id_salt(label)
         .selected_text(caption)
         .show_ui(ui, |ui| {
+            let search = super::column_search(ui, label);
             for field in choices {
+                if !super::column_matches(&search, field, heading(field)) {
+                    continue;
+                }
                 let chosen = selected.first() == Some(field);
                 if ui.selectable_label(chosen, heading(field)).clicked() {
                     *selected = vec![field.clone()];
@@ -1525,7 +1594,11 @@ fn multi_picker<'a, Selection>(
         caption,
         egui::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
+            let search = super::column_search(ui, label);
             for field in choices {
+                if !super::column_matches(&search, field, heading(field)) {
+                    continue;
+                }
                 let mut checked = selected.contains_field(field);
                 let response = if unavailable.contains(field) {
                     ui.checkbox(&mut checked, format!("{} (unavailable)", heading(field)))
@@ -1649,6 +1722,21 @@ impl ColumnSelection for std::collections::BTreeSet<String> {
 }
 
 impl Desktop {
+    /// The collapsed right sidebar beside a view: a button for each plot
+    /// section. Returns whether one was chosen, to open the sidebar at.
+    pub(super) fn plot_rail(&mut self, ui: &mut egui::Ui) -> bool {
+        let controls = self
+            .selectable_display_view()
+            .and_then(|view| self.plot_controls.get(&view));
+        let chosen = super::section_rail(ui, &Section::TABS, |section| {
+            controls.is_some_and(|controls| controls.unapplied(section))
+        });
+        if let Some(section) = chosen {
+            self.plot_section = Some(section);
+        }
+        chosen.is_some()
+    }
+
     pub(super) fn plot_sidebar(&mut self, ui: &mut egui::Ui) {
         use Section::*;
         use SidebarTabColor::*;
@@ -1670,7 +1758,6 @@ impl Desktop {
             return;
         };
         let idle = self.job.is_none();
-        let blocked = self.redo_block(view);
         let mut show_plot = false;
         if self.table_display() == super::ViewDisplay::Table {
             ui.horizontal_wrapped(|ui| {
@@ -1682,14 +1769,9 @@ impl Desktop {
                     .clicked();
             });
         }
-        let mut action = ui
-            .horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                history_buttons(ui, idle, Some(history), &blocked)
-            })
-            .inner;
-        let mut steps_action = None;
-        ui.separator();
+        // Undo, Redo and the steps are the view's, in the toolbar and the
+        // left sidebar's History.
+        let mut action = None;
 
         let controls = self
             .plot_controls
@@ -1770,49 +1852,68 @@ impl Desktop {
                     })
                     .flatten()
             });
+        // Red with a problem.
+        let tabs = Section::TABS.map(|(section, label, color)| {
+            let problem = match section {
+                General => !plot_issues.general.is_empty(),
+                Grouping => !plot_issues.grouping.is_empty(),
+                _ => false,
+            };
+            (section, label, if problem { Red } else { color })
+        });
+        // What each section holds: the plot type, the grouping columns, or
+        // how many of the applied steps it made.
+        let mut steps = std::collections::HashMap::<Section, usize>::new();
+        for edit in &history.edits()[..history.cursor()] {
+            if let TableEdit::Plot { edit } = edit {
+                *steps.entry(Section::of(edit)).or_default() += 1;
+            }
+        }
+        let unapplied: Vec<(Section, &str)> = tabs
+            .iter()
+            .filter(|(section, ..)| controls.unapplied(*section))
+            .map(|&(section, label, _)| (section, label))
+            .collect();
+        let (open, discard) = super::unapplied_bar(ui, "plot", &unapplied);
+        if let Some(section) = open {
+            self.plot_section = Some(section);
+        }
+        if discard {
+            for (section, _) in &unapplied {
+                controls.discard(*section);
+            }
+        }
+        let note = |section: Section| match section {
+            General if !controls.applied.general.y.is_empty() => {
+                Some(controls.applied.general.plot_type.label().to_owned())
+            }
+            Grouping if !controls.applied.groups.is_empty() => Some(
+                controls
+                    .applied
+                    .groups
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            _ => super::count_note(steps.get(&section).copied().unwrap_or(0)),
+        };
+        let headers: Vec<super::SidebarSection<Section>> = tabs
+            .into_iter()
+            .map(|tab| {
+                let section = tab.0;
+                super::SidebarSection::from(tab)
+                    .note(note(section))
+                    .unapplied(controls.unapplied(section))
+                    .group(section.group())
+            })
+            .collect();
         sidebar_sections(
             ui,
             ("plot_sections", view),
             &mut self.plot_section,
-            [
-                (
-                    General,
-                    "General",
-                    if plot_issues.general.is_empty() {
-                        Teal
-                    } else {
-                        Red
-                    },
-                ),
-                (
-                    Grouping,
-                    "Grouping",
-                    if plot_issues.grouping.is_empty() {
-                        Purple
-                    } else {
-                        Red
-                    },
-                ),
-                (Axes, "Axes", Green),
-                (References, "Reference lines", Amber),
-                (Legend, "Legend", Amber),
-                (Visual, "Visual", Teal),
-                (Canvas, "Canvas", Blue),
-                (Components, "Components", Blue),
-                (Panel, "Panel", Teal),
-                (Style, "Style", Purple),
-                (History, "History", Amber),
-            ],
+            headers,
             |ui, section| {
-                if section == History {
-                    if let Some(chosen) =
-                        show_history(ui, history, &blocked, idle, &mut self.insert_steps)
-                    {
-                        action = Some(chosen);
-                    }
-                    steps_action = steps_buttons(ui, history, idle);
-                    return;
-                }
                 let problems = match section {
                     General => &plot_issues.general[..],
                     Grouping => &plot_issues.grouping[..],
@@ -2179,10 +2280,6 @@ impl Desktop {
         if let Some(message) = preset_message {
             self.preset_message(message);
         }
-        if let Some(steps) = steps_action {
-            self.run_steps_action(view, steps);
-            return;
-        }
         if let Some(action) = action {
             if let Err(error) = self.apply_table_action(view, action) {
                 self.show_error(error);
@@ -2197,6 +2294,36 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sections_with_changes_not_applied_are_found_and_discarded() {
+        let mut controls = Controls::new(PlotSettings::default());
+        let sections = [
+            Section::General,
+            Section::Grouping,
+            Section::Axes,
+            Section::References,
+            Section::Legend,
+            Section::Visual,
+            Section::Canvas,
+            Section::Components,
+            Section::Panel,
+            Section::Style,
+        ];
+        assert!(!sections.iter().any(|&section| controls.unapplied(section)));
+        controls.draft.legend.show = !controls.draft.legend.show;
+        controls.draft.groups.insert("site".into());
+        let unapplied = sections
+            .iter()
+            .filter(|&&section| controls.unapplied(section))
+            .count();
+        assert_eq!(unapplied, 2);
+        assert!(controls.unapplied(Section::Legend) && controls.unapplied(Section::Grouping));
+        controls.discard(Section::Legend);
+        assert!(!controls.unapplied(Section::Legend) && controls.unapplied(Section::Grouping));
+        controls.discard(Section::Grouping);
+        assert_eq!(controls.draft, controls.applied);
+    }
 
     #[test]
     fn mixed_history_restores_plot_controls_and_round_trips_saved_views() -> anyhow::Result<()> {

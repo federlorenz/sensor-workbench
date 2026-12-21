@@ -1,5 +1,6 @@
 //! Keyboard shortcuts: Ctrl (Cmd on macOS) with Z to undo, Shift+Z or Y to
-//! redo, S to save the dataset and O to open one.
+//! redo, S to save the dataset, O to open one, B to collapse or expand the
+//! left sidebar and Shift+B the right one.
 use super::*;
 use egui::{Key, KeyboardShortcut, Modifiers};
 
@@ -10,6 +11,11 @@ pub(super) const REDO: KeyboardShortcut =
 const REDO_Y: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
 pub(super) const SAVE_DATASET: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 pub(super) const OPEN_DATASET: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+/// Collapse or expand the left sidebar, as in code editors.
+pub(super) const TOGGLE_LEFT_SIDEBAR: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
+pub(super) const TOGGLE_RIGHT_SIDEBAR: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::B);
 
 /// A label with its shortcut, for a tooltip: "Undo (Ctrl+Z)".
 pub(super) fn with_shortcut(
@@ -31,17 +37,23 @@ impl Desktop {
         let typing = ctx.wants_keyboard_input();
         // The shortcut with more modifiers first: Ctrl+Z would also take
         // Ctrl+Shift+Z.
-        let (redo, undo, save, open) = ctx.input_mut(|input| {
+        let (redo, undo, save, open, right, left) = ctx.input_mut(|input| {
             let redo =
                 !typing && (input.consume_shortcut(&REDO) || input.consume_shortcut(&REDO_Y));
             let undo = !typing && input.consume_shortcut(&UNDO);
+            let right = input.consume_shortcut(&TOGGLE_RIGHT_SIDEBAR);
             (
                 redo,
                 undo,
                 input.consume_shortcut(&SAVE_DATASET),
                 input.consume_shortcut(&OPEN_DATASET),
+                right,
+                input.consume_shortcut(&TOGGLE_LEFT_SIDEBAR),
             )
         });
+        if left || right {
+            self.toggle_sidebar(left);
+        }
         if undo || redo {
             self.step_shortcut(redo);
         }
