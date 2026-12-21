@@ -268,7 +268,15 @@ impl Desktop {
             layout.left_open,
             f32::from(layout.left_width),
             modal_open,
-            |ui| {
+            |ui, open| {
+                if !open {
+                    // Collapsed: a button for each section, to open it.
+                    return match self.tab {
+                        Tab::Table => self.table_rail(ui),
+                        Tab::Combined => self.figure_rail(ui, false),
+                        _ => false,
+                    };
+                }
                 ui.add_enabled_ui(!modal_open, |ui| self.view_toolbar(ui));
                 if self.tab == Tab::Sources {
                     ui.add_enabled_ui(!modal_open, |ui| self.sources_sidebar(ui));
@@ -282,6 +290,7 @@ impl Desktop {
                 } else if self.tab == Tab::Coverage {
                     ui.add_enabled_ui(!modal_open, |ui| self.coverage_sidebar(ui));
                 }
+                false
             },
         );
         // Only a view's plot settings and a figure's look go there: other
@@ -298,18 +307,41 @@ impl Desktop {
                 layout.right_open,
                 f32::from(layout.right_width),
                 modal_open,
-                |ui| {
+                |ui, open| {
+                    let figure = self.tab == Tab::Combined;
+                    if !open {
+                        return if figure {
+                            self.figure_rail(ui, true)
+                        } else {
+                            self.plot_rail(ui)
+                        };
+                    }
                     // Plot settings beside the table too, to set up a plot
                     // before showing it.
-                    if self.tab == Tab::Combined {
+                    if figure {
                         ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, true));
                     } else {
                         ui.add_enabled_ui(!modal_open, |ui| self.plot_sidebar(ui));
                     }
+                    false
                 },
             )
         });
         self.keep_sidebar_layout(&left, right.as_ref());
+    }
+
+    /// Collapse or expand the left sidebar, or the right one, as its arrow
+    /// does: Ctrl+B and Ctrl+Shift+B. The settings keep it.
+    pub(super) fn toggle_sidebar(&mut self, left: bool) {
+        let sidebars = &mut self.app_settings.sidebars;
+        if left {
+            sidebars.left_open = !sidebars.left_open;
+        } else {
+            sidebars.right_open = !sidebars.right_open;
+        }
+        if let Err(error) = self.app_settings.save() {
+            self.show_error(error);
+        }
     }
 
     /// Keep the sidebars' widths and open state, for the next start: saved at
@@ -609,6 +641,45 @@ mod sidebar_tests {
         assert_eq!(click('d', true), ['c', 'd']);
         assert_eq!(click('e', false), ['e']);
         assert_eq!(click('e', false), Vec::<char>::new());
+    }
+
+    #[test]
+    fn collapsed_sidebars_name_each_section_with_its_own_letters() {
+        use super::super::combined_view::FigureSection;
+        let labels = |tabs: &[&'static str]| {
+            let short: std::collections::BTreeSet<_> =
+                tabs.iter().map(|label| rail_label(label)).collect();
+            assert_eq!(short.len(), tabs.len(), "{tabs:?} → {short:?}");
+            assert!(short.iter().all(|label| label.chars().count() == 2));
+        };
+        labels(&super::super::table_controls::section_labels());
+        labels(&super::super::plot_controls::Section::TABS.map(|tab| tab.1));
+        labels(&FigureSection::LAYOUT_TABS.map(|tab| tab.1));
+        labels(&FigureSection::LOOK_TABS.map(|tab| tab.1));
+    }
+
+    #[test]
+    fn shortcuts_collapse_and_expand_the_sidebars() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        std::env::set_var(
+            "SENSOR_WORKBENCH_SETTINGS",
+            folder.path().join("settings.toml"),
+        );
+        let mut app = Desktop::default();
+        app.toggle_sidebar(true);
+        app.toggle_sidebar(false);
+        app.toggle_sidebar(false);
+        let saved = app_settings::AppSettings::load();
+        std::env::remove_var("SENSOR_WORKBENCH_SETTINGS");
+        assert!(!saved.sidebars.left_open && saved.sidebars.right_open);
+        // A collapsed sidebar's section button opens it at that section.
+        let ctx = egui::Context::default();
+        let mut opened = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| opened = app.table_rail(ui));
+        });
+        assert!(!opened, "nothing clicked");
+        Ok(())
     }
 
     #[test]

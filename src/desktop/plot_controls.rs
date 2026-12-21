@@ -156,6 +156,23 @@ impl Section {
 }
 
 impl Section {
+    /// The sections in order, each coloured by its group (see [`Self::group`]).
+    pub(super) const TABS: [(Self, &'static str, SidebarTabColor); 10] = {
+        use SidebarTabColor::*;
+        [
+            (Self::General, "General", Teal),
+            (Self::Grouping, "Grouping", Teal),
+            (Self::Axes, "Axes", Green),
+            (Self::References, "Reference lines", Green),
+            (Self::Legend, "Legend", Green),
+            (Self::Visual, "Visual", Purple),
+            (Self::Canvas, "Canvas", Purple),
+            (Self::Components, "Components", Purple),
+            (Self::Panel, "Panel", Purple),
+            (Self::Style, "Style", Purple),
+        ]
+    };
+
     /// The group the section is listed under.
     pub(super) fn group(self) -> &'static str {
         match self {
@@ -1705,6 +1722,21 @@ impl ColumnSelection for std::collections::BTreeSet<String> {
 }
 
 impl Desktop {
+    /// The collapsed right sidebar beside a view: a button for each plot
+    /// section. Returns whether one was chosen, to open the sidebar at.
+    pub(super) fn plot_rail(&mut self, ui: &mut egui::Ui) -> bool {
+        let controls = self
+            .selectable_display_view()
+            .and_then(|view| self.plot_controls.get(&view));
+        let chosen = super::section_rail(ui, &Section::TABS, |section| {
+            controls.is_some_and(|controls| controls.unapplied(section))
+        });
+        if let Some(section) = chosen {
+            self.plot_section = Some(section);
+        }
+        chosen.is_some()
+    }
+
     pub(super) fn plot_sidebar(&mut self, ui: &mut egui::Ui) {
         use Section::*;
         use SidebarTabColor::*;
@@ -1820,35 +1852,15 @@ impl Desktop {
                     })
                     .flatten()
             });
-        // Coloured by group (see `Section::group`), or red with a problem.
-        let tabs = [
-            (
-                General,
-                "General",
-                if plot_issues.general.is_empty() {
-                    Teal
-                } else {
-                    Red
-                },
-            ),
-            (
-                Grouping,
-                "Grouping",
-                if plot_issues.grouping.is_empty() {
-                    Teal
-                } else {
-                    Red
-                },
-            ),
-            (Axes, "Axes", Green),
-            (References, "Reference lines", Green),
-            (Legend, "Legend", Green),
-            (Visual, "Visual", Purple),
-            (Canvas, "Canvas", Purple),
-            (Components, "Components", Purple),
-            (Panel, "Panel", Purple),
-            (Style, "Style", Purple),
-        ];
+        // Red with a problem.
+        let tabs = Section::TABS.map(|(section, label, color)| {
+            let problem = match section {
+                General => !plot_issues.general.is_empty(),
+                Grouping => !plot_issues.grouping.is_empty(),
+                _ => false,
+            };
+            (section, label, if problem { Red } else { color })
+        });
         // What each section holds: the plot type, the grouping columns, or
         // how many of the applied steps it made.
         let mut steps = std::collections::HashMap::<Section, usize>::new();

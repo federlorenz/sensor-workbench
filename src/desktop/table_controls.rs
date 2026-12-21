@@ -162,6 +162,12 @@ impl Section {
     }
 }
 
+/// The table sections' names, in order.
+#[cfg(test)]
+pub(super) fn section_labels() -> [&'static str; 15] {
+    Section::TABS.map(|tab| tab.1)
+}
+
 #[derive(Default)]
 pub(super) struct Controls {
     pub(super) dialog: Option<ViewDialog>,
@@ -1301,6 +1307,16 @@ impl Desktop {
         if activate {
             self.activate_view();
         }
+    }
+
+    /// The collapsed left sidebar beside a view: a button for each table
+    /// section. Returns whether one was chosen, to open the sidebar at.
+    pub(super) fn table_rail(&mut self, ui: &mut egui::Ui) -> bool {
+        let chosen = super::section_rail(ui, &Section::TABS, |_| false);
+        if chosen.is_some() {
+            self.table_controls.section = chosen;
+        }
+        chosen.is_some()
     }
 
     pub(super) fn table_sidebar(&mut self, ui: &mut egui::Ui) {

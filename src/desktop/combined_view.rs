@@ -48,6 +48,24 @@ pub(super) enum FigureSection {
 }
 
 impl FigureSection {
+    /// The left sidebar's sections.
+    pub(super) const LAYOUT_TABS: [(Self, &'static str, SidebarTabColor); 2] = [
+        (Self::Parts, "Plots and layout", SidebarTabColor::Teal),
+        (Self::History, "History", SidebarTabColor::Blue),
+    ];
+    /// The right sidebar's sections: the figure's look.
+    pub(super) const LOOK_TABS: [(Self, &'static str, SidebarTabColor); 6] = {
+        use SidebarTabColor::*;
+        [
+            (Self::Options, "Options", Purple),
+            (Self::Legend, "Legend", Green),
+            (Self::Visual, "Visual", Purple),
+            (Self::Canvas, "Canvas", Purple),
+            (Self::Style, "Style", Purple),
+            (Self::Export, "Export", Amber),
+        ]
+    };
+
     /// Whether the section is in the left sidebar.
     pub(super) fn is_layout(self) -> bool {
         matches!(self, Self::Parts | Self::History)
@@ -889,9 +907,28 @@ impl Desktop {
     }
 
     /// The figure's settings in sections, and its history.
+    /// A collapsed sidebar beside a figure: a button for each of its
+    /// sections there. Returns whether one was chosen, to open the sidebar at.
+    pub(super) fn figure_rail(&mut self, ui: &mut egui::Ui, look: bool) -> bool {
+        let sections: &[(FigureSection, &'static str, SidebarTabColor)] = if look {
+            &FigureSection::LOOK_TABS
+        } else {
+            &FigureSection::LAYOUT_TABS
+        };
+        let controls = self
+            .figure_view()
+            .and_then(|view| self.figures.controls.get(&view));
+        let chosen = super::section_rail(ui, sections, |section| {
+            controls.is_some_and(|controls| controls.unapplied(section))
+        });
+        if let Some(section) = chosen {
+            self.figures.open_section(section);
+        }
+        chosen.is_some()
+    }
+
     pub(super) fn figure_sidebar(&mut self, ui: &mut egui::Ui, with_settings: bool) {
         use FigureSection::*;
-        use SidebarTabColor::*;
         let Some(view) = self.figure_view() else {
             return;
         };
@@ -945,20 +982,10 @@ impl Desktop {
         let mut export_format = None;
         // The left sidebar has the figure's plots and layout and its
         // history; the right one its look.
-        let sections: Vec<(FigureSection, &'static str, SidebarTabColor)> = if with_settings {
-            vec![
-                (Options, "Options", Purple),
-                (Legend, "Legend", Amber),
-                (Visual, "Visual", Blue),
-                (Canvas, "Canvas", Green),
-                (Style, "Style", Purple),
-                (Export, "Export", Teal),
-            ]
+        let sections: &[(FigureSection, &'static str, SidebarTabColor)] = if with_settings {
+            &FigureSection::LOOK_TABS
         } else {
-            vec![
-                (Parts, "Plots and layout", Teal),
-                (History, "History", Amber),
-            ]
+            &FigureSection::LAYOUT_TABS
         };
         let doc_views: Vec<(String, Option<Vec<TableEdit>>, TableLayout)> = self
             .document
@@ -1004,7 +1031,8 @@ impl Desktop {
             }
         }
         let headers: Vec<super::SidebarSection<FigureSection>> = sections
-            .into_iter()
+            .iter()
+            .copied()
             .map(|tab| {
                 let section = tab.0;
                 let note = match section {

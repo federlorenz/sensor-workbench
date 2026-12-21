@@ -146,13 +146,16 @@ struct SidebarFrame {
     width: f32,
 }
 
+/// A sidebar: its arrow, and `content` with whether it is open. Collapsed,
+/// `content` draws its rail of sections and returns whether one was chosen,
+/// which opens the sidebar.
 fn show_sidebar(
     ctx: &egui::Context,
     left: bool,
     open: bool,
     width: f32,
     modal_open: bool,
-    content: impl FnOnce(&mut egui::Ui),
+    content: impl FnOnce(&mut egui::Ui, bool) -> bool,
 ) -> SidebarFrame {
     // Using distinct IDs preserves the expanded width when the narrow rail is shown.
     let side = if left { "left" } else { "right" };
@@ -184,8 +187,17 @@ fn show_sidebar(
                 let button = egui::Button::new(arrow)
                     .small()
                     .min_size(egui::vec2(SIDEBAR_BUTTON_WIDTH, 0.0));
+                let shortcut = if left {
+                    &shortcuts::TOGGLE_LEFT_SIDEBAR
+                } else {
+                    &shortcuts::TOGGLE_RIGHT_SIDEBAR
+                };
                 ui.add_enabled(!modal_open, button)
-                    .on_hover_text(format!("{action} {side} sidebar"))
+                    .on_hover_text(shortcuts::with_shortcut(
+                        ui.ctx(),
+                        &format!("{action} {side} sidebar"),
+                        shortcut,
+                    ))
                     .clicked()
             })
             .inner;
@@ -194,9 +206,14 @@ fn show_sidebar(
             let bounds = ui.available_rect_before_wrap();
             let mut body = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
             body.set_clip_rect(ui.clip_rect().intersect(bounds));
-            content(&mut body);
+            content(&mut body, true);
+            toggled
+        } else {
+            let chosen = ui
+                .add_enabled_ui(!modal_open, |ui| content(ui, false))
+                .inner;
+            toggled || chosen
         }
-        toggled
     });
     SidebarFrame {
         toggled: shown.inner,
@@ -350,8 +367,19 @@ fn sidebar_tab(
     color: SidebarTabColor,
     unapplied: bool,
 ) -> bool {
+    let (inactive, active, accent) = tab_palette(ui.visuals().dark_mode, color);
+    let rgb = |(r, g, b)| Color32::from_rgb(r, g, b);
+    let fill = rgb(if selected { active } else { inactive });
+    let accent = rgb(accent);
+    sidebar_tab_drawn(ui, width, label, selected, fill, accent, unapplied)
+}
+
+type Rgb = (u8, u8, u8);
+
+/// A section colour's fill when closed, when open, and its text.
+fn tab_palette(dark: bool, color: SidebarTabColor) -> (Rgb, Rgb, Rgb) {
     use SidebarTabColor::*;
-    let (inactive, active, accent) = match (ui.visuals().dark_mode, color) {
+    match (dark, color) {
         (true, Teal) => ((34, 55, 61), (30, 79, 90), (120, 207, 219)),
         (true, Purple) => ((57, 44, 69), (82, 56, 102), (211, 172, 237)),
         (true, Green) => ((41, 57, 46), (45, 81, 57), (161, 221, 173)),
@@ -364,10 +392,18 @@ fn sidebar_tab(
         (false, Amber) => ((249, 238, 222), (239, 219, 191), (117, 72, 31)),
         (false, Red) => ((251, 228, 231), (250, 211, 217), (143, 53, 67)),
         (false, Blue) => ((230, 237, 250), (204, 220, 247), (45, 75, 134)),
-    };
-    let rgb = |(r, g, b)| Color32::from_rgb(r, g, b);
-    let fill = rgb(if selected { active } else { inactive });
-    let accent = rgb(accent);
+    }
+}
+
+fn sidebar_tab_drawn(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    selected: bool,
+    fill: Color32,
+    accent: Color32,
+    unapplied: bool,
+) -> bool {
     let response = ui
         .scope(|ui| {
             ui.spacing_mut().button_padding.x = 16.0;
@@ -412,6 +448,72 @@ fn sidebar_tab(
         response
     };
     response.clicked()
+}
+
+/// A section's two letters on a collapsed sidebar.
+fn rail_label(label: &str) -> String {
+    match label {
+        "Map column values" => "Mp",
+        "Cast column values" => "Cs",
+        "Values over time" => "Vt",
+        "Match readings" => "Mr",
+        "Highlights" => "Hl",
+        "History" => "Hi",
+        "Reference lines" => "Rl",
+        "Canvas" => "Cv",
+        "Components" => "Cp",
+        "Plots and layout" => "Pl",
+        _ => return label.chars().take(2).collect(),
+    }
+    .to_owned()
+}
+
+/// A collapsed sidebar's sections: a small button for each, in its colour,
+/// with two letters and its name on hover, and the dot of changes not yet
+/// applied. Returns the section clicked, to open the sidebar at.
+fn section_rail<T: Copy>(
+    ui: &mut egui::Ui,
+    sections: &[(T, &'static str, SidebarTabColor)],
+    unapplied: impl Fn(T) -> bool,
+) -> Option<T> {
+    let mut chosen = None;
+    ui.add_space(6.0);
+    ui.spacing_mut().item_spacing.y = 3.0;
+    for &(section, label, color) in sections {
+        let (inactive, _, accent) = tab_palette(ui.visuals().dark_mode, color);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(SIDEBAR_BUTTON_WIDTH, 21.0), egui::Sense::click());
+        let fill = Color32::from_rgb(inactive.0, inactive.1, inactive.2);
+        let text = Color32::from_rgb(accent.0, accent.1, accent.2);
+        let painter = ui.painter();
+        painter.rect_filled(rect, 3.0, fill);
+        if response.hovered() {
+            painter.rect_stroke(
+                rect,
+                3.0,
+                egui::Stroke::new(1.0_f32, text),
+                egui::StrokeKind::Inside,
+            );
+        }
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            rail_label(label),
+            egui::FontId::proportional(9.5),
+            text,
+        );
+        if unapplied(section) {
+            painter.circle_filled(
+                rect.right_top() + egui::vec2(-3.0, 3.0),
+                2.5,
+                ui.visuals().warn_fg_color,
+            );
+        }
+        if response.on_hover_text(label).clicked() {
+            chosen = Some(section);
+        }
+    }
+    chosen
 }
 
 /// A section's header clicked: open it and close the others, or with
