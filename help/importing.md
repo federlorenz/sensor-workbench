@@ -29,7 +29,7 @@ The table has a row for each column of the file:
 
 ## Roles
 
-- **Timestamp**: the readings' time. There must be exactly one. Rows whose timestamp can't be read are left out and counted.
+- **Timestamp**: the readings' time. There can be one. Rows whose timestamp can't be read are left out and counted. Without a timestamp column, as for a survey or a list of households, every row is kept and has no time (see [Tables without times](#tables-without-times)).
 - **Identifier**: one source per value, such as a household or logger ID. A column named `identifier` gets this role on its own. Without one, the whole file is one source, named after the file.
 - **Sensor**: one sensor type per value, such as `particle` or `climate`. A column named `sensor` gets this role on its own. A sensor type is what a schema is for scanned files: columns are named after it in Full views, such as `particle_PM2.5`, and each sensor type keeps only the columns that have values in its rows. Without a sensor column, every source has the **Sensor type** you enter, the file's name to start with.
 - **Measurement**: a reading column.
@@ -38,7 +38,15 @@ The table has a row for each column of the file:
 
 With both an identifier and a sensor column, each pair is a source, since a source has one sensor type. An identifier with several sensor types is then told apart by the sensor type, as in `H01 · particle`.
 
-Within each source, rows are put in time order.
+Within each source, rows are put in time order, or kept in the file's order without a timestamp column.
+
+## Tables without times
+
+A file without a timestamp column, such as a household survey, a trial's list of households or the answers to a form, imports as sources whose rows have no time. The line above the buttons ends with "without times: rows keep the file's order".
+
+Tables, filters, calculated columns, joins, aggregation by group, and box, bar, scatter, histogram, heatmap, paired and map plots work on these rows as on readings. What goes along time leaves them out: **Values over time** and **Match readings** leave their column blank for them, aggregation by time window, calendar part or event has none of their rows, and line and events plots over time have nothing of theirs to draw. The **timestamp**, **elapsed**, **start**, **end** and **length** columns are blank for them, and the summary on the **Sources** tab counts them under **Without times**.
+
+A dataset with rows without times is saved in a newer dataset format, which versions of the app before this one can't open; datasets whose readings all have times stay readable by older versions.
 
 ## Datetimes, true/false and durations
 

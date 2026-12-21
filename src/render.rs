@@ -942,7 +942,15 @@ impl ViewPlot {
                 .join(" ")
         );
         let plot = combined::prepare_view_plot(workspace, revision, &table, &settings)?
-            .context("The view's plot has nothing to draw")?;
+            .with_context(|| {
+                let reason = crate::line_plot::untimed_plot(revision, &settings);
+                format!(
+                    "The view's plot has nothing to draw{}",
+                    reason
+                        .map(|reason| format!(": {reason}"))
+                        .unwrap_or_default()
+                )
+            })?;
         let panel_variables: Vec<String> = settings.panel_variables().cloned().collect();
         let mut picked = history.series_colors().clone();
         let colors = series_colors(&plot, &panel_variables, &mut picked)?;

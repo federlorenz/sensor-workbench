@@ -329,7 +329,7 @@ fn include_source(
                 })
             )
     });
-    let first = source.shards.iter().map(|shard| shard.min).min();
+    let first = source.shards.iter().filter_map(|shard| shard.min).min();
     if let Some(first) = first.filter(|time| {
         source.schema.id.eq_ignore_ascii_case("purpleair")
             && *time < PLAUSIBLE_PURPLEAIR_START
@@ -843,8 +843,8 @@ fn import_rows(
         shards.push(Shard {
             file: filename,
             rows,
-            min,
-            max,
+            min: Some(min),
+            max: Some(max),
             origin: None,
             columns: None,
         });

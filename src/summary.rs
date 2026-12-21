@@ -16,6 +16,10 @@ pub struct DatasetSummary {
     pub span: Option<(i64, i64)>,
     /// The sources' logging time without gaps, added up.
     pub logged_ms: i64,
+    /// Rows without a time, as in tables imported without a timestamp
+    /// column; they count among `readings` but not in the span or logging
+    /// time.
+    pub untimed: usize,
     /// By monitor or sensor name, as the Sources table shows it.
     pub monitors: Vec<Group>,
     /// By schema ID and version, such as `particle-monitor v1`.
@@ -72,6 +76,12 @@ impl DatasetSummary {
             let readings: usize = source.shards.iter().map(|shard| shard.rows).sum();
             summary.readings += readings;
             summary.logged_ms += source.length().unwrap_or(0);
+            summary.untimed += source
+                .shards
+                .iter()
+                .filter(|shard| shard.min.is_none())
+                .map(|shard| shard.rows)
+                .sum::<usize>();
             if let Some((start, end)) = source.bounds() {
                 summary.span = Some(match summary.span {
                     Some((first, last)) => (first.min(start), last.max(end)),
@@ -151,11 +161,16 @@ impl DatasetSummary {
         if let Some(span) = self.span_label() {
             let _ = writeln!(text, "Time span: {span}");
         }
-        let _ = writeln!(
-            text,
-            "Logged: {} in total, without gaps",
-            crate::duration::display(self.logged_ms)
-        );
+        if self.span.is_some() || self.untimed == 0 {
+            let _ = writeln!(
+                text,
+                "Logged: {} in total, without gaps",
+                crate::duration::display(self.logged_ms)
+            );
+        }
+        if self.untimed > 0 {
+            let _ = writeln!(text, "Without times: {}", self.untimed_label());
+        }
         for (heading, groups) in [
             ("Monitors", &self.monitors),
             ("Schemas", &self.schemas),
@@ -179,6 +194,16 @@ impl DatasetSummary {
     }
 
     /// `2026-01-05 07:00 – 2026-01-06 04:57 UTC (0d 21:57:00)`.
+    /// The rows without a time, as `12 rows (all)` when no row has one.
+    pub fn untimed_label(&self) -> String {
+        let rows = count(self.untimed, "row", "rows");
+        if self.untimed == self.readings {
+            format!("{rows} (all)")
+        } else {
+            rows
+        }
+    }
+
     pub fn span_label(&self) -> Option<String> {
         let (start, end, length) = self.span_parts()?;
         Some(format!("{start} – {end} UTC ({length})"))

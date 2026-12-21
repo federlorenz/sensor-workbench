@@ -55,7 +55,7 @@ fn lascar_and_lcm_v2_logs_scan_with_their_bundled_schemas() -> anyhow::Result<()
                 source.schema.id.as_str(),
                 source.schema.version,
                 source.shards.iter().map(|shard| shard.rows).sum::<usize>(),
-                source.shards[0].min,
+                source.shards[0].min.expect("scanned readings have times"),
             )
         })
         .collect();

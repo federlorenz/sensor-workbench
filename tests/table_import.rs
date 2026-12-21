@@ -92,7 +92,7 @@ fn the_demo_households_import_as_a_source_per_household_and_sensor() -> anyhow::
     let first = &revision.sources[0];
     assert_eq!(first.time_zone_label(), "Africa/Dar_es_Salaam");
     // 2 November 2026 at midnight in Dar es Salaam (UTC+3).
-    assert_eq!(first.shards[0].min, 1_793_566_800_000);
+    assert_eq!(first.shards[0].min, Some(1_793_566_800_000));
     assert_eq!(first.length_ms, Some(191 * 15 * 60_000));
     let details: Vec<_> = revision
         .issues

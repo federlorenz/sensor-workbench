@@ -706,7 +706,11 @@ impl Desktop {
                 })?;
                 match prepared {
                     Some(data) => style.draw(data, colors, dpi),
-                    None => Ok(None),
+                    // Say why when it isn't plain: the rows have no times.
+                    None => match sensor_workbench::line_plot::untimed_plot(&revision, &settings) {
+                        Some(reason) => anyhow::bail!("No data to plot: {reason}."),
+                        None => Ok(None),
+                    },
                 }
             },
         ));

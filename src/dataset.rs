@@ -1411,14 +1411,9 @@ impl Dataset {
                         );
                         let time = kept.column(TIME)?.i64()?;
                         selected.rows = kept.height();
-                        selected.min = time
-                            .into_no_null_iter()
-                            .min()
-                            .context("Missing timestamps")?;
-                        selected.max = time
-                            .into_no_null_iter()
-                            .max()
-                            .context("Missing timestamps")?;
+                        // Rows without a time leave the bounds of the timed ones.
+                        selected.min = time.into_iter().flatten().min();
+                        selected.max = time.into_iter().flatten().max();
                         ParquetWriter::new(File::create(
                             workspace.path().join("parquet").join(&selected.file),
                         )?)

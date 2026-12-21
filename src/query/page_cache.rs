@@ -253,8 +253,8 @@ mod tests {
         let shard = Shard {
             file: "measurements.parquet".into(),
             rows: 6,
-            min: 0,
-            max: 5,
+            min: Some(0),
+            max: Some(5),
             origin: None,
             columns: None,
         };

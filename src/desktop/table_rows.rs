@@ -106,7 +106,7 @@ impl TableRows {
                     .map(|row| {
                         let mut cells = Vec::with_capacity(columns.len());
                         if columns.contains(&0) {
-                            cells.push(time_label(row.time));
+                            cells.push(row.time.map(time_label).unwrap_or_default());
                         }
                         if columns.contains(&1) {
                             cells.push(row.source);

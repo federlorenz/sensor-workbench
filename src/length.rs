@@ -89,7 +89,8 @@ pub(crate) fn source_timing(
             })?)
             .with_columns(Some(vec![TIME.to_owned()]))
             .finish()?;
-        times.extend(frame.column(TIME)?.i64()?.into_no_null_iter());
+        // Rows without a time (an untimed import) have no place in a length.
+        times.extend(frame.column(TIME)?.i64()?.into_iter().flatten());
     }
     let sampling_ms = source
         .schema

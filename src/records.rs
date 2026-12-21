@@ -167,7 +167,8 @@ impl TableIndex {
 
 pub struct Row {
     pub record: i64,
-    pub time: i64,
+    /// The reading's time, `None` for a row of an untimed import.
+    pub time: Option<i64>,
     pub source: String,
     pub identifier: String,
     pub values: Vec<String>,
@@ -221,7 +222,7 @@ pub fn export_csv(doc: &Document, revision: &Revision, path: &Path) -> Result<()
             0..index.row_count(),
             index.columns(),
             |row| {
-                let time = time_label(row.time);
+                let time = row.time.map(time_label).unwrap_or_default();
                 let record = row.record.to_string();
                 writer.write_record(
                     [time.as_str(), &row.source, &record]
@@ -350,9 +351,7 @@ impl TableIndex {
                         record: records
                             .get(index)
                             .context("Missing imported record number")?,
-                        time: timestamps
-                            .get(index)
-                            .context("Missing imported timestamp")?,
+                        time: timestamps.get(index),
                         source: label.clone(),
                         identifier: identifier.clone(),
                         values,
