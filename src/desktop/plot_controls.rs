@@ -155,6 +155,17 @@ impl Section {
     }
 }
 
+impl Section {
+    /// The group the section is listed under.
+    pub(super) fn group(self) -> &'static str {
+        match self {
+            Self::General | Self::Grouping => "What is plotted",
+            Self::Axes | Self::References | Self::Legend => "Axes and legend",
+            Self::Visual | Self::Canvas | Self::Components | Self::Panel | Self::Style => "Look",
+        }
+    }
+}
+
 impl Controls {
     /// Whether `section`'s inputs differ from the settings applied.
     pub(super) fn unapplied(&self, section: Section) -> bool {
@@ -1809,6 +1820,7 @@ impl Desktop {
                     })
                     .flatten()
             });
+        // Coloured by group (see `Section::group`), or red with a problem.
         let tabs = [
             (
                 General,
@@ -1823,18 +1835,18 @@ impl Desktop {
                 Grouping,
                 "Grouping",
                 if plot_issues.grouping.is_empty() {
-                    Purple
+                    Teal
                 } else {
                     Red
                 },
             ),
             (Axes, "Axes", Green),
-            (References, "Reference lines", Amber),
-            (Legend, "Legend", Amber),
-            (Visual, "Visual", Teal),
-            (Canvas, "Canvas", Blue),
-            (Components, "Components", Blue),
-            (Panel, "Panel", Teal),
+            (References, "Reference lines", Green),
+            (Legend, "Legend", Green),
+            (Visual, "Visual", Purple),
+            (Canvas, "Canvas", Purple),
+            (Components, "Components", Purple),
+            (Panel, "Panel", Purple),
             (Style, "Style", Purple),
         ];
         // What each section holds: the plot type, the grouping columns, or
@@ -1881,6 +1893,7 @@ impl Desktop {
                 super::SidebarSection::from(tab)
                     .note(note(section))
                     .unapplied(controls.unapplied(section))
+                    .group(section.group())
             })
             .collect();
         sidebar_sections(

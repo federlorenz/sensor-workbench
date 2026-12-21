@@ -122,35 +122,44 @@ impl Section {
         })
     }
 
-    const TABS: [(Self, &'static str, SidebarTabColor); 15] = [
-        (Self::Columns, "Columns", SidebarTabColor::Green),
-        (Self::AddColumn, "Add column", SidebarTabColor::Teal),
-        (Self::MapValues, "Map column values", SidebarTabColor::Amber),
-        (
-            Self::CalculateValues,
-            "Calculate column values",
-            SidebarTabColor::Blue,
-        ),
-        (
-            Self::CastValues,
-            "Cast column values",
-            SidebarTabColor::Green,
-        ),
-        (
-            Self::WindowValues,
-            "Values over time",
-            SidebarTabColor::Purple,
-        ),
-        (Self::JoinTable, "Join table", SidebarTabColor::Amber),
-        (Self::MatchReadings, "Match readings", SidebarTabColor::Teal),
-        (Self::Aggregate, "Aggregate", SidebarTabColor::Teal),
-        (Self::Filters, "Filters", SidebarTabColor::Purple),
-        (Self::Sort, "Sort", SidebarTabColor::Amber),
-        (Self::Highlights, "Highlights", SidebarTabColor::Green),
-        (Self::Info, "Info", SidebarTabColor::Blue),
-        (Self::Assistant, "Assistant", SidebarTabColor::Purple),
-        (Self::History, "History", SidebarTabColor::Blue),
-    ];
+    /// The sections in order, each coloured by its group (see [`Self::group`]).
+    const TABS: [(Self, &'static str, SidebarTabColor); 15] = {
+        use SidebarTabColor::*;
+        [
+            (Self::Columns, "Columns", Teal),
+            (Self::AddColumn, "Add column", Teal),
+            (Self::MapValues, "Map column values", Teal),
+            (Self::CalculateValues, "Calculate column values", Teal),
+            (Self::CastValues, "Cast column values", Teal),
+            (Self::WindowValues, "Values over time", Purple),
+            (Self::JoinTable, "Join table", Purple),
+            (Self::MatchReadings, "Match readings", Purple),
+            (Self::Aggregate, "Aggregate", Amber),
+            (Self::Filters, "Filters", Amber),
+            (Self::Sort, "Sort", Amber),
+            (Self::Highlights, "Highlights", Green),
+            (Self::Info, "Info", Green),
+            (Self::Assistant, "Assistant", Blue),
+            (Self::History, "History", Blue),
+        ]
+    };
+
+    /// The group the section is listed under.
+    fn group(self) -> &'static str {
+        match self {
+            Self::Columns
+            | Self::AddColumn
+            | Self::MapValues
+            | Self::CalculateValues
+            | Self::CastValues => "Columns",
+            Self::WindowValues | Self::JoinTable | Self::MatchReadings => {
+                "Over time and other tables"
+            }
+            Self::Aggregate | Self::Filters | Self::Sort => "Rows",
+            Self::Highlights | Self::Info => "Look",
+            Self::Assistant | Self::History => "Steps",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1427,7 +1436,9 @@ impl Desktop {
                 Section::History => super::count_note(history.cursor()),
                 _ => super::count_note(steps.get(&section).copied().unwrap_or(0)),
             };
-            super::SidebarSection::from(tab).note(note)
+            super::SidebarSection::from(tab)
+                .note(note)
+                .group(section.group())
         });
         sidebar_sections(
             ui,

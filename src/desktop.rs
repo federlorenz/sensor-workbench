@@ -260,6 +260,9 @@ struct SidebarSection<T> {
     /// Shown after the name, as in "Filters · 2".
     note: Option<String>,
     unapplied: bool,
+    /// The heading of the group it starts or belongs to, shown above the
+    /// group's first section.
+    group: Option<&'static str>,
 }
 
 impl<T> From<(T, &'static str, SidebarTabColor)> for SidebarSection<T> {
@@ -270,6 +273,7 @@ impl<T> From<(T, &'static str, SidebarTabColor)> for SidebarSection<T> {
             color,
             note: None,
             unapplied: false,
+            group: None,
         }
     }
 }
@@ -282,6 +286,11 @@ impl<T> SidebarSection<T> {
 
     fn unapplied(mut self, unapplied: bool) -> Self {
         self.unapplied = unapplied;
+        self
+    }
+
+    fn group(mut self, group: &'static str) -> Self {
+        self.group = Some(group);
         self
     }
 }
@@ -405,7 +414,42 @@ fn sidebar_tab(
     response.clicked()
 }
 
-fn sidebar_sections<T: Copy + Eq + std::hash::Hash>(
+/// A section's header clicked: open it and close the others, or with
+/// `several` (Ctrl or Cmd held) open it beside them; close it if open.
+fn toggle_section<T: Copy + PartialEq>(
+    expanded: &mut Option<T>,
+    kept: &mut Vec<T>,
+    section: T,
+    several: bool,
+) {
+    let open = *expanded == Some(section) || kept.contains(&section);
+    match (open, several) {
+        (false, true) => {
+            if let Some(current) = expanded.replace(section) {
+                if !kept.contains(&current) {
+                    kept.push(current);
+                }
+            }
+        }
+        (false, false) => {
+            *expanded = Some(section);
+            kept.clear();
+        }
+        (true, _) => {
+            kept.retain(|&kept| kept != section);
+            if *expanded == Some(section) {
+                *expanded = kept.pop();
+            }
+        }
+    }
+}
+
+/// The sections of a sidebar, each under its header, with the group
+/// headings between them. A click opens a section and closes the others;
+/// Ctrl-click (Cmd-click on a Mac) opens or closes one and leaves the rest.
+/// `expanded` is the section opened last; the others kept open are in the
+/// sidebar's memory.
+fn sidebar_sections<T: Copy + Eq + std::hash::Hash + Send + Sync + 'static>(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
     expanded: &mut Option<T>,
@@ -413,24 +457,43 @@ fn sidebar_sections<T: Copy + Eq + std::hash::Hash>(
     mut body: impl FnMut(&mut egui::Ui, T),
 ) {
     let width = ui.available_width();
+    let id = egui::Id::new(id);
+    let kept_id = id.with("kept_open");
+    let mut kept: Vec<T> = ui.data(|data| data.get_temp(kept_id).unwrap_or_default());
     egui::ScrollArea::vertical().id_salt(id).show(ui, |ui| {
+        let mut group = None;
         for header in sections {
             let header = header.into();
+            if header.group.is_some() && header.group != group {
+                group = header.group;
+                ui.add_space(if ui.min_rect().height() > 0.0 {
+                    6.0
+                } else {
+                    0.0
+                });
+                ui.label(
+                    egui::RichText::new(header.group.unwrap_or_default().to_uppercase())
+                        .small()
+                        .weak(),
+                );
+            }
             let section = header.id;
-            let open = *expanded == Some(section);
+            let open = *expanded == Some(section) || kept.contains(&section);
             let label = match &header.note {
                 Some(note) => format!("{} · {note}", header.label),
                 None => header.label.to_owned(),
             };
             if sidebar_tab(ui, width, &label, open, header.color, header.unapplied) {
-                *expanded = (!open).then_some(section);
+                let several = ui.input(|input| input.modifiers.command);
+                toggle_section(expanded, &mut kept, section, several);
             }
-            if *expanded == Some(section) {
+            if *expanded == Some(section) || kept.contains(&section) {
                 ui.push_id(section, |ui| body(ui, section));
                 ui.add_space(4.0);
             }
         }
     });
+    ui.data_mut(|data| data.insert_temp(kept_id, kept));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

@@ -590,6 +590,28 @@ mod sidebar_tests {
     }
 
     #[test]
+    fn a_click_opens_one_section_and_ctrl_click_several() {
+        let (mut expanded, mut kept) = (None, Vec::new());
+        let mut click = |section, several| {
+            toggle_section(&mut expanded, &mut kept, section, several);
+            let mut open: Vec<_> = expanded.into_iter().chain(kept.iter().copied()).collect();
+            open.sort();
+            open
+        };
+        assert_eq!(click('a', false), ['a']);
+        assert_eq!(click('b', false), ['b']);
+        assert_eq!(click('c', true), ['b', 'c']);
+        assert_eq!(click('a', true), ['a', 'b', 'c']);
+        // Closing one leaves the others.
+        assert_eq!(click('a', false), ['b', 'c']);
+        assert_eq!(click('b', true), ['c']);
+        // A plain click on a closed one closes the rest.
+        assert_eq!(click('d', true), ['c', 'd']);
+        assert_eq!(click('e', false), ['e']);
+        assert_eq!(click('e', false), Vec::<char>::new());
+    }
+
+    #[test]
     fn figure_sections_open_in_the_sidebar_that_has_them() {
         use super::super::combined_view::{FigureSection, Figures};
         let mut figures = Figures::default();
