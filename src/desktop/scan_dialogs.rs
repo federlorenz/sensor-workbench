@@ -137,7 +137,7 @@ impl Desktop {
                 *path = documents.join(path.as_str()).display().to_string();
             }
         }
-        let demo = sensor_workbench::demo::folder();
+        let demo = crate::demo::folder();
         self.root = demo.join("logs").display().to_string();
         self.schemas = demo.join("schemas.toml").display().to_string();
         self.schema_folder = false;
@@ -154,9 +154,9 @@ impl Desktop {
         let use_custom = self.use_custom_schemas;
         self.run_scan(ctx, PathBuf::from(cache), None, move || {
             // The scan form starts at the demo, unpacked when first scanned.
-            let demo = sensor_workbench::demo::folder();
+            let demo = crate::demo::folder();
             if Path::new(&root).starts_with(&demo) || Path::new(&schemas).starts_with(&demo) {
-                sensor_workbench::demo::unpack(&demo)?;
+                crate::demo::unpack(&demo)?;
             }
             let source_time_zone = (!source_time_zone.is_empty())
                 .then(|| {
@@ -306,7 +306,7 @@ impl Desktop {
             let workspace = cache.canonicalize()?;
             let appended = match active {
                 Some((target, current, _keep_alive)) if !scan.sources.is_empty() => {
-                    Some(sensor_workbench::dataset::append_scan(
+                    Some(crate::dataset::append_scan(
                         &target,
                         &current,
                         &workspace,

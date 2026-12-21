@@ -2,12 +2,12 @@
 //! other plots and figures the same look. They are kept with the app, in
 //! `style-presets.json` beside its settings, so every dataset can use them.
 use super::app_settings::AppSettings;
-use anyhow::{Context, Result};
-use eframe::egui;
-use sensor_workbench::{
+use crate::{
     plot_style::PlotStyle,
     plot_view::{PlotCanvas, PlotVisual, StylePreset},
 };
+use anyhow::{Context, Result};
+use eframe::egui;
 use std::{collections::BTreeMap, path::PathBuf};
 
 /// The saved presets, by name.
@@ -246,7 +246,7 @@ impl StylePresets {
 mod tests {
     use super::super::{combined_view::FigureAction, table_controls::Action, Desktop};
     use super::*;
-    use sensor_workbench::{combined::FigureEdit, plot_view::PlotEdit, table_view::TableEdit};
+    use crate::{combined::FigureEdit, plot_view::PlotEdit, table_view::TableEdit};
 
     /// Presets are kept in their file, and applying one is one step that
     /// undo takes back, for plots and figures.
@@ -254,11 +254,11 @@ mod tests {
     fn presets_are_kept_and_applied_as_one_step() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let file = temp.path().join("style-presets.json");
-        let (mut document, revision) = sensor_workbench::demo::open(temp.path())?;
+        let (mut document, revision) = crate::demo::open(temp.path())?;
         let plot = document.load_view("Help: PM2.5 by site")?;
         let source = document.table_history(plot).unwrap().plot_settings();
         let mut look = source.style.clone();
-        look.series.palette = sensor_workbench::plot_style::Palette::Greyscale;
+        look.series.palette = crate::plot_style::Palette::Greyscale;
         let visual = PlotVisual {
             dpi: 300,
             width: 672,
@@ -310,7 +310,7 @@ mod tests {
         assert_eq!(settings(&app).visual.dpi, 300);
         assert_eq!(
             settings(&app).style.series.palette,
-            sensor_workbench::plot_style::Palette::Greyscale
+            crate::plot_style::Palette::Greyscale
         );
         app.apply_table_action(plot, Action::Undo)?;
         assert_eq!(settings(&app).visual.dpi, source.visual.dpi);
@@ -335,7 +335,7 @@ mod tests {
         let after = figure_settings(&app);
         assert_eq!(
             after.style.series.palette,
-            sensor_workbench::plot_style::Palette::Greyscale
+            crate::plot_style::Palette::Greyscale
         );
         assert_eq!(
             (after.visual.width, after.visual.dpi),

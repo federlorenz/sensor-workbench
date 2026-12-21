@@ -1,12 +1,12 @@
 //! **Readings from other sources**: a column of readings from other
 //! sources at about the same time as each row.
 use super::column_picker;
-use anyhow::{ensure, Context, Result};
-use eframe::egui;
-use sensor_workbench::{
+use crate::{
     dataset::FieldKind,
     table_view::{ColumnEdit, MatchMode, SourceValue, TimeUnit},
 };
+use anyhow::{ensure, Context, Result};
+use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Deserialize, Serialize)]

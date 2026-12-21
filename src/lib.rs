@@ -6,6 +6,9 @@ pub mod combined;
 pub mod coverage;
 pub mod dataset;
 pub mod demo;
+/// The desktop app's windows: [`desktop::launch`] opens them.
+#[cfg(feature = "desktop")]
+pub mod desktop;
 pub mod duration;
 pub mod local_models;
 pub use dataset::Dataset;

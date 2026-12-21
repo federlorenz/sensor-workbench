@@ -2,10 +2,8 @@
 // the console it was started from instead.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod desktop;
-
 use anyhow::{bail, ensure, Context, Result};
-use sensor_workbench::{ingest, model::*, project, records, render};
+use sensor_workbench::{desktop, ingest, model::*, project, records, render};
 use std::path::Path;
 
 /// Show the command line's output in the console it was started from: a

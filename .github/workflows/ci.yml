@@ -29,6 +29,9 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --locked --release --all-targets -- -D warnings
+      # The library keeps building without the desktop app's GUI crates.
+      - name: Library without the desktop feature
+        run: cargo clippy --locked --release --lib --no-default-features -- -D warnings
 
   test:
     strategy:

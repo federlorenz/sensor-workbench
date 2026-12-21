@@ -1,9 +1,7 @@
 use super::{
     sidebar_sections, Desktop, Finished, RawTable, SidebarTabColor, Tab, TableRows, ViewDisplay,
 };
-use anyhow::{Context, Result};
-use eframe::egui;
-use sensor_workbench::{
+use crate::{
     dataset::{Condition, FieldKind, Value},
     model::{Revision, ViewPane},
     query::{
@@ -17,6 +15,8 @@ use sensor_workbench::{
         StepView, TableEdit, TableHistory, TableLayout, TableSettings, TimeBasis,
     },
 };
+use anyhow::{Context, Result};
+use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -417,7 +417,7 @@ impl Drafts {
 }
 
 impl Controls {
-    fn select_view(&mut self, version: TableVersion, doc: &sensor_workbench::model::Document) {
+    fn select_view(&mut self, version: TableVersion, doc: &crate::model::Document) {
         if self.version == Some(version) {
             return;
         }
@@ -703,7 +703,7 @@ impl Desktop {
             .as_ref()
             .and_then(|doc| doc.table_history(view))
             .context("Open a table view to export its steps")?;
-        let steps = sensor_workbench::steps::Steps::from_history(history);
+        let steps = crate::steps::Steps::from_history(history);
         std::fs::write(path, steps.to_json()?)
             .with_context(|| format!("Could not write {}", path.display()))?;
         self.error = false;
@@ -725,12 +725,12 @@ impl Desktop {
             return Ok(());
         }
         // A views file opens each of its views.
-        if sensor_workbench::view_bundle::Views::is_views_file(&text) {
+        if crate::view_bundle::Views::is_views_file(&text) {
             return self.import_views(path);
         }
-        let steps = sensor_workbench::steps::Steps::from_json(&text)?;
+        let steps = crate::steps::Steps::from_json(&text)?;
         let revision = self.revision.clone().context("Open a dataset first")?;
-        let applied = sensor_workbench::steps::apply(&steps, &revision);
+        let applied = crate::steps::apply(&steps, &revision);
         if applied.applied == 0 && !applied.is_complete() {
             anyhow::bail!("{} No view was created.", applied.summary());
         }
@@ -2079,7 +2079,7 @@ impl Desktop {
             .and_then(|doc| doc.table_history(view))
             .cloned()
             .context("Open a table view first")?;
-        let checked = sensor_workbench::assistant::check(&history, &revision, &steps);
+        let checked = crate::assistant::check(&history, &revision, &steps);
         let Some(next) = checked.history.clone() else {
             anyhow::bail!("{}", checked.problems().unwrap_or_default());
         };
@@ -2125,7 +2125,7 @@ impl Desktop {
                 return block.clone();
             }
         }
-        let block = match sensor_workbench::steps::next_step(history, revision)? {
+        let block = match crate::steps::next_step(history, revision)? {
             Ok(_) => None,
             Err(error) => Some((history.cursor(), format!("{error:#}"))),
         };
@@ -2180,8 +2180,7 @@ impl Desktop {
             Action::Edit(_) => unreachable!(),
         }
         let from = history.cursor();
-        let (redone, failure) =
-            sensor_workbench::steps::redo_steps(&mut history, revision, redo_limit);
+        let (redone, failure) = crate::steps::redo_steps(&mut history, revision, redo_limit);
         affected.extend_from_slice(&history.edits()[from..from + redone]);
         // Moving through the history shows the step gone to as it was just
         // before it was applied.
@@ -2438,8 +2437,8 @@ fn placed_message(history: &TableHistory, placement: StepPlacement) -> Option<St
 }
 
 /// Whether a plot step changes only how the prepared plot is drawn.
-fn appearance_only(edit: &sensor_workbench::plot_view::PlotEdit) -> bool {
-    use sensor_workbench::plot_view::PlotEdit;
+fn appearance_only(edit: &crate::plot_view::PlotEdit) -> bool {
+    use crate::plot_view::PlotEdit;
     matches!(
         edit,
         PlotEdit::Legend { .. }
@@ -2452,7 +2451,7 @@ fn appearance_only(edit: &sensor_workbench::plot_view::PlotEdit) -> bool {
     )
 }
 
-pub(super) use sensor_workbench::table_view::heading;
+pub(super) use crate::table_view::heading;
 
 /// Columns with their types, leaving out any whose type cannot be worked
 /// out.
@@ -2506,7 +2505,7 @@ fn filter_label(filter: &OwnedFilter) -> String {
 /// A highlight as the Highlights section lists it.
 fn highlight_label(highlight: &ColumnHighlight) -> String {
     let field = &highlight.field;
-    let shown = |value: &Value| sensor_workbench::query::display_view_cell(field, value.clone());
+    let shown = |value: &Value| crate::query::display_view_cell(field, value.clone());
     match &highlight.condition {
         None => format!("{} · whole column", heading(field)),
         Some(Condition::Range { min, max, .. }) => match (min.as_ref(), max.as_ref()) {
@@ -2549,23 +2548,23 @@ fn condition_label(field: &str, condition: &Condition) -> String {
         }
         Regex(pattern) => return format!("{} matches {pattern}", heading(field)),
     };
-    let value = sensor_workbench::query::display_view_cell(field, value.clone());
+    let value = crate::query::display_view_cell(field, value.clone());
     format!("{} {operator} {value}", heading(field))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sensor_workbench::{
+    use crate::{
         model::{Document, ViewPane},
         table_view::TableLayout,
     };
 
     #[test]
     fn proposed_steps_apply_after_the_current_step_and_undo_together() -> Result<()> {
-        use sensor_workbench::plot_view::{PlotEdit, PlotGeneral, PlotType};
+        use crate::plot_view::{PlotEdit, PlotGeneral, PlotType};
         let temp = tempfile::tempdir()?;
-        let (mut doc, revision) = sensor_workbench::demo::open(temp.path())?;
+        let (mut doc, revision) = crate::demo::open(temp.path())?;
         let view = doc.add_table(TableLayout::Full)?;
         let sort = TableEdit::Sort {
             by: Some(Sort {
@@ -2702,7 +2701,7 @@ mod tests {
 
     #[test]
     fn a_views_info_text_is_a_step_shown_above_its_table_and_plot() -> Result<()> {
-        use sensor_workbench::{ingest, model::Config};
+        use crate::{ingest, model::Config};
         use std::path::Path;
 
         let temp = tempfile::tempdir()?;
@@ -2776,7 +2775,7 @@ mod tests {
 
     #[test]
     fn highlights_are_saved_steps_that_colour_cells_without_preparing_the_table() -> Result<()> {
-        use sensor_workbench::{ingest, model::Config, query::ViewIndex};
+        use crate::{ingest, model::Config, query::ViewIndex};
         use std::path::Path;
 
         let temp = tempfile::tempdir()?;
@@ -2810,7 +2809,7 @@ mod tests {
         let high = ColumnHighlight {
             field: pm.into(),
             color: [229, 57, 53],
-            condition: Some(sensor_workbench::query::table_range_condition(
+            condition: Some(crate::query::table_range_condition(
                 &revision, &settings, pm, "20", "", false, false,
             )?),
         };
@@ -2881,7 +2880,7 @@ mod tests {
         let at = ColumnHighlight {
             field: "timestamp".into(),
             color: [30, 136, 229],
-            condition: Some(sensor_workbench::query::table_range_condition(
+            condition: Some(crate::query::table_range_condition(
                 &revision,
                 &settings,
                 "timestamp",
@@ -2930,7 +2929,7 @@ mod tests {
 
     #[test]
     fn calculated_column_only_commits_after_a_successful_uncancelled_job() -> Result<()> {
-        use sensor_workbench::{ingest, model::Config};
+        use crate::{ingest, model::Config};
         use std::{path::Path, sync::mpsc, time::Duration};
 
         let temp = tempfile::tempdir()?;
@@ -3014,7 +3013,7 @@ mod tests {
 
     #[test]
     fn display_switches_per_view_and_cancels_preparation_for_the_plot() -> Result<()> {
-        use sensor_workbench::{ingest, model::Config};
+        use crate::{ingest, model::Config};
         use std::path::Path;
 
         let temp = tempfile::tempdir()?;
@@ -3068,7 +3067,7 @@ mod tests {
 
     #[test]
     fn evaluate_columns_uses_the_scan_dialog_schemas() -> Result<()> {
-        use sensor_workbench::{ingest, model::Config};
+        use crate::{ingest, model::Config};
         use std::path::Path;
 
         let temp = tempfile::tempdir()?;
@@ -3128,7 +3127,7 @@ mod tests {
 
     #[test]
     fn exported_steps_import_as_a_new_view() -> Result<()> {
-        use sensor_workbench::{ingest, model::Config};
+        use crate::{ingest, model::Config};
         use std::path::Path;
 
         let temp = tempfile::tempdir()?;
@@ -3147,7 +3146,7 @@ mod tests {
                 }),
             },
             TableEdit::Plot {
-                edit: sensor_workbench::plot_view::PlotEdit::Grouping {
+                edit: crate::plot_view::PlotEdit::Grouping {
                     columns: ["room".into()].into(),
                 },
             },
@@ -3181,7 +3180,7 @@ mod tests {
 
     #[test]
     fn switching_between_table_and_plot_keeps_the_prepared_table() -> Result<()> {
-        use sensor_workbench::{ingest, model::Config, query::ViewIndex};
+        use crate::{ingest, model::Config, query::ViewIndex};
         use std::path::Path;
 
         let temp = tempfile::tempdir()?;
@@ -3226,7 +3225,7 @@ mod tests {
 
     #[test]
     fn redo_reports_a_step_that_no_longer_fits_and_break_history_removes_it() -> Result<()> {
-        use sensor_workbench::{
+        use crate::{
             ingest,
             model::Config,
             plot_view::{PlotEdit, PlotGeneral, PlotType},
@@ -3367,7 +3366,7 @@ mod tests {
             .clone();
         removing.remove_step(1)?;
         assert!(
-            sensor_workbench::steps::next_step(&removing, desktop.revision.as_ref().unwrap())
+            crate::steps::next_step(&removing, desktop.revision.as_ref().unwrap())
                 .unwrap()
                 .is_ok()
         );
@@ -3396,7 +3395,7 @@ mod tests {
 
     #[test]
     fn going_back_to_a_step_shows_its_section_inputs_and_view() -> Result<()> {
-        use sensor_workbench::{ingest, model::Config};
+        use crate::{ingest, model::Config};
         use std::path::Path;
 
         let temp = tempfile::tempdir()?;
@@ -3461,7 +3460,7 @@ mod tests {
 
     #[test]
     fn background_views_keep_their_prepared_tables_within_the_cap() -> Result<()> {
-        use sensor_workbench::{ingest, model::Config, query::ViewIndex};
+        use crate::{ingest, model::Config, query::ViewIndex};
         use std::path::Path;
 
         let temp = tempfile::tempdir()?;
@@ -3535,7 +3534,7 @@ mod tests {
 
     #[test]
     fn aggregation_apply_undo_and_redo_restore_table_and_exact_sidebar_inputs() -> Result<()> {
-        use sensor_workbench::{
+        use crate::{
             ingest,
             model::Config,
             project,

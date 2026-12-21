@@ -7,15 +7,15 @@ use super::{
     shared_plots::PlotData,
     Desktop,
 };
-use anyhow::Result;
-use eframe::egui;
-use sensor_workbench::{
+use crate::{
     line_plot::validate_plot,
     plot_view::{
         PlotAxes, PlotCanvas, PlotComponents, PlotLegend, PlotReferences, PlotSettings, PlotVisual,
     },
     records::ReadCancellation,
 };
+use anyhow::Result;
+use eframe::egui;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -49,11 +49,11 @@ struct Appearance {
     canvas: PlotCanvas,
     panel_variables: Vec<String>,
     panel_columns: Option<u32>,
-    panel_order: Vec<Option<sensor_workbench::plot_view::PanelRef>>,
+    panel_order: Vec<Option<crate::plot_view::PanelRef>>,
     components: PlotComponents,
     axes: PlotAxes,
     references: PlotReferences,
-    style: sensor_workbench::plot_style::PlotStyle,
+    style: crate::plot_style::PlotStyle,
 }
 
 impl Appearance {
@@ -124,11 +124,11 @@ impl Appearance {
 #[cfg(test)]
 pub(super) fn draw_view(
     workspace: &std::path::Path,
-    revision: &sensor_workbench::model::Revision,
-    history: &sensor_workbench::table_view::TableHistory,
+    revision: &crate::model::Revision,
+    history: &crate::table_view::TableHistory,
     dpi: f64,
 ) -> Result<egui::ColorImage> {
-    let view = sensor_workbench::render::ViewPlot::prepare(workspace, revision, history)?;
+    let view = crate::render::ViewPlot::prepare(workspace, revision, history)?;
     super::plot_render::render_bitmap(&view.figure(), dpi)
 }
 
@@ -376,7 +376,7 @@ impl PlotDisplay {
         }
     }
 
-    pub(super) fn panel_keys(&self, view: u64) -> Vec<sensor_workbench::plot_view::PanelKey> {
+    pub(super) fn panel_keys(&self, view: u64) -> Vec<crate::plot_view::PanelKey> {
         match (&self.key, &self.data) {
             (Some(key), Some(data)) if key.view == view => {
                 super::plot_render::panel_keys(data, &self.appearance.panel_variables)
@@ -403,7 +403,7 @@ impl PlotDisplay {
     pub(super) fn legend_series(
         &self,
         view: u64,
-        palette: sensor_workbench::plot_style::Palette,
+        palette: crate::plot_style::Palette,
     ) -> Vec<(String, [u8; 3])> {
         let (Some(key), Some(data)) = (&self.key, &self.data) else {
             return Vec::new();
@@ -707,7 +707,7 @@ impl Desktop {
                 match prepared {
                     Some(data) => style.draw(data, colors, dpi),
                     // Say why when it isn't plain: the rows have no times.
-                    None => match sensor_workbench::line_plot::untimed_plot(&revision, &settings) {
+                    None => match crate::line_plot::untimed_plot(&revision, &settings) {
                         Some(reason) => anyhow::bail!("No data to plot: {reason}."),
                         None => Ok(None),
                     },
@@ -721,7 +721,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sensor_workbench::table_view::TableSettings;
+    use crate::table_view::TableSettings;
 
     #[test]
     fn a_finished_plot_moves_to_the_background_and_back() {
@@ -763,14 +763,13 @@ mod tests {
     #[test]
     fn views_keep_the_colours_their_plot_gave() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let (mut document, revision) = sensor_workbench::demo::open(temp.path())?;
+        let (mut document, revision) = crate::demo::open(temp.path())?;
         let view = document.load_view("Help: PM2.5 by site")?;
         let history = document.table_history(view).unwrap();
         assert!(history.series_colors().is_empty());
-        let picked =
-            sensor_workbench::render::ViewPlot::prepare(&document.workspace, &revision, history)?
-                .series_colors()
-                .clone();
+        let picked = crate::render::ViewPlot::prepare(&document.workspace, &revision, history)?
+            .series_colors()
+            .clone();
         assert!(!picked.is_empty());
         let mut app = Desktop {
             document: Some(document),

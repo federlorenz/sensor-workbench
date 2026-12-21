@@ -346,8 +346,7 @@ impl Desktop {
             return;
         };
         self.run_query(ctx, "Evaluating calculated columns…", move || {
-            let evaluation =
-                sensor_workbench::calculated::plan(&workspace, &revision, schemas.as_ref())?;
+            let evaluation = crate::calculated::plan(&workspace, &revision, schemas.as_ref())?;
             Ok(Finished::ColumnsEvaluated {
                 revision: revision.id.clone(),
                 evaluation,
@@ -361,7 +360,7 @@ impl Desktop {
         let Some((workspace, revision, schemas, unread)) = self.evaluation_inputs() else {
             return;
         };
-        match sensor_workbench::calculated::plan(&workspace, &revision, schemas.as_ref()) {
+        match crate::calculated::plan(&workspace, &revision, schemas.as_ref()) {
             Ok(evaluation) => self.finish_evaluation(&revision.id, evaluation, unread),
             Err(error) => self.show_error(error),
         }
@@ -372,7 +371,7 @@ impl Desktop {
     pub(super) fn finish_evaluation(
         &mut self,
         revision_id: &str,
-        evaluation: sensor_workbench::calculated::Evaluation,
+        evaluation: crate::calculated::Evaluation,
         unread: Option<String>,
     ) {
         let Some(revision) = self.revision.clone() else {
@@ -755,7 +754,7 @@ impl Desktop {
 impl Desktop {
     /// Settings → Assistant…: the model the Assistant section asks.
     pub(super) fn assistant_settings(&mut self, ctx: &egui::Context) {
-        use sensor_workbench::assistant::connection::{Provider, ANTHROPIC_URL};
+        use crate::assistant::connection::{Provider, ANTHROPIC_URL};
         if !self.show_assistant_settings {
             return;
         }

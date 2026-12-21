@@ -1882,6 +1882,12 @@ field name. Preparation and page timings start after the dataset opens.
 
 ## Dataset methods in Rust
 
+The `sensor-workbench` package is a library (`sensor_workbench`) and the
+app. The library's `desktop` module is the app's windows, behind the
+`desktop` feature, which is on by default; `desktop::launch()` opens them.
+Without the feature (`default-features = false`) the library has no GUI
+dependencies: datasets, imports, queries and plot rendering only.
+
 The CLI and desktop can open the portable datasets produced by the Rust API.
 Use the same public field names for tags, measurements, and timestamps:
 

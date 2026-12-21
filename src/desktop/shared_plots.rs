@@ -4,7 +4,7 @@
 //! the background memory cap, with what is kept for tabs in the background;
 //! the least recently used goes first.
 use super::plot_render::PreparedPlot;
-use sensor_workbench::{
+use crate::{
     plot_view::{PlotGeneral, PlotSettings},
     table_view::TableSettings,
 };
@@ -182,7 +182,7 @@ impl SharedPlots {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sensor_workbench::plot_view::PlotLegend;
+    use crate::plot_view::PlotLegend;
 
     fn plot() -> PreparedPlot {
         PreparedPlot::new(Vec::new(), PlotGeneral::default(), Vec::new())

@@ -73,23 +73,15 @@ impl Desktop {
                     Some(TableRows::View(index)) => {
                         index.export_parquet(&doc.workspace, &revision, &path)?
                     }
-                    _ => sensor_workbench::query::ViewIndex::new(
-                        &doc.workspace,
-                        &revision,
-                        &settings,
-                    )?
-                    .export_parquet(&doc.workspace, &revision, &path)?,
+                    _ => crate::query::ViewIndex::new(&doc.workspace, &revision, &settings)?
+                        .export_parquet(&doc.workspace, &revision, &path)?,
                 }
             } else if let Some(state) = configured {
                 if let Some(TableRows::View(index)) = prepared.as_deref() {
                     index.export_csv(&doc.workspace, &revision, &path)?;
                 } else {
-                    sensor_workbench::query::ViewIndex::new(
-                        &doc.workspace,
-                        &revision,
-                        &state.settings,
-                    )?
-                    .export_csv(&doc.workspace, &revision, &path)?;
+                    crate::query::ViewIndex::new(&doc.workspace, &revision, &state.settings)?
+                        .export_csv(&doc.workspace, &revision, &path)?;
                 }
             } else {
                 records::export_csv(&doc, &revision, &path)?;

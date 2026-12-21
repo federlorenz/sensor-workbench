@@ -8,6 +8,18 @@ authors = ["federlorenz"]
 license = "MIT"
 repository = "https://github.com/federlorenz/sensor-workbench"
 
+# The library's `desktop` module is the app's windows, for this app and for
+# others built on the library. Without the feature the library builds
+# without a GUI: `cargo check --lib --no-default-features`.
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:egui_extras", "dep:rfd", "dep:sysinfo"]
+
+[[bin]]
+name = "sensor-workbench"
+path = "src/main.rs"
+required-features = ["desktop"]
+
 [dependencies]
 anyhow = "1"
 blake3 = "1"
@@ -15,8 +27,8 @@ calamine = { version = "0.38", features = ["dates"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
 csv = "1"
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
-egui_extras = { version = "0.31", features = ["image"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"], optional = true }
+egui_extras = { version = "0.31", features = ["image"], optional = true }
 epaint_default_fonts = "0.31"
 plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "svg_backend", "line_series", "ab_glyph"] }
 png = "0.18"
@@ -24,12 +36,12 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 tiff = "0.11"
 base64 = "0.22"
 polars = { version = "0.46", default-features = false, features = ["parquet", "dtype-datetime", "dtype-duration"] }
-sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+sysinfo = { version = "0.33", default-features = false, features = ["system"], optional = true }
 rayon = "1"
 rustc-hash = "2.1"
 regex = "1"
 rusqlite = { version = "0.34", features = ["bundled"] }
-rfd = "0.18"
+rfd = { version = "0.18", optional = true }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }

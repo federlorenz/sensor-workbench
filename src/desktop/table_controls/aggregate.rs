@@ -1,12 +1,12 @@
 use super::{column_picker, heading};
-use eframe::egui;
-use sensor_workbench::{
+use crate::{
     dataset::FieldKind,
     table_view::{
         Aggregation, CalendarComponent, CalendarGrouping, CompletenessScreen, EventRule, Statistic,
         TimeBasis, TimeBin, TimeUnit, WINDOW_START,
     },
 };
+use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 

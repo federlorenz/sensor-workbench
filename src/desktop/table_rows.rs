@@ -2,7 +2,7 @@
 //! prepared view, read in blocks in the background and cached around what
 //! is on screen.
 use super::*;
-use sensor_workbench::table_view::ColumnHighlight;
+use crate::table_view::ColumnHighlight;
 
 pub(super) const TABLE_ROW_HEIGHT: f32 = 18.0;
 pub(super) const TABLE_BLOCK_ROWS: usize = 256;
@@ -50,7 +50,7 @@ pub(super) struct PendingBlock {
 /// large and differ in size, so they are boxed.
 pub(super) enum TableRows {
     Imported(Box<records::TableIndex>),
-    View(Box<sensor_workbench::query::ViewIndex>),
+    View(Box<crate::query::ViewIndex>),
 }
 
 impl TableRows {
@@ -161,9 +161,7 @@ impl TableRows {
                         let cells = fields
                             .iter()
                             .zip(row)
-                            .map(|(field, value)| {
-                                sensor_workbench::query::display_view_cell(field, value)
-                            })
+                            .map(|(field, value)| crate::query::display_view_cell(field, value))
                             .collect();
                         CachedRow { cells, marks }
                     })

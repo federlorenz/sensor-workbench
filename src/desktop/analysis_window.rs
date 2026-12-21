@@ -3,7 +3,7 @@
 //! its plan; and open the views chosen, each with its info text, with the
 //! plan's request waiting in its Assistant section.
 use super::*;
-use sensor_workbench::assistant::{
+use crate::assistant::{
     analysis::{self, MadeView, Plan, PlanLayout, PlannedView},
     connection::Attempt,
 };
@@ -826,7 +826,7 @@ fn planned_view_editor(ui: &mut egui::Ui, index: usize, view: &mut PlannedView, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sensor_workbench::{demo, table_view::TableEdit};
+    use crate::{demo, table_view::TableEdit};
 
     fn demo_app() -> Desktop {
         let ctx = egui::Context::default();
@@ -985,14 +985,13 @@ mod tests {
             "time":{"field":"timestamp","amount":1,"unit":"hour"},"confidence":95,
             "time_basis":"source_local"}}],"explanation":"Hourly means."}"#;
         let mut app = demo_app();
-        app.app_settings.assistant.connection =
-            sensor_workbench::assistant::connection::Connection {
-                url: serve(HOURLY),
-                model: "fake".into(),
-                constrain: false,
-                corrections: 0,
-                ..Default::default()
-            };
+        app.app_settings.assistant.connection = crate::assistant::connection::Connection {
+            url: serve(HOURLY),
+            model: "fake".into(),
+            constrain: false,
+            corrections: 0,
+            ..Default::default()
+        };
         let planned = |name: &str, start_from: Option<&str>| PlannedView {
             name: name.into(),
             layout: Some(PlanLayout::Full),

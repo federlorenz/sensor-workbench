@@ -1,11 +1,11 @@
 use super::{parse_source_literal, Desktop, Field, SourceCell, TagKind};
-use anyhow::{ensure, Context, Result};
-use eframe::egui;
-use regex::Regex;
-use sensor_workbench::{
+use crate::{
     dataset::SourceEdit,
     model::{Source, IDENTIFIER, SENSOR},
 };
+use anyhow::{ensure, Context, Result};
+use eframe::egui;
+use regex::Regex;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -390,13 +390,9 @@ mod tests {
     #[test]
     fn mixed_conditions_and_assignments_use_the_original_source_values() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let config =
-            sensor_workbench::model::Config::load(std::path::Path::new("demo/schemas.toml"))?;
-        let revision = sensor_workbench::ingest::scan(
-            std::path::Path::new("demo/logs"),
-            temp.path(),
-            &config,
-        )?;
+        let config = crate::model::Config::load(std::path::Path::new("demo/schemas.toml"))?;
+        let revision =
+            crate::ingest::scan(std::path::Path::new("demo/logs"), temp.path(), &config)?;
         let fields = [
             Field::Rows,
             Field::Sensor,
@@ -466,7 +462,7 @@ mod tests {
                 )
             })
             .collect();
-        let updated = sensor_workbench::dataset::edit_sources(
+        let updated = crate::dataset::edit_sources(
             temp.path(),
             &revision,
             SourceEdit::MapTag {
@@ -475,10 +471,9 @@ mod tests {
             },
         )?;
         let path = temp.path().join("mapped.swb");
-        let document =
-            sensor_workbench::model::Document::new(temp.path().into(), updated.id.clone());
-        sensor_workbench::project::save(&path, &document, &updated)?;
-        let saved = sensor_workbench::Dataset::open(&path)?;
+        let document = crate::model::Document::new(temp.path().into(), updated.id.clone());
+        crate::project::save(&path, &document, &updated)?;
+        let saved = crate::Dataset::open(&path)?;
         assert_eq!(
             saved
                 .revision()
@@ -506,13 +501,9 @@ mod tests {
     #[test]
     fn regex_conditions_search_cell_text_and_reject_invalid_patterns() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let config =
-            sensor_workbench::model::Config::load(std::path::Path::new("demo/schemas.toml"))?;
-        let revision = sensor_workbench::ingest::scan(
-            std::path::Path::new("demo/logs"),
-            temp.path(),
-            &config,
-        )?;
+        let config = crate::model::Config::load(std::path::Path::new("demo/schemas.toml"))?;
+        let revision =
+            crate::ingest::scan(std::path::Path::new("demo/logs"), temp.path(), &config)?;
         let fields = [
             Field::Tag("site".into(), TagKind::Text),
             Field::Tag("room".into(), TagKind::Text),

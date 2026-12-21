@@ -3,8 +3,7 @@
 //! setting left alone keeps the automatic look; changed components are
 //! marked, and each can be reset.
 use crate::desktop::plot_fonts;
-use eframe::egui;
-use sensor_workbench::{
+use crate::{
     colormap::Colormap,
     plot_style::{
         check_date_format, AxisStyle, BoxStyle, Color, ColorBarStyle, Dash, HeatmapStyle,
@@ -13,6 +12,7 @@ use sensor_workbench::{
     },
     plot_view::{PlotFont, PlotType},
 };
+use eframe::egui;
 
 /// A component of the plot, as the Style section lists it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
