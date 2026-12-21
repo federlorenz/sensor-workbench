@@ -124,6 +124,18 @@ impl<'a> Workbench<'a> {
         self.desktop.revision.as_deref()
     }
 
+    /// The file the open dataset was opened from or last saved to; none
+    /// when no dataset is open or it was never saved.
+    pub fn dataset_path(&self) -> Option<std::path::PathBuf> {
+        crate::project::dataset_file(&self.desktop.document.as_ref()?.workspace)
+    }
+
+    /// Whether the open dataset has changes not saved to its file, or was
+    /// never saved.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.desktop.has_unsaved_changes()
+    }
+
     /// Open the dataset file at `path`, after asking what to do with
     /// unsaved changes in the open one, as **Dataset → Open dataset** does.
     /// Nothing happens while the workbench is busy.

@@ -1,6 +1,7 @@
 //! A synthetic ODK export (tests/fixtures, made by make_fixtures.py) as a
 //! dataset: its tables, types, labels, repeats and views.
 use odk_workbench::{
+    dataset::{self, Source},
     export::{self, Export, Options, Prepared},
     form::Form,
 };
@@ -284,10 +285,11 @@ fn the_dataset_has_a_source_and_a_view_for_each_table() -> anyhow::Result<()> {
     let (form, export) = inputs();
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("sample_tracking.swb");
-    let imported = export::save_dataset(
+    let imported = dataset::save(
         &form,
         &export,
         &Options::default(),
+        Source::Files,
         &path,
         &ScanCancellation::default(),
     )?;
@@ -399,7 +401,7 @@ fn rows_can_take_their_time_from_a_question() -> anyhow::Result<()> {
     let (form, export) = inputs();
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("visits.swb");
-    export::save_dataset(
+    dataset::save(
         &form,
         &export,
         &Options {
@@ -407,6 +409,7 @@ fn rows_can_take_their_time_from_a_question() -> anyhow::Result<()> {
             time_zone: Some(chrono_tz::Africa::Nairobi),
             ..Options::default()
         },
+        Source::Files,
         &path,
         &ScanCancellation::default(),
     )?;

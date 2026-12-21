@@ -2,6 +2,7 @@
 //! from a server, saved as a dataset that opens in the workbench.
 use eframe::egui;
 use odk_workbench::{
+    dataset::{self, Source},
     export::{self, Export, Options, TimeColumn},
     form::Form,
 };
@@ -15,9 +16,9 @@ use std::{
 /// choices for the dataset.
 #[derive(Default)]
 pub struct OpenExport {
-    /// Where a download came from, such as "central.example.org"; none for
-    /// files.
-    downloaded_from: Option<String>,
+    /// Where a download came from, such as "central.example.org", and the
+    /// server's form; none for files.
+    downloaded_from: Option<(String, Source)>,
     export_path: String,
     form_path: String,
     /// The files as read, or why they can't be.
@@ -45,9 +46,9 @@ struct Saving {
 
 impl OpenExport {
     /// The window for a form and export downloaded from `from`.
-    pub fn downloaded(form: Form, export: Export, from: String) -> Self {
+    pub fn downloaded(form: Form, export: Export, from: String, source: Source) -> Self {
         let mut window = Self {
-            downloaded_from: Some(from),
+            downloaded_from: Some((from, source)),
             ..Self::default()
         };
         let read = inputs(form, export);
@@ -107,11 +108,15 @@ impl OpenExport {
             }
         };
         let (form, export) = (inputs.form.clone(), inputs.export.clone());
+        let source = self
+            .downloaded_from
+            .as_ref()
+            .map_or(Source::Files, |(_, source)| source.clone());
         let cancellation = Arc::new(ScanCancellation::default());
         let (send, done) = mpsc::channel();
         let (target, running) = (path.clone(), Arc::clone(&cancellation));
         std::thread::spawn(move || {
-            let saved = export::save_dataset(&form, &export, &options, &target, &running);
+            let saved = dataset::save(&form, &export, &options, source, &target, &running);
             let _ = send.send(saved.map(|_| ()));
         });
         self.message = None;
@@ -159,7 +164,7 @@ impl OpenExport {
             .resizable(false)
             .default_width(560.0)
             .show(ctx, |ui| {
-                if let Some(from) = &self.downloaded_from {
+                if let Some((from, _)) = &self.downloaded_from {
                     ui.label(format!(
                         "Downloaded from {from}: the published form and all its submissions."
                     ));

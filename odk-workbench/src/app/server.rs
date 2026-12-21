@@ -8,8 +8,9 @@
 use super::OpenExport;
 use anyhow::Result;
 use eframe::egui;
-use odk_workbench::central::{
-    Download, ExportQuery, FormSummary, Project, Server, Session, SessionEnded, User,
+use odk_workbench::{
+    central::{Download, ExportQuery, FormSummary, Project, Server, Session, SessionEnded, User},
+    dataset::Source,
 };
 use sensor_workbench::desktop::Workbench;
 use serde::{Deserialize, Serialize};
@@ -52,7 +53,7 @@ enum Done {
         forms: Option<(u64, Vec<FormSummary>)>,
     },
     Forms(u64, Vec<FormSummary>),
-    Downloaded(Box<Download>, String),
+    Downloaded(Box<Download>, String, Source),
     SignedOut,
 }
 
@@ -109,6 +110,32 @@ fn when(time: &str) -> String {
 }
 
 impl ServerTab {
+    /// The session signed in to the server at `url`, if any.
+    pub fn session_for(&self, url: &str) -> Option<Session> {
+        let signed_in = self.signed_in.as_ref()?;
+        (signed_in.session.server().url() == url).then(|| signed_in.session.clone())
+    }
+
+    /// Ask to sign in to the server at `url`, for a refresh.
+    pub fn ask_to_sign_in(&mut self, url: &str) {
+        let host = url.split_once("://").map_or(url, |(_, host)| host);
+        if self.signed_in.is_some() {
+            self.message = Some((
+                format!(
+                    "The open dataset comes from {host}: sign out, then sign in there to \
+                     refresh it."
+                ),
+                true,
+            ));
+        } else {
+            self.address = url.to_owned();
+            self.message = Some((
+                format!("Sign in to {host} to refresh the open dataset."),
+                false,
+            ));
+        }
+    }
+
     fn run(&mut self, what: &str, work: impl FnOnce() -> Result<Done> + Send + 'static) {
         let (send, done) = mpsc::channel();
         std::thread::spawn(move || {
@@ -191,13 +218,18 @@ impl ServerTab {
         let session = signed_in.session.clone();
         let (project, id) = (form.project_id, form.xml_form_id.clone());
         let from = session.server().host().to_owned();
+        let source = Source::Server {
+            url: session.server().url().to_owned(),
+            project,
+            form: id.clone(),
+        };
         let what = match form.submissions {
             Some(count) => format!("Downloading {} and its {count} submissions…", form.title()),
             None => format!("Downloading {} and its submissions…", form.title()),
         };
         self.run(&what, move || {
             let download = session.download(project, &id, &ExportQuery::default())?;
-            Ok(Done::Downloaded(Box::new(download), from))
+            Ok(Done::Downloaded(Box::new(download), from, source))
         });
     }
 
@@ -273,9 +305,9 @@ impl ServerTab {
                     signed_in.forms.insert(project, forms);
                 }
             }
-            Ok(Done::Downloaded(download, from)) => {
+            Ok(Done::Downloaded(download, from, source)) => {
                 let Download { form, export } = *download;
-                return Some(OpenExport::downloaded(form, export, from));
+                return Some(OpenExport::downloaded(form, export, from, source));
             }
             Ok(Done::SignedOut) => {
                 self.message = Some(("Signed out.".into(), false));

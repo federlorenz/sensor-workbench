@@ -19,9 +19,14 @@ use sensor_workbench::{
         table_import::{self, ColumnType, ImportFile, Role},
         ScanCancellation,
     },
-    model::{Document, Revision, IDENTIFIER},
-    table_view::{ColumnCast, ColumnEdit, OwnedFilter, TableEdit, TableHistory, TableLayout},
+    model::{Revision, IDENTIFIER},
+    plot_view::{BarStatistic, PlotComponents, PlotEdit, PlotGeneral, PlotType},
+    table_view::{
+        Aggregation, ColumnCast, ColumnEdit, ColumnKind, OwnedFilter, Sort, Statistic, TableEdit,
+        TableHistory, TableLayout, TimeBasis, TimeBin, TimeUnit, WINDOW_START,
+    },
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
@@ -32,6 +37,8 @@ use std::{
 pub const SENSOR_TYPE: &str = "odk";
 /// The identifier of the submissions' table.
 pub const SUBMISSIONS: &str = "submissions";
+/// The fieldwork views' column of ones, summed to count submissions.
+const FIELDWORK_COUNT: &str = "submissions";
 
 /// One file of an export: its header and rows.
 #[derive(Clone, Debug, PartialEq)]
@@ -137,7 +144,7 @@ impl Export {
 }
 
 /// How to turn an export into a dataset.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Options {
     /// The submissions' column that gives each row its time: `SubmissionDate`,
     /// or a date or datetime question such as `start`.
@@ -770,9 +777,16 @@ impl Prepared {
         })
     }
 
+    /// A view of each table, then the fieldwork views.
+    fn views(&self, revision: &Revision) -> Vec<(String, TableHistory)> {
+        let mut views = self.table_views(revision);
+        views.extend(self.fieldwork_views(revision));
+        views
+    }
+
     /// A view of each table: its rows, its own columns then its parent's,
     /// with dates, datetimes and true/false columns as such.
-    fn views(&self, revision: &Revision) -> Vec<(String, TableHistory)> {
+    fn table_views(&self, revision: &Revision) -> Vec<(String, TableHistory)> {
         let column = |name: &str| format!("{SENSOR_TYPE}_{name}");
         // Columns blank throughout are not in the dataset.
         let present: BTreeSet<String> = sensor_workbench::model::DatasetColumns::new(revision)
@@ -836,6 +850,209 @@ impl Prepared {
                 } else {
                     format!("{} ({})", table.title, table.name)
                 };
+                Some((name, history))
+            })
+            .collect()
+    }
+
+    /// Views for following fieldwork: how many submissions came in each
+    /// day, from each submitter and in each review state, and a map of each
+    /// table with a location question. Each needs its columns, so a form without
+    /// submitter names or locations gets fewer.
+    fn fieldwork_views(&self, revision: &Revision) -> Vec<(String, TableHistory)> {
+        if !self
+            .tables
+            .iter()
+            .any(|table| table.name == SUBMISSIONS && !table.rows.is_empty())
+        {
+            return Vec::new();
+        }
+        let present: BTreeSet<String> = sensor_workbench::model::DatasetColumns::new(revision)
+            .schema
+            .fields
+            .into_iter()
+            .map(|field| field.name)
+            .collect();
+        // A server column takes `server_` when a question has its name.
+        let server_column = |name: &str| {
+            [name.to_owned(), format!("server_{name}")]
+                .into_iter()
+                .map(|name| format!("{SENSOR_TYPE}_{name}"))
+                .find(|column| present.contains(column))
+        };
+        let count = format!("{FIELDWORK_COUNT}_sum");
+        // Each submission counts one, so sums are counts.
+        let rows = || {
+            vec![
+                TableEdit::AddFilter {
+                    filter: OwnedFilter {
+                        field: IDENTIFIER.into(),
+                        condition: Condition::Eq(Value::Text(SUBMISSIONS.into())),
+                    },
+                },
+                TableEdit::ColumnValues {
+                    edit: ColumnEdit::Calculate {
+                        target: FIELDWORK_COUNT.into(),
+                        expression: "1".into(),
+                        kind: ColumnKind::Number,
+                    },
+                },
+            ]
+        };
+        let counted = |group_by: Vec<String>, daily: bool| TableEdit::Aggregate {
+            specification: Aggregation {
+                group_by,
+                values: vec![FIELDWORK_COUNT.into()],
+                statistics: vec![Statistic::Sum],
+                time: daily.then(|| TimeBin {
+                    field: "timestamp".into(),
+                    amount: 1,
+                    unit: TimeUnit::Day,
+                }),
+                calendar: None,
+                completeness: None,
+                events: None,
+                threshold: None,
+                time_basis: TimeBasis::SourceLocal,
+                confidence: Aggregation::DEFAULT_CONFIDENCE,
+            },
+        };
+        let plot = |plot_type: PlotType, x: &str, y: &str| TableEdit::Plot {
+            edit: PlotEdit::General {
+                settings: PlotGeneral {
+                    plot_type,
+                    x: vec![x.into()],
+                    y: vec![y.into()],
+                    ..PlotGeneral::default()
+                },
+            },
+        };
+        let bars_of_sums = || TableEdit::Plot {
+            edit: PlotEdit::Components {
+                settings: Box::new(PlotComponents {
+                    statistic: BarStatistic::Sum,
+                    ..PlotComponents::default()
+                }),
+            },
+        };
+        let largest_first = || TableEdit::Sort {
+            by: Some(Sort {
+                field: count.clone(),
+                descending: true,
+            }),
+        };
+        let info = |text: &str| TableEdit::Info { text: text.into() };
+        let mut views: Vec<(String, Vec<TableEdit>)> = Vec::new();
+        views.push((
+            "Submissions per day".into(),
+            [
+                rows(),
+                vec![
+                    counted(Vec::new(), true),
+                    // Bars need text categories, so days are a line.
+                    plot(PlotType::Line, WINDOW_START, &count),
+                    info("How many submissions each day, by the rows' time."),
+                ],
+            ]
+            .concat(),
+        ));
+        if let Some(submitter) = server_column("SubmitterName") {
+            views.push((
+                "Submissions per day by submitter".into(),
+                [
+                    rows(),
+                    vec![
+                        counted(vec![submitter.clone()], true),
+                        plot(PlotType::Line, WINDOW_START, &count),
+                        TableEdit::Plot {
+                            edit: PlotEdit::Grouping {
+                                columns: [submitter.clone()].into(),
+                            },
+                        },
+                        info("How many submissions each submitter made each day."),
+                    ],
+                ]
+                .concat(),
+            ));
+            views.push((
+                "Submissions by submitter".into(),
+                [
+                    rows(),
+                    vec![
+                        counted(vec![submitter.clone()], false),
+                        largest_first(),
+                        plot(PlotType::Bar, &submitter, &count),
+                        bars_of_sums(),
+                        info("How many submissions each submitter made in all."),
+                    ],
+                ]
+                .concat(),
+            ));
+        }
+        if let Some(review) = server_column("ReviewState") {
+            views.push((
+                "Submissions by review state".into(),
+                [
+                    rows(),
+                    vec![
+                        counted(vec![review.clone()], false),
+                        largest_first(),
+                        plot(PlotType::Bar, &review, &count),
+                        bars_of_sums(),
+                        info(
+                            "How many submissions are in each review state. Those not \
+                             reviewed yet have none.",
+                        ),
+                    ],
+                ]
+                .concat(),
+            ));
+        }
+        // A map of each table with a location question answered, by its
+        // first such question.
+        for table in self.tables.iter().filter(|table| !table.rows.is_empty()) {
+            let location = table.columns.iter().find_map(|column| {
+                let field = column.name.strip_suffix("_latitude")?;
+                let latitude = format!("{SENSOR_TYPE}_{}", column.name);
+                let longitude = format!("{SENSOR_TYPE}_{field}_longitude");
+                (!column.from_parent && present.contains(&latitude) && present.contains(&longitude))
+                    .then_some((latitude, longitude))
+            });
+            let Some((latitude, longitude)) = location else {
+                continue;
+            };
+            let (name, what) = if table.name == SUBMISSIONS {
+                (
+                    "Submission locations".to_owned(),
+                    "each submission".to_owned(),
+                )
+            } else {
+                (
+                    format!("{} locations ({})", table.title, table.name),
+                    format!("each {} row", table.title),
+                )
+            };
+            views.push((
+                name,
+                vec![
+                    TableEdit::AddFilter {
+                        filter: OwnedFilter {
+                            field: IDENTIFIER.into(),
+                            condition: Condition::Eq(Value::Text(table.name.clone())),
+                        },
+                    },
+                    plot(PlotType::Map, &longitude, &latitude),
+                    info(&format!("Where {what} was recorded.")),
+                ],
+            ));
+        }
+        views
+            .into_iter()
+            .filter_map(|(name, steps)| {
+                let mut history = TableHistory::new(TableLayout::Full);
+                for step in steps {
+                    history.push(step).ok()?;
+                }
                 Some((name, history))
             })
             .collect()
@@ -918,28 +1135,4 @@ impl Prepared {
         }
         text
     }
-}
-
-/// Read an export and its form, and save them as a Sensor Workbench
-/// dataset at `path`.
-pub fn save_dataset(
-    form: &Form,
-    export: &Export,
-    options: &Options,
-    path: &Path,
-    cancellation: &ScanCancellation,
-) -> Result<Imported> {
-    let prepared = prepare(form, export, options)?;
-    let workspace = tempfile::tempdir()?;
-    let imported = prepared.import(workspace.path(), cancellation)?;
-    let mut document = Document::new(
-        workspace.path().canonicalize()?,
-        imported.revision.id.clone(),
-    );
-    document.set_info(&imported.info);
-    for (name, history) in &imported.views {
-        document.add_saved_table(name, history.clone())?;
-    }
-    sensor_workbench::project::save(path, &document, &imported.revision)?;
-    Ok(imported)
 }
