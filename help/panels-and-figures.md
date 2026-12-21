@@ -37,7 +37,7 @@ Each plot in its own cell, with its own axes, like Matplotlib subplots.
 
 [[demo: Help: Figure grid]]
 
-A figure has its own sections in the right sidebar:
+A figure has its own sections: its plots and layout, and its history, in the left sidebar, and its look in the right one.
 
 - **Plots and layout**: **Columns** (automatic or fixed), the plots in the order they fill the grid, each with a title and a **span** of one or more columns (a wide time series can run across the top), ◀ ▶ to move them, **Add blank cell** and **Add plot**, and **Row heights** in any proportion. A sketch shows the grid as it will be drawn.
 - **Options**: **Grid** or **Overlay**, **Labels** ((a), (b), (c), optionally with each plot's title), and **Share X range**, which gives time series one time range with dates only along the bottom.

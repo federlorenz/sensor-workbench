@@ -6,9 +6,11 @@ Sensor Workbench is for folders of sensor logfiles: CSV and Excel files from log
 
 - **The menu bar**: **Dataset** (scan, import a file, open, save, merge, metadata import and export), **Tools** (**Export table…**, **Dataset tools…** and **Analysis assistant…**), **Settings** and **Help**.
 - **Tabs** under the menu bar: **Sources**, **Info** with the dataset's notes (**New → Info View**), **Help** while these pages are open, one tab for each view or combined figure you open, and **Scan report** after a scan. Double-click a tab to rename it, right-click it for **Duplicate tab**, **Save tab** and **Combine with…**, and close it with its **×**.
-- **The left sidebar** of a view shapes its table: columns, new and calculated columns, values over time, joined tables and matched readings, aggregation, filters, sorting, highlights, the view's info text and steps from an assistant, with **History** at the bottom. Its icons at the top make, load and save views, undo and redo, export the table as CSV, and switch between table and plot.
+- **The left sidebar** of a view shapes its table, in groups: **Columns** (choose, add, map, calculate and cast columns), **Over time and other tables** (values over time, joined tables and matched readings), **Rows** (aggregation, filters, sorting), **Look** (highlights and the view's info text) and **Steps** (an assistant's steps and **History**). Its icons at the top make, load and save views, undo and redo, export the table as CSV, and switch between table and plot.
 - **The middle** shows the table or its plot. The display icon beside **Undo** and **Redo** switches between them.
-- **The right sidebar** sets up the plot, in sections from **General** to **Style**, with the plot's own history. It is there while the table is shown too, so you can set up a plot and then press **Show plot**.
+- **The right sidebar** sets up the plot, in sections from **General** to **Style**. It is there while the table is shown too, so you can set up a plot and then press **Show plot**. Only views and combined figures have one; other tabs use the room.
+- **Sections** open with a click on their header, which closes the others; **Ctrl-click** (**Cmd-click** on a Mac) opens or closes one and leaves the rest open. A header says what the section holds, such as **Filters · 2**, **General · Line** or **Columns · 12 of 40**. A dot on a plot or figure section means its changes aren't applied yet; a bar at the bottom of the sidebar lists those sections, opens one to apply it, or **Discard**s their changes.
+- **Collapse** a sidebar with the arrow at its top, **Ctrl+B** for the left one or **Ctrl+Shift+B** for the right one (**Cmd** on a Mac). Collapsed, it shows a small button for each section, which opens the sidebar there. Drag a sidebar's inner edge to resize it; the app remembers both sidebars' widths and whether they are open.
 - **The status bar** at the bottom says what the app is doing and reports problems.
 
 ## The main steps
@@ -33,7 +35,7 @@ The app has a small demo built in: particle monitors logging PM2.5 and temperatu
 
 Every change to a view, from a filter to a plot's legend, is a **step**. Nothing changes the imported readings: a view is its steps applied to them, so you can always go back.
 
-- **Undo** and **Redo** move through the steps, in the left sidebar for table steps and the right sidebar for plot steps. **Ctrl+Z** undoes and **Ctrl+Shift+Z** (or **Ctrl+Y**) redoes the shown view's or figure's last step; on a Mac, use **Cmd**. While you type in a field, they undo the typing instead.
+- **Undo** and **Redo** move through the steps, table and plot steps alike, with the icons at the top of the left sidebar. **Ctrl+Z** undoes and **Ctrl+Shift+Z** (or **Ctrl+Y**) redoes the shown view's or figure's last step; on a Mac, use **Cmd**. While you type in a field, they undo the typing instead.
 - **History** lists the steps: click one to go back to just before it, or × to remove it. **Redo all** brings back every undone step.
 - After an **Undo**, a new step replaces the next one and keeps those after it, so you can change a step in the middle and keep the rest.
 - **Break history** makes the current state the first step, for a long history you no longer need.
