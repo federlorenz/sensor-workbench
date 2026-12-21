@@ -38,6 +38,24 @@ The dataset has a source for each table in the export: the submissions, plus one
 
 The dataset's **Info** lists every column with its question and choices.
 
+## Fieldwork views
+
+Each dataset also gets views for following fieldwork, under the folder button:
+
+- **Submissions per day**, by the rows' time.
+- **Submissions per day by submitter**, and **Submissions by submitter** in all, when submissions have submitter names.
+- **Submissions by review state**, once some are reviewed.
+- A map of each table with a location question, such as **Sampler locations**.
+
+## Refresh from server
+
+A dataset opened from a server remembers its server, form and choices. **ODK → Refresh from server** downloads the form and all its submissions again and rebuilds the dataset's file. The dataset then opens again with the new data.
+
+- The views and info made when it was opened are rebuilt, unless you changed them. Views you changed, and your own views and figures, are kept as they are. A view you deleted stays deleted.
+- Save the dataset first, and sign in to its server in the Server tab.
+- A refresh downloads every submission, not only the new ones, so it also picks up edits, deletions and review changes made on the server.
+- Changes made in the **Sources** tab, such as deleted sources or added columns, are not carried over.
+
 ## Building
 
 From the repository's root folder:

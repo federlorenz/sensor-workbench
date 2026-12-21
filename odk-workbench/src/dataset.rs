@@ -1,0 +1,215 @@
+//! A form's submissions saved as a Sensor Workbench dataset that remembers
+//! where it came from, so it can be refreshed.
+//!
+//! The dataset keeps its [`Origin`] with it: the server and form, or that it
+//! came from files, and the choices it was made with. A refresh imports a
+//! newer download with the same choices under the dataset's own views and
+//! figures. The views and info made at import are rebuilt for the new data
+//! unless they were changed since, the views deleted stay deleted, and
+//! everything else is kept as it is.
+use crate::{
+    export::{prepare, Export, Imported, Options, Prepared, SUBMISSIONS},
+    form::Form,
+};
+use anyhow::{ensure, Context, Result};
+use sensor_workbench::{ingest::ScanCancellation, model::Document};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::Path};
+
+/// The app's slug, under which a dataset keeps its origin.
+pub const APP: &str = "odk-workbench";
+
+/// Where a dataset's submissions came from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum Source {
+    /// An export and a form definition read from files.
+    Files,
+    /// A form on a Central server.
+    Server {
+        /// The server's address, such as `https://central.example.org`.
+        url: String,
+        project: u64,
+        /// The form's ID.
+        form: String,
+    },
+}
+
+/// What a dataset keeps about where it came from and how it was made.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Origin {
+    pub source: Source,
+    pub form_id: String,
+    pub form_version: String,
+    pub options: Options,
+    /// When the submissions were read, as RFC 3339 in UTC.
+    pub read_at: String,
+    /// How many submissions there were.
+    pub submissions: usize,
+    /// The info and views as made at import, to tell later whether they were
+    /// changed since.
+    pub generated: Generated,
+}
+
+/// The info and views an import made.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Generated {
+    pub info: String,
+    pub views: BTreeMap<String, serde_json::Value>,
+}
+
+impl Origin {
+    /// The origin `document` keeps, if it was made by ODK Workbench.
+    pub fn of(document: &Document) -> Option<Self> {
+        serde_json::from_value(document.app_data(APP)?.clone()).ok()
+    }
+
+    fn new(source: Source, prepared: &Prepared, imported: &Imported) -> Result<Self> {
+        let views = imported
+            .views
+            .iter()
+            .map(|(name, history)| Ok((name.clone(), serde_json::to_value(history)?)))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            source,
+            form_id: prepared.form.id.clone(),
+            form_version: prepared.form.version.clone(),
+            options: prepared.options.clone(),
+            read_at: now(),
+            submissions: submissions(prepared),
+            generated: Generated {
+                info: imported.info.trim().to_owned(),
+                views,
+            },
+        })
+    }
+
+    fn keep_in(&self, document: &mut Document) -> Result<()> {
+        document.set_app_data(APP, serde_json::to_value(self)?);
+        Ok(())
+    }
+}
+
+/// What a refresh did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Refreshed {
+    /// How many submissions there were, and are now.
+    pub submissions_before: usize,
+    pub submissions: usize,
+    /// Views made at import that were rebuilt, or added for new tables.
+    pub views_updated: Vec<String>,
+    pub views_added: Vec<String>,
+    /// Views made at import and changed since, kept as they are.
+    pub views_kept: Vec<String>,
+    /// Whether the info was changed since import, and so kept as it is.
+    pub info_kept: bool,
+}
+
+fn now() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64);
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// How many submissions an export holds.
+fn submissions(prepared: &Prepared) -> usize {
+    prepared
+        .tables
+        .iter()
+        .filter(|table| table.name == SUBMISSIONS)
+        .map(|table| table.rows.len())
+        .sum()
+}
+
+/// Read an export and its form from `source`, and save them as a dataset
+/// at `path` that keeps where they came from.
+pub fn save(
+    form: &Form,
+    export: &Export,
+    options: &Options,
+    source: Source,
+    path: &Path,
+    cancellation: &ScanCancellation,
+) -> Result<Imported> {
+    let prepared = prepare(form, export, options)?;
+    let workspace = tempfile::tempdir()?;
+    let imported = prepared.import(workspace.path(), cancellation)?;
+    let mut document = Document::new(
+        workspace.path().canonicalize()?,
+        imported.revision.id.clone(),
+    );
+    document.set_info(&imported.info);
+    for (name, history) in &imported.views {
+        document.add_saved_table(name, history.clone())?;
+    }
+    Origin::new(source, &prepared, &imported)?.keep_in(&mut document)?;
+    sensor_workbench::project::save(path, &document, &imported.revision)?;
+    Ok(imported)
+}
+
+/// Import a newer download of `document`'s form, with the choices it was
+/// made with, under its views and figures, and save that at `path`. The
+/// views and info made at import are rebuilt unless changed since.
+pub fn refresh(
+    document: &Document,
+    form: &Form,
+    export: &Export,
+    path: &Path,
+    cancellation: &ScanCancellation,
+) -> Result<Refreshed> {
+    let origin = Origin::of(document).context(
+        "This dataset doesn't say which form it holds: open the form again to make a \
+         dataset that can be refreshed",
+    )?;
+    ensure!(
+        form.id == origin.form_id,
+        "The dataset holds form {:?}, not {:?}",
+        origin.form_id,
+        form.id
+    );
+    let prepared = prepare(form, export, &origin.options)?;
+    let workspace = tempfile::tempdir()?;
+    let imported = prepared.import(workspace.path(), cancellation)?;
+    let mut refreshed = Refreshed {
+        submissions_before: origin.submissions,
+        submissions: submissions(&prepared),
+        ..Refreshed::default()
+    };
+    let mut document = document.clone();
+    document.workspace = workspace.path().canonicalize()?;
+    document.revision = imported.revision.id.clone();
+    for (name, history) in &imported.views {
+        match document.saved_table(name) {
+            Some(current) => {
+                let unchanged =
+                    origin.generated.views.get(name).is_some_and(|made| {
+                        *made == serde_json::to_value(current).unwrap_or_default()
+                    });
+                if unchanged {
+                    document.delete_table(name)?;
+                    document.add_saved_table(name, history.clone())?;
+                    refreshed.views_updated.push(name.clone());
+                } else {
+                    refreshed.views_kept.push(name.clone());
+                }
+            }
+            // One made at import and deleted since stays deleted.
+            None if origin.generated.views.contains_key(name) => {}
+            None => {
+                document.add_saved_table(name, history.clone())?;
+                refreshed.views_added.push(name.clone());
+            }
+        }
+    }
+    if document.info() == origin.generated.info {
+        document.set_info(&imported.info);
+    } else {
+        refreshed.info_kept = true;
+    }
+    Origin::new(origin.source, &prepared, &imported)?.keep_in(&mut document)?;
+    sensor_workbench::project::save(path, &document, &imported.revision)?;
+    Ok(refreshed)
+}

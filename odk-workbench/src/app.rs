@@ -3,10 +3,12 @@
 //! Open export…** opens an export downloaded before. Either way the form and
 //! its submissions are saved as a dataset that opens in the workbench.
 mod open_export;
+mod refresh;
 mod server;
 
 use eframe::egui;
 use open_export::OpenExport;
+use refresh::Refresh;
 use sensor_workbench::{
     desktop::{App, Extension, Workbench},
     AppIdentity,
@@ -37,6 +39,7 @@ const SERVER_TAB: usize = 0;
 struct Odk {
     server: ServerTab,
     open: Option<OpenExport>,
+    refresh: Option<Refresh>,
     /// Whether the Server tab has been shown at start.
     started: bool,
 }
@@ -58,6 +61,27 @@ impl Extension for Odk {
                 .clicked()
             {
                 self.open.get_or_insert_with(OpenExport::default);
+                ui.close_menu();
+            }
+            ui.separator();
+            let origin = refresh::server_origin(workbench);
+            let hover = match &origin {
+                Some((url, _, form)) => format!(
+                    "Download {form} from {url} again, and rebuild this dataset with it under \
+                     its views"
+                ),
+                None => "For a dataset opened from a server's form".into(),
+            };
+            if ui
+                .add_enabled(
+                    origin.is_some() && self.refresh.is_none() && !workbench.busy(),
+                    egui::Button::new("Refresh from server"),
+                )
+                .on_hover_text(hover)
+                .on_disabled_hover_text("For a dataset opened from a server's form")
+                .clicked()
+            {
+                self.refresh = Refresh::start(workbench, &mut self.server);
                 ui.close_menu();
             }
         });
@@ -85,6 +109,11 @@ impl Extension for Odk {
         if let Some(open) = &mut self.open {
             if !open.show(ctx, workbench) {
                 self.open = None;
+            }
+        }
+        if let Some(refresh) = &mut self.refresh {
+            if !refresh.show(ctx, workbench) {
+                self.refresh = None;
             }
         }
     }
