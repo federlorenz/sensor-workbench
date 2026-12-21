@@ -564,6 +564,32 @@ mod sidebar_tests {
     }
 
     #[test]
+    fn columns_move_by_dragging_and_match_searches() {
+        use super::super::table_controls::move_item;
+        let mut order = vec!["a", "b", "c", "d"];
+        move_item(&mut order, 0, 2);
+        assert_eq!(order, ["b", "c", "a", "d"]);
+        move_item(&mut order, 3, 0);
+        assert_eq!(order, ["d", "b", "c", "a"]);
+        move_item(&mut order, 1, 9);
+        assert_eq!(order, ["d", "b", "c", "a"]);
+
+        assert!(column_matches("", "anything", "Anything"));
+        assert!(column_matches(
+            "pm2",
+            "particle-monitor_PM2.5",
+            "particle-monitor_PM2.5"
+        ));
+        // The name shown counts too, as Datetime for the timestamp.
+        assert!(column_matches("date", "timestamp", "Datetime"));
+        assert!(!column_matches(
+            "co2",
+            "particle-monitor_PM2.5",
+            "particle-monitor_PM2.5"
+        ));
+    }
+
+    #[test]
     fn figure_sections_open_in_the_sidebar_that_has_them() {
         use super::super::combined_view::{FigureSection, Figures};
         let mut figures = Figures::default();

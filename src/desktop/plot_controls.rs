@@ -509,10 +509,14 @@ fn optional_picker<'a>(
     egui::ComboBox::from_id_salt(label)
         .selected_text(caption)
         .show_ui(ui, |ui| {
-            if ui.selectable_label(selected.is_empty(), "None").clicked() {
+            let search = super::column_search(ui, label);
+            if search.is_empty() && ui.selectable_label(selected.is_empty(), "None").clicked() {
                 selected.clear();
             }
             for field in choices {
+                if !super::column_matches(&search, field, heading(field)) {
+                    continue;
+                }
                 let chosen = selected.first() == Some(field);
                 if ui.selectable_label(chosen, heading(field)).clicked() {
                     *selected = vec![field.clone()];
@@ -535,7 +539,11 @@ fn required_picker<'a>(
     egui::ComboBox::from_id_salt(label)
         .selected_text(caption)
         .show_ui(ui, |ui| {
+            let search = super::column_search(ui, label);
             for field in choices {
+                if !super::column_matches(&search, field, heading(field)) {
+                    continue;
+                }
                 let chosen = selected.first() == Some(field);
                 if ui.selectable_label(chosen, heading(field)).clicked() {
                     *selected = vec![field.clone()];
@@ -1558,7 +1566,11 @@ fn multi_picker<'a, Selection>(
         caption,
         egui::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
+            let search = super::column_search(ui, label);
             for field in choices {
+                if !super::column_matches(&search, field, heading(field)) {
+                    continue;
+                }
                 let mut checked = selected.contains_field(field);
                 let response = if unavailable.contains(field) {
                     ui.checkbox(&mut checked, format!("{} (unavailable)", heading(field)))

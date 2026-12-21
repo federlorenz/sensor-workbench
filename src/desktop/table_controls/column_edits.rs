@@ -275,7 +275,11 @@ impl ColumnControls {
         egui::ComboBox::from_id_salt("calculation_insert_column")
             .selected_text("Insert column")
             .show_ui(ui, |ui| {
+                let search = super::super::column_search(ui, "calculation_insert_column");
                 for name in table.columns {
+                    if !super::super::column_matches(&search, name, name) {
+                        continue;
+                    }
                     if ui.selectable_label(false, name).clicked() {
                         inserted = Some(column_reference(name));
                     }

@@ -214,6 +214,43 @@ enum SidebarTabColor {
     Red,
 }
 
+/// A search field at the top of a list of columns in a drop-down. It is
+/// empty and takes the keyboard each time the list opens. Returns the
+/// search, in lower case.
+fn column_search(ui: &mut egui::Ui, id: impl std::hash::Hash) -> String {
+    let id = egui::Id::new(("column_search", id));
+    let pass = ui.ctx().cumulative_pass_nr();
+    // The list was not drawn in the last pass: it has just opened.
+    let opened = ui
+        .data(|data| data.get_temp::<u64>(id.with("pass")))
+        .is_none_or(|last| last + 2 < pass);
+    let mut search = if opened {
+        String::new()
+    } else {
+        ui.data(|data| data.get_temp::<String>(id).unwrap_or_default())
+    };
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut search)
+            .hint_text("Search columns")
+            .desired_width(f32::INFINITY),
+    );
+    if opened {
+        response.request_focus();
+    }
+    ui.data_mut(|data| {
+        data.insert_temp(id.with("pass"), pass);
+        data.insert_temp(id, search.clone());
+    });
+    search.trim().to_lowercase()
+}
+
+/// Whether column `field`, shown as `shown`, matches a [`column_search`].
+fn column_matches(search: &str, field: &str, shown: &str) -> bool {
+    search.is_empty()
+        || field.to_lowercase().contains(search)
+        || shown.to_lowercase().contains(search)
+}
+
 /// A sidebar section's header: its name and colour, what it holds, and
 /// whether its inputs have changes not yet applied.
 struct SidebarSection<T> {
