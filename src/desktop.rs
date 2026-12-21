@@ -16,11 +16,10 @@ use std::{
     thread,
 };
 
-/// The window and taskbar icon; the installers' icon is `assets/icon/icon.png`.
-fn window_icon() -> Option<egui::IconData> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!(
-        "../assets/icon/icon-256.png"
-    )));
+/// The window and taskbar icon from a PNG; the installers' icon is
+/// `assets/icon/icon.png`.
+fn window_icon(png_bytes: &[u8]) -> Option<egui::IconData> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder.read_info().ok()?;
     let mut rgba = vec![0; reader.output_buffer_size()?];
@@ -35,16 +34,32 @@ fn window_icon() -> Option<egui::IconData> {
     })
 }
 
+/// Open Sensor Workbench.
 pub fn launch() -> eframe::Result {
+    launch_app(App::sensor_workbench())
+}
+
+/// Open `app`: the workbench with its name, icon and words, and its
+/// extension's menus, tabs and windows. Names the running app first
+/// ([`crate::set_app`]), so its settings and data are its own.
+pub fn launch_app(app: App) -> eframe::Result {
+    let App {
+        identity,
+        icon_png,
+        tagline,
+        welcome,
+        extension,
+    } = app;
+    crate::set_app(identity).map_err(|error| eframe::Error::AppCreation(error.into()))?;
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1260.0, 800.0])
         .with_min_inner_size([870.0, 560.0])
-        .with_app_id("sensor-workbench");
-    if let Some(icon) = window_icon() {
+        .with_app_id(identity.slug);
+    if let Some(icon) = window_icon(icon_png) {
         viewport = viewport.with_icon(icon);
     }
     eframe::run_native(
-        "Sensor Workbench",
+        identity.name,
         eframe::NativeOptions {
             viewport,
             ..Default::default()
@@ -59,6 +74,8 @@ pub fn launch() -> eframe::Result {
                 background: background::KeptViews::new(settings.background_limit()),
                 app_settings: settings,
                 style_presets: style_presets::StylePresets::load(),
+                words: AppWords { tagline, welcome },
+                extension,
                 ..Desktop::default()
             };
             desktop.use_user_folders();
@@ -284,6 +301,8 @@ enum Tab {
     Help,
     /// The dataset's info text, while New view → Info View has it open.
     Info,
+    /// The app's own tab, by its index in [`Extension::tabs`].
+    Extension(usize),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -431,6 +450,8 @@ mod combined_view;
 mod coverage_view;
 mod dataset_dialogs;
 mod exports;
+mod extension;
+pub use extension::{App, Extension, Workbench};
 mod help;
 mod import_form;
 mod info_tab;
@@ -514,7 +535,26 @@ struct ProcessorChoice {
     reply: mpsc::Sender<Option<Vec<String>>>,
 }
 
+/// The running app's words: [`App::tagline`] and [`App::welcome`].
+struct AppWords {
+    tagline: &'static str,
+    welcome: &'static str,
+}
+
+impl Default for AppWords {
+    fn default() -> Self {
+        let app = App::sensor_workbench();
+        Self {
+            tagline: app.tagline,
+            welcome: app.welcome,
+        }
+    }
+}
+
 struct Desktop {
+    /// The running app's words, and its menus, tabs and windows.
+    words: AppWords,
+    extension: Option<Box<dyn Extension>>,
     scan_progress: Option<Receiver<ingest::ScanProgress>>,
     scan_cancellation: Option<Arc<ingest::ScanCancellation>>,
     /// Set by a running scan that asks which processors to use.
@@ -724,6 +764,8 @@ impl ScanLog {
 impl Default for Desktop {
     fn default() -> Self {
         Self {
+            words: AppWords::default(),
+            extension: None,
             scan_progress: None,
             scan_cancellation: None,
             processor_choice: Arc::default(),
@@ -1766,6 +1808,9 @@ impl eframe::App for Desktop {
         self.memory_settings(ctx);
         self.assistant_settings(ctx);
         self.about_dialog(ctx);
+        self.with_extension(ctx, |extension, workbench| {
+            extension.windows(ctx, workbench)
+        });
     }
 }
 

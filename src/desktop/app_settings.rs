@@ -76,31 +76,19 @@ impl MapTileSettings {
 }
 
 impl AppSettings {
-    /// The settings file: `SENSOR_WORKBENCH_SETTINGS` if set, else
-    /// `settings.toml` in the platform's configuration folder.
+    /// The settings file: the app's `…_SETTINGS` variable if set (as
+    /// `SENSOR_WORKBENCH_SETTINGS`), else `settings.toml` in the app's
+    /// configuration folder ([`crate::AppIdentity::config_folder`]).
     pub fn path() -> Option<PathBuf> {
-        if let Some(path) = std::env::var_os("SENSOR_WORKBENCH_SETTINGS") {
+        let app = crate::app();
+        if let Some(path) = std::env::var_os(app.variable("SETTINGS")) {
             return Some(PathBuf::from(path));
         }
-        let env = |name| std::env::var_os(name).map(PathBuf::from);
-        let folder = if cfg!(target_os = "windows") {
-            env("APPDATA")?.join("Sensor Workbench")
-        } else if cfg!(target_os = "macos") {
-            env("HOME")?.join("Library/Application Support/Sensor Workbench")
-        } else {
-            env("XDG_CONFIG_HOME")
-                .filter(|path| path.is_absolute())
-                .or_else(|| env("HOME").map(|home| home.join(".config")))?
-                .join("sensor-workbench")
-        };
-        Some(folder.join("settings.toml"))
+        Some(app.config_folder()?.join("settings.toml"))
     }
 
-    /// The per-user folder for the app's data, such as the cache:
-    /// `SENSOR_WORKBENCH_DATA` if set, else `Sensor Workbench` in
-    /// `%LOCALAPPDATA%` on Windows and in `~/Library/Application Support` on
-    /// macOS, and `sensor-workbench` in `$XDG_DATA_HOME` (`~/.local/share`)
-    /// elsewhere.
+    /// The per-user folder for the app's data, such as the cache: see
+    /// [`crate::AppIdentity::data_folder`].
     pub fn data_folder() -> Option<PathBuf> {
         crate::data_folder()
     }
