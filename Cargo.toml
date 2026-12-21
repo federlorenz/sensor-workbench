@@ -1,3 +1,8 @@
+# The repository's apps: Sensor Workbench (this package, at the root) and
+# ODK Workbench, built on its library.
+[workspace]
+members = ["odk-workbench"]
+
 [package]
 name = "sensor-workbench"
 version = "0.2.1"
