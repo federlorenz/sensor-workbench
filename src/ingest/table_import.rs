@@ -99,7 +99,8 @@ impl ColumnType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    /// The readings' time. Exactly one column.
+    /// The readings' time. At most one column: without one, rows keep the
+    /// file's order and have no time.
     Timestamp,
     /// One source per value.
     Identifier,
@@ -1259,13 +1260,18 @@ impl ImportPlan {
                 .filter(|column| column.role == role)
                 .count()
         };
-        ensure!(count(Role::Timestamp) == 1, "Choose one Timestamp column");
-        let timestamp = &self.columns[self.timestamp().expect("one timestamp")];
         ensure!(
-            timestamp.kind == ColumnType::Datetime,
-            "The Timestamp column {:?} must be a Datetime",
-            timestamp.header
+            count(Role::Timestamp) <= 1,
+            "Choose at most one Timestamp column"
         );
+        if let Some(timestamp) = self.timestamp() {
+            let timestamp = &self.columns[timestamp];
+            ensure!(
+                timestamp.kind == ColumnType::Datetime,
+                "The Timestamp column {:?} must be a Datetime",
+                timestamp.header
+            );
+        }
         ensure!(
             count(Role::Identifier) <= 1,
             "Choose at most one Identifier column"
@@ -1375,8 +1381,13 @@ impl ImportPlan {
             types.push("…".into());
         }
         let more = if groups.too_many { "More than " } else { "" };
+        let untimed = if self.timestamp().is_none() {
+            ", without times: rows keep the file's order"
+        } else {
+            ""
+        };
         format!(
-            "Will create {more}{} of {} ({}) from {}.",
+            "Will create {more}{} of {} ({}) from {}{untimed}.",
             plural(groups.sources, "source", "sources"),
             plural(groups.sensors.len(), "sensor type", "sensor types"),
             types.join("; "),
@@ -1462,7 +1473,8 @@ struct Group {
     identifier: String,
     sensor: String,
     records: Vec<i64>,
-    times: Vec<i64>,
+    /// Each row's time; `None` throughout without a timestamp column.
+    times: Vec<Option<i64>>,
     values: Vec<Buffer>,
     metadata: Vec<Option<String>>,
     /// The latest time read, to place local times the clock passed twice.
@@ -1515,7 +1527,8 @@ fn stored_text(
 
 /// Import the file as `plan` says into `workspace` (a scan cache folder), as
 /// a scan would: one source per identifier and sensor pair, rows in time
-/// order, and what was left out or left blank under Needs attention.
+/// order (in the file's order without a timestamp column, when they have no
+/// time), and what was left out or left blank under Needs attention.
 pub fn import(
     plan: &ImportPlan,
     workspace: &Path,
@@ -1535,7 +1548,7 @@ pub fn import(
     let layout = &plan.layout;
     let zone = plan.time_zone;
     let label = plan.file.label();
-    let timestamp = plan.timestamp().expect("checked");
+    let timestamp = plan.timestamp();
     let (identifier, sensor) = plan.grouping();
     let measured: Vec<usize> = (0..plan.columns.len())
         .filter(|&index| plan.columns[index].role == Role::Measurement)
@@ -1587,14 +1600,21 @@ pub fn import(
             Some(Some(kind)) => kind.to_owned(),
             None => plan.sensor_type.trim().to_owned(),
         };
-        let Some(written) = cell(timestamp) else {
-            unreadable_time.add(number, "");
-            return Ok(());
-        };
-        let Some(parsed) = parse_time(written, plan.columns[timestamp].format.as_deref(), zone)
-        else {
-            unreadable_time.add(number, written);
-            return Ok(());
+        let written_time = match timestamp {
+            Some(timestamp) => {
+                let Some(written) = cell(timestamp) else {
+                    unreadable_time.add(number, "");
+                    return Ok(());
+                };
+                let Some(parsed) =
+                    parse_time(written, plan.columns[timestamp].format.as_deref(), zone)
+                else {
+                    unreadable_time.add(number, written);
+                    return Ok(());
+                };
+                Some((written, parsed))
+            }
+            None => None,
         };
         let slot = match index.entry((id.to_owned(), kind.clone())) {
             Entry::Occupied(entry) => *entry.get(),
@@ -1621,21 +1641,24 @@ pub fn import(
             }
         };
         let group = &mut groups[slot];
-        let time = match parsed {
-            SourceTime::At(time) => time,
-            SourceTime::Repeated(first, second) => {
-                if group.last.is_some_and(|last| last > first) {
+        let time = match written_time {
+            None => None,
+            Some((_, SourceTime::At(time))) => Some(time),
+            Some((_, SourceTime::Repeated(first, second))) => {
+                Some(if group.last.is_some_and(|last| last > first) {
                     second
                 } else {
                     first
-                }
+                })
             }
-            SourceTime::Skipped => {
+            Some((written, SourceTime::Skipped)) => {
                 skipped_time.add(number, written);
                 return Ok(());
             }
         };
-        group.last = Some(time);
+        if time.is_some() {
+            group.last = time;
+        }
         group.records.push(i64::from(number));
         group.times.push(time);
         let has_values = present.get_mut(&kind).expect("added with the group");
@@ -1846,8 +1869,12 @@ pub fn import(
             let schema = Schema {
                 id: kind.clone(),
                 version: 1,
-                timestamp: plan.columns[timestamp].header.clone(),
-                timestamp_format: plan.columns[timestamp].format.clone(),
+                // Empty without a timestamp column: the source's rows have no time.
+                timestamp: timestamp.map_or_else(String::new, |timestamp| {
+                    plan.columns[timestamp].header.clone()
+                }),
+                timestamp_format: timestamp
+                    .and_then(|timestamp| plan.columns[timestamp].format.clone()),
                 sampling_seconds: None,
                 metadata_columns: metadata_columns.clone(),
                 calculated_columns: Vec::new(),
@@ -1895,7 +1922,14 @@ pub fn import(
             &group.sensor,
         ))?;
         let mut order: Vec<usize> = (0..group.times.len()).collect();
-        order.sort_by_key(|&row| (group.times[row], group.records[row]));
+        // Rows without a time keep the file's order, after any with one.
+        order.sort_by_key(|&row| {
+            (
+                group.times[row].is_none(),
+                group.times[row],
+                group.records[row],
+            )
+        });
         let kept: Vec<(usize, &str)> = measured
             .iter()
             .enumerate()
@@ -1911,7 +1945,7 @@ pub fn import(
         let mut shards = Vec::new();
         for chunk in order.chunks(chunk_rows) {
             cancellation.check()?;
-            let times: Vec<i64> = chunk.iter().map(|&row| group.times[row]).collect();
+            let times: Vec<Option<i64>> = chunk.iter().map(|&row| group.times[row]).collect();
             let mut columns = vec![
                 Column::new(
                     ROW.into(),
@@ -1946,8 +1980,8 @@ pub fn import(
             shards.push(Shard {
                 file,
                 rows: chunk.len(),
-                min: *times.first().expect("chunks are not empty"),
-                max: *times.last().expect("chunks are not empty"),
+                min: times.iter().flatten().min().copied(),
+                max: times.iter().flatten().max().copied(),
                 origin: None,
                 columns: None,
             });
@@ -2293,7 +2327,7 @@ mod tests {
         assert_eq!(source.scan_tags, ["household"]);
         assert_eq!(source.time_zone_label(), "Africa/Dar_es_Salaam");
         assert_eq!(source.schema.fields[0].unit, "C");
-        assert_eq!(source.shards[0].min, 1_796_208_300_000);
+        assert_eq!(source.shards[0].min, Some(1_796_208_300_000));
         let frame =
             crate::records::read_shard(workspace.path(), &source.shards[0], None, None).unwrap();
         let text = |name: &str| -> Vec<Option<String>> {
@@ -2330,12 +2364,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, mut plan) = read(&long_file(dir.path()));
         assert!(plan.check().is_ok());
+        // Without a timestamp the rows have no time, which an import allows.
+        plan.columns[2].role = Role::Ignore;
+        assert!(plan.check().is_ok());
+        // A measurement can't take the timestamp's name.
         plan.columns[2].role = Role::Measurement;
         assert_eq!(
             plan.check().unwrap_err().to_string(),
-            "Choose one Timestamp column"
+            "Measurement column \"timestamp\" uses a reserved name"
         );
         plan.columns[2].role = Role::Timestamp;
+        let site = plan.columns[3].role;
+        plan.columns[3].role = Role::Timestamp;
+        assert_eq!(
+            plan.check().unwrap_err().to_string(),
+            "Choose at most one Timestamp column"
+        );
+        plan.columns[3].role = site;
+        plan.columns[2].kind = ColumnType::Text;
+        assert_eq!(
+            plan.check().unwrap_err().to_string(),
+            "The Timestamp column \"timestamp\" must be a Datetime"
+        );
+        plan.columns[2].kind = ColumnType::Datetime;
         plan.columns[3].name = "PM2.5".into();
         assert_eq!(
             plan.check().unwrap_err().to_string(),

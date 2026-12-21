@@ -253,7 +253,7 @@ fn import_review_previews_and_resolves_ambiguous_schema_without_rewriting_revisi
     assert!(repaired.issues.is_empty());
     assert_eq!(
         repaired.sources[0].shards[0].min,
-        parse_time("2026-01-05T00:00:00Z", None, 0)?
+        Some(parse_time("2026-01-05T00:00:00Z", None, 0)?)
     );
     assert_eq!(
         repaired.sources[0].schema.utc_offset_minutes,
@@ -354,7 +354,9 @@ fn import_time_zone_handles_daylight_saving_and_preserves_explicit_offsets() -> 
     let table = records::TableIndex::new(&repaired)?;
     let rows = table.read(&doc.workspace, &repaired, 0..200)?;
     assert_eq!(
-        rows.iter().map(|row| row.time).collect::<Vec<_>>(),
+        rows.iter()
+            .map(|row| row.time.expect("timed"))
+            .collect::<Vec<_>>(),
         [
             parse_time("2026-01-05T02:00:00Z", None, 0)?,
             parse_time("2026-07-05T01:00:00Z", None, 0)?,
@@ -426,7 +428,12 @@ kind = "number"
     let autumn: Vec<_> = rows
         .iter()
         .filter(|row| row.source.contains("autumn"))
-        .map(|row| (row.time, row.values.last().cloned().unwrap_or_default()))
+        .map(|row| {
+            (
+                row.time.expect("timed"),
+                row.values.last().cloned().unwrap_or_default(),
+            )
+        })
         .collect();
     assert_eq!(
         autumn,
@@ -442,7 +449,7 @@ kind = "number"
     let spring: Vec<_> = rows
         .iter()
         .filter(|row| row.source.contains("spring"))
-        .map(|row| row.time)
+        .map(|row| row.time.expect("timed"))
         .collect();
     assert_eq!(
         spring,
@@ -630,7 +637,7 @@ fn raw_table_ranges_cross_sources_and_reach_the_last_record() -> anyhow::Result<
     let rows = reader.records().collect::<Result<Vec<_>, _>>()?;
     assert_eq!(rows.len(), expected);
     for (row, (label, record, time)) in rows.iter().zip(seen) {
-        assert_eq!(&row[0], time_label(time));
+        assert_eq!(&row[0], time_label(time.expect("timed")));
         assert_eq!(&row[1], label);
         assert_eq!(&row[2], record.to_string());
     }
@@ -960,7 +967,7 @@ fn scan_source_time_zone_is_saved_and_localizes_dst_without_changing_utc() -> an
         source.local_time_label(start)
     );
     let rows = records::TableIndex::new(&reopened)?.read(&doc.workspace, &reopened, 0..2)?;
-    assert_eq!([rows[0].time, rows[1].time], [start, end]);
+    assert_eq!([rows[0].time, rows[1].time], [Some(start), Some(end)]);
 
     let blank = ingest::scan(&root, &cache, &config)?;
     assert_eq!(blank.id, utc.id);

@@ -444,10 +444,12 @@ pub(crate) fn dataset_section(text: &mut String, revision: &Revision) {
     ));
     let shards = revision.sources.iter().flat_map(|source| &source.shards);
     let rows: usize = shards.clone().map(|shard| shard.rows).sum();
-    let start = shards.clone().map(|shard| shard.min).min();
-    let end = shards.map(|shard| shard.max).max();
+    let start = shards.clone().filter_map(|shard| shard.min).min();
+    let end = shards.filter_map(|shard| shard.max).max();
     if let (Some(start), Some(end)) = (start.and_then(utc), end.and_then(utc)) {
         text.push_str(&format!("{rows} readings, from {start} to {end} UTC.\n"));
+    } else if start.is_none() && rows > 0 {
+        text.push_str(&format!("{rows} rows, without times.\n"));
     }
 }
 

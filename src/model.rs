@@ -1032,8 +1032,12 @@ pub fn time_label(value: i64) -> String {
 pub struct Shard {
     pub file: String,
     pub rows: usize,
-    pub min: i64,
-    pub max: i64,
+    /// The earliest and latest reading times, in UTC milliseconds: `None`
+    /// when no row of the shard has a time, as in a table imported without
+    /// a timestamp column. Datasets holding such shards are saved as
+    /// [`crate::project::UNTIMED_FORMAT_VERSION`].
+    pub min: Option<i64>,
+    pub max: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<ShardOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1192,8 +1196,8 @@ impl Source {
     pub fn bounds(&self) -> Option<(i64, i64)> {
         self.imported_bounds.or_else(|| {
             Some((
-                self.shards.iter().map(|shard| shard.min).min()?,
-                self.shards.iter().map(|shard| shard.max).max()?,
+                self.shards.iter().filter_map(|shard| shard.min).min()?,
+                self.shards.iter().filter_map(|shard| shard.max).max()?,
             ))
         })
     }

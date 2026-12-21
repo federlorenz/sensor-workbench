@@ -3,7 +3,7 @@
 //! histogram plots.
 use crate::{
     dataset::{FieldKind, Value},
-    model::{catalog, DatasetColumns, Kind, Revision, Source, IDENTIFIER},
+    model::{catalog, DatasetColumns, Kind, Revision, Source, ELAPSED, IDENTIFIER},
     plot_view::{heatmap_axis, numerical, ErrorBand, PlotGeneral, PlotSettings, PlotType},
     query::{display_view_cell, table_field_kinds, view_columns, ViewIndex},
     records::check_cancelled,
@@ -22,6 +22,29 @@ impl PlotIssues {
     pub fn is_empty(&self) -> bool {
         self.general.is_empty() && self.grouping.is_empty()
     }
+}
+
+/// Why a plot has nothing to draw when the reason isn't plain: its axes
+/// use reading times, and none of the dataset's rows has one, as when every
+/// source was imported from a table without a timestamp column.
+pub fn untimed_plot(revision: &Revision, plot: &PlotSettings) -> Option<&'static str> {
+    let general = &plot.general;
+    let uses_time = general
+        .x
+        .iter()
+        .chain(&general.y)
+        .chain(&general.rows)
+        .chain(&general.marker)
+        .any(|field| matches!(field.as_str(), "timestamp" | "timestamp_utc" | ELAPSED));
+    let untimed = !revision.sources.is_empty()
+        && revision
+            .sources
+            .iter()
+            .all(|source| source.bounds().is_none());
+    (uses_time && untimed).then_some(
+        "its axes use reading times, and the dataset's rows have none (they were imported \
+         without a timestamp column)",
+    )
 }
 
 pub fn validate_plot(names: &[String], kinds: &[FieldKind], plot: &PlotSettings) -> PlotIssues {

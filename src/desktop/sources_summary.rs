@@ -41,10 +41,20 @@ impl Desktop {
             ui.label(format!("{start} –"));
             ui.label(format!("{end} ({length})"));
         }
-        ui.add_space(4.0);
-        ui.weak("Logged without gaps")
-            .on_hover_text("The sources' lengths added up: logging time, leaving out gaps.");
-        ui.label(sensor_workbench::duration::display(summary.logged_ms));
+        if summary.span.is_some() || summary.untimed == 0 {
+            ui.add_space(4.0);
+            ui.weak("Logged without gaps")
+                .on_hover_text("The sources' lengths added up: logging time, leaving out gaps.");
+            ui.label(sensor_workbench::duration::display(summary.logged_ms));
+        }
+        if summary.untimed > 0 {
+            ui.add_space(4.0);
+            ui.weak("Without times").on_hover_text(
+                "Rows of tables imported without a timestamp column: they have no time, so \
+                 time steps, time windows and plots over time leave them out.",
+            );
+            ui.label(summary.untimed_label());
+        }
         ui.add_space(4.0);
         ui.weak("On disk").on_hover_text(
             "The readings as stored, compressed: the room they take in the saved dataset \

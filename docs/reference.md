@@ -1349,7 +1349,7 @@ file and shows an import screen:
   the **Role**, the dataset **Name** and **Unit** (a unit in brackets in the
   column name, as in `PM2.5 (µg/m³)`, is split off), and **Problems** in
   red, with the first rows affected on hover.
-- Roles: one **Timestamp**; an **Identifier**, one source per value; a
+- Roles: at most one **Timestamp**; an **Identifier**, one source per value; a
   **Sensor**, one sensor type per value; **Measurement**; **Metadata**, each
   source's first value; or **Ignore**. Columns named `identifier` and
   `sensor` take those roles, a column named like a timestamp (or else the
@@ -1384,6 +1384,14 @@ text: datetime, true/false and duration columns are checked, written as
 **Cast column values** to turn into their type in a view. Metadata can be a
 number, a datetime or text; values that don't fit are kept and listed, as
 for a scan.
+
+Without a **Timestamp** column every row is kept, in the file's order, and
+has no time: the time column is null in its Parquet shards, and the
+shards' `min` and `max` in the catalog are `null`. Time-based steps (window
+and match steps, time-window, calendar and event aggregation), line and
+events plots over time, coverage, cadence and source length leave such rows
+out; the `timestamp`, `elapsed`, `start`, `end` and `length` columns are
+blank for them, and the dataset summary counts them as **Without times**.
 
 **Save settings** writes the screen's choices to the **Settings file**
 (TOML); **Apply saved settings** reads it, reads the file again with its
@@ -1688,6 +1696,11 @@ opens the import screen with it.
 ## Dataset files
 
 A portable `.swb` contains the imported Parquet data and its metadata.
+Its SQLite `user_version` is the dataset format: 1 when every reading has
+a time, and 2 when some rows have none (tables imported without a
+timestamp column). The app reads both and saves the lower one that holds
+the dataset, so datasets of timestamped readings stay readable by older
+versions, which refuse format 2.
 It reopens without the original logs or import cache. The app reads the
 catalog at open and loads Parquet shards from the archive as needed,
 checking each shard's checksum on first read. Small shards use a bounded

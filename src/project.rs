@@ -12,7 +12,28 @@ use std::{
 
 pub const EXTENSION: &str = "swb";
 const APPLICATION_ID: u32 = u32::from_be_bytes(*b"SWBP");
+/// The format of datasets whose every reading has a time; older versions of
+/// the app read these.
 const FORMAT_VERSION: u32 = 1;
+/// The format of datasets with rows that have no time, such as a table
+/// imported without a timestamp column ([`crate::model::Shard::min`] is
+/// `None`). Versions before it refuse these files instead of misreading them.
+pub const UNTIMED_FORMAT_VERSION: u32 = 2;
+
+/// The oldest format that holds `revision`: datasets without untimed rows
+/// stay readable by older versions of the app.
+fn format_version(revision: &Revision) -> u32 {
+    if revision
+        .sources
+        .iter()
+        .flat_map(|source| &source.shards)
+        .any(|shard| shard.min.is_none())
+    {
+        UNTIMED_FORMAT_VERSION
+    } else {
+        FORMAT_VERSION
+    }
+}
 const CHUNK_SIZE: usize = 1024 * 1024;
 mod backing;
 pub use backing::ProjectWorkspace;
@@ -99,6 +120,7 @@ fn update_in_place(
     payload: &(String, String),
     shards: &BTreeSet<&str>,
     workspace: &Path,
+    version: u32,
 ) -> Result<bool> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.pragma_update(None, "trusted_schema", false)?;
@@ -127,6 +149,7 @@ fn update_in_place(
         "UPDATE project SET document = ?1, revision = ?2 WHERE id = 1",
         params![payload.0, payload.1],
     )?;
+    tx.pragma_update(None, "user_version", version)?;
     tx.commit()?;
     Ok(true)
 }
@@ -149,7 +172,14 @@ pub fn save(path: &Path, document: &Document, revision: &Revision) -> Result<()>
         .map(|source| source.fingerprint())
         .transpose()?;
     if let Some((source, expected)) = source.as_ref().zip(expected) {
-        if update_in_place(path, expected, &payload, &shards, &document.workspace)? {
+        if update_in_place(
+            path,
+            expected,
+            &payload,
+            &shards,
+            &document.workspace,
+            format_version(revision),
+        )? {
             source.mark_saved(fingerprint(&payload))?;
             return Ok(());
         }
@@ -163,7 +193,7 @@ pub fn save(path: &Path, document: &Document, revision: &Revision) -> Result<()>
     // The staging file is discarded on failure and is published only after sync.
     db.pragma_update(None, "journal_mode", "OFF")?;
     db.pragma_update(None, "application_id", APPLICATION_ID)?;
-    db.pragma_update(None, "user_version", FORMAT_VERSION)?;
+    db.pragma_update(None, "user_version", format_version(revision))?;
     let transaction = db.transaction()?;
     transaction.execute_batch(
         "CREATE TABLE project (id INTEGER PRIMARY KEY CHECK(id = 1), document TEXT NOT NULL, revision TEXT NOT NULL);
@@ -233,8 +263,10 @@ pub fn open(path: &Path) -> Result<(Document, Revision, ProjectWorkspace)> {
         "This file is not a Sensor Workbench dataset"
     );
     ensure!(
-        version == FORMAT_VERSION,
-        "Unsupported Sensor Workbench dataset version {version}"
+        (FORMAT_VERSION..=UNTIMED_FORMAT_VERSION).contains(&version),
+        "This dataset was saved by a newer version of Sensor Workbench (dataset format \
+         {version}); this version reads formats up to {UNTIMED_FORMAT_VERSION}. Update the app \
+         to open it."
     );
     let payload = stored_payload(&db)?;
     let mut document: Document = serde_json::from_str(&payload.0)?;
