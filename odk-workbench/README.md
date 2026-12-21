@@ -2,9 +2,23 @@
 
 ODK Workbench brings forms and submissions from [ODK Central](https://docs.getodk.org/central-intro/) into tables and plots. It is [Sensor Workbench](../README.md) with an **ODK** menu added, so it saves the same `.swb` datasets and offers the same tables, plots and saved views, and the two apps can open each other's datasets.
 
-> Early work. This first version reads an export you have downloaded. Connecting to a Central server comes next.
+It only reads from the server: nothing it does changes your projects, forms or submissions.
+
+## Sign in to a server
+
+The app opens on its **Server** tab (also under **ODK → Server**).
+
+1. Write the server's address, such as `https://central.example.org`. You can paste it from your browser's address bar. Then write your web account's email and password, and choose **Sign in**.
+2. Your projects are listed on the left, and the chosen project's published forms on the right, with their number of submissions and when the latest arrived. **Refresh** lists them again.
+3. **Open…** downloads the form's published definition and all its submissions. It then shows the same choices as **Open export** below.
+
+The password goes to the server once and isn't saved. The session's token is kept in memory only, and ends when you choose **Sign out** or close the app. The server's address and your email are remembered for next time.
+
+Password sign-in works for Central's web users. Servers that sign in through single sign-on (OIDC) turn it off. The address must use https, except for a server on your own computer.
 
 ## Open an export
+
+To use an export downloaded before, without signing in:
 
 1. In Central, open the form's **Submissions** and choose **Download** to get the export ZIP. Then get the form's definition: its XML (from the form's **Versions**) or the XLSForm it was made from.
 2. In ODK Workbench, choose **ODK → Open export…** and pick both files.
@@ -33,4 +47,4 @@ cargo run --release --locked -p odk-workbench
 cargo test --release --locked -p odk-workbench
 ```
 
-The tests use the made-up form and export in `tests/fixtures`. `make_fixtures.py` makes them again; it needs [pyxform](https://github.com/XLSForm/pyxform).
+The tests use the made-up form and export in `tests/fixtures`, and a stand-in for a Central server that runs inside the tests. `make_fixtures.py` makes them again; it needs [pyxform](https://github.com/XLSForm/pyxform).

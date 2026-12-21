@@ -16,6 +16,7 @@ path = "src/main.rs"
 sensor-workbench = { path = ".." }
 anyhow = "1"
 calamine = { version = "0.38", features = ["dates"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
 csv = "1"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
@@ -24,6 +25,7 @@ rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+ureq = "3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
