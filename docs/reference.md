@@ -1888,6 +1888,29 @@ app. The library's `desktop` module is the app's windows, behind the
 Without the feature (`default-features = false`) the library has no GUI
 dependencies: datasets, imports, queries and plot rendering only.
 
+### Apps built on the workbench
+
+`desktop::launch_app(App { … })` opens the same windows as another app.
+`App` has its `identity` (`AppIdentity { name, slug }`), the window icon
+(`icon_png`), the About dialog's `tagline`, the `welcome` line shown when
+nothing is open, and an optional `extension`. The identity names the app
+everywhere it shows, and the per-user folders and environment variables:
+for the slug `odk-workbench`, settings in `~/.config/odk-workbench` (the
+name in `%APPDATA%` on Windows and in `~/Library/Application Support` on
+macOS), data in `~/.local/share/odk-workbench`, and `ODK_WORKBENCH_DATA`
+and `ODK_WORKBENCH_SETTINGS` in place of `SENSOR_WORKBENCH_DATA` and
+`SENSOR_WORKBENCH_SETTINGS`. The file formats are the same for every app,
+so each opens the others' datasets, views and steps.
+
+An `Extension` adds the app's own menus (after Settings), tabs (first in
+the tab bar) and windows. Each hook gets a `Workbench`, through which it
+reads the open `document()` and `revision()`, checks whether the workbench
+is `busy()`, opens a dataset file (`open_dataset`, asking about unsaved
+changes first), opens the import screen with a CSV or Excel file read
+(`import_file`), shows one of its tabs (`show_tab`), and reports in the
+status bar (`set_status`, `show_error`). The `desktop::extension` module
+has an example.
+
 The CLI and desktop can open the portable datasets produced by the Rust API.
 Use the same public field names for tags, measurements, and timestamps:
 

@@ -169,6 +169,8 @@ impl Desktop {
                             }
                         });
                     });
+                    // The app's own menus, before Help.
+                    self.with_extension(ctx, |extension, workbench| extension.menus(ui, workbench));
                     ui.menu_button("Help", |ui| {
                         if ui.button("Help…").clicked() {
                             self.open_help();
@@ -185,7 +187,7 @@ impl Desktop {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("About Sensor Workbench").clicked() {
+                        if ui.button(format!("About {}", crate::app().name)).clicked() {
                             self.show_about = true;
                             ui.close_menu();
                         }
@@ -276,8 +278,9 @@ impl Desktop {
         }) {
             self.left_sidebar_open = !self.left_sidebar_open;
         }
-        // Help has nothing to set up, so its pages take the room.
-        if !matches!(self.tab, Tab::Help | Tab::Info)
+        // Help, Info and the app's tabs have nothing to set up there, so
+        // their contents take the room.
+        if !matches!(self.tab, Tab::Help | Tab::Info | Tab::Extension(_))
             && show_sidebar(ctx, false, self.right_sidebar_open, modal_open, |ui| {
                 // Plot settings beside the table too, to set up a plot
                 // before showing it.
@@ -307,24 +310,35 @@ impl Desktop {
                     .inner_margin(CENTRAL_MARGIN),
             )
             .show(ctx, |ui| {
+                // A tab of the app's whose index is gone closes.
+                let extension_tabs = self.extension_tabs();
+                if let Tab::Extension(index) = self.tab {
+                    if index >= extension_tabs.len() {
+                        self.tab = Tab::Empty;
+                    }
+                }
                 ui.add_enabled_ui(
-                    (self.job.is_none() || matches!(self.tab, Tab::Table | Tab::Help))
+                    (self.job.is_none()
+                        || matches!(self.tab, Tab::Table | Tab::Help | Tab::Extension(_)))
                         && !modal_open
                         && self.dataset_dialog.is_none()
                         && !self.show_about,
                     |ui| {
                         if self.tab == Tab::Empty
                             || (self.document.is_none()
-                                && !matches!(self.tab, Tab::Sources | Tab::ScanReport | Tab::Help))
+                                && !matches!(
+                                    self.tab,
+                                    Tab::Sources | Tab::ScanReport | Tab::Help | Tab::Extension(_)
+                                ))
                         {
                             let top = (ui.available_height() * 0.25).min(120.0);
                             ui.add_space(top);
                             ui.vertical_centered(|ui| {
-                                ui.heading("Sensor Workbench");
+                                ui.heading(crate::app().name);
                                 ui.weak(if self.document.is_some() {
                                     "Use the New icon in the left sidebar to open a view."
                                 } else {
-                                    "Scan sensor logs, import a CSV or Excel file, or open a saved dataset."
+                                    self.words.welcome
                                 });
                             });
                             return;
@@ -337,8 +351,10 @@ impl Desktop {
                             Tab::ScanReport => "Scan report",
                             Tab::Help => "Help",
                             Tab::Info => "Dataset info",
+                            Tab::Extension(index) => extension_tabs[index].as_str(),
                             _ => self.view_name.as_str(),
-                        };
+                        }
+                        .to_owned();
                         if !title.is_empty() {
                             ui.heading(title);
                             ui.separator();
@@ -362,6 +378,10 @@ impl Desktop {
                             Tab::ScanReport => self.report(ui),
                             Tab::Help => self.help_tab(ui, ctx),
                             Tab::Info => self.info_tab(ui),
+                            Tab::Extension(index) => self
+                                .with_extension(ctx, |extension, workbench| {
+                                    extension.tab(index, ui, workbench)
+                                }),
                         }
                     },
                 );
@@ -398,12 +418,12 @@ impl Desktop {
         }
     }
 
-    /// About Sensor Workbench.
+    /// About the app: its name and tagline.
     pub(super) fn about_dialog(&mut self, ctx: &egui::Context) {
         if self.show_about {
             let modal = egui::Modal::new(egui::Id::new("about")).show(ctx, |ui| {
-                ui.heading("Sensor Workbench");
-                ui.label("Scan, tag, inspect, and save sensor logs.");
+                ui.heading(crate::app().name);
+                ui.label(self.words.tagline);
                 ui.button("Close").clicked()
             });
             if modal.inner || modal.should_close() {

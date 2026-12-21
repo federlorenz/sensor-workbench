@@ -7,6 +7,10 @@ impl Desktop {
         let mut changed = false;
         let mut tab_action = None;
         ui.horizontal(|ui| {
+            // The app's own tabs come first and stay while it lists them.
+            for (index, title) in self.extension_tabs().into_iter().enumerate() {
+                ui.selectable_value(&mut self.tab, Tab::Extension(index), title);
+            }
             if self.sources_open {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Sources, "Sources");
