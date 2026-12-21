@@ -1990,6 +1990,10 @@ pub struct Document {
     /// from, shown in the Info tab.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     info: String,
+    /// What apps built on the library keep with the dataset, by app slug,
+    /// such as where ODK Workbench downloaded it from.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    apps: BTreeMap<String, serde_json::Value>,
 }
 
 impl Document {
@@ -2010,6 +2014,7 @@ impl Document {
             figure_histories: BTreeMap::new(),
             saved_figures: BTreeMap::new(),
             info: String::new(),
+            apps: BTreeMap::new(),
         }
     }
 
@@ -2027,6 +2032,22 @@ impl Document {
         }
         self.info = text.to_owned();
         true
+    }
+
+    /// What the app with slug `app` keeps with the dataset, if anything.
+    pub fn app_data(&self, app: &str) -> Option<&serde_json::Value> {
+        self.apps.get(app)
+    }
+
+    /// Keep `data` with the dataset for the app with slug `app`, replacing
+    /// what it kept before; null removes it. Other apps' data is kept as it
+    /// is.
+    pub fn set_app_data(&mut self, app: &str, data: serde_json::Value) {
+        if data.is_null() {
+            self.apps.remove(app);
+        } else {
+            self.apps.insert(app.to_owned(), data);
+        }
     }
 
     pub(crate) fn validate(&self) -> Result<()> {

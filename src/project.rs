@@ -154,6 +154,15 @@ fn update_in_place(
     Ok(true)
 }
 
+/// The dataset file that `workspace` was opened from or last saved to;
+/// none for a dataset not saved yet.
+pub fn dataset_file(workspace: &Path) -> Option<std::path::PathBuf> {
+    backing::get(workspace)
+        .ok()
+        .flatten()
+        .map(|backing| backing.path.clone())
+}
+
 pub fn save(path: &Path, document: &Document, revision: &Revision) -> Result<()> {
     ensure!(
         is_project_path(path),

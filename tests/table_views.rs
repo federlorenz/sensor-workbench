@@ -3016,3 +3016,41 @@ fn dataset_and_view_info_texts_are_saved_with_the_dataset() -> anyhow::Result<()
     );
     Ok(())
 }
+
+#[test]
+fn apps_keep_their_data_with_the_dataset() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let revision = ingest::scan(
+        Path::new("demo/logs"),
+        &temp.path().join("cache"),
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let mut doc = Document::new(temp.path().join("cache"), revision.id.clone());
+    // None is written until an app keeps some, and documents saved before
+    // read as holding none.
+    let json = serde_json::to_value(&doc)?;
+    assert!(json.get("apps").is_none());
+    assert!(serde_json::from_value::<Document>(json)?
+        .app_data("odk-workbench")
+        .is_none());
+    doc.set_app_data("odk-workbench", serde_json::json!({ "form": "household" }));
+    doc.set_app_data("other-app", serde_json::json!([1, 2]));
+    let path = temp.path().join("kept.swb");
+    project::save(&path, &doc, &revision)?;
+    assert_eq!(project::dataset_file(&doc.workspace), None);
+
+    let (mut opened, _, workspace) = project::open(&path)?;
+    assert_eq!(
+        opened.app_data("odk-workbench"),
+        Some(&serde_json::json!({ "form": "household" }))
+    );
+    assert_eq!(
+        project::dataset_file(workspace.path()),
+        Some(path.canonicalize()?)
+    );
+    // Null removes one app's data and leaves the others'.
+    opened.set_app_data("odk-workbench", serde_json::Value::Null);
+    assert!(opened.app_data("odk-workbench").is_none());
+    assert!(opened.app_data("other-app").is_some());
+    Ok(())
+}

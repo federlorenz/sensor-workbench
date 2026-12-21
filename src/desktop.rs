@@ -1259,7 +1259,7 @@ impl Desktop {
 
     /// Whether the open dataset has changes a save would keep: none was
     /// opened or saved, or it differs from that.
-    fn has_unsaved_changes(&self) -> bool {
+    pub(super) fn has_unsaved_changes(&self) -> bool {
         let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
             return false;
         };
