@@ -2531,6 +2531,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "calamine",
+ "chrono",
  "chrono-tz",
  "csv",
  "eframe",
@@ -2541,6 +2542,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "ureq",
  "zip",
 ]
 
