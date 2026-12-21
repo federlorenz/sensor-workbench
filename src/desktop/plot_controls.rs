@@ -3,7 +3,7 @@ use super::{
     plot_display::PlotDisplay,
     plot_render::ExportFormat,
     sidebar_sections,
-    table_controls::{heading, history_buttons, show_history, steps_buttons, Action},
+    table_controls::{heading, Action},
     Desktop, SidebarTabColor,
 };
 use crate::map_tiles::TileSource;
@@ -45,7 +45,6 @@ pub(super) enum Section {
     Components,
     Panel,
     Style,
-    History,
 }
 
 fn legend_controls(ui: &mut egui::Ui, legend: &mut PlotLegend) {
@@ -1670,7 +1669,6 @@ impl Desktop {
             return;
         };
         let idle = self.job.is_none();
-        let blocked = self.redo_block(view);
         let mut show_plot = false;
         if self.table_display() == super::ViewDisplay::Table {
             ui.horizontal_wrapped(|ui| {
@@ -1682,14 +1680,9 @@ impl Desktop {
                     .clicked();
             });
         }
-        let mut action = ui
-            .horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                history_buttons(ui, idle, Some(history), &blocked)
-            })
-            .inner;
-        let mut steps_action = None;
-        ui.separator();
+        // Undo, Redo and the steps are the view's, in the toolbar and the
+        // left sidebar's History.
+        let mut action = None;
 
         let controls = self
             .plot_controls
@@ -1801,18 +1794,8 @@ impl Desktop {
                 (Components, "Components", Blue),
                 (Panel, "Panel", Teal),
                 (Style, "Style", Purple),
-                (History, "History", Amber),
             ],
             |ui, section| {
-                if section == History {
-                    if let Some(chosen) =
-                        show_history(ui, history, &blocked, idle, &mut self.insert_steps)
-                    {
-                        action = Some(chosen);
-                    }
-                    steps_action = steps_buttons(ui, history, idle);
-                    return;
-                }
                 let problems = match section {
                     General => &plot_issues.general[..],
                     Grouping => &plot_issues.grouping[..],
@@ -2178,10 +2161,6 @@ impl Desktop {
         }
         if let Some(message) = preset_message {
             self.preset_message(message);
-        }
-        if let Some(steps) = steps_action {
-            self.run_steps_action(view, steps);
-            return;
         }
         if let Some(action) = action {
             if let Err(error) = self.apply_table_action(view, action) {

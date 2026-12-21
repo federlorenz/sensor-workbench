@@ -48,6 +48,11 @@ pub(super) enum FigureSection {
 }
 
 impl FigureSection {
+    /// Whether the section is in the left sidebar.
+    pub(super) fn is_layout(self) -> bool {
+        matches!(self, Self::Parts | Self::History)
+    }
+
     fn of(edit: &FigureEdit) -> Self {
         match edit {
             FigureEdit::Parts { .. } => Self::Parts,
@@ -176,10 +181,26 @@ impl Drop for Pending {
     }
 }
 
+impl Figures {
+    /// Open `section` in the sidebar that has it: plots and layout and the
+    /// history on the left, the look on the right.
+    pub(super) fn open_section(&mut self, section: FigureSection) {
+        if section.is_layout() {
+            self.layout_section = Some(section);
+        } else {
+            self.section = Some(section);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Figures {
     controls: BTreeMap<u64, FigureControls>,
+    /// The open section of the right sidebar: the figure's look.
     pub(super) section: Option<FigureSection>,
+    /// The open section of the left sidebar: its plots and layout, and its
+    /// history.
+    pub(super) layout_section: Option<FigureSection>,
     pub(super) dialog: Option<CombineDialog>,
     view: Option<u64>,
     cache: Vec<CachedPart>,
@@ -598,7 +619,7 @@ impl Desktop {
             .map(|(_, name, _)| name)
             .unwrap_or_default();
         self.activate_view();
-        self.figures.section = Some(FigureSection::Parts);
+        self.figures.open_section(FigureSection::Parts);
         self.status = format!("Combined {count} plots as “{name}”.");
         self.error = false;
         Ok(())
@@ -679,7 +700,12 @@ impl Desktop {
         }
         if let Some(edit) = &shown {
             edit.apply(draft);
-            self.figures.section = Some(FigureSection::of(edit));
+            let section = FigureSection::of(edit);
+            if section.is_layout() {
+                self.figures.layout_section = Some(section);
+            } else {
+                self.figures.section = Some(section);
+            }
         }
         controls.refresh_problem = None;
         Ok(())
@@ -889,19 +915,22 @@ impl Desktop {
         let mut action = None;
         let mut steps = None;
         let mut export_format = None;
+        // The left sidebar has the figure's plots and layout and its
+        // history; the right one its look.
         let sections: Vec<(FigureSection, &'static str, SidebarTabColor)> = if with_settings {
             vec![
-                (Parts, "Plots and layout", Teal),
                 (Options, "Options", Purple),
                 (Legend, "Legend", Amber),
                 (Visual, "Visual", Blue),
                 (Canvas, "Canvas", Green),
                 (Style, "Style", Purple),
                 (Export, "Export", Teal),
-                (History, "History", Amber),
             ]
         } else {
-            vec![(History, "History", Amber)]
+            vec![
+                (Parts, "Plots and layout", Teal),
+                (History, "History", Amber),
+            ]
         };
         let doc_views: Vec<(String, Option<Vec<TableEdit>>, TableLayout)> = self
             .document
@@ -924,7 +953,11 @@ impl Desktop {
         sidebar_sections(
             ui,
             ("figure_sections", view, with_settings),
-            &mut figures.section,
+            if with_settings {
+                &mut figures.section
+            } else {
+                &mut figures.layout_section
+            },
             sections,
             |ui, section| match section {
                 Parts => {

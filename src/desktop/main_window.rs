@@ -261,37 +261,85 @@ impl Desktop {
     /// The left sidebar (the view's toolbar and its table or figure
     /// settings) and the right one (plot or figure settings).
     pub(super) fn sidebars(&mut self, ctx: &egui::Context, modal_open: bool, display: ViewDisplay) {
-        if show_sidebar(ctx, true, self.left_sidebar_open, modal_open, |ui| {
-            ui.add_enabled_ui(!modal_open, |ui| self.view_toolbar(ui));
-            if self.tab == Tab::Sources {
-                ui.add_enabled_ui(!modal_open, |ui| self.sources_sidebar(ui));
-            } else if self.tab == Tab::Table {
-                ui.add_enabled_ui(
-                    !modal_open && (self.job.is_none() || self.loading_table_categories),
-                    |ui| self.table_sidebar(ui),
-                );
-            } else if self.tab == Tab::Combined {
-                ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, false));
-            } else if self.tab == Tab::Coverage {
-                ui.add_enabled_ui(!modal_open, |ui| self.coverage_sidebar(ui));
-            }
-        }) {
-            self.left_sidebar_open = !self.left_sidebar_open;
-        }
-        // Help, Info and the app's tabs have nothing to set up there, so
-        // their contents take the room.
-        if !matches!(self.tab, Tab::Help | Tab::Info | Tab::Extension(_))
-            && show_sidebar(ctx, false, self.right_sidebar_open, modal_open, |ui| {
-                // Plot settings beside the table too, to set up a plot
-                // before showing it.
-                if matches!(display, ViewDisplay::Plot | ViewDisplay::Table) {
-                    ui.add_enabled_ui(!modal_open, |ui| self.plot_sidebar(ui));
+        let layout = self.app_settings.sidebars;
+        let left = show_sidebar(
+            ctx,
+            true,
+            layout.left_open,
+            f32::from(layout.left_width),
+            modal_open,
+            |ui| {
+                ui.add_enabled_ui(!modal_open, |ui| self.view_toolbar(ui));
+                if self.tab == Tab::Sources {
+                    ui.add_enabled_ui(!modal_open, |ui| self.sources_sidebar(ui));
+                } else if self.tab == Tab::Table {
+                    ui.add_enabled_ui(
+                        !modal_open && (self.job.is_none() || self.loading_table_categories),
+                        |ui| self.table_sidebar(ui),
+                    );
                 } else if self.tab == Tab::Combined {
-                    ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, true));
+                    ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, false));
+                } else if self.tab == Tab::Coverage {
+                    ui.add_enabled_ui(!modal_open, |ui| self.coverage_sidebar(ui));
                 }
-            })
-        {
-            self.right_sidebar_open = !self.right_sidebar_open;
+            },
+        );
+        // Only a view's plot settings and a figure's look go there: other
+        // tabs leave the room to their contents.
+        let has_right = match self.tab {
+            Tab::Table => matches!(display, ViewDisplay::Plot | ViewDisplay::Table),
+            Tab::Combined => true,
+            _ => false,
+        };
+        let right = has_right.then(|| {
+            show_sidebar(
+                ctx,
+                false,
+                layout.right_open,
+                f32::from(layout.right_width),
+                modal_open,
+                |ui| {
+                    // Plot settings beside the table too, to set up a plot
+                    // before showing it.
+                    if self.tab == Tab::Combined {
+                        ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, true));
+                    } else {
+                        ui.add_enabled_ui(!modal_open, |ui| self.plot_sidebar(ui));
+                    }
+                },
+            )
+        });
+        self.keep_sidebar_layout(&left, right.as_ref());
+    }
+
+    /// Keep the sidebars' widths and open state, for the next start: saved at
+    /// once when one opens or closes, and on quitting after a resize.
+    fn keep_sidebar_layout(&mut self, left: &SidebarFrame, right: Option<&SidebarFrame>) {
+        let sidebars = &mut self.app_settings.sidebars;
+        let before = *sidebars;
+        let width =
+            |frame: &SidebarFrame| frame.width.round().clamp(0.0, f32::from(u16::MAX)) as u16;
+        if sidebars.left_open && !left.toggled {
+            sidebars.left_width = width(left);
+        }
+        sidebars.left_open ^= left.toggled;
+        if let Some(right) = right {
+            if sidebars.right_open && !right.toggled {
+                sidebars.right_width = width(right);
+            }
+            sidebars.right_open ^= right.toggled;
+        }
+        if *sidebars == before {
+            return;
+        }
+        let toggled = left.toggled || right.is_some_and(|right| right.toggled);
+        if toggled {
+            if let Err(error) = self.app_settings.save() {
+                self.show_error(error);
+            }
+            self.sidebars_changed = false;
+        } else {
+            self.sidebars_changed = true;
         }
     }
 
@@ -430,5 +478,95 @@ impl Desktop {
                 self.show_about = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+
+    /// The central area's width after one frame of the sidebars on a
+    /// 1,200 point wide window.
+    fn central_width(app: &mut Desktop, display: ViewDisplay) -> f32 {
+        let ctx = egui::Context::default();
+        let mut width = 0.0;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.sidebars(ctx, false, display);
+                    width = ctx.available_rect().width();
+                },
+            );
+        }
+        width
+    }
+
+    #[test]
+    fn the_right_sidebar_shows_only_where_it_has_settings() {
+        let mut app = Desktop::default();
+        let left = f32::from(app.app_settings.sidebars.left_width);
+        let right = f32::from(app.app_settings.sidebars.right_width);
+        for tab in [Tab::Sources, Tab::ScanReport, Tab::Coverage, Tab::Help, Tab::Empty] {
+            app.tab = tab;
+            let width = central_width(&mut app, ViewDisplay::Nothing);
+            assert!((width - (1200.0 - left)).abs() < 2.0, "{width}");
+        }
+        app.tab = Tab::Table;
+        for display in [ViewDisplay::Table, ViewDisplay::Plot] {
+            let width = central_width(&mut app, display);
+            assert!((width - (1200.0 - left - right)).abs() < 2.0, "{width}");
+        }
+        assert!((central_width(&mut app, ViewDisplay::Nothing) - (1200.0 - left)).abs() < 2.0);
+        app.tab = Tab::Combined;
+        let width = central_width(&mut app, ViewDisplay::Nothing);
+        assert!((width - (1200.0 - left - right)).abs() < 2.0, "{width}");
+    }
+
+    #[test]
+    fn sidebar_widths_and_open_state_are_kept_for_next_time() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("settings.toml");
+        std::env::set_var("SENSOR_WORKBENCH_SETTINGS", &path);
+        let mut app = Desktop::default();
+        assert_eq!(app.app_settings.sidebars.left_width, 260);
+        let frame = |toggled, width| SidebarFrame { toggled, width };
+
+        // A resize is kept in memory, and saved on quitting.
+        app.keep_sidebar_layout(&frame(false, 301.4), Some(&frame(false, 340.0)));
+        assert_eq!(app.app_settings.sidebars.left_width, 301);
+        assert_eq!(app.app_settings.sidebars.right_width, 340);
+        assert!(app.sidebars_changed && !path.exists());
+
+        // Collapsing saves at once, keeping the width it had open.
+        app.keep_sidebar_layout(&frame(true, 23.0), None);
+        let saved = app_settings::AppSettings::load();
+        std::env::remove_var("SENSOR_WORKBENCH_SETTINGS");
+        assert!(!saved.sidebars.left_open && saved.sidebars.right_open);
+        assert_eq!(saved.sidebars.left_width, 301);
+        assert_eq!(saved.sidebars.right_width, 340);
+        assert!(!app.sidebars_changed);
+        // Unchanged settings write no sidebars table.
+        assert!(!toml::to_string(&app_settings::AppSettings::default())?.contains("sidebars"));
+        Ok(())
+    }
+
+    #[test]
+    fn figure_sections_open_in_the_sidebar_that_has_them() {
+        use super::super::combined_view::{FigureSection, Figures};
+        let mut figures = Figures::default();
+        figures.open_section(FigureSection::Parts);
+        figures.open_section(FigureSection::Legend);
+        assert!(figures.layout_section == Some(FigureSection::Parts));
+        assert!(figures.section == Some(FigureSection::Legend));
+        figures.open_section(FigureSection::History);
+        assert!(figures.layout_section == Some(FigureSection::History));
+        assert!(figures.section == Some(FigureSection::Legend));
     }
 }

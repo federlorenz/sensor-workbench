@@ -19,6 +19,37 @@ pub(super) struct AppSettings {
     /// The model the Assistant section asks. API keys are never kept here.
     #[serde(skip_serializing_if = "AssistantSettings::is_default")]
     pub assistant: AssistantSettings,
+    /// The sidebars' widths, and whether each is open.
+    #[serde(skip_serializing_if = "SidebarSettings::is_default")]
+    pub sidebars: SidebarSettings,
+}
+
+/// The left and right sidebars as last left: open or collapsed, and how
+/// wide when open, in points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct SidebarSettings {
+    pub left_open: bool,
+    pub right_open: bool,
+    pub left_width: u16,
+    pub right_width: u16,
+}
+
+impl Default for SidebarSettings {
+    fn default() -> Self {
+        Self {
+            left_open: true,
+            right_open: true,
+            left_width: 260,
+            right_width: 325,
+        }
+    }
+}
+
+impl SidebarSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The model the Assistant section asks, and how.

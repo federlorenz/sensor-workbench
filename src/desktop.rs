@@ -139,21 +139,30 @@ const COLLAPSED_SIDEBAR_WIDTH: f32 = SIDEBAR_BUTTON_WIDTH + 2.0 * COLLAPSED_SIDE
 const CENTRAL_MARGIN: i8 = 12;
 const CENTRAL_MIN_WIDTH: f32 = 2.0 * CENTRAL_MARGIN as f32 + 8.0;
 
+/// What a sidebar's frame did: whether its arrow was pressed, and its width
+/// when open.
+struct SidebarFrame {
+    toggled: bool,
+    width: f32,
+}
+
 fn show_sidebar(
     ctx: &egui::Context,
     left: bool,
     open: bool,
+    width: f32,
     modal_open: bool,
     content: impl FnOnce(&mut egui::Ui),
-) -> bool {
+) -> SidebarFrame {
     // Using distinct IDs preserves the expanded width when the narrow rail is shown.
     let side = if left { "left" } else { "right" };
     let id = egui::Id::new(("sidebar", side, open));
     let panel = if left {
-        egui::SidePanel::left(id).default_width(195.0)
+        egui::SidePanel::left(id)
     } else {
-        egui::SidePanel::right(id).default_width(325.0)
-    };
+        egui::SidePanel::right(id)
+    }
+    .default_width(width);
     // Leave space for the other arrow and the central frame even at maximum width.
     let reserved = CENTRAL_MIN_WIDTH + if left { SIDEBAR_MIN_WIDTH } else { 0.0 };
     let max_width = (ctx.available_rect().width() - reserved).max(SIDEBAR_MIN_WIDTH);
@@ -164,34 +173,35 @@ fn show_sidebar(
             egui::Frame::side_top_panel(&ctx.style()).inner_margin(COLLAPSED_SIDEBAR_PADDING),
         )
     };
-    panel
-        .resizable(open && !modal_open)
-        .show(ctx, |ui| {
-            ui.set_min_width(ui.available_width());
-            let arrow = if left == open { "◀" } else { "▶" };
-            let action = if open { "Collapse" } else { "Expand" };
-            let toggled = ui
-                .scope(|ui| {
-                    ui.spacing_mut().button_padding.x = 4.0;
-                    let arrow = egui::RichText::new(arrow).size(10.0);
-                    let button = egui::Button::new(arrow)
-                        .small()
-                        .min_size(egui::vec2(SIDEBAR_BUTTON_WIDTH, 0.0));
-                    ui.add_enabled(!modal_open, button)
-                        .on_hover_text(format!("{action} {side} sidebar"))
-                        .clicked()
-                })
-                .inner;
-            if open {
-                // Keep wide controls from expanding the panel past the dragged divider.
-                let bounds = ui.available_rect_before_wrap();
-                let mut body = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
-                body.set_clip_rect(ui.clip_rect().intersect(bounds));
-                content(&mut body);
-            }
-            toggled
-        })
-        .inner
+    let shown = panel.resizable(open && !modal_open).show(ctx, |ui| {
+        ui.set_min_width(ui.available_width());
+        let arrow = if left == open { "◀" } else { "▶" };
+        let action = if open { "Collapse" } else { "Expand" };
+        let toggled = ui
+            .scope(|ui| {
+                ui.spacing_mut().button_padding.x = 4.0;
+                let arrow = egui::RichText::new(arrow).size(10.0);
+                let button = egui::Button::new(arrow)
+                    .small()
+                    .min_size(egui::vec2(SIDEBAR_BUTTON_WIDTH, 0.0));
+                ui.add_enabled(!modal_open, button)
+                    .on_hover_text(format!("{action} {side} sidebar"))
+                    .clicked()
+            })
+            .inner;
+        if open {
+            // Keep wide controls from expanding the panel past the dragged divider.
+            let bounds = ui.available_rect_before_wrap();
+            let mut body = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            body.set_clip_rect(ui.clip_rect().intersect(bounds));
+            content(&mut body);
+        }
+        toggled
+    });
+    SidebarFrame {
+        toggled: shown.inner,
+        width: shown.response.rect.width(),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -555,6 +565,8 @@ struct Desktop {
     /// The running app's words, and its menus, tabs and windows.
     words: AppWords,
     extension: Option<Box<dyn Extension>>,
+    /// Whether the sidebars' widths changed since the settings were saved.
+    sidebars_changed: bool,
     scan_progress: Option<Receiver<ingest::ScanProgress>>,
     scan_cancellation: Option<Arc<ingest::ScanCancellation>>,
     /// Set by a running scan that asks which processors to use.
@@ -650,8 +662,6 @@ struct Desktop {
     operation_started: Option<(String, std::time::Instant)>,
     operation_log: VecDeque<String>,
     query_job: Option<Arc<records::ReadCancellation>>,
-    left_sidebar_open: bool,
-    right_sidebar_open: bool,
     plot_section: Option<plot_controls::Section>,
     plot_controls: BTreeMap<u64, plot_controls::Controls>,
     plot_display: plot_display::PlotDisplay,
@@ -766,6 +776,7 @@ impl Default for Desktop {
         Self {
             words: AppWords::default(),
             extension: None,
+            sidebars_changed: false,
             scan_progress: None,
             scan_cancellation: None,
             processor_choice: Arc::default(),
@@ -843,8 +854,6 @@ impl Default for Desktop {
             operation_started: None,
             operation_log: VecDeque::new(),
             query_job: None,
-            left_sidebar_open: true,
-            right_sidebar_open: true,
             plot_section: None,
             plot_controls: BTreeMap::new(),
             plot_display: plot_display::PlotDisplay::default(),
@@ -1727,6 +1736,10 @@ fn browsable_path_input(
 impl eframe::App for Desktop {
     /// A local model's server stops with the app.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // The sidebars as left, for next time.
+        if self.sidebars_changed {
+            let _ = self.app_settings.save();
+        }
         self.local_models = Default::default();
     }
 
