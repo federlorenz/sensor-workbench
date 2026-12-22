@@ -207,6 +207,7 @@ pub(super) fn read(path: &Path) -> Result<Form> {
                     choice_list: None,
                     media: None,
                     removed: None,
+                    saves_to: None,
                 });
                 continue;
             }
@@ -239,6 +240,7 @@ pub(super) fn read(path: &Path) -> Result<Form> {
             choice_list,
             media,
             removed: None,
+            saves_to: None,
         });
     }
     if let Some(choices) = sheet(&mut workbook, "choices")? {

@@ -1,0 +1,4 @@
+__id,label,head_name,household_id,people,stove,enrolled,geometry,version,__createdAt,__creatorId,__creatorName,__updates,__updatedAt,__version
+00000000-0000-4000-8000-000000000003,Household 0103,Made-up C,0103,,lpg,2026-02-03,,x,2026-02-03T09:00:00.000Z,12,Enumerator B,0,,1
+00000000-0000-4000-8000-000000000002,Household 0102,"Made-up B, elder",0102,6,wood,2026-02-02,-1.30 36.80 0 0,x,2026-02-02T09:30:00.000Z,11,Enumerator A,2,2026-03-01T10:00:00.000Z,3
+00000000-0000-4000-8000-000000000001,Household 0101,Made-up A,0101,4,wood,2026-02-01,-1.2921 36.8219 1795.2 4.5,y,2026-02-01T08:10:05.100Z,11,Enumerator A,0,,1

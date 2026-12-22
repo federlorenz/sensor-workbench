@@ -6,6 +6,7 @@ use anyhow::Context;
 use eframe::egui;
 use odk_workbench::{
     dataset::{self, Origin, Source},
+    entities::EntityList,
     export::{self, Export, Options, TimeColumn},
     form::Form,
     versions,
@@ -46,6 +47,8 @@ struct Updating {
 }
 
 struct Inputs {
+    /// An entity list, instead of a form and its export.
+    entities: Option<EntityList>,
     form: Form,
     export: Export,
     times: Vec<TimeColumn>,
@@ -74,6 +77,41 @@ impl OpenExport {
         window
     }
 
+    /// The window for an entity list downloaded from `from`.
+    pub fn entities(list: EntityList, from: String, source: Source) -> Self {
+        let mut window = Self {
+            downloaded_from: Some((from, source)),
+            ..Self::default()
+        };
+        let read = list.prepare(&Options::default()).map(|prepared| {
+            let typed = list.kinds.len();
+            Inputs {
+                summary: format!(
+                    "{}: {} entit{}, {} columns.{}",
+                    list.name,
+                    list.rows.len(),
+                    if list.rows.len() == 1 { "y" } else { "ies" },
+                    prepared.tables[0].columns.len(),
+                    if typed == 0 {
+                        " No form says what its properties are, so they are text."
+                    } else {
+                        ""
+                    }
+                ),
+                form: prepared.form,
+                export: Export {
+                    form_id: list.name.clone(),
+                    tables: Vec::new(),
+                },
+                times: Vec::new(),
+                removed: Vec::new(),
+                entities: Some(list),
+            }
+        });
+        window.set_read(read);
+        window
+    }
+
     /// The window for updating the open dataset from a newer export, or why
     /// it can't be.
     pub fn update(workbench: &Workbench<'_>) -> anyhow::Result<Self> {
@@ -90,6 +128,9 @@ impl OpenExport {
         let (export_path, form_path) = match &origin.source {
             Source::Files { export, form } => (export.clone(), form.clone()),
             Source::Server { .. } => (None, None),
+            Source::Entities { .. } => {
+                anyhow::bail!("An entity list is refreshed from its server, not from an export")
+            }
         };
         let shown = |path: Option<PathBuf>| path.map(|path| path.display().to_string());
         let mut window = Self {
@@ -105,6 +146,10 @@ impl OpenExport {
         };
         window.read();
         Ok(window)
+    }
+
+    fn is_list(&self) -> bool {
+        matches!(self.downloaded_from, Some((_, Source::Entities { .. })))
     }
 
     /// Read both files, once both are chosen.
@@ -175,6 +220,7 @@ impl OpenExport {
             }
         };
         let (form, export) = (inputs.form.clone(), inputs.export.clone());
+        let entities = inputs.entities.clone();
         let source = match &self.downloaded_from {
             Some((_, source)) => source.clone(),
             None => self.files(),
@@ -183,8 +229,13 @@ impl OpenExport {
         let (send, done) = mpsc::channel();
         let (target, running) = (path.clone(), Arc::clone(&cancellation));
         std::thread::spawn(move || {
-            let saved = dataset::save(&form, &export, &options, source, &target, &running)
-                .map(|_| format!("Saved the export as {}", target.display()));
+            let saved = match entities {
+                Some(list) => list.prepare(&options).and_then(|prepared| {
+                    dataset::save_prepared(&prepared, source, &target, &running)
+                }),
+                None => dataset::save(&form, &export, &options, source, &target, &running),
+            }
+            .map(|_| format!("Saved the download as {}", target.display()));
             let _ = send.send(saved);
         });
         self.message = None;
@@ -216,7 +267,7 @@ impl OpenExport {
         // A server's dataset stays the server's, to refresh from it again.
         let source = match updating.origin.source {
             Source::Files { .. } => Some(self.files()),
-            Source::Server { .. } => None,
+            Source::Server { .. } | Source::Entities { .. } => None,
         };
         let (document, path) = (updating.document.clone(), updating.path.clone());
         let cancellation = Arc::new(ScanCancellation::default());
@@ -298,6 +349,8 @@ impl OpenExport {
         let mut close = false;
         let title = if self.updating.is_some() {
             "Update from export"
+        } else if self.is_list() {
+            "Open entity list"
         } else if self.downloaded_from.is_some() {
             "Open ODK form"
         } else {
@@ -310,9 +363,13 @@ impl OpenExport {
             .default_width(560.0)
             .show(ctx, |ui| {
                 if let Some((from, _)) = &self.downloaded_from {
-                    ui.label(format!(
-                        "Downloaded from {from}: the published form and all its submissions."
-                    ));
+                    ui.label(if self.is_list() {
+                        format!("Downloaded from {from}: the list and all its entities.")
+                    } else {
+                        format!(
+                            "Downloaded from {from}: the published form and all its submissions."
+                        )
+                    });
                 } else {
                     if let Some(updating) = &self.updating {
                         ui.label(format!(
@@ -376,34 +433,36 @@ impl OpenExport {
                                 .num_columns(2)
                                 .spacing([8.0, 6.0])
                                 .show(ui, |ui| {
-                                    ui.label("Rows' time")
-                                        .on_hover_text("Repeat rows take their submission's.");
-                                    let chosen = inputs
-                                        .times
-                                        .iter()
-                                        .find(|time| time.header == self.options.time)
-                                        .map_or(self.options.time.clone(), |time| {
-                                            time.label.clone()
-                                        });
-                                    egui::ComboBox::from_id_salt("odk_time")
-                                        .selected_text(chosen)
-                                        .width(360.0)
-                                        .show_ui(ui, |ui| {
-                                            for time in &inputs.times {
-                                                ui.selectable_value(
-                                                    &mut self.options.time,
-                                                    time.header.clone(),
-                                                    &time.label,
-                                                );
-                                            }
-                                        });
-                                    ui.end_row();
-                                    ui.label("Choices");
-                                    ui.checkbox(&mut self.options.labels, "Show their labels")
+                                    if inputs.entities.is_none() {
+                                        ui.label("Rows' time")
+                                            .on_hover_text("Repeat rows take their submission's.");
+                                        let chosen = inputs
+                                            .times
+                                            .iter()
+                                            .find(|time| time.header == self.options.time)
+                                            .map_or(self.options.time.clone(), |time| {
+                                                time.label.clone()
+                                            });
+                                        egui::ComboBox::from_id_salt("odk_time")
+                                            .selected_text(chosen)
+                                            .width(360.0)
+                                            .show_ui(ui, |ui| {
+                                                for time in &inputs.times {
+                                                    ui.selectable_value(
+                                                        &mut self.options.time,
+                                                        time.header.clone(),
+                                                        &time.label,
+                                                    );
+                                                }
+                                            });
+                                        ui.end_row();
+                                        ui.label("Choices");
+                                        ui.checkbox(&mut self.options.labels, "Show their labels")
                                         .on_hover_text(
                                         "Off, choices show the values recorded, such as 1 or 2.",
                                     );
-                                    ui.end_row();
+                                        ui.end_row();
+                                    }
                                     if !inputs.removed.is_empty() {
                                         ui.label("Removed questions");
                                         ui.checkbox(
@@ -561,6 +620,7 @@ fn inputs(form: Form, export: Export) -> anyhow::Result<Inputs> {
     let times = export::time_columns(&form, &export);
     let removed = versions::removed_questions(&form, &export);
     Ok(Inputs {
+        entities: None,
         removed,
         form,
         export,

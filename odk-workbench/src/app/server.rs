@@ -1,6 +1,6 @@
 //! The **Server** tab: sign in to ODK Central with a web user's email and
-//! password, then see its projects and their forms, and open a form with
-//! its submissions. Everything here reads; nothing changes the server.
+//! password, then see its projects, their forms and entity lists, and open a
+//! form with its submissions, or a list with its entities. Everything here reads; nothing changes the server.
 //!
 //! The password goes to the server once and is then forgotten; the session's
 //! token stays in memory. The servers' addresses and emails signed in with
@@ -14,10 +14,11 @@ use anyhow::Result;
 use eframe::egui;
 use odk_workbench::{
     central::{
-        Download, EncryptionKey, ExportQuery, FormSummary, Project, Server, Session, SessionEnded,
-        User,
+        Download, EncryptionKey, EntityListSummary, ExportQuery, FormSummary, Project, Server,
+        Session, SessionEnded, Unavailable, User,
     },
     dataset::Source,
+    entities::EntityList,
 };
 use sensor_workbench::{desktop::Workbench, ingest::ScanCancellation};
 use serde::{Deserialize, Serialize};
@@ -50,8 +51,26 @@ struct SignedIn {
     user: User,
     projects: Vec<Project>,
     project: Option<u64>,
-    /// Each project's forms, once listed.
-    forms: BTreeMap<u64, Vec<FormSummary>>,
+    /// Each project's forms and entity lists, once listed.
+    forms: BTreeMap<u64, Listed>,
+}
+
+/// What a project has to open.
+struct Listed {
+    forms: Vec<FormSummary>,
+    /// None where the server has no entities, or the account can't see them.
+    lists: Option<Vec<EntityListSummary>>,
+}
+
+fn list(session: &Session, project: u64) -> Result<Listed> {
+    Ok(Listed {
+        forms: session.forms(project)?,
+        lists: match session.entity_lists(project) {
+            Ok(lists) => Some(lists),
+            Err(error) if error.is::<Unavailable>() => None,
+            Err(error) => return Err(error),
+        },
+    })
 }
 
 struct Job {
@@ -67,15 +86,16 @@ enum Done {
         session: Session,
         user: User,
         projects: Vec<Project>,
-        forms: Option<(u64, Vec<FormSummary>)>,
+        forms: Option<(u64, Listed)>,
     },
     Projects {
         projects: Vec<Project>,
-        forms: Option<(u64, Vec<FormSummary>)>,
+        forms: Option<(u64, Listed)>,
     },
-    Forms(u64, Vec<FormSummary>),
+    Forms(u64, Listed),
     Keys(FormSummary, Vec<EncryptionKey>),
     Downloaded(Box<Download>, String, Source),
+    List(EntityList, String, Source),
     SignedOut,
 }
 
@@ -227,7 +247,7 @@ impl ServerTab {
             let user = session.user()?;
             let projects = session.projects()?;
             let forms = match first_project(&projects) {
-                Some(project) => Some((project, session.forms(project)?)),
+                Some(project) => Some((project, list(&session, project)?)),
                 None => None,
             };
             Ok(Done::SignedIn {
@@ -251,7 +271,7 @@ impl ServerTab {
                 .filter(|project| projects.iter().any(|listed| listed.id == *project))
                 .or_else(|| first_project(&projects));
             let forms = match project {
-                Some(project) => Some((project, session.forms(project)?)),
+                Some(project) => Some((project, list(&session, project)?)),
                 None => None,
             };
             Ok(Done::Projects { projects, forms })
@@ -268,7 +288,7 @@ impl ServerTab {
         }
         let session = signed_in.session.clone();
         self.run("Listing forms…", move || {
-            Ok(Done::Forms(project, session.forms(project)?))
+            Ok(Done::Forms(project, list(&session, project)?))
         });
     }
 
@@ -315,6 +335,30 @@ impl ServerTab {
             drop(query);
             Ok(Done::Downloaded(Box::new(download), from, source))
         });
+    }
+
+    fn download_list(&mut self, list: &EntityListSummary) {
+        let Some(signed_in) = &self.signed_in else {
+            return;
+        };
+        let session = signed_in.session.clone();
+        let (project, name) = (list.project_id, list.name.clone());
+        let from = session.server().host().to_owned();
+        let source = Source::Entities {
+            url: session.server().url().to_owned(),
+            project,
+            list: name.clone(),
+        };
+        let cancellation = Arc::new(ScanCancellation::default());
+        let stop = Arc::clone(&cancellation);
+        self.run_stoppable(
+            &format!("Downloading the list {name}…"),
+            Some(cancellation),
+            move || {
+                let list = session.entity_list(project, &name, &stop)?;
+                Ok(Done::List(list, from, source))
+            },
+        );
     }
 
     fn sign_out(&mut self) {
@@ -425,6 +469,9 @@ impl ServerTab {
             Ok(Done::Downloaded(download, from, source)) => {
                 let Download { form, export } = *download;
                 return Some(OpenExport::downloaded(form, export, from, source));
+            }
+            Ok(Done::List(list, from, source)) => {
+                return Some(OpenExport::entities(list, from, source));
             }
             Ok(Done::SignedOut) => {
                 self.message = Some(("Signed out.".into(), false));
@@ -589,6 +636,7 @@ impl ServerTab {
         let mut sign_out = false;
         let mut pick = None;
         let mut open = None;
+        let mut open_list = None;
         let who = format!(
             "Signed in to {} as {}.",
             signed_in.session.server().host(),
@@ -599,7 +647,7 @@ impl ServerTab {
             ui.add_enabled_ui(!busy, |ui| {
                 refresh = ui
                     .button("Refresh")
-                    .on_hover_text("List the projects and forms again")
+                    .on_hover_text("List the projects, forms and entity lists again")
                     .clicked();
                 sign_out = ui
                     .button("Sign out")
@@ -656,42 +704,45 @@ impl ServerTab {
                     .find(|listed| listed.id == project)
                     .map_or("", |listed| listed.name.as_str());
                 ui.strong(format!("Forms in {name}"));
-                let Some(forms) = signed_in.forms.get(&project) else {
+                let Some(Listed { forms, lists }) = signed_in.forms.get(&project) else {
                     return;
                 };
-                if forms.is_empty() {
-                    ui.weak("This project has no published forms.");
-                    return;
-                }
                 egui::ScrollArea::both()
                     .id_salt("odk_forms")
                     .show(ui, |ui| {
-                        egui::Grid::new("odk_forms_grid")
-                            .num_columns(6)
-                            .striped(true)
-                            .spacing([16.0, 6.0])
-                            .show(ui, |ui| {
-                                for heading in ["Form", "ID", "Submissions", "Latest", "State", ""]
-                                {
-                                    ui.weak(heading);
-                                }
-                                ui.end_row();
-                                for form in forms {
-                                    ui.label(form.title());
-                                    ui.monospace(&form.xml_form_id);
-                                    ui.label(
-                                        form.submissions.map_or("–".into(), |n| n.to_string()),
-                                    );
-                                    ui.label(
-                                        form.last_submission.as_deref().map_or("–".into(), when),
-                                    );
-                                    ui.label(match form.state.as_str() {
-                                        "open" => "Open",
-                                        "closing" => "Closing",
-                                        "closed" => "Closed",
-                                        other => other,
-                                    });
-                                    if ui
+                        if forms.is_empty() {
+                            ui.weak("This project has no published forms.");
+                        } else {
+                            egui::Grid::new("odk_forms_grid")
+                                .num_columns(6)
+                                .striped(true)
+                                .spacing([16.0, 6.0])
+                                .show(ui, |ui| {
+                                    for heading in
+                                        ["Form", "ID", "Submissions", "Latest", "State", ""]
+                                    {
+                                        ui.weak(heading);
+                                    }
+                                    ui.end_row();
+                                    for form in forms {
+                                        ui.label(form.title());
+                                        ui.monospace(&form.xml_form_id);
+                                        ui.label(
+                                            form.submissions
+                                                .map_or("–".into(), |n| n.to_string()),
+                                        );
+                                        ui.label(
+                                            form.last_submission
+                                                .as_deref()
+                                                .map_or("–".into(), when),
+                                        );
+                                        ui.label(match form.state.as_str() {
+                                            "open" => "Open",
+                                            "closing" => "Closing",
+                                            "closed" => "Closed",
+                                            other => other,
+                                        });
+                                        if ui
                                     .add_enabled(
                                         !busy && !workbench.busy(),
                                         egui::Button::new("Open…"),
@@ -704,9 +755,15 @@ impl ServerTab {
                                 {
                                     open = Some(form.clone());
                                 }
-                                    ui.end_row();
-                                }
-                            });
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                        if let Some(list) =
+                            entity_lists(ui, lists.as_deref(), !busy && !workbench.busy())
+                        {
+                            open_list = Some(list);
+                        }
                     });
             });
         });
@@ -718,8 +775,49 @@ impl ServerTab {
             self.list_forms(project);
         } else if let Some(form) = open {
             self.download(&form);
+        } else if let Some(list) = open_list {
+            self.download_list(&list);
         }
     }
+}
+
+/// A project's entity lists, if it has any; returns the one to open.
+fn entity_lists(
+    ui: &mut egui::Ui,
+    lists: Option<&[EntityListSummary]>,
+    ready: bool,
+) -> Option<EntityListSummary> {
+    let lists = lists.filter(|lists| !lists.is_empty())?;
+    let mut open = None;
+    ui.add_space(12.0);
+    ui.strong("Entity lists");
+    egui::Grid::new("odk_lists_grid")
+        .num_columns(5)
+        .striped(true)
+        .spacing([16.0, 6.0])
+        .show(ui, |ui| {
+            for heading in ["List", "Entities", "Latest", "Conflicts", ""] {
+                ui.weak(heading);
+            }
+            ui.end_row();
+            for list in lists {
+                let count = |count: Option<u64>| count.map_or("–".into(), |n| n.to_string());
+                ui.monospace(&list.name);
+                ui.label(count(list.entities));
+                ui.label(list.last_entity.as_deref().map_or("–".into(), when));
+                ui.label(count(list.conflicts)).on_hover_text(
+                    "Entities updated from two places at once, to settle on the server",
+                );
+                let button = ui
+                    .add_enabled(ready, egui::Button::new("Open…"))
+                    .on_hover_text("Download the list's entities, to save as a dataset");
+                if button.clicked() {
+                    open = Some(list.clone());
+                }
+                ui.end_row();
+            }
+        });
+    open
 }
 
 fn project_details(project: &Project) -> String {

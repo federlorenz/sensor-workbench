@@ -133,6 +133,7 @@ struct Bind {
     kind: Option<String>,
     readonly: bool,
     calculate: bool,
+    saves_to: Option<String>,
     preload: Option<(String, String)>,
 }
 
@@ -297,6 +298,7 @@ pub(super) fn read(xml: &str) -> Result<Form> {
                     .attribute("readonly")
                     .is_some_and(|readonly| readonly.trim() == "true()"),
                 calculate: bind.attribute("calculate").is_some(),
+                saves_to: bind.attribute("saveto").map(str::to_owned),
                 preload,
             },
         );
@@ -371,6 +373,7 @@ pub(super) fn read(xml: &str) -> Result<Form> {
             choice_list,
             media,
             removed: None,
+            saves_to: bind.and_then(|bind| bind.saves_to.clone()),
         });
     });
     // Choice lists in secondary instances, with labels written in them or

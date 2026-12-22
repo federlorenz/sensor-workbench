@@ -20,12 +20,29 @@ use std::{
     time::Duration,
 };
 
+/// What a server's dataset holds.
+#[derive(Clone)]
+pub enum Holds {
+    /// A form's submissions, by its ID.
+    Form(String),
+    /// An entity list, by its name.
+    List(String),
+}
+
+impl Holds {
+    fn name(&self) -> &str {
+        match self {
+            Self::Form(name) | Self::List(name) => name,
+        }
+    }
+}
+
 /// A refresh under way.
 pub struct Refresh {
     path: PathBuf,
     session: Session,
     project: u64,
-    form: String,
+    from: Holds,
     host: String,
     document: Document,
     stage: Stage,
@@ -43,10 +60,11 @@ enum Stage {
     Reopening(String),
 }
 
-/// The open dataset's server and form, if it came from one.
-pub fn server_origin(workbench: &Workbench<'_>) -> Option<(String, u64, String)> {
+/// The open dataset's server and form or list, if it came from one.
+pub fn server_origin(workbench: &Workbench<'_>) -> Option<(String, u64, Holds)> {
     match Origin::of(workbench.document()?)?.source {
-        Source::Server { url, project, form } => Some((url, project, form)),
+        Source::Server { url, project, form } => Some((url, project, Holds::Form(form))),
+        Source::Entities { url, project, list } => Some((url, project, Holds::List(list))),
         Source::Files { .. } => None,
     }
 }
@@ -55,7 +73,7 @@ impl Refresh {
     /// Start refreshing the open dataset, or say why it can't be.
     pub fn start(workbench: &mut Workbench<'_>, server: &mut ServerTab) -> Option<Self> {
         let started = (|| -> Result<Option<Self>> {
-            let (url, project, form) = server_origin(workbench)
+            let (url, project, from) = server_origin(workbench)
                 .context("This dataset didn't come from a server, so it can't be refreshed")?;
             let path = workbench
                 .dataset_path()
@@ -71,16 +89,20 @@ impl Refresh {
             };
             let document = workbench.document().context("No dataset is open")?.clone();
             let (send, keys) = mpsc::channel();
-            let (checking, id) = (session.clone(), form.clone());
+            let (checking, asked) = (session.clone(), from.clone());
             std::thread::spawn(move || {
-                let _ = send.send(checking.encryption_keys(project, &id));
+                let _ = send.send(match asked {
+                    Holds::Form(id) => checking.encryption_keys(project, &id),
+                    // Entities are never encrypted.
+                    Holds::List(_) => Ok(Vec::new()),
+                });
             });
             let host = session.server().host().to_owned();
             Ok(Some(Self {
                 path,
                 session,
                 project,
-                form,
+                from,
                 host,
                 document,
                 stage: Stage::Checking(keys),
@@ -98,13 +120,23 @@ impl Refresh {
     fn run(&mut self, passphrases: BTreeMap<u64, String>) {
         let cancellation = Arc::new(ScanCancellation::default());
         let (send, done) = mpsc::channel();
-        let (session, project, form) = (self.session.clone(), self.project, self.form.clone());
+        let (session, project, from) = (self.session.clone(), self.project, self.from.clone());
         let (document, target, stop) = (
             self.document.clone(),
             self.path.clone(),
             Arc::clone(&cancellation),
         );
         std::thread::spawn(move || {
+            let form = match from {
+                Holds::Form(form) => form,
+                Holds::List(list) => {
+                    let refreshed = session.entity_list(project, &list, &stop).and_then(|list| {
+                        dataset::refresh_entities(&document, &list, &target, &stop)
+                    });
+                    let _ = send.send(refreshed);
+                    return;
+                }
+            };
             let query = ExportQuery {
                 passphrases,
                 ..ExportQuery::default()
@@ -149,7 +181,7 @@ impl Refresh {
         // What the background work has finished.
         match &self.stage {
             Stage::Checking(keys) => match keys.try_recv() {
-                Ok(Ok(keys)) => match PassphrasePrompt::new(&self.form, keys) {
+                Ok(Ok(keys)) => match PassphrasePrompt::new(self.from.name(), keys) {
                     Some(prompt) => self.stage = Stage::Asking(prompt),
                     None => self.run(BTreeMap::new()),
                 },
@@ -176,7 +208,7 @@ impl Refresh {
         }
         let mut stop = false;
         let mut answer = None;
-        let (form, host) = (&self.form, &self.host);
+        let (form, host) = (self.from.name(), &self.host);
         egui::Modal::new(egui::Id::new("odk_refresh")).show(ctx, |ui| {
             ui.set_width(400.0);
             ui.heading("Refreshing");
@@ -237,8 +269,13 @@ pub(super) fn summary(done: &str, refreshed: &Refreshed) -> String {
         std::cmp::Ordering::Equal => String::new(),
     };
     let mut text = format!(
-        "{done}: {now} submission{}{change}.",
-        if now == 1 { "" } else { "s" }
+        "{done}: {now} {}{change}.",
+        match (refreshed.entities, now == 1) {
+            (false, true) => "submission",
+            (false, false) => "submissions",
+            (true, true) => "entity",
+            (true, false) => "entities",
+        }
     );
     if let Some(Fetched::Changes {
         new,

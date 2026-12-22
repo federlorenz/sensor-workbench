@@ -1,0 +1,11 @@
+<h:html xmlns="http://www.w3.org/2002/xforms" xmlns:h="http://www.w3.org/1999/xhtml" xmlns:entities="http://www.opendatakit.org/xforms/entities">
+<h:head><h:title>Enrol</h:title><model entities:entities-version="2024.1.0">
+<instance><data id="enrol" version="1"><head/><hh/><n/><stove/><day/><place/><meta><instanceID/><entity dataset="households" create="1" id=""><label/></entity></meta></data></instance>
+<bind nodeset="/data/head" type="string" entities:saveto="head_name"/>
+<bind nodeset="/data/hh" type="string" entities:saveto="household_id"/>
+<bind nodeset="/data/n" type="int" entities:saveto="people"/>
+<bind nodeset="/data/stove" type="string" entities:saveto="stove"/>
+<bind nodeset="/data/day" type="date" entities:saveto="enrolled"/>
+<bind nodeset="/data/place" type="geopoint" entities:saveto="geometry"/>
+</model></h:head>
+<h:body><input ref="/data/head"/><input ref="/data/hh"/><input ref="/data/n"/><input ref="/data/stove"/><input ref="/data/day"/><input ref="/data/place"/></h:body></h:html>

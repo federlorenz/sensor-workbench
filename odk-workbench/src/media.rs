@@ -53,6 +53,11 @@ impl MediaStore {
                 folder.push(project.to_string());
                 folder.push(safe_part(form));
             }
+            // An entity list has no media.
+            Source::Entities { list, .. } => {
+                folder.push("entities");
+                folder.push(safe_part(list));
+            }
             Source::Files { .. } => {
                 folder.push("files");
                 folder.push(safe_part(&origin.form_id));
@@ -217,6 +222,7 @@ impl Fetch<'_> {
                 })?;
                 self.store.put(self.origin, name, &bytes)
             }
+            Source::Entities { .. } => anyhow::bail!("An entity list has no media files"),
             Source::Server { url, project, form } => {
                 let session = self
                     .session

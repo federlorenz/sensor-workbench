@@ -238,6 +238,35 @@ fn answer(request: &Request, signed_out: &AtomicBool) -> (u16, Vec<u8>) {
         ("GET", "/v1/projects/3/forms/sample_tracking.xml") => {
             (200, fixture("sample_tracking.xml"))
         }
+        // An entity list, filled by a form and by one since deleted.
+        ("GET", "/v1/projects/3/datasets") => {
+            let mut list = serde_json::json!({
+                "name": "households", "projectId": 3, "createdAt": "2026-01-01T00:00:00.000Z",
+            });
+            if extended {
+                list["entities"] = 3.into();
+                list["lastEntity"] = "2026-02-03T09:00:00.000Z".into();
+                list["conflicts"] = 0.into();
+            }
+            (200, json(serde_json::json!([list])))
+        }
+        ("GET", "/v1/projects/3/datasets/households") => (
+            200,
+            json(serde_json::json!({
+                "name": "households", "projectId": 3,
+                "properties": [
+                    { "name": "people", "odataName": "people",
+                      "forms": [{ "xmlFormId": "enrol", "name": "Enrol" }] },
+                    { "name": "stove", "odataName": "stove",
+                      "forms": [{ "xmlFormId": "gone", "name": null }] },
+                    { "name": "version", "odataName": "version", "forms": [] },
+                ],
+            })),
+        ),
+        ("GET", "/v1/projects/3/datasets/households/entities.csv") => {
+            (200, fixture("households.csv"))
+        }
+        ("GET", "/v1/projects/3/forms/enrol.xml") => (200, fixture("enrol.xml")),
         // Its only version.
         ("GET", "/v1/projects/3/forms/sample_tracking/versions") => (
             200,
@@ -579,4 +608,29 @@ fn a_servers_media_file_is_downloaded_once_and_kept() {
         .unwrap();
     assert_eq!(again, kept);
     assert_eq!(asked(&central.requests()), 1);
+}
+
+#[test]
+fn entity_lists_come_with_what_their_forms_ask() {
+    use odk_workbench::{central::Unavailable, form::FieldKind};
+    let central = central();
+    let session = central.server.sign_in(EMAIL, PASSWORD).unwrap();
+    let lists = session.entity_lists(3).unwrap();
+    assert_eq!(lists.len(), 1);
+    assert_eq!(
+        (
+            lists[0].name.as_str(),
+            lists[0].entities,
+            lists[0].conflicts
+        ),
+        ("households", Some(3), Some(0))
+    );
+    let list = session
+        .entity_list(3, "households", &ScanCancellation::default())
+        .unwrap();
+    assert_eq!(list.rows.len(), 3);
+    assert_eq!(list.kinds["people"], FieldKind::Integer);
+    assert_eq!(list.kinds["geometry"], FieldKind::Geopoint);
+    // A server without entities, or an account that can't see them.
+    assert!(session.entity_lists(9).unwrap_err().is::<Unavailable>());
 }
