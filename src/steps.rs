@@ -56,12 +56,12 @@ impl Steps {
         let header: Header = serde_json::from_str(text).context("This file is not valid JSON")?;
         ensure!(
             header.format.as_deref() == Some(FORMAT),
-            "This file is not a Sensor Workbench steps file"
+            "This file is not a WBench steps file"
         );
         let version = header.version.context("The steps file has no version")?;
         ensure!(
             version <= VERSION,
-            "These steps were exported by a newer version of Sensor Workbench \
+            "These steps were exported by a newer version of WBench \
              (steps format {version}); this version reads format {VERSION}"
         );
         serde_json::from_str(text).context("The steps file is damaged or incomplete")
@@ -494,7 +494,7 @@ mod tests {
     fn only_steps_files_this_version_reads_are_accepted() {
         let error = |text: &str| Steps::from_json(text).unwrap_err().to_string();
         assert!(error("{").contains("not valid JSON"));
-        assert!(error(r#"{"version": 1}"#).contains("not a Sensor Workbench steps file"));
+        assert!(error(r#"{"version": 1}"#).contains("not a WBench steps file"));
         assert!(
             error(r#"{"format": "sensor-workbench-steps", "version": 99}"#)
                 .contains("newer version")

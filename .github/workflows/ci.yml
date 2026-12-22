@@ -1,5 +1,5 @@
-# Checks every pull request, and main after each merge, for both apps in the
-# workspace (sensor-workbench and odk-workbench): formatting and clippy on
+# Checks every pull request, and main after each merge, for the app and
+# its library: formatting and clippy on
 # Linux, and the tests on Linux, macOS and Windows. The tests compare plots
 # with the reference renders in tests/renders.
 name: CI
@@ -26,7 +26,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # odk-workbench plays recordings through ALSA.
+      # The app plays recordings through ALSA.
       - name: Sound library
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - name: Formatting

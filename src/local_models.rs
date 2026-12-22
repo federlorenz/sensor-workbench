@@ -133,7 +133,7 @@ pub enum ModelState {
 impl Store {
     /// The app's own store, `local-models` in its data folder.
     pub fn default_store() -> Option<Self> {
-        crate::data_folder().map(|folder| Self::new(folder.join("local-models")))
+        crate::app().kept_in("local-models").map(Self::new)
     }
 
     pub fn new(folder: impl Into<PathBuf>) -> Self {
@@ -471,7 +471,7 @@ fn agent() -> ureq::Agent {
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .user_agent(concat!(
-            "sensor-workbench/",
+            "wbench/",
             env!("CARGO_PKG_VERSION"),
             " (+https://github.com/federlorenz/sensor-workbench)"
         ))

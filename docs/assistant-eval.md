@@ -31,13 +31,13 @@ Numbers match to nine significant digits. A request whose answer has no steps is
 ## Trying an assistant by hand
 
 ```bash
-sensor-workbench eval-prompts eval/demo.toml replies
+wbench eval-prompts eval/demo.toml replies
 ```
 
 writes one prompt per request into `replies/`, as `ID.prompt.md`. They are the prompts the app's **Assistant** section copies, for the view each request is made in. Give each to the assistant in a new conversation, and save its whole reply beside the prompt as `ID.reply.txt`. Text around the JSON is fine. Requests without a reply count as missing.
 
 ```bash
-sensor-workbench eval-score eval/demo.toml replies report.md
+wbench eval-score eval/demo.toml replies report.md
 ```
 
 judges each reply and writes a Markdown report: a table by category of how many replies there were, how many fit the view and how many were right, then each request with its verdict and what went wrong. Without `report.md`, the report is printed. The verdicts:
@@ -55,18 +55,18 @@ judges each reply and writes a Markdown report: a table by category of how many 
 The app's own local models (see the help on asking an assistant) can be downloaded, listed and served from the command line too:
 
 ```bash
-sensor-workbench models                        # the models, and which are downloaded
-sensor-workbench models download qwen3.5-4b    # or gemma4-26b-a4b, qwen3.6-35b-a3b, all
-sensor-workbench models serve qwen3.5-4b       # serve one until Ctrl+C
-sensor-workbench models remove qwen3.5-4b
-sensor-workbench eval-run eval/demo.toml runs/qwen4b --local qwen3.5-4b
+wbench models                        # the models, and which are downloaded
+wbench models download qwen3.5-4b    # or gemma4-26b-a4b, qwen3.6-35b-a3b, all
+wbench models serve qwen3.5-4b       # serve one until Ctrl+C
+wbench models remove qwen3.5-4b
+wbench eval-run eval/demo.toml runs/qwen4b --local qwen3.5-4b
 ```
 
 `--local ID` starts the model's server for the run, and stops it after. For any other server, or Anthropic's API:
 
 ```bash
-sensor-workbench eval-run eval/demo.toml runs/my-model --url http://localhost:8080/v1 --model my-model
-sensor-workbench eval-run eval/demo.toml runs/claude --anthropic --model MODEL-NAME
+wbench eval-run eval/demo.toml runs/my-model --url http://localhost:8080/v1 --model my-model
+wbench eval-run eval/demo.toml runs/claude --anthropic --model MODEL-NAME
 ```
 
 asks the model each request, as the app's **Ask** does: replies that cannot be read or do not fit are sent back to be corrected (`--corrections N`, 2 by default). It saves each request's prompt, the model's last reply as `ID.reply.txt` and a log of each round as `ID.rounds.json` (time, tokens, the problems sent back and each reply), then scores them into `report.md`, which adds the mean number of rounds and the median time for each category. Requests that already have a reply are skipped, so a run that stopped carries on where it left off; `--again` asks them all again.
@@ -88,7 +88,7 @@ asks the model each request, as the app's **Ask** does: replies that cannot be r
 Every style has the instructions, the examples, the help on calculated columns and the view's context. A character is roughly a quarter of a token, so the full prompt is about 15,000 tokens. Score each style's replies into its own folder to compare them:
 
 ```bash
-sensor-workbench eval-prompts eval/demo.toml replies-compact --prompt compact
+wbench eval-prompts eval/demo.toml replies-compact --prompt compact
 ```
 
 ## Trying the Analysis assistant
@@ -104,8 +104,8 @@ sensor-workbench eval-prompts eval/demo.toml replies-compact --prompt compact
 - `none = true`: the dataset cannot answer the question, so a good plan has no views and says why.
 
 ```bash
-sensor-workbench eval-plan-run eval/plans-demo.toml runs/plans-qwen --local qwen3.6-35b-a3b --make
-sensor-workbench eval-plan-run eval/plans-demo.toml runs/plans-claude --anthropic --model MODEL-NAME --make
+wbench eval-plan-run eval/plans-demo.toml runs/plans-qwen --local qwen3.6-35b-a3b --make
+wbench eval-plan-run eval/plans-demo.toml runs/plans-claude --anthropic --model MODEL-NAME --make
 ```
 
 asks the model for each question's plan, as the window's **Ask** does, with plans that cannot be read or have problems sent back to be corrected. It takes the same options as `eval-run`. With `--make`, it then makes each plan's views as **Make views** does, asking for each view's steps in turn. It saves, for each question:

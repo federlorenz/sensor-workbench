@@ -31,6 +31,10 @@ pub(super) const PAGES: &[Page] = &[
         text: include_str!("../../help/importing.md"),
     },
     Page {
+        title: "ODK forms and entities",
+        text: include_str!("../../help/odk.md"),
+    },
+    Page {
         title: "Sources and metadata",
         text: include_str!("../../help/sources.md"),
     },

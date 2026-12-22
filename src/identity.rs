@@ -4,7 +4,10 @@
 //! settings and data. The file formats (datasets, views, steps, figures)
 //! are the same for every app.
 use anyhow::{ensure, Result};
-use std::{path::PathBuf, sync::OnceLock};
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 /// An app's name and the names derived from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,12 +20,16 @@ pub struct AppIdentity {
     /// underscores it prefixes the environment variables, as in
     /// `SENSOR_WORKBENCH_DATA`.
     pub slug: &'static str,
+    /// The apps it takes the place of, the main one first: it starts with
+    /// their settings and uses what they kept.
+    pub replaces: &'static [AppIdentity],
 }
 
 impl AppIdentity {
     pub const SENSOR_WORKBENCH: Self = Self {
         name: "Sensor Workbench",
         slug: "sensor-workbench",
+        replaces: &[],
     };
 
     /// Whether the name and slug can name folders and variables: a name
@@ -94,6 +101,66 @@ impl AppIdentity {
     }
 }
 
+impl AppIdentity {
+    /// Where the app keeps `name`, such as `media`, in its data folder: its
+    /// own, unless only an app it replaces has one, which then stays where
+    /// it is. It can be large, and a folder chosen through the `…_DATA`
+    /// variable is used as given.
+    pub fn kept_in(&self, name: &str) -> Option<PathBuf> {
+        let own = self.data_folder()?.join(name);
+        if own.exists() || std::env::var_os(self.variable("DATA")).is_some() {
+            return Some(own);
+        }
+        let before = self
+            .replaces
+            .iter()
+            .filter_map(|app| Some(app.data_folder()?.join(name)))
+            .find(|folder| folder.is_dir());
+        Some(before.unwrap_or(own))
+    }
+
+    /// Start with the settings of the apps it replaces, copied when it has
+    /// none of its own yet. Theirs stay as they are.
+    pub fn take_over_settings(&self) -> Result<()> {
+        let folders = self.replaces.iter().filter_map(AppIdentity::config_folder);
+        match self.config_folder() {
+            Some(own) => take_over(&own, folders),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Copy the settings files of `before` into `own`, unless it has some: where
+/// two have a file, the first one's.
+fn take_over(own: &Path, before: impl Iterator<Item = PathBuf>) -> Result<()> {
+    let files = |folder: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            // Not the data that sits beside them on macOS.
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension == "toml" || extension == "json")
+            })
+            .collect()
+    };
+    if !files(own).is_empty() {
+        return Ok(());
+    }
+    for file in before.flat_map(|folder| files(&folder)) {
+        let target = own.join(file.file_name().unwrap_or_default());
+        if !target.exists() {
+            std::fs::create_dir_all(own)?;
+            std::fs::copy(&file, &target)?;
+        }
+    }
+    Ok(())
+}
+
 static APP: OnceLock<AppIdentity> = OnceLock::new();
 
 /// Name the running app, once, before anything reads its folders: an app
@@ -125,6 +192,7 @@ mod tests {
         let odk = AppIdentity {
             name: "ODK Workbench",
             slug: "odk-workbench",
+            replaces: &[],
         };
         assert!(odk.validate().is_ok());
         assert_eq!(odk.variable("DATA"), "ODK_WORKBENCH_DATA");
@@ -152,6 +220,7 @@ mod tests {
         let odk = AppIdentity {
             name: "ODK Workbench",
             slug: "odk-workbench",
+            replaces: &[],
         };
         let folder = tempfile::tempdir().unwrap();
         std::env::set_var("ODK_WORKBENCH_DATA", folder.path());
@@ -167,6 +236,35 @@ mod tests {
     }
 
     #[test]
+    fn a_new_app_takes_over_what_the_old_ones_had() {
+        let folder = tempfile::tempdir().unwrap();
+        let [own, first, second] = ["own", "first", "second"].map(|name| folder.path().join(name));
+        for (path, text) in [
+            (first.join("settings.toml"), "first"),
+            (second.join("settings.toml"), "second"),
+            (second.join("server.json"), "servers"),
+            (second.join("media/1.jpg"), "photo"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let read = |name: &str| std::fs::read_to_string(own.join(name)).unwrap();
+        take_over(&own, [first.clone(), second.clone()].into_iter()).unwrap();
+        assert_eq!(
+            (read("settings.toml").as_str(), read("server.json").as_str()),
+            ("first", "servers")
+        );
+        assert!(!own.join("media").exists() && second.join("settings.toml").exists());
+        // Only once: what it has since is its own.
+        std::fs::write(own.join("settings.toml"), "changed").unwrap();
+        std::fs::remove_file(own.join("server.json")).unwrap();
+        take_over(&own, [first, second].into_iter()).unwrap();
+        assert_eq!(read("settings.toml"), "changed");
+        assert!(!own.join("server.json").exists());
+        assert!(take_over(&folder.path().join("none"), std::iter::empty()).is_ok());
+    }
+
+    #[test]
     fn the_app_is_named_once() {
         // Tests share the process: the default is Sensor Workbench.
         assert_eq!(*app(), AppIdentity::SENSOR_WORKBENCH);
@@ -174,6 +272,7 @@ mod tests {
         let other = AppIdentity {
             name: "Other",
             slug: "other",
+            replaces: &[],
         };
         assert!(set_app(other).is_err());
     }

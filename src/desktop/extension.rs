@@ -27,7 +27,7 @@
 //! }
 //!
 //! let app = App {
-//!     identity: AppIdentity { name: "ODK Workbench", slug: "odk-workbench" },
+//!     identity: AppIdentity { name: "ODK Workbench", slug: "odk-workbench", replaces: &[] },
 //!     tagline: "Forms and submissions from ODK Central.",
 //!     welcome: "Connect to a server, or open a saved dataset.",
 //!     extension: Some(Box::new(Server)),
@@ -70,6 +70,16 @@ impl App {
     }
 }
 
+/// A way to make a dataset, as offered in **Dataset → New dataset** and on
+/// the welcome screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewDataset {
+    /// Its menu item, as "Scan folder".
+    pub title: &'static str,
+    /// What it takes, in a line.
+    pub about: &'static str,
+}
+
 /// What an app shows in the workbench's windows, besides the workbench's
 /// own. Every method is called each frame and does nothing unless the app
 /// overrides it.
@@ -77,6 +87,16 @@ pub trait Extension {
     /// Its menus, added after Settings and before Help: call
     /// `ui.menu_button` for each. They are disabled while a dialog is open.
     fn menus(&mut self, _ui: &mut egui::Ui, _workbench: &mut Workbench<'_>) {}
+
+    /// The ways it makes datasets, offered after the workbench's own.
+    fn new_datasets(&self) -> Vec<NewDataset> {
+        Vec::new()
+    }
+
+    /// Start making a dataset in way `way`, one of [`new_datasets`].
+    ///
+    /// [`new_datasets`]: Self::new_datasets
+    fn new_dataset(&mut self, _way: usize, _workbench: &mut Workbench<'_>) {}
 
     /// Titles of its tabs, shown first in the tab bar for as long as they
     /// are listed. The list can change from frame to frame; a shown tab

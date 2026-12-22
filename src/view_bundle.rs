@@ -103,12 +103,12 @@ impl Views {
         let header: Header = serde_json::from_str(text).context("This file is not valid JSON")?;
         ensure!(
             header.format.as_deref() == Some(FORMAT),
-            "This file is not a Sensor Workbench views file"
+            "This file is not a WBench views file"
         );
         let version = header.version.context("The views file has no version")?;
         ensure!(
             version <= VERSION,
-            "These views were exported by a newer version of Sensor Workbench \
+            "These views were exported by a newer version of WBench \
              (views format {version}); this version reads format {VERSION}"
         );
         let views: Self =
@@ -451,7 +451,7 @@ mod tests {
         assert!(!Views::is_views_file(steps));
         assert_eq!(
             Views::from_json(steps).unwrap_err().to_string(),
-            "This file is not a Sensor Workbench views file"
+            "This file is not a WBench views file"
         );
         let newer = r#"{"format":"sensor-workbench-views","version":2,"views":[]}"#;
         assert!(Views::is_views_file(newer));
