@@ -241,6 +241,12 @@ pub fn update(
     Origin::new(source.unwrap_or(origin.source), &prepared, &imported)?.keep_in(&mut document)?;
     // A stop asked for now still leaves the file as it was.
     ensure!(!cancellation.requested(), "The refresh was stopped");
-    sensor_workbench::project::save(path, &document, &imported.revision)?;
+    // Media kept in the dataset stay in it.
+    sensor_workbench::project::save_keeping_files(
+        path,
+        &document,
+        &imported.revision,
+        path.is_file().then_some(path),
+    )?;
     Ok(refreshed)
 }

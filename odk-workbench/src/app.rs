@@ -10,7 +10,7 @@ mod server;
 mod viewer;
 
 use eframe::egui;
-use media_store::{MediaDownload, StoreWindow};
+use media_store::{Goal, MediaDownload, RemoveFromDataset, Rows, StoreWindow};
 use odk_workbench::{
     dataset::{Origin, Source},
     media::MediaStore,
@@ -19,7 +19,7 @@ use open_export::OpenExport;
 use refresh::Refresh;
 use sensor_workbench::{
     desktop::{App, Extension, Workbench},
-    AppIdentity,
+    project, AppIdentity,
 };
 use server::ServerTab;
 use viewer::Viewer;
@@ -52,6 +52,7 @@ struct Odk {
     viewer: Option<Viewer>,
     media_download: Option<MediaDownload>,
     store_window: Option<StoreWindow>,
+    remove_media: Option<RemoveFromDataset>,
     /// The revision whose media columns are the workbench's links.
     links_for: Option<String>,
     /// Whether the Server tab has been shown at start.
@@ -68,6 +69,39 @@ fn media_store() -> MediaStore {
 
 impl Odk {
     /// Show the open dataset's media columns as links.
+    /// Get the open dataset's media to `goal`; `quiet` shows a window only
+    /// if that adds files or fails.
+    fn start_media(&mut self, workbench: &mut Workbench<'_>, goal: Goal, quiet: bool) {
+        let (Some(document), Some(revision)) = (workbench.document(), workbench.revision()) else {
+            return;
+        };
+        let Some(origin) = Origin::of(document).filter(|origin| !origin.media.is_empty()) else {
+            return;
+        };
+        let rows = Rows {
+            workspace: document.workspace.clone(),
+            revision: std::sync::Arc::new(revision.clone()),
+            dataset: workbench.dataset_path(),
+        };
+        let session = match &origin.source {
+            Source::Server { url, .. } => self.server.session_for(url),
+            Source::Files { .. } => None,
+        };
+        match MediaDownload::start(origin, media_store(), session, goal, rows) {
+            Ok(download) if quiet => self.media_download = Some(download.quietly()),
+            Ok(download) => self.media_download = Some(download),
+            Err(error) => {
+                if let Some(needs) = error.downcast_ref::<odk_workbench::media::NeedsSignIn>() {
+                    self.server
+                        .ask_to_sign_in(&needs.url, "download the open dataset's media");
+                    workbench.show_tab(SERVER_TAB);
+                } else {
+                    workbench.show_error(error);
+                }
+            }
+        }
+    }
+
     fn update_links(&mut self, workbench: &mut Workbench<'_>) {
         let revision = workbench.revision().map(|revision| revision.id.clone());
         if revision == self.links_for {
@@ -105,6 +139,7 @@ impl Odk {
                         media_store(),
                         document.workspace.clone(),
                         std::sync::Arc::new(revision.clone()),
+                        workbench.dataset_path(),
                     ))
                 }
             }
@@ -190,29 +225,63 @@ impl Extension for Odk {
                 .on_disabled_hover_text("For an ODK dataset with media questions")
                 .clicked()
             {
-                if let Some(origin) = origin {
-                    let session = match &origin.source {
-                        Source::Server { url, .. } => self.server.session_for(url),
-                        Source::Files { .. } => None,
-                    };
-                    match MediaDownload::start(origin, media_store(), session) {
-                        Ok(download) => self.media_download = Some(download),
-                        Err(error) => {
-                            if let Some(needs) =
-                                error.downcast_ref::<odk_workbench::media::NeedsSignIn>()
-                            {
-                                self.server.ask_to_sign_in(
-                                    &needs.url,
-                                    "download the open dataset's media",
-                                );
-                                workbench.show_tab(SERVER_TAB);
-                            } else {
-                                workbench.show_error(error);
-                            }
-                        }
-                    }
+                self.start_media(workbench, Goal::Computer, false);
+                ui.close_menu();
+            }
+            let dataset = workbench.dataset_path();
+            let kept = dataset
+                .as_deref()
+                .filter(|_| has_media)
+                .and_then(|path| project::files(path, odk_workbench::dataset::APP).ok())
+                .map_or(0, |files| files.len());
+            let idle = self.media_download.is_none() && self.remove_media.is_none();
+            if ui
+                .add_enabled(
+                    has_media && dataset.is_some() && idle,
+                    egui::Button::new(if kept > 0 {
+                        format!("Keep media in the dataset ({kept} kept)")
+                    } else {
+                        "Keep media in the dataset".to_owned()
+                    }),
+                )
+                .on_hover_text(
+                    "Put every photo, recording and file inside the dataset's file, so whoever                      it is sent to can see them; a refresh adds new ones",
+                )
+                .on_disabled_hover_text("For a saved ODK dataset with media questions")
+                .clicked()
+            {
+                if let Some(path) = dataset.clone() {
+                    self.start_media(workbench, Goal::Dataset(path), false);
                 }
                 ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    kept > 0 && idle,
+                    egui::Button::new("Remove media from the dataset…"),
+                )
+                .on_hover_text("Make the dataset's file small again; the files' names stay")
+                .on_disabled_hover_text("For a dataset that keeps its media in it")
+                .clicked()
+            {
+                if let Some(path) = dataset.clone() {
+                    self.remove_media = Some(RemoveFromDataset::new(path, kept));
+                }
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(has_media && idle, egui::Button::new("Save media folder…"))
+                .on_hover_text("Copy every photo, recording and file into a folder")
+                .on_disabled_hover_text("For an ODK dataset with media questions")
+                .clicked()
+            {
+                ui.close_menu();
+                if let Some(folder) = rfd::FileDialog::new()
+                    .set_title("Save the media files in")
+                    .pick_folder()
+                {
+                    self.start_media(workbench, Goal::Folder(folder), false);
+                }
             }
             if ui
                 .button("Media on this computer…")
@@ -279,9 +348,25 @@ impl Extension for Odk {
                 self.store_window = None;
             }
         }
+        if let Some(window) = &mut self.remove_media {
+            if !window.show(ctx) {
+                self.remove_media = None;
+            }
+        }
         if let Some(refresh) = &mut self.refresh {
             if !refresh.show(ctx, workbench) {
+                let refreshed = refresh.refreshed();
                 self.refresh = None;
+                // A dataset that keeps its media gets the new ones too.
+                let keeps_media = workbench.dataset_path().is_some_and(|path| {
+                    project::files(&path, odk_workbench::dataset::APP)
+                        .is_ok_and(|files| !files.is_empty())
+                });
+                if refreshed && keeps_media && self.media_download.is_none() {
+                    if let Some(path) = workbench.dataset_path() {
+                        self.start_media(workbench, Goal::Dataset(path), true);
+                    }
+                }
             }
         }
     }

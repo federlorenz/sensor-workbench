@@ -74,6 +74,17 @@ The dataset keeps only the files' names. The files themselves are kept on this c
 - **ODK → Download all media** keeps every file of the dataset's form at once: for working offline, or before moving the export ZIP. It runs in the background, with **Stop**. For an encrypted form it asks for the passphrase, since Central decrypts files only in an export.
 - **ODK → Media on this computer…** shows how much is kept, and **Remove all…** clears it. Datasets keep their files' names, and download them again when shown.
 
+### Sending a dataset with its media
+
+The local media folder stays on your computer. To send a dataset with its photos and recordings, keep them inside the dataset's file:
+
+- **ODK → Keep media in the dataset** puts every media file of the dataset into its `.swb` file. Files already on this computer are copied; the rest are downloaded from the server (in one export, asking for an encrypted form's passphrase) or taken from the export ZIP. Run it again to add files that are missing; the menu shows how many the dataset keeps.
+- Whoever receives the file sees the media without the server, the export or a sign-in. The file grows by the size of the media.
+- The files stay in the dataset when it is saved, saved under another name, refreshed or updated from an export. A refresh of a dataset that keeps its media also adds the new submissions' files.
+- **ODK → Remove media from the dataset…** makes the file small again. The files' names stay, and they are shown from this computer, the export or the server as before.
+- **ODK → Save media folder…** copies every media file into a folder you choose, by its file name, for example to send with a CSV export. It uses the files kept in the dataset or on this computer, and downloads the rest.
+- Sensor Workbench opens such a dataset as any other, and ignores the files.
+
 ## Update from export
 
 **ODK → Update from export…** rebuilds an ODK dataset from a newer export of its form, as a refresh does, without signing in. It suggests the files the dataset was made from: choose the newer export ZIP and the form's definition, then **Update dataset**. The dataset keeps the choices it was made with, and its views as a refresh keeps them. A dataset opened from a server can be updated from an export too, and can still be refreshed from the server after.

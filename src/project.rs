@@ -164,6 +164,18 @@ pub fn dataset_file(workspace: &Path) -> Option<std::path::PathBuf> {
 }
 
 pub fn save(path: &Path, document: &Document, revision: &Revision) -> Result<()> {
+    save_keeping_files(path, document, revision, None)
+}
+
+/// [`save`], keeping the app files ([`write_files`]) of `files_from`: the
+/// file a new revision replaces, when its workspace isn't that file's. A
+/// save keeps those of the file its workspace was opened from anyway.
+pub fn save_keeping_files(
+    path: &Path,
+    document: &Document,
+    revision: &Revision,
+    files_from: Option<&Path>,
+) -> Result<()> {
     ensure!(
         is_project_path(path),
         "Use a .swb filename to save a dataset"
@@ -237,6 +249,12 @@ pub fn save(path: &Path, document: &Document, revision: &Revision) -> Result<()>
         }
     }
     transaction.commit()?;
+    // Apps' files come along from the file the dataset was opened from, or
+    // the one it replaces.
+    let opened_from = backing::get(&document.workspace)?.map(|backing| backing.path.clone());
+    if let Some(from) = files_from.map(Path::to_path_buf).or(opened_from) {
+        carry_files(&db, &from)?;
+    }
     db.close().map_err(|(_, error)| error)?;
     staging.as_file().sync_all()?;
     if let Some(expected) = expected {
@@ -256,6 +274,164 @@ pub fn save(path: &Path, document: &Document, revision: &Revision) -> Result<()>
     if let Some(source) = source {
         source.mark_saved(fingerprint(&payload))?;
     }
+    Ok(())
+}
+
+/// The tables of apps' files in a dataset file.
+const FILE_TABLES: &str = "CREATE TABLE IF NOT EXISTS app_files (app TEXT NOT NULL, name TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (app, name)) WITHOUT ROWID;
+     CREATE TABLE IF NOT EXISTS app_file_chunks (app TEXT NOT NULL, name TEXT NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (app, name, part)) WITHOUT ROWID;";
+
+/// Copy the apps' files of the dataset file `from`, if it has any, into
+/// the file `db` is writing.
+fn carry_files(db: &Connection, from: &Path) -> Result<()> {
+    if !from.is_file() {
+        return Ok(());
+    }
+    db.execute(
+        "ATTACH DATABASE ?1 AS carried",
+        params![from.to_string_lossy()],
+    )?;
+    let copied = (|| -> Result<()> {
+        let has_files: bool = db.query_row(
+            "SELECT count(*) = 2 FROM carried.sqlite_master WHERE type = 'table' AND name IN ('app_files', 'app_file_chunks')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_files {
+            db.execute_batch(FILE_TABLES)?;
+            db.execute_batch(
+                "INSERT OR REPLACE INTO app_files SELECT app, name, bytes FROM carried.app_files;
+                 INSERT OR REPLACE INTO app_file_chunks SELECT app, name, part, data FROM carried.app_file_chunks;",
+            )?;
+        }
+        Ok(())
+    })();
+    db.execute("DETACH DATABASE carried", [])?;
+    copied.with_context(|| format!("Could not keep the files kept in {}", from.display()))
+}
+
+/// A dataset file opened to read or write the files apps keep in it.
+fn files_db(path: &Path, write: bool) -> Result<Connection> {
+    let flags = if write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let db = Connection::open_with_flags(path, flags)
+        .with_context(|| format!("Could not open dataset {}", path.display()))?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    db.busy_timeout(std::time::Duration::from_secs(10))?;
+    let application: u32 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    ensure!(
+        application == APPLICATION_ID,
+        "This file is not a Sensor Workbench dataset"
+    );
+    if write {
+        db.execute_batch(FILE_TABLES)?;
+    }
+    Ok(db)
+}
+
+fn has_files(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'app_files'",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// The files app `app` keeps in the dataset file at `path`, by name, with
+/// their sizes in bytes.
+pub fn files(path: &Path, app: &str) -> Result<std::collections::BTreeMap<String, u64>> {
+    let db = files_db(path, false)?;
+    if !has_files(&db)? {
+        return Ok(Default::default());
+    }
+    let mut statement = db.prepare("SELECT name, bytes FROM app_files WHERE app = ?1")?;
+    let files = statement
+        .query_map(params![app], |row| {
+            Ok((row.get(0)?, row.get::<_, i64>(1)? as u64))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(files)
+}
+
+/// A file app `app` keeps in the dataset file at `path`, if it has it.
+pub fn read_file(path: &Path, app: &str, name: &str) -> Result<Option<Vec<u8>>> {
+    let db = files_db(path, false)?;
+    if !has_files(&db)? {
+        return Ok(None);
+    }
+    let bytes: Option<i64> = db
+        .query_row(
+            "SELECT bytes FROM app_files WHERE app = ?1 AND name = ?2",
+            params![app, name],
+            |row| row.get(0),
+        )
+        .map(Some)
+        .or_else(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            error => Err(error),
+        })?;
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    let mut data = Vec::with_capacity(bytes as usize);
+    let mut statement =
+        db.prepare("SELECT data FROM app_file_chunks WHERE app = ?1 AND name = ?2 ORDER BY part")?;
+    let mut rows = statement.query(params![app, name])?;
+    while let Some(row) = rows.next()? {
+        data.extend_from_slice(row.get_ref(0)?.as_blob()?);
+    }
+    ensure!(
+        data.len() as i64 == bytes,
+        "The file {name} kept in the dataset is incomplete"
+    );
+    Ok(Some(data))
+}
+
+/// Keep files in the dataset file at `path`, for app `app`, replacing any
+/// of the same name: such as an app's media, so the dataset holds them
+/// when sent. They are written one at a time, each whole or not at all,
+/// and kept through the dataset's later saves. Returns how many.
+pub fn write_files(
+    path: &Path,
+    app: &str,
+    files: impl IntoIterator<Item = Result<(String, Vec<u8>)>>,
+) -> Result<usize> {
+    let mut db = files_db(path, true)?;
+    let mut written = 0;
+    for file in files {
+        let (name, bytes) = file?;
+        let transaction = db.transaction()?;
+        transaction.execute(
+            "DELETE FROM app_file_chunks WHERE app = ?1 AND name = ?2",
+            params![app, name],
+        )?;
+        {
+            let mut add =
+                transaction.prepare("INSERT INTO app_file_chunks VALUES (?1, ?2, ?3, ?4)")?;
+            for (part, chunk) in (0_i64..).zip(bytes.chunks(CHUNK_SIZE)) {
+                add.execute(params![app, name, part, chunk])?;
+            }
+        }
+        transaction.execute(
+            "INSERT OR REPLACE INTO app_files VALUES (?1, ?2, ?3)",
+            params![app, name, bytes.len() as i64],
+        )?;
+        transaction.commit()?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// Remove the files app `app` keeps in the dataset file at `path`, and
+/// give their room back.
+pub fn remove_files(path: &Path, app: &str) -> Result<()> {
+    let db = files_db(path, true)?;
+    db.execute("DELETE FROM app_file_chunks WHERE app = ?1", params![app])?;
+    db.execute("DELETE FROM app_files WHERE app = ?1", params![app])?;
+    db.execute_batch("VACUUM")?;
     Ok(())
 }
 

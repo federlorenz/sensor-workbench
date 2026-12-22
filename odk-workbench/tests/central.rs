@@ -542,6 +542,7 @@ fn a_servers_media_file_is_downloaded_once_and_kept() {
     let fetch = |session| Fetch {
         store: &store,
         origin: &origin,
+        dataset: None,
         session,
         workspace: &document.workspace,
         revision: &revision,

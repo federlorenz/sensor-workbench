@@ -169,6 +169,7 @@ fn an_exports_media_file_is_kept_when_first_shown() {
     let fetch = Fetch {
         store: &store,
         origin: &origin,
+        dataset: None,
         session: None,
         workspace: &document.workspace,
         revision: &revision,
@@ -193,6 +194,7 @@ fn an_exports_media_file_is_kept_when_first_shown() {
     let error = Fetch {
         store: &bare_store,
         origin: &bare,
+        dataset: None,
         session: None,
         workspace: &document.workspace,
         revision: &revision,
@@ -200,4 +202,122 @@ fn an_exports_media_file_is_kept_when_first_shown() {
     .file("photo", "1717000000001.jpg", &ScanCancellation::default())
     .unwrap_err();
     assert!(error.to_string().contains("with its media"), "{error:#}");
+}
+
+#[test]
+fn a_dataset_keeps_its_media_in_its_file_to_be_sent() {
+    use odk_workbench::media::Fetch;
+    let folder = tempfile::tempdir().unwrap();
+    let (path, origin) = saved(folder.path(), files());
+    let (document, revision, workspace) = project::open(&path).unwrap();
+    let columns: Vec<String> = origin.media.keys().cloned().collect();
+    let names = media::names(&document.workspace, &revision, &columns).unwrap();
+    assert_eq!(
+        names.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "1717000000001.jpg",
+            "1717000000002.png",
+            "1717000000003.wav",
+            "1717000000004.mp4",
+            "1717000000005.txt",
+            "1717000000011.jpg"
+        ]
+    );
+    assert_eq!(names["1717000000002.png"], "sample_photo");
+
+    let store = MediaStore::new(folder.path().join("media"));
+    let fetch = Fetch {
+        store: &store,
+        origin: &origin,
+        dataset: Some(&path),
+        session: None,
+        workspace: &document.workspace,
+        revision: &revision,
+    };
+    let (cancellation, progress) = (ScanCancellation::default(), AtomicU64::new(0));
+    let (added, missing) =
+        media::keep_in_dataset(&fetch, &path, &names, &cancellation, &progress).unwrap();
+    assert_eq!((added, missing.len()), (6, 0));
+    assert_eq!(progress.load(Ordering::Relaxed), 6);
+    // Doing it again adds nothing.
+    let (added, _) =
+        media::keep_in_dataset(&fetch, &path, &names, &cancellation, &progress).unwrap();
+    assert_eq!(added, 0);
+    let wav = std::fs::read(store.get(&origin, "1717000000003.wav").unwrap()).unwrap();
+
+    // Updated from an export, it still keeps them.
+    let form = Form::read(&fixture("site_photos.xml")).unwrap();
+    let export = Export::read_zip(&fixture("site_photos.zip")).unwrap();
+    drop(workspace);
+    dataset::update(&document, &form, &export, None, &path, &cancellation).unwrap();
+    assert_eq!(project::files(&path, dataset::APP).unwrap().len(), 6);
+
+    // Sent to someone without the export or a store, it shows them.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let sent = elsewhere.path().join("sent.swb");
+    std::fs::copy(&path, &sent).unwrap();
+    let (document, revision, _workspace) = project::open(&sent).unwrap();
+    let mut origin = Origin::of(&document).unwrap();
+    origin.source = Source::Files {
+        export: Some(elsewhere.path().join("gone.zip")),
+        form: None,
+    };
+    let their_store = MediaStore::new(elsewhere.path().join("media"));
+    let theirs = Fetch {
+        store: &their_store,
+        origin: &origin,
+        dataset: Some(&sent),
+        session: None,
+        workspace: &document.workspace,
+        revision: &revision,
+    };
+    let shown = theirs
+        .file("voice_note", "1717000000003.wav", &cancellation)
+        .unwrap();
+    assert_eq!(std::fs::read(shown).unwrap(), wav);
+
+    // And saves them all in a folder.
+    let out = elsewhere.path().join("media folder");
+    let (copied, missing) =
+        media::copy_to_folder(&theirs, &out, &names, &cancellation, &progress).unwrap();
+    assert_eq!((copied, missing.len()), (6, 0));
+    assert_eq!(std::fs::read(out.join("1717000000003.wav")).unwrap(), wav);
+
+    project::remove_files(&sent, dataset::APP).unwrap();
+    let error = Fetch {
+        store: &MediaStore::new(elsewhere.path().join("empty")),
+        ..theirs
+    }
+    .file("voice_note", "1717000000003.wav", &cancellation)
+    .unwrap_err();
+    assert!(error.to_string().contains("no longer at"), "{error:#}");
+    assert!(project::files(&sent, dataset::APP).unwrap().is_empty());
+}
+
+#[test]
+fn files_that_cant_be_had_are_listed_not_fatal() {
+    use odk_workbench::media::Fetch;
+    let folder = tempfile::tempdir().unwrap();
+    let (path, mut origin) = saved(folder.path(), files());
+    origin.source = Source::Files {
+        export: Some(fixture("site_photos_no_media.zip")),
+        form: None,
+    };
+    let (document, revision, _workspace) = project::open(&path).unwrap();
+    let store = MediaStore::new(folder.path().join("media"));
+    let fetch = Fetch {
+        store: &store,
+        origin: &origin,
+        dataset: Some(&path),
+        session: None,
+        workspace: &document.workspace,
+        revision: &revision,
+    };
+    let names = BTreeMap::from([("1717000000001.jpg".to_owned(), "photo".to_owned())]);
+    let (cancellation, progress) = (ScanCancellation::default(), AtomicU64::new(0));
+    let (added, missing) =
+        media::keep_in_dataset(&fetch, &path, &names, &cancellation, &progress).unwrap();
+    assert_eq!(added, 0);
+    assert_eq!(missing.len(), 1);
+    assert!(missing[0].1.contains("with its media"), "{missing:?}");
 }

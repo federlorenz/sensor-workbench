@@ -160,11 +160,14 @@ impl std::fmt::Display for NeedsSignIn {
 
 impl std::error::Error for NeedsSignIn {}
 
-/// What a file can come from: the store, the export ZIP the dataset was
-/// made from, or its server, with the dataset to find a file's submission.
+/// What a file can come from: the store, the dataset's own file, the export
+/// ZIP the dataset was made from, or its server, with the dataset to find a
+/// file's submission.
 pub struct Fetch<'a> {
     pub store: &'a MediaStore,
     pub origin: &'a Origin,
+    /// The dataset's file, which may keep its media in it.
+    pub dataset: Option<&'a Path>,
     /// A session on the dataset's server, if signed in to it.
     pub session: Option<&'a Session>,
     pub workspace: &'a Path,
@@ -182,6 +185,13 @@ impl Fetch<'_> {
     ) -> Result<PathBuf> {
         if let Some(path) = self.store.get(self.origin, name) {
             return Ok(path);
+        }
+        if let Some(dataset) = self.dataset.filter(|dataset| dataset.is_file()) {
+            if let Some(bytes) =
+                sensor_workbench::project::read_file(dataset, crate::dataset::APP, name)?
+            {
+                return self.store.put(self.origin, name, &bytes);
+            }
         }
         match &self.origin.source {
             Source::Files { export, .. } => {
@@ -213,6 +223,111 @@ impl Fetch<'_> {
             }
         }
     }
+}
+
+/// Every media file the dataset's rows name, with a column that names it.
+pub fn names(
+    workspace: &Path,
+    revision: &Revision,
+    columns: &[String],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let present = sensor_workbench::model::DatasetColumns::new(revision)
+        .schema
+        .fields
+        .into_iter()
+        .map(|field| field.name)
+        .collect::<std::collections::BTreeSet<_>>();
+    let columns: Vec<String> = columns
+        .iter()
+        .filter(|column| present.contains(*column))
+        .cloned()
+        .collect();
+    let mut names = std::collections::BTreeMap::new();
+    if columns.is_empty() {
+        return Ok(names);
+    }
+    let mut history = TableHistory::new(TableLayout::Full);
+    history.push(TableEdit::Columns {
+        fields: Some(columns.clone()),
+    })?;
+    let settings = history.settings()?;
+    let index = ViewIndex::new(workspace, revision, &settings)?;
+    let rows = index.read(workspace, revision, 0..index.row_count())?;
+    for row in rows {
+        for (column, value) in columns.iter().zip(row) {
+            if let Value::Text(name) = value {
+                if file_name(&name).is_some() {
+                    names.entry(name).or_insert_with(|| column.clone());
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// Keep in the dataset's file every one of `names` (file names, each with a
+/// column that names it) that it doesn't keep yet, getting each with
+/// `fetch`. Returns how many it added, and the names it couldn't get with
+/// why. `progress` counts the files done.
+pub fn keep_in_dataset(
+    fetch: &Fetch<'_>,
+    dataset: &Path,
+    names: &std::collections::BTreeMap<String, String>,
+    cancellation: &ScanCancellation,
+    progress: &AtomicU64,
+) -> Result<(usize, Vec<(String, String)>)> {
+    let kept = sensor_workbench::project::files(dataset, crate::dataset::APP)?;
+    let mut missing = Vec::new();
+    let files = names
+        .iter()
+        .filter(|(name, _)| !kept.contains_key(*name))
+        .filter_map(|(name, column)| {
+            if cancellation.requested() {
+                return Some(Err(anyhow::Error::new(crate::central::Stopped)));
+            }
+            progress.fetch_add(1, Ordering::Relaxed);
+            let read = fetch
+                .file(column, name, cancellation)
+                .and_then(|path| Ok(std::fs::read(path)?));
+            match read {
+                Ok(bytes) => Some(Ok((name.clone(), bytes))),
+                Err(error) if error.is::<crate::central::Stopped>() => Some(Err(error)),
+                Err(error) => {
+                    missing.push((name.clone(), format!("{error:#}")));
+                    None
+                }
+            }
+        });
+    let added = sensor_workbench::project::write_files(dataset, crate::dataset::APP, files)?;
+    Ok((added, missing))
+}
+
+/// Copy every one of `names` into `folder`, getting each with `fetch`.
+/// Returns how many, and the names it couldn't get with why.
+pub fn copy_to_folder(
+    fetch: &Fetch<'_>,
+    folder: &Path,
+    names: &std::collections::BTreeMap<String, String>,
+    cancellation: &ScanCancellation,
+    progress: &AtomicU64,
+) -> Result<(usize, Vec<(String, String)>)> {
+    std::fs::create_dir_all(folder)
+        .with_context(|| format!("Could not make {}", folder.display()))?;
+    let (mut copied, mut missing) = (0, Vec::new());
+    for (name, column) in names {
+        anyhow::ensure!(!cancellation.requested(), crate::central::Stopped);
+        progress.fetch_add(1, Ordering::Relaxed);
+        match fetch.file(column, name, cancellation) {
+            Ok(path) => {
+                std::fs::copy(&path, folder.join(name))
+                    .with_context(|| format!("Could not copy {name}"))?;
+                copied += 1;
+            }
+            Err(error) if error.is::<crate::central::Stopped>() => return Err(error),
+            Err(error) => missing.push((name.clone(), format!("{error:#}"))),
+        }
+    }
+    Ok((copied, missing))
 }
 
 /// A file of an export ZIP's media, by its name, if the ZIP has it.

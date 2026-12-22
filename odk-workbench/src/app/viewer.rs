@@ -28,6 +28,8 @@ pub struct Viewer {
     store: MediaStore,
     workspace: PathBuf,
     revision: Arc<Revision>,
+    /// The dataset's file, which may keep its media in it.
+    dataset: Option<PathBuf>,
     /// The row and file shown.
     row: usize,
     name: String,
@@ -71,8 +73,10 @@ impl Viewer {
         store: MediaStore,
         workspace: PathBuf,
         revision: Arc<Revision>,
+        dataset: Option<PathBuf>,
     ) -> Self {
         Self {
+            dataset,
             row: link.row,
             name: link.value.clone(),
             link,
@@ -105,11 +109,12 @@ impl Viewer {
     /// Load the file shown, with `session` for its server if signed in.
     fn load(&mut self, ctx: &egui::Context, session: Option<Session>) {
         let (send, loading) = mpsc::channel();
-        let (store, origin, workspace, revision) = (
+        let (store, origin, workspace, revision, dataset) = (
             self.store.clone(),
             self.origin.clone(),
             self.workspace.clone(),
             Arc::clone(&self.revision),
+            self.dataset.clone(),
         );
         let (column, name, kind) = (self.link.column.clone(), self.name.clone(), self.kind);
         let ctx = ctx.clone();
@@ -118,6 +123,7 @@ impl Viewer {
                 let fetch = Fetch {
                     store: &store,
                     origin: &origin,
+                    dataset: dataset.as_deref(),
                     session: session.as_ref(),
                     workspace: &workspace,
                     revision: &revision,
