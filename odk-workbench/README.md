@@ -36,6 +36,8 @@ The dataset has a source for each table in the export: the submissions, plus one
 - A geopoint question gives latitude, longitude, altitude and accuracy columns.
 - A repeat's rows also carry their submission's answers, and their parent repeat's.
 - Columns follow the form's order, with a repeat's questions where the repeat is. Central's own columns, such as `KEY` and `SubmitterName`, come last.
+- Columns take their questions' names, such as `visit_type`. A question named like one of Sensor Workbench's own columns (`start`, `end`, `length`, `group`, …) becomes `form_start` and so on. One of Central's columns named like a question becomes `server_DeviceID` and so on.
+- Views open on `identifier` (which table the row is from) and `timestamp` (the rows' time), then the questions. Sensor Workbench's other built-in columns, such as a source's `start`, `end` and `length`, mean nothing for a form's tables. They are left out, but the column list still offers them.
 
 The dataset's **Info** lists every column with its question and choices.
 

@@ -122,7 +122,7 @@ fn fieldwork_views_count_submissions() {
     let counts: Vec<_> = (0..2)
         .map(|row| {
             (
-                cell(&submitters, row, "odk_SubmitterName").clone(),
+                cell(&submitters, row, "SubmitterName").clone(),
                 cell(&submitters, row, "submissions_sum").clone(),
             )
         })
@@ -156,7 +156,7 @@ fn reviewed_submissions_are_counted_by_state() {
     save(&form, &export, &path);
     let states = view_rows(&path, "Submissions by review state");
     assert_eq!(
-        cell(&states, 0, "odk_ReviewState"),
+        cell(&states, 0, "ReviewState"),
         &Value::Text("approved".into())
     );
     assert_eq!(cell(&states, 0, "submissions_sum"), &Value::Number(2.0));
