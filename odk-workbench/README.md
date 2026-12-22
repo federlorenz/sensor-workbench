@@ -63,7 +63,8 @@ Each dataset also gets views for following fieldwork, under the folder button:
 A form's photo, audio, video and file questions hold their files' names. In a table, those names are links: click one to open the file in a viewer window.
 
 - **Photos** are shown in the window: fitted to it, or at their own size with **Actual size**.
-- **Recordings, videos and other files** open in your system's default app.
+- **Recordings** play in the window: **Play** and **Pause**, and drag the slider to another point. M4A (what ODK Collect records), MP3, WAV, FLAC and Ogg Vorbis play; others, such as the AMR files of Collect's voice-only quality, open in your system's player.
+- **Videos and other files** open in your system's default app.
 - **Previous** and **Next** step through the same question in the table's other rows, skipping rows without a file. A filtered view gives, for example, one submitter's photos.
 - **Open in default app** and **Save a copy…** work for any file.
 
@@ -107,5 +108,7 @@ From the repository's root folder:
 cargo run --release --locked -p odk-workbench
 cargo test --release --locked -p odk-workbench
 ```
+
+On Linux, building needs ALSA's development files for the sound: `sudo apt-get install libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora.
 
 The tests use the made-up form and export in `tests/fixtures`, and a stand-in for a Central server that runs inside the tests. `make_fixtures.py` makes them again; it needs [pyxform](https://github.com/XLSForm/pyxform).

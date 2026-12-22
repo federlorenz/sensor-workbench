@@ -26,6 +26,9 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # odk-workbench plays recordings through ALSA.
+      - name: Sound library
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - name: Formatting
         run: cargo fmt --all --check
       - name: Clippy
@@ -44,6 +47,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Sound library
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo test --locked --release --workspace --no-fail-fast
       # Plots that no longer match their reference renders, for review.
       - name: Upload changed renders

@@ -5,6 +5,7 @@
 mod media_store;
 mod open_export;
 mod passphrase;
+mod player;
 mod refresh;
 mod server;
 mod viewer;
