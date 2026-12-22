@@ -2260,6 +2260,7 @@ fn propose_with_layout(
         fields,
         csv: layout,
         sums_export: None,
+        unprefixed: false,
     };
     Ok(toml::to_string_pretty(&Config {
         tag_levels,

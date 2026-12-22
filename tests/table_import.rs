@@ -249,3 +249,56 @@ fn a_worksheet_imports_with_its_first_datetime_column_as_the_timestamp() -> anyh
     assert!(imported.issues.is_empty());
     Ok(())
 }
+
+#[test]
+fn columns_can_go_without_the_sensor_type_and_built_ins_can_be_hidden() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut plan = households(temp.path())?;
+    plan.unprefixed = true;
+    let cache = temp.path().join("cache");
+    let revision = table_import::import(&plan, &cache, &ScanCancellation::default())?;
+    let names: Vec<String> = DatasetColumns::new(&revision)
+        .schema
+        .fields
+        .into_iter()
+        .map(|field| field.name)
+        .collect();
+    for name in ["temperature", "humidity", "CO", "cooking"] {
+        assert!(
+            names.iter().any(|column| column == name),
+            "{name} in {names:?}"
+        );
+    }
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("climate_") || name.starts_with("particle_")),
+        "{names:?}"
+    );
+
+    let full = TableHistory::new(TableLayout::Full).settings()?;
+    let before = sensor_workbench::query::view_columns(&revision, &full);
+    assert!(before.defaults.iter().any(|name| name == "length"));
+    let hidden: Vec<String> = ["elapsed", "start", "end", "length", SENSOR]
+        .map(str::to_owned)
+        .into();
+    let revision = sensor_workbench::dataset::hide_columns(&cache, &revision, &hidden)?;
+    let after = sensor_workbench::query::view_columns(&revision, &full);
+    for name in &hidden {
+        assert!(
+            !after.defaults.contains(name),
+            "{name} in {:?}",
+            after.defaults
+        );
+        assert!(after.available.contains(name), "{name} not available");
+    }
+    assert_eq!(&after.defaults[..2], [IDENTIFIER, "timestamp"]);
+    // A view that names a hidden column still shows it.
+    let mut chosen = TableHistory::new(TableLayout::Full);
+    chosen.push(TableEdit::Columns {
+        fields: Some(vec![IDENTIFIER.into(), "start".into(), "CO".into()]),
+    })?;
+    let shown = sensor_workbench::query::view_columns(&revision, &chosen.settings()?);
+    assert_eq!(shown.selected, [IDENTIFIER, "start", "CO"]);
+    Ok(())
+}

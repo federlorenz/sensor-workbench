@@ -307,18 +307,18 @@ fn the_dataset_has_a_source_and_a_view_for_each_table() -> anyhow::Result<()> {
             (
                 source.tags[IDENTIFIER].clone(),
                 source.shards.iter().map(|shard| shard.rows).sum::<usize>(),
-                source.tags["form"].clone(),
+                // The form is the dataset's, so no source needs a tag for it.
+                source.tags.contains_key("form"),
             )
         })
         .collect();
-    let form_id = || "sample_tracking".to_owned();
     assert_eq!(
         sources,
         [
-            ("submissions".into(), 3, form_id()),
-            ("sampler".into(), 2, form_id()),
-            ("reading".into(), 3, form_id()),
-            ("collected".into(), 2, form_id()),
+            ("submissions".into(), 3, false),
+            ("sampler".into(), 2, false),
+            ("reading".into(), 3, false),
+            ("collected".into(), 2, false),
         ]
     );
     // Every row has a time: the submission's.
@@ -334,35 +334,26 @@ fn the_dataset_has_a_source_and_a_view_for_each_table() -> anyhow::Result<()> {
         &Value::Text("submissions".into())
     );
     assert!(matches!(
-        cell(&submissions, 0, "odk_form_start"),
+        cell(&submissions, 0, "form_start"),
         Value::Timestamp(_)
     ));
     assert!(matches!(
-        cell(&submissions, 0, "odk_visit_time"),
+        cell(&submissions, 0, "visit_time"),
         Value::Timestamp(_)
     ));
-    assert_eq!(
-        cell(&submissions, 0, "odk_deploy_count"),
-        &Value::Number(2.0)
-    );
+    assert_eq!(cell(&submissions, 0, "deploy_count"), &Value::Number(2.0));
 
     let sampler = view_rows(&path, "Sampler (sampler)");
     assert_eq!(sampler.1.len(), 2);
+    assert_eq!(cell(&sampler, 0, "cartridge"), &Value::Text("8E3".into()));
     assert_eq!(
-        cell(&sampler, 0, "odk_cartridge"),
-        &Value::Text("8E3".into())
-    );
-    assert_eq!(
-        cell(&sampler, 0, "odk_sampler_id"),
+        cell(&sampler, 0, "sampler_id"),
         &Value::Text("000123".into())
     );
+    assert_eq!(cell(&sampler, 0, "sampler_checks_seal"), &Value::Bool(true));
+    assert_eq!(cell(&sampler, 1, "location_latitude"), &Value::Missing);
     assert_eq!(
-        cell(&sampler, 0, "odk_sampler_checks_seal"),
-        &Value::Bool(true)
-    );
-    assert_eq!(cell(&sampler, 1, "odk_location_latitude"), &Value::Missing);
-    assert_eq!(
-        cell(&sampler, 0, "odk_visit_type"),
+        cell(&sampler, 0, "visit_type"),
         &Value::Text("Deployment".into())
     );
     // The repeat rows' times are their submission's.
@@ -373,7 +364,7 @@ fn the_dataset_has_a_source_and_a_view_for_each_table() -> anyhow::Result<()> {
 
     let reading = view_rows(&path, "Reading (reading)");
     assert_eq!(reading.1.len(), 3);
-    assert_eq!(cell(&reading, 2, "odk_flow"), &Value::Number(2.1));
+    assert_eq!(cell(&reading, 2, "flow"), &Value::Number(2.1));
     assert_eq!(view_rows(&path, "Collected sampler (collected)").1.len(), 2);
 
     // The info says what each column asks.
@@ -385,7 +376,7 @@ fn the_dataset_has_a_source_and_a_view_for_each_table() -> anyhow::Result<()> {
     );
     assert!(
         info.contains(
-            "- odk_visit_type: What is this visit for? (1 = Deployment, 2 = Collection, 3 = Setup)"
+            "- visit_type: What is this visit for? (1 = Deployment, 2 = Collection, 3 = Setup)"
         ),
         "{info}"
     );
@@ -416,7 +407,7 @@ fn rows_can_take_their_time_from_a_question() -> anyhow::Result<()> {
     let submissions = view_rows(&path, "Submissions");
     // In time order: the visit dated 2024 by a wrong clock comes first.
     let comments: Vec<_> = (0..3)
-        .map(|row| cell(&submissions, row, "odk_comments").clone())
+        .map(|row| cell(&submissions, row, "comments").clone())
         .collect();
     assert_eq!(comments[0], Value::Text("Device clock was wrong".into()));
     // Shown on Nairobi's clock: 13:40 as entered.
@@ -426,7 +417,7 @@ fn rows_can_take_their_time_from_a_question() -> anyhow::Result<()> {
     assert_eq!(*time % 86_400_000, (13 * 60 + 40) * 60_000);
     // SubmissionDate is then a column like the others.
     assert!(matches!(
-        cell(&submissions, 0, "odk_SubmissionDate"),
+        cell(&submissions, 0, "SubmissionDate"),
         Value::Timestamp(_)
     ));
     Ok(())
@@ -450,7 +441,7 @@ fn the_datasets_columns_follow_the_form() -> anyhow::Result<()> {
         .into_iter()
         .map(|field| field.name)
         .collect();
-    let expected: Vec<String> = ["start", "end", "form", "sensor"]
+    let expected: Vec<String> = ["start", "end", "sensor"]
         .into_iter()
         .map(str::to_owned)
         .chain(
@@ -496,9 +487,31 @@ fn the_datasets_columns_follow_the_form() -> anyhow::Result<()> {
                 "PARENT_KEY",
             ]
             .into_iter()
-            .map(|name| format!("odk_{name}")),
+            .map(str::to_owned),
         )
         .collect();
     assert_eq!(columns, expected);
+
+    // Views open on the table and the time, then the questions: a source's
+    // times and the sensor type stay out unless chosen.
+    let full = sensor_workbench::table_view::TableHistory::new(
+        sensor_workbench::table_view::TableLayout::Full,
+    )
+    .settings()?;
+    let shown = sensor_workbench::query::view_columns(&imported.revision, &full);
+    assert_eq!(
+        &shown.defaults[..4],
+        ["identifier", "timestamp", "form_start", "form_end"]
+    );
+    for hidden in ["elapsed", "start", "end", "length", "sensor"] {
+        assert!(
+            !shown.defaults.iter().any(|name| name == hidden),
+            "{hidden}"
+        );
+        assert!(
+            shown.available.iter().any(|name| name == hidden),
+            "{hidden}"
+        );
+    }
     Ok(())
 }

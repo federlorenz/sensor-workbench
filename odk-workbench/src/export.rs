@@ -37,8 +37,12 @@ use std::{
 pub const SENSOR_TYPE: &str = "odk";
 /// The identifier of the submissions' table.
 pub const SUBMISSIONS: &str = "submissions";
-/// The fieldwork views' column of ones, summed to count submissions.
+/// The fieldwork views' column of ones, summed to count submissions,
+/// unless a question has that name.
 const FIELDWORK_COUNT: &str = "submissions";
+/// Built-in dataset columns views leave out unless chosen: each table is a
+/// source, so a source's times and the sensor type say nothing.
+const HIDDEN: [&str; 5] = ["elapsed", "start", "end", "length", "sensor"];
 
 /// One file of an export: its header and rows.
 #[derive(Clone, Debug, PartialEq)]
@@ -303,9 +307,10 @@ pub struct Prepared {
 
 /// The names that a column can't take, in any case, and what they become.
 fn unreserved(name: &str) -> String {
-    match name.to_lowercase().as_str() {
-        "timestamp" | "start" | "end" => format!("form_{name}"),
-        _ => name.to_owned(),
+    if sensor_workbench::model::is_reserved_metadata_name(name) {
+        format!("form_{name}")
+    } else {
+        name.to_owned()
     }
 }
 
@@ -775,7 +780,8 @@ impl Prepared {
                 };
             }
             plan.sensor_type = SENSOR_TYPE.into();
-            plan.tags = vec![("form".into(), self.form.id.clone())];
+            // One form's dataset: its columns are its questions' names.
+            plan.unprefixed = true;
             plan.time_zone = self.options.time_zone;
             plan.source_time_zone = self.options.time_zone;
             plan.check()
@@ -798,6 +804,13 @@ impl Prepared {
         // As the form has them, rather than as the tables came in.
         let revision =
             sensor_workbench::dataset::order_columns(workspace, &revision, &self.column_order())?;
+        // Each table is a source, so a source's first and last times and the
+        // sensor type mean nothing here: views show them only when chosen.
+        let revision = sensor_workbench::dataset::hide_columns(
+            workspace,
+            &revision,
+            &HIDDEN.map(str::to_owned),
+        )?;
         Ok(Imported {
             info: self.info(&revision),
             views: self.views(&revision),
@@ -829,7 +842,7 @@ impl Prepared {
             .into_iter()
             .map(|(_, column)| column)
             .chain(own().filter(|column| column.place.is_none()))
-            .map(|column| format!("{SENSOR_TYPE}_{}", column.name))
+            .map(|column| column.name.clone())
             .filter(|name| seen.insert(name.clone()))
             .collect()
     }
@@ -844,7 +857,7 @@ impl Prepared {
     /// A view of each table: its rows, its own columns then its parent's,
     /// with dates, datetimes and true/false columns as such.
     fn table_views(&self, revision: &Revision) -> Vec<(String, TableHistory)> {
-        let column = |name: &str| format!("{SENSOR_TYPE}_{name}");
+        let column = |name: &str| name.to_owned();
         // Columns blank throughout are not in the dataset.
         let present: BTreeSet<String> = sensor_workbench::model::DatasetColumns::new(revision)
             .schema
@@ -934,10 +947,15 @@ impl Prepared {
         let server_column = |name: &str| {
             [name.to_owned(), format!("server_{name}")]
                 .into_iter()
-                .map(|name| format!("{SENSOR_TYPE}_{name}"))
                 .find(|column| present.contains(column))
         };
-        let count = format!("{FIELDWORK_COUNT}_sum");
+        // The column of ones takes a name no question has.
+        let ones = std::iter::successors(Some(FIELDWORK_COUNT.to_owned()), |name| {
+            Some(format!("{name}_"))
+        })
+        .find(|name| !present.contains(name) && !present.contains(&format!("{name}_sum")))
+        .unwrap_or_default();
+        let count = format!("{ones}_sum");
         // Each submission counts one, so sums are counts.
         let rows = || {
             vec![
@@ -949,7 +967,7 @@ impl Prepared {
                 },
                 TableEdit::ColumnValues {
                     edit: ColumnEdit::Calculate {
-                        target: FIELDWORK_COUNT.into(),
+                        target: ones.clone(),
                         expression: "1".into(),
                         kind: ColumnKind::Number,
                     },
@@ -959,7 +977,7 @@ impl Prepared {
         let counted = |group_by: Vec<String>, daily: bool| TableEdit::Aggregate {
             specification: Aggregation {
                 group_by,
-                values: vec![FIELDWORK_COUNT.into()],
+                values: vec![ones.clone()],
                 statistics: vec![Statistic::Sum],
                 time: daily.then(|| TimeBin {
                     field: "timestamp".into(),
@@ -1070,8 +1088,8 @@ impl Prepared {
         for table in self.tables.iter().filter(|table| !table.rows.is_empty()) {
             let location = table.columns.iter().find_map(|column| {
                 let field = column.name.strip_suffix("_latitude")?;
-                let latitude = format!("{SENSOR_TYPE}_{}", column.name);
-                let longitude = format!("{SENSOR_TYPE}_{field}_longitude");
+                let latitude = column.name.clone();
+                let longitude = format!("{field}_longitude");
                 (!column.from_parent && present.contains(&latitude) && present.contains(&longitude))
                     .then_some((latitude, longitude))
             });
@@ -1166,13 +1184,13 @@ impl Prepared {
                 ));
             }
             for column in table.columns.iter().filter(|column| !column.from_parent) {
-                text.push_str(&format!("- {SENSOR_TYPE}_{}", column.name));
+                text.push_str(&format!("- {}", column.name));
                 if let Some(label) = &column.label {
                     text.push_str(&format!(": {label}"));
                 }
                 if column.time {
                     text.push_str(" [the rows' time]");
-                } else if !present.contains(&format!("{SENSOR_TYPE}_{}", column.name)) {
+                } else if !present.contains(&column.name) {
                     text.push_str(" [blank throughout, so not a column]");
                 }
                 text.push('\n');
@@ -1191,5 +1209,23 @@ impl Prepared {
             ));
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn questions_named_as_built_in_columns_are_renamed() {
+        for (name, column) in [
+            ("start", "form_start"),
+            ("Length", "form_Length"),
+            ("group", "form_group"),
+            ("sensor", "form_sensor"),
+            ("identifier", "form_identifier"),
+            ("visit_type", "visit_type"),
+            ("_b5", "_b5"),
+        ] {
+            assert_eq!(super::unreserved(name), column);
+        }
     }
 }

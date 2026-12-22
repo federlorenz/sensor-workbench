@@ -169,6 +169,11 @@ pub struct Schema {
     /// source per mission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sums_export: Option<SumsExport>,
+    /// Name its columns in a dataset by field alone, as `flow`, rather than
+    /// after the schema too, as `upas_flow`: for datasets of one kind of
+    /// source, such as one form's submissions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unprefixed: bool,
 }
 
 /// How a SUMs export zip (a `metrics/` folder of missions with
@@ -1641,6 +1646,10 @@ pub struct DatasetColumns {
     /// column name and the schema's calculated column name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     calculated: BTreeMap<String, BTreeMap<String, String>>,
+    /// Columns views leave out until chosen, as built-in columns that mean
+    /// nothing for a dataset's kind of data.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden: BTreeSet<String>,
 }
 
 impl DatasetColumns {
@@ -1719,7 +1728,11 @@ impl DatasetColumns {
                 let name = assigned
                     .entry((id.clone(), column.name.clone()))
                     .or_insert_with(|| {
-                        let base = format!("{id}_{}", column.name);
+                        let base = if source.schema.unprefixed {
+                            column.name.clone()
+                        } else {
+                            format!("{id}_{}", column.name)
+                        };
                         let mut name = base.clone();
                         let mut suffix = 2;
                         while !taken.insert(name.clone()) {
@@ -1854,7 +1867,11 @@ impl DatasetColumns {
                 let kind = u8::from(field.kind == Kind::Text);
                 let identity = (id.to_owned(), field.name.clone(), kind, field.unit.clone());
                 let name = assigned.entry(identity).or_insert_with(|| {
-                    let base = format!("{id}_{}", field.name);
+                    let base = if base.unprefixed {
+                        field.name.clone()
+                    } else {
+                        format!("{id}_{}", field.name)
+                    };
                     let mut name = base.clone();
                     let mut suffix = 2;
                     while !taken.insert(name.clone()) {
@@ -1881,6 +1898,7 @@ impl DatasetColumns {
             schema,
             physical_fields,
             calculated: BTreeMap::new(),
+            hidden: BTreeSet::new(),
         };
         columns.add_calculated(&revision.sources);
         columns
