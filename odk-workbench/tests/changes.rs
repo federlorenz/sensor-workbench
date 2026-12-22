@@ -37,6 +37,7 @@ struct State {
     /// The filter of each export asked for.
     exports: Vec<Option<String>>,
     signed_out: bool,
+    versions_read: usize,
     /// Whether filtered exports leave a submission out.
     broken: bool,
 }
@@ -62,6 +63,7 @@ impl State {
             extra_column: false,
             exports: Vec::new(),
             signed_out: false,
+            versions_read: 0,
             broken: false,
         }
     }
@@ -95,7 +97,7 @@ impl State {
             })
             .collect()
     }
-    fn export(&self, filter: Option<&str>) -> Vec<u8> {
+    fn export(&self, filter: Option<&str>, gone: bool) -> Vec<u8> {
         // The two conditions the client may join with `or`.
         let since = |field: &str| {
             filter.and_then(|filter| {
@@ -130,6 +132,9 @@ impl State {
         if self.extra_column {
             headers.push("Later");
         }
+        if gone {
+            headers.push("gone");
+        }
         root.write_record(&headers).unwrap();
         let mut sampler = csv::Writer::from_writer(Vec::new());
         sampler
@@ -151,6 +156,9 @@ impl State {
             ];
             if self.extra_column {
                 row.push("x".into());
+            }
+            if gone {
+                row.push("was asked".into());
             }
             root.write_record(&row).unwrap();
             for (i, readings) in s.samplers.iter().enumerate() {
@@ -181,12 +189,28 @@ impl State {
         }
         zip.finish().unwrap().into_inner()
     }
-    fn xml(&self) -> String {
+    fn versions(&self) -> serde_json::Value {
+        (1..=self.version)
+            .map(|version| {
+                serde_json::json!({
+                    "version": if version == 1 { String::new() } else { version.to_string() },
+                    "publishedAt": stamp(u64::from(version)),
+                })
+            })
+            .collect()
+    }
+    /// The first version, which has no name, had a question more.
+    fn xml(&self, version: u32) -> String {
+        let (name, more) = match version {
+            1 => (String::new(), "<gone/>"),
+            version => (version.to_string(), ""),
+        };
         format!(
             r#"<h:html xmlns="http://www.w3.org/2002/xforms" xmlns:h="http://www.w3.org/1999/xhtml">
-<h:head><h:title>F</h:title><model><instance><data id="f" version="{}"><answer/><meta><instanceID/></meta></data></instance>
-<bind nodeset="/data/answer" type="string"/></model></h:head><h:body><input ref="/data/answer"><label>A</label></input></h:body></h:html>"#,
-            self.version
+<h:head><h:title>F</h:title><model><instance><data id="f" version="{name}"><answer/><g><sampler><sampler_id/><reading><flow/></reading></sampler></g>{more}<meta><instanceID/></meta></data></instance>
+<bind nodeset="/data/answer" type="string"/></model></h:head><h:body><input ref="/data/answer"><label>A</label></input>
+<group ref="/data/g/sampler"><repeat nodeset="/data/g/sampler"><input ref="/data/g/sampler/sampler_id"/>
+<group ref="/data/g/sampler/reading"><repeat nodeset="/data/g/sampler/reading"><input ref="/data/g/sampler/reading/flow"/></repeat></group></repeat></group></h:body></h:html>"#
         )
     }
     fn answer(&mut self, target: &str) -> (u16, Vec<u8>) {
@@ -200,7 +224,22 @@ impl State {
         let path = path.replace("%3A", ":");
         let base = "/v1/projects/1/forms/f";
         if path == format!("{base}.xml") {
-            return (200, self.xml().into_bytes());
+            return (200, self.xml(self.version).into_bytes());
+        }
+        if path == format!("{base}/versions") {
+            return (200, self.versions().to_string().into_bytes());
+        }
+        if let Some(version) = path
+            .strip_prefix(&format!("{base}/versions/"))
+            .and_then(|rest| rest.strip_suffix(".xml"))
+        {
+            self.versions_read += 1;
+            let version = if version == "___" {
+                1
+            } else {
+                version.parse().unwrap()
+            };
+            return (200, self.xml(version).into_bytes());
         }
         if path == format!("{base}/submissions") {
             return (200, self.list().to_string().into_bytes());
@@ -219,7 +258,7 @@ impl State {
                         .replace("%2F", "/")
                         .replace("%3A", ":")
                 });
-            let zip = self.export(filter.as_deref());
+            let zip = self.export(filter.as_deref(), query.contains("deletedFields=true"));
             self.exports.push(filter);
             return (200, zip);
         }
@@ -292,7 +331,9 @@ fn refresh(downloads: &Downloads, session: &Session, state: &Mutex<State>, what:
             &ScanCancellation::default(),
         )
         .unwrap();
-    let full = Export::from_zip(&state.lock().unwrap().export(None)).unwrap();
+    let gone = state.lock().unwrap().version > 1;
+    assert_eq!(download.form.older.len(), usize::from(gone), "{what}");
+    let full = Export::from_zip(&state.lock().unwrap().export(None, gone)).unwrap();
     assert_eq!(download.export, full, "{what}");
     fetched
 }
@@ -374,6 +415,11 @@ fn everything_is_downloaded_when_unsure() {
 
     state.lock().unwrap().version = 2;
     assert_eq!(go("a new version of the form"), Fetched::Everything);
+    // The first version's questions come with it, and stay with what is
+    // put together; its definition is downloaded once.
+    state.lock().unwrap().add(vec![]);
+    assert_eq!(go("after the new version"), changes(1, 0, 0));
+    assert_eq!(state.lock().unwrap().versions_read, 1);
 
     state.lock().unwrap().extra_column = true;
     state.lock().unwrap().add(vec![]);

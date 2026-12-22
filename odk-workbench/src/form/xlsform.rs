@@ -206,6 +206,7 @@ pub(super) fn read(path: &Path) -> Result<Form> {
                     labels: survey.labels(row, &label_columns),
                     choice_list: None,
                     media: None,
+                    removed: None,
                 });
                 continue;
             }
@@ -237,6 +238,7 @@ pub(super) fn read(path: &Path) -> Result<Form> {
             labels: survey.labels(row, &label_columns),
             choice_list,
             media,
+            removed: None,
         });
     }
     if let Some(choices) = sheet(&mut workbook, "choices")? {

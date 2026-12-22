@@ -23,6 +23,8 @@ pub struct Form {
     pub fields: Vec<FormField>,
     /// Each choice list's choices, by list name.
     pub choices: BTreeMap<String, Vec<Choice>>,
+    /// The form's earlier versions, the latest first, when they are known.
+    pub older: Vec<Form>,
 }
 
 /// A question, group or repeat.
@@ -38,6 +40,9 @@ pub struct FormField {
     pub choice_list: Option<String>,
     /// What a media question takes.
     pub media: Option<MediaKind>,
+    /// For a question since taken out of the form, the last version that
+    /// had it.
+    pub removed: Option<String>,
 }
 
 /// What a media question takes: its answer is a file's name, the file

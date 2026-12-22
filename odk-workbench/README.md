@@ -58,6 +58,18 @@ Each dataset also gets views for following fieldwork, under the folder button:
 - **Submissions by review state**, once some are reviewed.
 - A map of each table with a location question, such as **Sampler locations**.
 
+## Questions removed from a form
+
+A new version of a form can take questions or choices out. Answers given before are still on the server, and a dataset opened from a server includes them:
+
+- Each removed question gets its type, label and choices from the last version that asked it. The dataset's info marks it "no longer asked", with that version.
+- A choice since removed from a question that is still asked shows its label too. A choice in several versions shows its latest label.
+- Only removed questions and choices that have answers are included. A removed question with the same name as a current one, such as one moved to another group, becomes a column ending in `_before`.
+- **Include answers to … questions**, when opening the form, leaves them out if you untick it. The dataset remembers the choice when refreshed. Datasets made before this option existed stay without them: open the form again to have them.
+- If two repeats in different versions share a name, their answers can't be told apart, and the form opens without its removed questions.
+
+An export opened from files has one form definition, so removed questions in it, if you chose to export them, are kept as text.
+
 ## Photos and other media
 
 A form's photo, audio, video and file questions hold their files' names. In a table, those names are links: click one to open the file in a viewer window.

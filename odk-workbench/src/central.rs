@@ -233,6 +233,40 @@ impl fmt::Debug for ExportQuery {
     }
 }
 
+/// A published version of a form, as listed.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FormVersion {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub published_at: Option<String>,
+}
+
+/// A form's published definition and its earlier versions', as XForm XML.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct Definition {
+    pub xml: String,
+    /// The latest first.
+    pub older: Vec<(FormVersion, String)>,
+}
+
+impl Definition {
+    /// The form, with its earlier versions.
+    pub fn form(&self) -> Result<Form> {
+        let mut form =
+            Form::from_xform(&self.xml).context("Could not read the form's definition")?;
+        // One that can't be read is no reason not to open the form: its
+        // answers are then as in an export without it.
+        form.older = self
+            .older
+            .iter()
+            .filter_map(|(_, xml)| Form::from_xform(xml).ok())
+            .collect();
+        Ok(form)
+    }
+}
+
 /// A key a form's submissions are encrypted with.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -333,6 +367,64 @@ impl Session {
         let path = format!("/v1/projects/{project}/forms/{}.xml", segment(form));
         let bytes = self.get_bytes(&path, &[], JSON_LIMIT, &ScanCancellation::default())?;
         String::from_utf8(bytes).context("The form's definition is not UTF-8 text")
+    }
+
+    /// A form's published versions, the current one among them.
+    pub fn form_versions(&self, project: u64, form: &str) -> Result<Vec<FormVersion>> {
+        self.get_json(
+            &format!("/v1/projects/{project}/forms/{}/versions", segment(form)),
+            false,
+        )
+    }
+
+    /// A form's definition with its earlier versions'. Those in `known`
+    /// aren't downloaded again: a published version doesn't change.
+    pub fn definition(
+        &self,
+        project: u64,
+        form: &str,
+        known: &[(FormVersion, String)],
+        cancellation: &ScanCancellation,
+    ) -> Result<Definition> {
+        let xml = self.form_xml(project, form)?;
+        let mut versions = self.form_versions(project, form)?;
+        versions.retain(|version| version.published_at.is_some());
+        versions.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+        if versions.len() < 2 {
+            return Ok(Definition {
+                xml,
+                older: Vec::new(),
+            });
+        }
+        let current = Form::from_xform(&xml)
+            .context("Could not read the form's definition")?
+            .version;
+        let mut older = Vec::new();
+        for version in versions {
+            if version.version == current {
+                continue;
+            }
+            ensure!(!cancellation.requested(), Stopped);
+            let xml = match known.iter().find(|(known, _)| *known == version) {
+                Some((_, xml)) => xml.clone(),
+                None => {
+                    // Central's name for a blank version.
+                    let name = match version.version.as_str() {
+                        "" => "___".to_owned(),
+                        name => segment(name),
+                    };
+                    let path = format!(
+                        "/v1/projects/{project}/forms/{}/versions/{name}.xml",
+                        segment(form)
+                    );
+                    let bytes = self.get_bytes(&path, &[], JSON_LIMIT, cancellation)?;
+                    String::from_utf8(bytes)
+                        .context("An earlier version of the form is not UTF-8 text")?
+                }
+            };
+            older.push((version, xml));
+        }
+        Ok(Definition { xml, older })
     }
 
     /// The keys a form's submissions are encrypted with; none for a form
@@ -520,13 +612,41 @@ impl Session {
         query: &ExportQuery,
         cancellation: &ScanCancellation,
     ) -> Result<Download> {
-        let xml = self.form_xml(project, form)?;
-        let definition = Form::from_xform(&xml).context("Could not read the form's definition")?;
-        let zip = self.submissions_zip(project, form, query, cancellation)?;
-        let export = Export::from_zip(&zip).context("Could not read the submissions' export")?;
+        let definition = self.definition(project, form, &[], cancellation)?;
+        self.export_of(project, form, definition.form()?, query, cancellation)
+    }
+
+    /// The submissions of `definition`, with the answers to questions taken
+    /// out of the form when its earlier versions are known. When those
+    /// can't be told apart, without them, and the form without its versions.
+    pub(crate) fn export_of(
+        &self,
+        project: u64,
+        form: &str,
+        mut definition: Form,
+        query: &ExportQuery,
+        cancellation: &ScanCancellation,
+    ) -> Result<Download> {
+        let export = |query: &ExportQuery| -> Result<Export> {
+            let zip = self.submissions_zip(project, form, query, cancellation)?;
+            Export::from_zip(&zip).context("Could not read the submissions' export")
+        };
+        if !definition.older.is_empty() {
+            let all = export(&ExportQuery {
+                deleted_fields: true,
+                ..query.clone()
+            })?;
+            if crate::versions::fits(&definition, &all) {
+                return Ok(Download {
+                    form: definition,
+                    export: all,
+                });
+            }
+            definition.older = Vec::new();
+        }
         Ok(Download {
             form: definition,
-            export,
+            export: export(query)?,
         })
     }
 

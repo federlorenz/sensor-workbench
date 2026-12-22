@@ -164,6 +164,11 @@ pub struct Options {
     /// The zone of times written without an offset (dates), and of the
     /// tables; `None` for UTC.
     pub time_zone: Option<chrono_tz::Tz>,
+    /// Whether answers to questions since taken out of the form are
+    /// included, and choices since taken out show their labels. Datasets
+    /// made before there was a choice have neither.
+    #[serde(default)]
+    pub removed_questions: bool,
 }
 
 impl Default for Options {
@@ -173,6 +178,7 @@ impl Default for Options {
             labels: true,
             language: None,
             time_zone: None,
+            removed_questions: true,
         }
     }
 }
@@ -225,7 +231,7 @@ pub fn time_columns(form: &Form, export: &Export) -> Vec<TimeColumn> {
 
 /// Where an export column's values come from.
 #[derive(Clone, Copy, Debug)]
-enum Source<'a> {
+pub(crate) enum Source<'a> {
     Field(&'a FormField),
     /// A geopoint's latitude, longitude, altitude or accuracy column.
     GeoPart(&'a FormField, usize),
@@ -236,31 +242,41 @@ const GEO_PARTS: [&str; 4] = ["Latitude", "Longitude", "Altitude", "Accuracy"];
 /// The export headers of the fields of a table: the submissions' (`repeat`
 /// `None`) or a repeat's, as Central writes them with group paths (joined
 /// by `-`) and without.
-fn expected_headers<'a>(
+pub(crate) fn expected_headers<'a>(
     form: &'a Form,
     repeat: Option<&'a FormField>,
 ) -> BTreeMap<String, Source<'a>> {
     let mut headers = BTreeMap::new();
     let prefix = repeat.map_or(0, |repeat| repeat.path.len());
-    for field in &form.fields {
-        if !field.kind.holds_answers() && field.kind != FieldKind::Note {
-            continue;
-        }
-        let inside = form.repeat_of(&field.path);
-        if inside.map(|inside| &inside.path) != repeat.map(|repeat| &repeat.path) {
-            continue;
-        }
-        let relative = &field.path[prefix..];
-        for header in [relative.join("-"), field.name().to_owned()] {
-            if field.kind == FieldKind::Geopoint {
-                for (part, name) in GEO_PARTS.iter().enumerate() {
-                    headers
-                        .entry(format!("{header}-{name}"))
-                        .or_insert(Source::GeoPart(field, part));
-                }
+    let fields: Vec<&FormField> = form
+        .fields
+        .iter()
+        .filter(|field| field.kind.holds_answers() || field.kind == FieldKind::Note)
+        .filter(|field| {
+            let inside = form.repeat_of(&field.path);
+            inside.map(|inside| &inside.path) == repeat.map(|repeat| &repeat.path)
+        })
+        .collect();
+    // Full paths first: a question outside groups, `q`, isn't the bare name
+    // of another in one, `g-q`. Of bare names, the current form's first.
+    let full = fields
+        .iter()
+        .map(|field| (field.path[prefix..].join("-"), *field));
+    let bare = [false, true].into_iter().flat_map(|removed| {
+        fields
+            .iter()
+            .filter(move |field| field.removed.is_some() == removed)
+            .map(|field| (field.name().to_owned(), *field))
+    });
+    for (header, field) in full.chain(bare) {
+        if field.kind == FieldKind::Geopoint {
+            for (part, name) in GEO_PARTS.iter().enumerate() {
+                headers
+                    .entry(format!("{header}-{name}"))
+                    .or_insert(Source::GeoPart(field, part));
             }
-            headers.entry(header).or_insert(Source::Field(field));
         }
+        headers.entry(header).or_insert(Source::Field(field));
     }
     headers
 }
@@ -338,6 +354,13 @@ enum Plan<'a> {
 
 /// Turn the export's files into tables to import, as the form says.
 pub fn prepare(form: &Form, export: &Export, options: &Options) -> Result<Prepared> {
+    let applied;
+    let (form, export) = if form.older.is_empty() {
+        (form, export)
+    } else {
+        applied = crate::versions::apply(form, export, options.removed_questions);
+        (&applied.0, &applied.1)
+    };
     ensure!(
         form.id.is_empty() || export.form_id == form.id,
         "The export is of the form {:?}, and the form definition is of {:?}: choose the \
@@ -452,6 +475,21 @@ fn prepare_table(
     prepared: &mut Prepared,
 ) -> PreparedTable {
     let expected = expected_headers(form, repeat);
+    // A removed question with a current one's name, such as one since moved
+    // to another group, gives way to it.
+    let name_of = |field: &FormField| -> String {
+        let shared = field.removed.is_some()
+            && form.fields.iter().any(|other| {
+                other.removed.is_none()
+                    && other.kind.holds_answers()
+                    && other.name().eq_ignore_ascii_case(field.name())
+            });
+        if shared {
+            format!("{}_before", field.name())
+        } else {
+            field.name().to_owned()
+        }
+    };
     let mut columns = Vec::new();
     let mut plans = Vec::new();
     let mut names = BTreeSet::new();
@@ -468,11 +506,20 @@ fn prepare_table(
         let source = expected.get(header.as_str()).copied();
         let label = |field: &FormField| {
             let label = label_in(&field.labels, language).map(str::to_owned);
-            match choices_text(form, field, language) {
+            let label = match choices_text(form, field, language) {
                 Some(choices) => Some(format!(
                     "{} ({choices})",
                     label.unwrap_or_else(|| field.name().to_owned())
                 )),
+                None => label,
+            };
+            match &field.removed {
+                Some(version) => {
+                    let label = label.unwrap_or_else(|| field.name().to_owned());
+                    Some(format!(
+                        "{label} [no longer asked; last in version {version}]"
+                    ))
+                }
                 None => label,
             }
         };
@@ -519,7 +566,7 @@ fn prepare_table(
                 FieldKind::SelectOne => {
                     add(
                         &mut columns,
-                        column(unreserved(field.name()), ColumnType::Text, label(field)),
+                        column(unreserved(&name_of(field)), ColumnType::Text, label(field)),
                     );
                     if options.labels {
                         Plan::Choice(field)
@@ -530,7 +577,7 @@ fn prepare_table(
                 FieldKind::SelectMultiple => {
                     add(
                         &mut columns,
-                        column(unreserved(field.name()), ColumnType::Text, label(field)),
+                        column(unreserved(&name_of(field)), ColumnType::Text, label(field)),
                     );
                     let choices = field
                         .choice_list
@@ -543,7 +590,7 @@ fn prepare_table(
                         add(
                             &mut columns,
                             column(
-                                format!("{}_{}", field.name(), choice.name),
+                                format!("{}_{}", name_of(field), choice.name),
                                 ColumnType::Boolean,
                                 Some(format!("{}: {text}", field.name())),
                             ),
@@ -556,7 +603,7 @@ fn prepare_table(
                         add(
                             &mut columns,
                             column(
-                                format!("{}_{}", field.name(), part.to_lowercase()),
+                                format!("{}_{}", name_of(field), part.to_lowercase()),
                                 ColumnType::Number,
                                 Some(format!("{}: {}", field.name(), part.to_lowercase())),
                             ),
@@ -573,7 +620,7 @@ fn prepare_table(
                     };
                     add(
                         &mut columns,
-                        column(unreserved(field.name()), kind, label(field)),
+                        column(unreserved(&name_of(field)), kind, label(field)),
                     );
                     Plan::Copy
                 }
@@ -582,7 +629,7 @@ fn prepare_table(
                 add(
                     &mut columns,
                     column(
-                        format!("{}_{}", field.name(), GEO_PARTS[part].to_lowercase()),
+                        format!("{}_{}", name_of(field), GEO_PARTS[part].to_lowercase()),
                         ColumnType::Number,
                         Some(format!(
                             "{}: {}",

@@ -238,6 +238,14 @@ fn answer(request: &Request, signed_out: &AtomicBool) -> (u16, Vec<u8>) {
         ("GET", "/v1/projects/3/forms/sample_tracking.xml") => {
             (200, fixture("sample_tracking.xml"))
         }
+        // Its only version.
+        ("GET", "/v1/projects/3/forms/sample_tracking/versions") => (
+            200,
+            json(serde_json::json!([{
+                "xmlFormId": "sample_tracking", "version": "2026010101",
+                "publishedAt": "2026-01-01T00:00:00.000Z",
+            }])),
+        ),
         ("GET", "/v1/projects/3/forms/sample_tracking/submissions.csv.zip") => {
             (200, fixture("sample_tracking.zip"))
         }
