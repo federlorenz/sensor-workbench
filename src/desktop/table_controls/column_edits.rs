@@ -30,6 +30,7 @@ pub(super) struct ColumnControls {
     cast_to: Option<ColumnCast>,
     window: WindowForm,
     pub(super) join: super::join_form::JoinForm,
+    pub(super) link: super::link_form::LinkForm,
     pub(super) matching: super::match_form::MatchForm,
     #[serde(skip)]
     assist: CalculationAssist,
@@ -198,6 +199,7 @@ impl ColumnControls {
             }
             ColumnEdit::Window { .. } => self.window = WindowForm::default(),
             ColumnEdit::Join { .. } => self.join.reset(),
+            ColumnEdit::Link { .. } => self.link.reset(),
             ColumnEdit::Match { .. } => self.matching.reset(),
         }
     }

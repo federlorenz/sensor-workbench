@@ -1630,6 +1630,10 @@ pub struct ViewIndex {
     edited: Option<edited::EditedTable>,
     aggregate_rows: Option<std::sync::Arc<Rows>>,
     time_basis: TimeBasis,
+    /// How the links after an aggregation matched.
+    links: Vec<crate::linked::LinkCounts>,
+    /// The linked datasets it was made from.
+    linked: Vec<crate::linked::Stamp>,
 }
 
 /// Roughly how much memory rows of values take: every cell's fixed size,
@@ -1674,6 +1678,26 @@ impl ViewIndex {
     }
 
     pub fn new(workspace: &Path, revision: &Revision, settings: &TableSettings) -> Result<Self> {
+        let (mut index, linked) =
+            crate::linked::tracked(|| Self::prepare(workspace, revision, settings))?;
+        index.linked = linked;
+        Ok(index)
+    }
+
+    /// How the rows of each link to another dataset matched, for the links
+    /// since the last aggregation, in the order of the steps.
+    pub fn links(&self) -> &[crate::linked::LinkCounts] {
+        self.edited
+            .as_ref()
+            .map_or(&self.links, |edited| edited.links())
+    }
+
+    /// Whether the linked datasets are as they were when it was made.
+    pub fn is_current(&self) -> bool {
+        self.linked.iter().all(crate::linked::Stamp::is_current)
+    }
+
+    fn prepare(workspace: &Path, revision: &Revision, settings: &TableSettings) -> Result<Self> {
         if settings.aggregate.is_none() && settings.column_edits.is_empty() {
             validate_view(revision, settings)?;
         }
@@ -1696,11 +1720,14 @@ impl ViewIndex {
             edited: None,
             aggregate_rows: None,
             time_basis: settings.time_basis,
+            links: Vec::new(),
+            linked: Vec::new(),
         };
         if let Some(stage) = &settings.aggregate {
             let plan = edited::AggregateEdits::new(&index.columns, settings, &index.fields)?;
             let rows = aggregation::execute(workspace, revision, &index.columns, stage)?;
-            let rows = plan.apply(rows)?;
+            let (rows, links) = plan.apply(rows, workspace, settings)?;
+            index.links = links;
             index.count = rows.len();
             index.aggregate_rows = Some(rows);
             return Ok(index);

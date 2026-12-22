@@ -24,7 +24,7 @@ Point it at a folder of logfiles from your loggers, or sign in to your ODK serve
 - Choose, filter and sort columns, cast types, map values from conditions, and **highlight** columns or the cells that meet a rule.
 - **Calculated columns** from expressions, checked and previewed as you type.
 - **Values over time**: running means and other running statistics over a length of time, changes between readings, cumulative sums and time integrals, along each source's timeline.
-- **Join a table** (such as households with their stove type, or sites with their coordinates) on a key column, and **match readings** from other monitors at about the same time, such as an outdoor monitor beside each indoor one.
+- **Join a table** (such as households with their stove type, or sites with their coordinates) on a key column, **link another dataset** by any columns you choose, such as household and the nearest date, and **match readings** from other monitors at about the same time, such as an outdoor monitor beside each indoor one.
 - **Aggregate** by group and time window, calendar part or **event** (each time a reading rises above a level), with means, quantiles, confidence intervals, completeness, and time-weighted means and time above a threshold.
 
 **Plot and map**

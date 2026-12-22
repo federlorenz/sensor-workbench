@@ -1,11 +1,12 @@
 # Joining and matching data
 
-Two sections of a view's left sidebar bring in data from elsewhere, beside each reading:
+Three sections of a view's left sidebar bring in data from elsewhere, beside each row:
 
 - **Join table** adds columns from a CSV file with one row per key: households with their stove type, devices with their calibration, sites with their latitude and longitude, or days with an outside temperature.
+- **Link dataset** adds columns from another saved dataset, matching rows by the columns you choose: a survey's answers beside each household's readings, or the visit before each reading.
 - **Match readings** adds another monitor's readings at about the same time as each row: an outdoor monitor's PM2.5 beside each indoor reading, or a reference instrument's beside a low-cost sensor's.
 
-Use **Join table** for facts that hold for a whole key, and **Match readings** for values that change over time.
+Use **Join table** for a small table of facts that hold for a whole key, **Link dataset** for data that has a dataset of its own, and **Match readings** for values that change over time within this dataset.
 
 ## Joining a table
 
@@ -24,6 +25,38 @@ The file is kept in the step, so the view, the dataset file and exported steps w
 - To map fixed monitors, join a table of sites (or households) with their `latitude` and `longitude`: see **Maps**.
 
 > A column that is the same for every reading of a source, such as its stove type, can also be source metadata (see **Sources and metadata**), which every view then has. A joined table belongs to one view, and suits facts kept elsewhere, such as a trial's household list.
+
+## Linking another dataset
+
+1. Choose the other dataset's `.swb` file with **Browse…**. Under **Its table**, link all its data, or the table of a view saved in it, such as one filtered or aggregated to a row per household.
+2. Under **Match rows where**, choose a column of each dataset and how they compare. **Add columns to match** adds another pair; a row must meet them all.
+3. Say what to do **If a row matches several**.
+4. Tick the columns to bring in, and change their names if you like. A name the view already has gets the dataset's name added.
+5. Press **Check matches** to count the rows that match, match nothing or match several, with examples. Then press **Link**.
+
+The other dataset's value can **equal** the row's, be **at or before** it, **at or after** it, or be the **nearest** to it. The last three need numbers, durations or datetimes, and can be limited to **within** a distance. For example:
+
+- *household* equals *household* and *visit date* is nearest to *date*, within 3 days: the visit made around each day.
+- *household* equals *household* and *changed on* is at or before *Datetime*: the changes of stove up to each reading. Take the last by *changed on* for the stove in use.
+- *from* is at or before *Datetime* and *to* is at or after it: the period each reading falls in.
+
+Text matches exactly, apart from spaces around it; a number matches text that reads as the same number (`07` and `7`). A blank matches nothing. Datetimes match as moments in time, whatever time zone each dataset shows. After an aggregation, on either side, they match as the tables show them.
+
+### When a row matches several
+
+A link expects one match for each row, and never picks one silently. Under **If a row matches several**:
+
+- **Don't link; tell me**: the link does not apply, and says which rows have several. Often the answer is another column to match by.
+- **Take the first by** or **Take the last by** a column you choose, such as the visit's date. If that column is blank or the same in the matches, the link stops rather than guess.
+- **Summarise them**: each column becomes a count, mean, median, minimum, maximum, sum or list of the matches' values.
+
+Rows without a match stay, with blanks. The section shows how many there are.
+
+### When the other dataset changes
+
+The link keeps your rule, not a copy of the data, and always shows the other dataset as it was last saved. When you save or refresh it, tables and plots that link to it are made again. If a row now matches several, the link stops and tells you.
+
+The other dataset is found from this one's folder, so keep the two together when you move or send them. Without it, the view cannot be shown until you put the file back, or undo the link.
 
 ## Matching readings from other sources
 

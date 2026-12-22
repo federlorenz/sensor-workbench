@@ -346,6 +346,31 @@ impl FigureHistory {
         &self.edits
     }
 
+    /// The links to other datasets in the parts' steps, of applied steps.
+    pub(crate) fn links(&self) -> impl Iterator<Item = &crate::linked::DatasetLink> {
+        self.edits[..self.cursor]
+            .iter()
+            .filter_map(|edit| match edit {
+                FigureEdit::Parts { parts } => Some(parts),
+                _ => None,
+            })
+            .flat_map(|parts| parts.parts())
+            .flat_map(|part| part.steps.iter().filter_map(TableEdit::link))
+    }
+
+    /// Every link to another dataset in the parts' steps, undone steps'
+    /// included.
+    pub(crate) fn links_mut(&mut self) -> impl Iterator<Item = &mut crate::linked::DatasetLink> {
+        self.edits
+            .iter_mut()
+            .filter_map(|edit| match edit {
+                FigureEdit::Parts { parts } => Some(parts),
+                _ => None,
+            })
+            .flat_map(|parts| parts.cells.iter_mut().flatten())
+            .flat_map(|part| crate::table_view::links_in(&mut part.steps))
+    }
+
     pub fn cursor(&self) -> usize {
         self.cursor
     }

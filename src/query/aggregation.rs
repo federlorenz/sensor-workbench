@@ -611,6 +611,8 @@ struct Cached {
     revision: String,
     stage: AggregateStage,
     rows: Arc<Rows>,
+    /// The linked datasets it was made from.
+    linked: Vec<crate::linked::Stamp>,
 }
 
 /// Aggregations kept for reuse, most recent first. A table and its plot read
@@ -643,16 +645,20 @@ pub(super) fn execute(
     let matches = |cached: &Cached| {
         cached.revision == revision.id && cached.workspace == workspace && cached.stage == *stage
     };
+    let current = |cached: &Cached| cached.linked.iter().all(crate::linked::Stamp::is_current);
     if let Ok(mut recent) = RECENT.lock() {
-        if let Some(position) = recent.iter().position(matches) {
+        let kept = |cached: &Cached| matches(cached) && current(cached);
+        if let Some(position) = recent.iter().position(kept) {
             let cached = recent.remove(position);
+            crate::linked::note(&cached.linked);
             let rows = Arc::clone(&cached.rows);
             recent.insert(0, cached);
             return Ok(rows);
         }
     }
     // Cancelled or failed aggregations return early and are not kept.
-    let rows = Arc::new(compute(workspace, revision, columns, stage)?);
+    let (rows, linked) = crate::linked::tracked(|| compute(workspace, revision, columns, stage))?;
+    let rows = Arc::new(rows);
     if cells(&rows) <= CACHED_CELLS {
         if let Ok(mut recent) = RECENT.lock() {
             recent.retain(|cached| !matches(cached));
@@ -663,6 +669,7 @@ pub(super) fn execute(
                     revision: revision.id.clone(),
                     stage: stage.clone(),
                     rows: Arc::clone(&rows),
+                    linked,
                 },
             );
             let mut total = 0;

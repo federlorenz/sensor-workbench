@@ -222,6 +222,13 @@ pub enum ColumnEdit {
         key: String,
         table: Box<JoinTable>,
     },
+    /// Columns brought in from another dataset, by a rule over any of the
+    /// two's columns: see [`crate::linked`]. Made from a file in the app, so
+    /// not offered to assistants.
+    #[schemars(skip)]
+    Link {
+        link: Box<crate::linked::DatasetLink>,
+    },
 }
 
 /// How a match step combines the readings it finds.
@@ -364,6 +371,8 @@ impl ColumnEdit {
             | Self::Match { target, .. } => target,
             // A join changes no column of the view: it reads its key.
             Self::Join { key, .. } => key,
+            // Nor does a link: it reads the columns it matches by.
+            Self::Link { link } => link.pairs.first().map_or("", |pair| &pair.column),
         }
     }
 
@@ -380,6 +389,11 @@ impl ColumnEdit {
             | Self::Window { .. }
             | Self::Match { .. } => vec![self.target()],
             Self::Join { table, .. } => table
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect(),
+            Self::Link { link } => link
                 .columns
                 .iter()
                 .map(|column| column.name.as_str())
@@ -412,6 +426,7 @@ impl ColumnEdit {
                 };
                 return format!("{what} {column} of other sources as {target}");
             }
+            Self::Link { link } => return link.label(),
             Self::Join { key, table } => {
                 let what = match table.columns.as_slice() {
                     [column] => column.name.clone(),
@@ -1039,6 +1054,16 @@ impl TableEdit {
         )
     }
 
+    /// The step's link to another dataset, if it is one.
+    pub(crate) fn link(&self) -> Option<&crate::linked::DatasetLink> {
+        match self {
+            Self::ColumnValues {
+                edit: ColumnEdit::Link { link },
+            } => Some(link),
+            _ => None,
+        }
+    }
+
     pub fn is_highlight(&self) -> bool {
         matches!(
             self,
@@ -1197,6 +1222,7 @@ pub enum StepSection {
     CastValues,
     WindowValues,
     JoinTable,
+    LinkDataset,
     MatchReadings,
     Aggregate,
     Filters,
@@ -1229,6 +1255,7 @@ impl StepSection {
                 ColumnEdit::Cast { .. } => Self::CastValues,
                 ColumnEdit::Window { .. } => Self::WindowValues,
                 ColumnEdit::Join { .. } => Self::JoinTable,
+                ColumnEdit::Link { .. } => Self::LinkDataset,
                 ColumnEdit::Match { .. } => Self::MatchReadings,
             },
             TableEdit::AddFilter { .. }
@@ -1296,6 +1323,18 @@ pub enum StepPlacement {
     Insert,
 }
 
+/// The links to other datasets among `edits`.
+pub(crate) fn links_in(
+    edits: &mut [TableEdit],
+) -> impl Iterator<Item = &mut crate::linked::DatasetLink> {
+    edits.iter_mut().filter_map(|edit| match edit {
+        TableEdit::ColumnValues {
+            edit: ColumnEdit::Link { link },
+        } => Some(&mut **link),
+        _ => None,
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TableHistory {
     version: u32,
@@ -1325,6 +1364,16 @@ impl Default for TableHistory {
 }
 
 impl TableHistory {
+    /// The applied steps' links to other datasets.
+    pub(crate) fn links(&self) -> impl Iterator<Item = &crate::linked::DatasetLink> {
+        self.edits[..self.cursor].iter().filter_map(TableEdit::link)
+    }
+
+    /// Every step's link to another dataset, undone steps' included.
+    pub(crate) fn links_mut(&mut self) -> impl Iterator<Item = &mut crate::linked::DatasetLink> {
+        links_in(&mut self.edits)
+    }
+
     /// The colours the view's plot gave its groups.
     pub fn series_colors(&self) -> &SeriesColors {
         &self.series_colors
