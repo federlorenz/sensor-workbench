@@ -267,6 +267,9 @@ fn answer(request: &Request, signed_out: &AtomicBool) -> (u16, Vec<u8>) {
             (200, fixture("households.csv"))
         }
         ("GET", "/v1/projects/3/forms/enrol.xml") => (200, fixture("enrol.xml")),
+        ("GET", "/v1/projects/3/forms/sample_tracking.xlsx") => {
+            (200, fixture("sample_tracking.xlsx"))
+        }
         // Its only version.
         ("GET", "/v1/projects/3/forms/sample_tracking/versions") => (
             200,
@@ -633,4 +636,19 @@ fn entity_lists_come_with_what_their_forms_ask() {
     assert_eq!(list.kinds["geometry"], FieldKind::Geopoint);
     // A server without entities, or an account that can't see them.
     assert!(session.entity_lists(9).unwrap_err().is::<Unavailable>());
+}
+
+#[test]
+fn a_forms_excel_file_comes_with_it_when_there_is_one() {
+    let central = central();
+    let session = central.server.sign_in(EMAIL, PASSWORD).unwrap();
+    let go = ScanCancellation::default();
+    let download = session
+        .download(3, "sample_tracking", &ExportQuery::default(), &go)
+        .unwrap();
+    assert_eq!(
+        download.form.workbook.unwrap().bytes(),
+        fixture("sample_tracking.xlsx")
+    );
+    assert_eq!(session.form_workbook(3, "enrol", &go).unwrap(), None);
 }

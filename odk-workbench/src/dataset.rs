@@ -11,9 +11,10 @@ use crate::{
     entities::EntityList,
     export::{prepare, Export, Imported, Options, Prepared, SUBMISSIONS},
     form::{Form, MediaKind},
+    workbook::Workbook,
 };
 use anyhow::{ensure, Context, Result};
-use sensor_workbench::{ingest::ScanCancellation, model::Document};
+use sensor_workbench::{ingest::ScanCancellation, model::Document, project};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -22,6 +23,39 @@ use std::{
 
 /// The app's slug, under which a dataset keeps its origin.
 pub const APP: &str = "odk-workbench";
+/// Under which a dataset keeps its form's Excel file, apart from its media.
+const FORM_FILE: &str = "odk-workbench-form";
+
+/// The name the file of a form's version is kept by.
+fn form_file(version: &str) -> String {
+    format!("version {version}")
+}
+
+/// The Excel file of the dataset's form that its file at `path` keeps, if it
+/// has the version the dataset was made with.
+pub fn workbook(path: &Path, origin: &Origin) -> Result<Option<Workbook>> {
+    let file = project::read_file(path, FORM_FILE, &form_file(&origin.form_version))?;
+    Ok(file.map(Workbook::new))
+}
+
+/// Keep the form's Excel file, if it is known, in the dataset at `path`, in
+/// place of another version's.
+fn keep_workbook(path: &Path, form: &Form) -> Result<()> {
+    let Some(workbook) = &form.workbook else {
+        return Ok(());
+    };
+    let name = form_file(&form.version);
+    if project::files(path, FORM_FILE)?
+        .keys()
+        .any(|kept| *kept != name)
+    {
+        project::remove_files(path, FORM_FILE)?;
+    }
+    if project::read_file(path, FORM_FILE, &name)?.as_deref() != Some(workbook.bytes()) {
+        project::write_files(path, FORM_FILE, [Ok((name, workbook.bytes().to_vec()))])?;
+    }
+    Ok(())
+}
 
 /// Where a dataset's submissions came from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,6 +102,9 @@ pub struct Origin {
     /// The columns holding media files' names, and what the files are.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub media: BTreeMap<String, MediaKind>,
+    /// The question each column holds answers to, as asked.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub questions: BTreeMap<String, String>,
 }
 
 /// The info and views an import made.
@@ -97,6 +134,7 @@ impl Origin {
             read_at: now(),
             submissions: submissions(prepared),
             media: prepared.media_columns(),
+            questions: prepared.questions(),
             generated: Generated {
                 info: imported.info.trim().to_owned(),
                 views,
@@ -182,7 +220,8 @@ pub fn save_prepared(
     }
     Origin::new(source, prepared, &imported)?.keep_in(&mut document)?;
     ensure!(!cancellation.requested(), "The import was cancelled");
-    sensor_workbench::project::save(path, &document, &imported.revision)?;
+    project::save(path, &document, &imported.revision)?;
+    keep_workbook(path, &prepared.form)?;
     Ok(imported)
 }
 
@@ -297,11 +336,12 @@ fn rebuild(
     // A stop asked for now still leaves the file as it was.
     ensure!(!cancellation.requested(), "The refresh was stopped");
     // Media kept in the dataset stay in it.
-    sensor_workbench::project::save_keeping_files(
+    project::save_keeping_files(
         path,
         &document,
         &imported.revision,
         path.is_file().then_some(path),
     )?;
+    keep_workbook(path, &prepared.form)?;
     Ok(refreshed)
 }

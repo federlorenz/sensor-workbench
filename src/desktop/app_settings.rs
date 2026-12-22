@@ -12,6 +12,10 @@ pub(super) struct AppSettings {
     /// zero to keep none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_memory_mb: Option<u64>,
+    /// Whether tables show what an app says of their columns, such as the
+    /// questions asked, under the columns' names.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub column_notes: bool,
     /// Where map backgrounds are fetched from. Kept with the app, not in
     /// datasets, as a custom address may hold a private key.
     #[serde(skip_serializing_if = "MapTileSettings::is_default")]

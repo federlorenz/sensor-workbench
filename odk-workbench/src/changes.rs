@@ -134,6 +134,7 @@ impl Downloads {
             }
         }
         let mut parsed = definition.form()?;
+        session.add_workbook(project, &mut parsed, cancellation)?;
         let (download, fetched) = match merged {
             Some(((export, fetched), removed_questions)) => {
                 if !removed_questions {

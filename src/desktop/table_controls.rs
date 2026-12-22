@@ -1427,6 +1427,13 @@ impl Desktop {
         if basis != settings.time_basis {
             action = Some(Action::Edit(TableEdit::TimeBasis { basis }));
         }
+        if let Some((label, _)) = &self.column_notes {
+            let notes = &mut self.app_settings.column_notes;
+            if ui.checkbox(notes, label).changed() {
+                // Kept for next time; at worst it isn't.
+                let _ = self.app_settings.save();
+            }
+        }
         // What each section holds: how many of the applied steps it made,
         // the columns shown of those there are, and the steps applied.
         let mut steps = std::collections::HashMap::<Section, usize>::new();

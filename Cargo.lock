@@ -2767,6 +2767,7 @@ dependencies = [
  "chrono-tz",
  "csv",
  "eframe",
+ "egui_extras",
  "image",
  "open",
  "quick-xml 0.42.0",

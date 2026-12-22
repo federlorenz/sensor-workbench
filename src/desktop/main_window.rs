@@ -289,6 +289,12 @@ impl Desktop {
                     ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, false));
                 } else if self.tab == Tab::Coverage {
                     ui.add_enabled_ui(!modal_open, |ui| self.coverage_sidebar(ui));
+                } else if let Tab::Extension(index) = self.tab {
+                    ui.add_enabled_ui(!modal_open, |ui| {
+                        self.with_extension(ctx, |extension, workbench| {
+                            extension.sidebar(index, ui, workbench)
+                        })
+                    });
                 }
                 false
             },
