@@ -994,6 +994,9 @@ pub struct ImportPlan {
     pub sensor_type: String,
     /// Metadata tags given to every source.
     pub tags: Vec<(String, String)>,
+    /// Name the columns in the dataset without the sensor type before them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unprefixed: bool,
 }
 
 /// Split `PM2.5 (µg/m³)` or `Temp [C]` into a name and a unit.
@@ -1098,6 +1101,7 @@ pub fn suggest(inspection: &Inspection) -> ImportPlan {
         source_time_zone: None,
         sensor_type: inspection.file.stem(),
         tags: Vec::new(),
+        unprefixed: false,
     }
 }
 
@@ -1889,6 +1893,7 @@ pub fn import(
                     ..CsvLayout::default()
                 },
                 sums_export: None,
+                unprefixed: plan.unprefixed,
             };
             (kind, schema)
         })

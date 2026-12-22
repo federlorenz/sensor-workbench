@@ -515,9 +515,30 @@ pub fn order_columns(workspace: &Path, current: &Revision, order: &[String]) -> 
         .chain(after)
         .map(|(_, field)| field)
         .collect();
+    columns_revision(workspace, current, columns, &("order_columns", order))
+}
+
+/// Leave the columns named in `hidden` out of views until chosen, in place
+/// of the ones left out before: for built-in columns, such as a source's
+/// `start` and `end`, that mean nothing for a dataset's kind of data. They
+/// stay in the dataset, and views that name them still show them.
+pub fn hide_columns(workspace: &Path, current: &Revision, hidden: &[String]) -> Result<Revision> {
+    let mut columns = DatasetColumns::new(current);
+    columns.hidden = hidden.iter().cloned().collect();
+    columns_revision(workspace, current, columns, &("hide_columns", hidden))
+}
+
+/// `current` with `columns` as its column list, kept in the catalog under
+/// an ID from `edit`.
+fn columns_revision(
+    workspace: &Path,
+    current: &Revision,
+    columns: DatasetColumns,
+    edit: &impl Serialize,
+) -> Result<Revision> {
     let mut revision = current.clone();
     revision.columns = Some(columns);
-    revision.id = digest(&("order_columns", &current.id, order))?;
+    revision.id = digest(&(edit, &current.id))?;
     catalog(workspace)?.execute(
         "INSERT OR IGNORE INTO revisions (id, payload) VALUES (?1, ?2)",
         params![revision.id, serde_json::to_string(&revision)?],

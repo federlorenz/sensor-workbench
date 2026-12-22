@@ -1364,7 +1364,12 @@ fn view_columns_with_schema(
         }
     }
     append_derived_fields(&mut available, settings);
-    let defaults = available.clone();
+    // The dataset's hidden columns stay available to choose.
+    let defaults: Vec<_> = available
+        .iter()
+        .filter(|name| !columns.hidden.contains(*name))
+        .cloned()
+        .collect();
     if revision.has_local_time() {
         available.push("timestamp_utc".into());
     }
