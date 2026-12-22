@@ -20,7 +20,9 @@ use sensor_workbench::{
         ScanCancellation,
     },
     model::{Revision, IDENTIFIER},
-    plot_view::{BarStatistic, PlotComponents, PlotEdit, PlotGeneral, PlotType},
+    plot_view::{
+        BarStatistic, PlotAxes, PlotComponents, PlotEdit, PlotGeneral, PlotLegend, PlotType,
+    },
     table_view::{
         Aggregation, ColumnCast, ColumnEdit, ColumnKind, OwnedFilter, Sort, Statistic, TableEdit,
         TableHistory, TableLayout, TimeBasis, TimeBin, TimeUnit, WINDOW_START,
@@ -990,6 +992,7 @@ impl Prepared {
                 threshold: None,
                 time_basis: TimeBasis::SourceLocal,
                 confidence: Aggregation::DEFAULT_CONFIDENCE,
+                empty_windows: daily,
             },
         };
         let plot = |plot_type: PlotType, x: &str, y: &str| TableEdit::Plot {
@@ -999,6 +1002,26 @@ impl Prepared {
                     x: vec![x.into()],
                     y: vec![y.into()],
                     ..PlotGeneral::default()
+                },
+            },
+        };
+        // Plain axis titles, counts from zero.
+        let titled = |x: &str| TableEdit::Plot {
+            edit: PlotEdit::Axes {
+                settings: PlotAxes {
+                    x_title: x.into(),
+                    y_title: "Submissions".into(),
+                    y_min: "0".into(),
+                    ..PlotAxes::default()
+                },
+            },
+        };
+        // One series needs no legend.
+        let no_legend = || TableEdit::Plot {
+            edit: PlotEdit::Legend {
+                settings: PlotLegend {
+                    show: false,
+                    ..PlotLegend::default()
                 },
             },
         };
@@ -1026,6 +1049,8 @@ impl Prepared {
                     counted(Vec::new(), true),
                     // Bars need text categories, so days are a line.
                     plot(PlotType::Line, WINDOW_START, &count),
+                    titled("Day"),
+                    no_legend(),
                     info("How many submissions each day, by the rows' time."),
                 ],
             ]
@@ -1039,6 +1064,7 @@ impl Prepared {
                     vec![
                         counted(vec![submitter.clone()], true),
                         plot(PlotType::Line, WINDOW_START, &count),
+                        titled("Day"),
                         TableEdit::Plot {
                             edit: PlotEdit::Grouping {
                                 columns: [submitter.clone()].into(),
@@ -1057,6 +1083,8 @@ impl Prepared {
                         counted(vec![submitter.clone()], false),
                         largest_first(),
                         plot(PlotType::Bar, &submitter, &count),
+                        titled("Submitter"),
+                        no_legend(),
                         bars_of_sums(),
                         info("How many submissions each submitter made in all."),
                     ],
@@ -1073,6 +1101,8 @@ impl Prepared {
                         counted(vec![review.clone()], false),
                         largest_first(),
                         plot(PlotType::Bar, &review, &count),
+                        titled("Review state"),
+                        no_legend(),
                         bars_of_sums(),
                         info(
                             "How many submissions are in each review state. Those not \

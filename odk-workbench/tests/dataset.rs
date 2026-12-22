@@ -112,11 +112,15 @@ fn fieldwork_views_count_submissions() {
         .any(|view| view == "Submissions by review state"));
     assert!(!names.iter().any(|view| view == "Submission locations"));
 
+    // Submissions came on 2, 4 and 9 March: the days between count zero.
     let daily = view_rows(&path, "Submissions per day");
-    assert_eq!(daily.1.len(), 3);
-    for row in 0..3 {
-        assert_eq!(cell(&daily, row, "submissions_sum"), &Value::Number(1.0));
-    }
+    let counts: Vec<_> = (0..daily.1.len())
+        .map(|row| cell(&daily, row, "submissions_sum").clone())
+        .collect();
+    assert_eq!(
+        counts,
+        [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0].map(Value::Number)
+    );
 
     let submitters = view_rows(&path, "Submissions by submitter");
     let counts: Vec<_> = (0..2)
@@ -223,7 +227,8 @@ fn a_refresh_keeps_the_views_changed_since() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("refresh.swb");
     save(&form, &earlier(&export), &path);
-    assert_eq!(view_rows(&path, "Submissions per day").1.len(), 2);
+    // 2 to 4 March.
+    assert_eq!(view_rows(&path, "Submissions per day").1.len(), 3);
 
     // Change one view made at import, delete another, and add one.
     let (mut document, revision, _workspace) = project::open(&path).unwrap();
@@ -276,7 +281,8 @@ fn a_refresh_keeps_the_views_changed_since() {
     assert!(!names
         .iter()
         .any(|view| view == "Sampler locations (sampler)"));
-    assert_eq!(view_rows(&path, "Submissions per day").1.len(), 3);
+    // 2 to 9 March.
+    assert_eq!(view_rows(&path, "Submissions per day").1.len(), 8);
     assert_eq!(view_rows(&path, "My view").1.len(), 3);
     let (document, _, _workspace) = project::open(&path).unwrap();
     assert_eq!(

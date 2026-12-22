@@ -51,6 +51,7 @@ fn main() -> Result<()> {
                 completeness: None,
                 events: None,
                 threshold: None,
+                empty_windows: false,
             },
         })?,
         _ => bail!("{usage}"),
