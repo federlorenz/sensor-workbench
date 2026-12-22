@@ -370,6 +370,7 @@ pub(super) fn read(xml: &str) -> Result<Form> {
             labels,
             choice_list,
             media,
+            removed: None,
         });
     });
     // Choice lists in secondary instances, with labels written in them or

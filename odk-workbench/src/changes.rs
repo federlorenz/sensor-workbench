@@ -12,9 +12,10 @@
 //! Submissions decrypted with a passphrase are never kept, so an encrypted
 //! form is downloaded in full.
 use crate::{
-    central::{Download, ExportQuery, Session, SessionEnded, Stopped, SubmissionSummary},
+    central::{
+        Definition, Download, ExportQuery, Session, SessionEnded, Stopped, SubmissionSummary,
+    },
     export::{Export, ExportTable},
-    form::Form,
     media::{safe_part, write_whole},
 };
 use anyhow::{ensure, Context, Result};
@@ -27,7 +28,7 @@ use std::{
 };
 
 /// The kept file's layout; another is ignored.
-const LAYOUT: u32 = 1;
+const LAYOUT: u32 = 2;
 /// The most submissions still waiting for media files that are asked about
 /// one by one: with more, everything is downloaded.
 const MOST_WAITING: usize = 25;
@@ -55,8 +56,10 @@ pub struct Downloads {
 #[derive(Serialize, Deserialize)]
 struct Kept {
     layout: u32,
-    /// The form's definition, as it was.
-    form: String,
+    /// The form's definition and its earlier versions', as they were.
+    definition: Definition,
+    /// Whether the answers to questions taken out of the form are there.
+    removed_questions: bool,
     /// The submissions as the server listed them just before.
     listed: Vec<SubmissionSummary>,
     form_id: String,
@@ -108,8 +111,9 @@ impl Downloads {
             return Ok((download, Fetched::Everything));
         }
         let path = self.path(session, project, form);
-        let xml = session.form_xml(project, form)?;
-        let definition = Form::from_xform(&xml).context("Could not read the form's definition")?;
+        let kept = self.read(&path);
+        let known = kept.as_ref().map_or(&[][..], |kept| &kept.definition.older);
+        let definition = session.definition(project, form, known, cancellation)?;
         // Listed before the export: what arrives between the two is in the
         // export, and new again next time.
         let listed = match session.submissions(project, form, cancellation) {
@@ -118,42 +122,48 @@ impl Downloads {
             Err(_) => None,
         };
         let mut merged = None;
-        if let (Some(kept), Some(listed)) = (self.read(&path), &listed) {
-            if kept.form == xml {
+        if let (Some(kept), Some(listed)) = (kept, &listed) {
+            if kept.definition == definition {
+                let removed_questions = kept.removed_questions;
                 merged = match merge(session, project, form, kept, listed, cancellation) {
-                    Ok(merged) => merged,
+                    Ok(merged) => merged.map(|merged| (merged, removed_questions)),
                     Err(error) if ends(&error) => return Err(error),
                     // Whatever didn't fit, a full download puts right.
                     Err(_) => None,
                 };
             }
         }
-        let (export, fetched) = match merged {
-            Some(merged) => merged,
+        let mut parsed = definition.form()?;
+        let (download, fetched) = match merged {
+            Some(((export, fetched), removed_questions)) => {
+                if !removed_questions {
+                    parsed.older = Vec::new();
+                }
+                let download = Download {
+                    form: parsed,
+                    export,
+                };
+                (download, fetched)
+            }
             None => {
-                let zip = session.submissions_zip(project, form, query, cancellation)?;
-                let export =
-                    Export::from_zip(&zip).context("Could not read the submissions' export")?;
-                (export, Fetched::Everything)
+                let download = session.export_of(project, form, parsed, query, cancellation)?;
+                (download, Fetched::Everything)
             }
         };
         if let Some(listed) = listed {
             let kept = Kept {
                 layout: LAYOUT,
-                form: xml,
+                definition,
+                removed_questions: !download.form.older.is_empty(),
                 listed,
-                form_id: export.form_id.clone(),
-                tables: export.tables.clone(),
+                form_id: download.export.form_id.clone(),
+                tables: download.export.tables.clone(),
             };
             // Without it the next download is a full one, no worse.
             if self.keep(&path, &kept).is_err() {
                 let _ = std::fs::remove_file(&path);
             }
         }
-        let download = Download {
-            form: definition,
-            export,
-        };
         Ok((download, fetched))
     }
 }
@@ -232,6 +242,7 @@ fn merge(
         }
         let query = ExportQuery {
             filter: Some(filter.join(" or ")),
+            deleted_fields: kept.removed_questions,
             ..ExportQuery::default()
         };
         let zip = session.submissions_zip(project, form, &query, cancellation)?;

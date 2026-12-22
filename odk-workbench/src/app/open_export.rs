@@ -8,6 +8,7 @@ use odk_workbench::{
     dataset::{self, Origin, Source},
     export::{self, Export, Options, TimeColumn},
     form::Form,
+    versions,
 };
 use sensor_workbench::{desktop::Workbench, ingest::ScanCancellation, model::Document};
 use std::{
@@ -48,6 +49,8 @@ struct Inputs {
     form: Form,
     export: Export,
     times: Vec<TimeColumn>,
+    /// Questions taken out of the form that hold answers.
+    removed: Vec<String>,
     /// What the dataset will hold, for the window to say.
     summary: String,
 }
@@ -401,6 +404,28 @@ impl OpenExport {
                                         "Off, choices show the values recorded, such as 1 or 2.",
                                     );
                                     ui.end_row();
+                                    if !inputs.removed.is_empty() {
+                                        ui.label("Removed questions");
+                                        ui.checkbox(
+                                            &mut self.options.removed_questions,
+                                            format!(
+                                                "Include answers to {}",
+                                                match inputs.removed.as_slice() {
+                                                    [one] => one.clone(),
+                                                    all => format!("{} questions", all.len()),
+                                                }
+                                            ),
+                                        )
+                                        .on_hover_text(
+                                            format!(
+                                                "Questions in earlier versions of the form, no \
+                                             longer asked: {}. Choices since removed show their \
+                                             labels too.",
+                                                inputs.removed.join(", ")
+                                            ),
+                                        );
+                                        ui.end_row();
+                                    }
                                     if inputs.form.languages.len() > 1 {
                                         ui.label("Language");
                                         egui::ComboBox::from_id_salt("odk_language")
@@ -534,7 +559,9 @@ fn inputs(form: Form, export: Export) -> anyhow::Result<Inputs> {
         ));
     }
     let times = export::time_columns(&form, &export);
+    let removed = versions::removed_questions(&form, &export);
     Ok(Inputs {
+        removed,
         form,
         export,
         times,
