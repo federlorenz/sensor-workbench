@@ -3,6 +3,7 @@
 //! Open export…** opens an export downloaded before. Either way the form and
 //! its submissions are saved as a dataset that opens in the workbench.
 mod edit;
+mod form_view;
 mod media_store;
 mod open_export;
 mod passphrase;
@@ -13,6 +14,7 @@ mod viewer;
 
 use edit::{AddWindow, EditWindow, Shown};
 use eframe::egui;
+use form_view::FormView;
 use media_store::{Goal, MediaDownload, RemoveFromDataset, Rows, StoreWindow};
 use odk_workbench::{
     central::Session,
@@ -62,6 +64,8 @@ struct Odk {
     add: Option<AddWindow>,
     /// The revision whose media columns are the workbench's links.
     links_for: Option<String>,
+    /// The open dataset's form, for the Form tab; none without a form.
+    form: Option<FormView>,
     /// Whether the Server tab has been shown at start.
     started: bool,
 }
@@ -214,6 +218,27 @@ impl Odk {
             .unwrap_or_default();
         workbench.set_link_columns(columns);
         self.links_for = revision;
+        let origin = workbench.document().and_then(Origin::of);
+        workbench.set_column_notes(
+            origin
+                .as_ref()
+                .filter(|origin| !origin.questions.is_empty())
+                .map(|origin| ("Show questions".to_owned(), origin.questions.clone())),
+        );
+        self.form = origin
+            .filter(|origin| !matches!(origin.source, Source::Entities { .. }))
+            .map(|origin| {
+                let session = self.form_session(&origin);
+                FormView::new(origin, workbench.dataset_path(), session)
+            });
+    }
+
+    /// The session on the server `origin` says, if signed in to it.
+    fn form_session(&self, origin: &Origin) -> Option<Session> {
+        match &origin.source {
+            Source::Server { url, .. } => self.server.session_for(url),
+            _ => None,
+        }
     }
 
     /// Open the clicked media cells in the viewer.
@@ -397,11 +422,30 @@ impl Extension for Odk {
     }
 
     fn tabs(&self) -> Vec<String> {
-        vec!["Server".into()]
+        let mut tabs = vec!["Server".to_owned()];
+        if self.form.is_some() {
+            tabs.push("Form".into());
+        }
+        tabs
     }
 
-    fn tab(&mut self, _tab: usize, ui: &mut egui::Ui, workbench: &mut Workbench<'_>) {
-        self.server.show(ui, workbench);
+    fn tab(&mut self, tab: usize, ui: &mut egui::Ui, workbench: &mut Workbench<'_>) {
+        if tab == SERVER_TAB {
+            self.server.show(ui, workbench);
+            return;
+        }
+        let origin = workbench.document().and_then(Origin::of);
+        let session = origin.and_then(|origin| self.form_session(&origin));
+        if let Some(form) = &mut self.form {
+            form.retry(session);
+            form.show(ui);
+        }
+    }
+
+    fn sidebar(&mut self, tab: usize, ui: &mut egui::Ui, _workbench: &mut Workbench<'_>) {
+        if let Some(form) = self.form.as_mut().filter(|_| tab != SERVER_TAB) {
+            form.sidebar(ui);
+        }
     }
 
     fn windows(&mut self, ctx: &egui::Context, workbench: &mut Workbench<'_>) {

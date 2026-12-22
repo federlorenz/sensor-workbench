@@ -6,7 +6,7 @@
 //! the password is sent once and kept nowhere. Everything a session does is a
 //! read. Changes to the server are requests of their own, kept apart, which
 //! [`crate::edits`] makes after showing what they will do.
-use crate::{entities::EntityList, export::Export, form::Form};
+use crate::{entities::EntityList, export::Export, form::Form, workbook::Workbook};
 use anyhow::{bail, ensure, Context, Result};
 use sensor_workbench::ingest::ScanCancellation;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -442,6 +442,47 @@ impl Session {
         String::from_utf8(bytes).context("The form's definition is not UTF-8 text")
     }
 
+    /// The Excel file a form's published version was made from; none for a
+    /// form that wasn't.
+    pub fn form_workbook(
+        &self,
+        project: u64,
+        form: &str,
+        cancellation: &ScanCancellation,
+    ) -> Result<Option<Workbook>> {
+        // Central keeps the file under the extension it came with.
+        for extension in ["xlsx", "xls"] {
+            let path = format!("/v1/projects/{project}/forms/{}.{extension}", segment(form));
+            match self.get_bytes(&path, &[], JSON_LIMIT, cancellation) {
+                Ok(bytes) => {
+                    let workbook = Workbook::new(bytes);
+                    if workbook.sheets().is_ok() {
+                        return Ok(Some(workbook));
+                    }
+                }
+                Err(error) if error.is::<Unavailable>() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Give `form` its Excel file. Without it the form is as good, so only
+    /// a stop or an ended session is an error.
+    pub(crate) fn add_workbook(
+        &self,
+        project: u64,
+        form: &mut Form,
+        cancellation: &ScanCancellation,
+    ) -> Result<()> {
+        match self.form_workbook(project, &form.id, cancellation) {
+            Ok(workbook) => form.workbook = workbook,
+            Err(error) if error.is::<Stopped>() || error.is::<SessionEnded>() => return Err(error),
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
     /// A form's published versions, the current one among them.
     pub fn form_versions(&self, project: u64, form: &str) -> Result<Vec<FormVersion>> {
         self.get_json(
@@ -804,7 +845,9 @@ impl Session {
         cancellation: &ScanCancellation,
     ) -> Result<Download> {
         let definition = self.definition(project, form, &[], cancellation)?;
-        self.export_of(project, form, definition.form()?, query, cancellation)
+        let mut definition = definition.form()?;
+        self.add_workbook(project, &mut definition, cancellation)?;
+        self.export_of(project, form, definition, query, cancellation)
     }
 
     /// The submissions of `definition`, with the answers to questions taken

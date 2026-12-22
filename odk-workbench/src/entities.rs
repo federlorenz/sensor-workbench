@@ -155,6 +155,7 @@ impl EntityList {
                     kind,
                     time: index == created,
                     label: None,
+                    question: None,
                     from_parent: false,
                     // The server's columns come last, but for the ID.
                     place: (!is_server(header) || header == "__id").then_some(index),

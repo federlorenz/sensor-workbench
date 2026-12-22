@@ -292,6 +292,8 @@ pub struct PreparedColumn {
     pub time: bool,
     /// The question it answers, with its choices, for the dataset's info.
     pub label: Option<String>,
+    /// The question alone, as asked, to show under the column's name.
+    pub question: Option<String>,
     /// Whether it is copied from the parent table.
     pub from_parent: bool,
     /// Its question's place among the form's fields (a repeat's count
@@ -552,11 +554,24 @@ fn prepare_table(
             Some(Source::Field(field)) => field.media,
             _ => None,
         };
+        // As asked: a choice's column adds the choice, a location's the part.
+        let asked = |of: Option<&str>| {
+            let field = match source? {
+                Source::Field(field) | Source::GeoPart(field, _) => field,
+            };
+            let label = label_in(&field.labels, language)?;
+            let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+            Some(match of {
+                Some(of) => format!("{label}: {of}"),
+                None => label,
+            })
+        };
         let column = |name: String, kind, label| PreparedColumn {
             name,
             kind,
             time,
             label,
+            question: asked(None),
             from_parent: false,
             place,
             media,
@@ -593,11 +608,14 @@ fn prepare_table(
                         let text = label_in(&choice.labels, language).unwrap_or(&choice.name);
                         add(
                             &mut columns,
-                            column(
-                                format!("{}_{}", name_of(field), choice.name),
-                                ColumnType::Boolean,
-                                Some(format!("{}: {text}", field.name())),
-                            ),
+                            PreparedColumn {
+                                question: asked(Some(text)),
+                                ..column(
+                                    format!("{}_{}", name_of(field), choice.name),
+                                    ColumnType::Boolean,
+                                    Some(format!("{}: {text}", field.name())),
+                                )
+                            },
                         );
                     }
                     Plan::Choices(field)
@@ -606,11 +624,14 @@ fn prepare_table(
                     for part in GEO_PARTS {
                         add(
                             &mut columns,
-                            column(
-                                format!("{}_{}", name_of(field), part.to_lowercase()),
-                                ColumnType::Number,
-                                Some(format!("{}: {}", field.name(), part.to_lowercase())),
-                            ),
+                            PreparedColumn {
+                                question: asked(Some(&part.to_lowercase())),
+                                ..column(
+                                    format!("{}_{}", name_of(field), part.to_lowercase()),
+                                    ColumnType::Number,
+                                    Some(format!("{}: {}", field.name(), part.to_lowercase())),
+                                )
+                            },
                         );
                     }
                     Plan::Geopoint
@@ -632,15 +653,18 @@ fn prepare_table(
             Some(Source::GeoPart(field, part)) => {
                 add(
                     &mut columns,
-                    column(
-                        format!("{}_{}", name_of(field), GEO_PARTS[part].to_lowercase()),
-                        ColumnType::Number,
-                        Some(format!(
-                            "{}: {}",
-                            field.name(),
-                            GEO_PARTS[part].to_lowercase()
-                        )),
-                    ),
+                    PreparedColumn {
+                        question: asked(Some(&GEO_PARTS[part].to_lowercase())),
+                        ..column(
+                            format!("{}_{}", name_of(field), GEO_PARTS[part].to_lowercase()),
+                            ColumnType::Number,
+                            Some(format!(
+                                "{}: {}",
+                                field.name(),
+                                GEO_PARTS[part].to_lowercase()
+                            )),
+                        )
+                    },
                 );
                 Plan::Copy
             }
@@ -928,6 +952,37 @@ impl Prepared {
             views: self.views(&revision),
             revision,
         })
+    }
+
+    /// What each column's question asks, by the column's name. Two tables'
+    /// questions of one name share a column, and both are given.
+    pub fn questions(&self) -> BTreeMap<String, String> {
+        let mut questions: BTreeMap<String, String> = BTreeMap::new();
+        let own = self
+            .tables
+            .iter()
+            .flat_map(|table| &table.columns)
+            .filter(|column| !column.from_parent);
+        for column in own {
+            let Some(question) = &column.question else {
+                continue;
+            };
+            // The time's column is the table's timestamp.
+            let name = if column.time {
+                "timestamp"
+            } else {
+                &column.name
+            };
+            questions
+                .entry(name.to_owned())
+                .and_modify(|known| {
+                    if !known.split(" / ").any(|known| known == question) {
+                        known.push_str(&format!(" / {question}"));
+                    }
+                })
+                .or_insert_with(|| question.clone());
+        }
+        questions
     }
 
     /// The columns that hold media files' names, with what the files are.

@@ -13,3 +13,4 @@ pub mod export;
 pub mod form;
 pub mod media;
 pub mod versions;
+pub mod workbook;

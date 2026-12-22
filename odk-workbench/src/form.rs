@@ -2,11 +2,13 @@
 //! choices, and the groups and repeats they sit in. Read from the XForm
 //! XML that ODK Central serves for every form ([`Form::from_xform`]), or from
 //! the XLSForm it was written in ([`Form::from_xlsform`]).
+use crate::workbook::Workbook;
 use anyhow::{bail, Context, Result};
 use std::{collections::BTreeMap, path::Path};
 
 mod xform;
 mod xlsform;
+pub(crate) use xlsform::text as cell_text;
 
 /// A form: its fields in order, depth first, and its choice lists.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -25,6 +27,8 @@ pub struct Form {
     pub choices: BTreeMap<String, Vec<Choice>>,
     /// The form's earlier versions, the latest first, when they are known.
     pub older: Vec<Form>,
+    /// The Excel file it was written in, when that is known.
+    pub workbook: Option<Workbook>,
 }
 
 /// A question, group or repeat.
@@ -166,7 +170,10 @@ impl Form {
                 Self::from_xform(&xml).with_context(|| format!("Reading {}", path.display()))
             }
             "xlsx" | "xls" => {
-                Self::from_xlsform(path).with_context(|| format!("Reading {}", path.display()))
+                let mut form = Self::from_xlsform(path)
+                    .with_context(|| format!("Reading {}", path.display()))?;
+                form.workbook = Some(Workbook::new(std::fs::read(path)?));
+                Ok(form)
             }
             _ => bail!(
                 "{} is not a form definition: choose the form's XML (.xml) or XLSForm (.xlsx)",

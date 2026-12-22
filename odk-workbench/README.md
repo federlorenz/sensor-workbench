@@ -102,6 +102,12 @@ A new version of a form can take questions or choices out. Answers given before 
 
 An export opened from files has one form definition, so removed questions in it, if you chose to export them, are kept as text.
 
+## See the form, and its questions in tables
+
+**The form.** While a form's dataset is open, the **Form** tab shows the Excel file (XLSForm) the form was written in. The left sidebar lists its sheets, such as `survey`, `choices` and `settings`. It is to read only; **Save a copy…** saves the file to change elsewhere. The file is kept in the dataset, so it shows without the server. Datasets made before this show it while you are signed in to their server, and keep it once refreshed. A form that wasn't made from an Excel file has none to show.
+
+**The questions.** In a Full or Simplified view, tick **Show questions** at the top of the left sidebar. A row under the columns' names then shows the question each column answers, in the dataset's language: up to three lines, and all of it when you point at it. A choice's column adds the choice. Columns that answer no question, such as `KEY`, stay blank. The setting applies to every table and is remembered. Refresh a dataset made before this once to have its questions.
+
 ## Photos and other media
 
 A form's photo, audio, video and file questions hold their files' names. In a table, those names are links: click one to open the file in a viewer window.
