@@ -2,6 +2,7 @@
 //! **Server** tab signs in to ODK Central and opens its forms, and **ODK →
 //! Open export…** opens an export downloaded before. Either way the form and
 //! its submissions are saved as a dataset that opens in the workbench.
+mod edit;
 mod media_store;
 mod open_export;
 mod passphrase;
@@ -10,10 +11,13 @@ mod refresh;
 mod server;
 mod viewer;
 
+use edit::{AddWindow, EditWindow, Shown};
 use eframe::egui;
 use media_store::{Goal, MediaDownload, RemoveFromDataset, Rows, StoreWindow};
 use odk_workbench::{
+    central::Session,
     dataset::{Origin, Source},
+    edits::Place,
     media::MediaStore,
 };
 use open_export::OpenExport;
@@ -54,6 +58,8 @@ struct Odk {
     media_download: Option<MediaDownload>,
     store_window: Option<StoreWindow>,
     remove_media: Option<RemoveFromDataset>,
+    edit: Option<EditWindow>,
+    add: Option<AddWindow>,
     /// The revision whose media columns are the workbench's links.
     links_for: Option<String>,
     /// Whether the Server tab has been shown at start.
@@ -69,6 +75,97 @@ fn media_store() -> MediaStore {
 }
 
 impl Odk {
+    /// The open dataset's place on its server, with a session that may
+    /// change it.
+    fn place_to_change(&self, workbench: &Workbench<'_>) -> Option<(Session, Place, bool)> {
+        let (url, project, holds) = refresh::server_origin(workbench)?;
+        let session = self.server.session_to_change(&url)?;
+        let (name, list) = match holds {
+            Holds::Form(form) => (form, false),
+            Holds::List(list) => (list, true),
+        };
+        Some((session, Place { project, name }, list))
+    }
+
+    /// Offer changes in the tables' right-click menu, and open the window
+    /// for a row chosen there.
+    fn row_actions(&mut self, workbench: &mut Workbench<'_>) {
+        let place = self.place_to_change(workbench);
+        workbench.set_row_actions(match place {
+            Some(_) => vec!["Change on the server…".into()],
+            None => Vec::new(),
+        });
+        let chosen = workbench.take_row_actions().pop();
+        if let (Some(row), Some((session, place, list)), None) = (chosen, place, &self.edit) {
+            self.edit = Some(EditWindow::change(
+                session,
+                place,
+                list,
+                row.table,
+                Some((row.row, row.column)),
+            ));
+        }
+    }
+
+    fn change_menu(&mut self, ui: &mut egui::Ui, workbench: &mut Workbench<'_>) {
+        let from_server = refresh::server_origin(workbench).is_some();
+        let place = self.place_to_change(workbench);
+        let why_not = if from_server {
+            "Sign in to the dataset's server, and tick Allow changes in the Server tab"
+        } else {
+            "For a dataset opened from a server"
+        };
+        let idle = self.edit.is_none() && self.add.is_none() && !workbench.busy();
+        let table = workbench.shown_table();
+        if ui
+            .add_enabled(
+                place.is_some() && idle && table.is_some(),
+                egui::Button::new("Change these rows on the server…"),
+            )
+            .on_hover_text(
+                "Review, comment on, edit or delete every row of the table shown. For one row, \
+                 right-click it",
+            )
+            .on_disabled_hover_text(if place.is_some() {
+                "Show a table first"
+            } else {
+                why_not
+            })
+            .clicked()
+        {
+            if let (Some((session, place, list)), Some(table)) = (place.clone(), table) {
+                self.edit = Some(EditWindow::change(session, place, list, table, None));
+            }
+            ui.close_menu();
+        }
+        let is_list = place.as_ref().is_some_and(|(_, _, list)| *list);
+        if is_list
+            && ui
+                .add_enabled(idle, egui::Button::new("Add entities…"))
+                .on_hover_text("Add an entity to the list, or many from a CSV file")
+                .clicked()
+        {
+            if let Some((session, place, _)) = place.clone() {
+                self.add = Some(AddWindow::new(session, place));
+            }
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                place.is_some() && idle,
+                egui::Button::new("Restore deleted…"),
+            )
+            .on_hover_text("What was deleted on the server in the last 30 days, to put back")
+            .on_disabled_hover_text(why_not)
+            .clicked()
+        {
+            if let Some((session, place, list)) = place {
+                self.edit = Some(EditWindow::restore(session, place, list));
+            }
+            ui.close_menu();
+        }
+    }
+
     /// Show the open dataset's media columns as links.
     /// Get the open dataset's media to `goal`; `quiet` shows a window only
     /// if that adds files or fails.
@@ -212,6 +309,8 @@ impl Extension for Odk {
                 ui.close_menu();
             }
             ui.separator();
+            self.change_menu(ui, workbench);
+            ui.separator();
             let origin = workbench.document().and_then(Origin::of);
             let has_media = origin
                 .as_ref()
@@ -323,6 +422,23 @@ impl Extension for Odk {
         }
         self.update_links(workbench);
         self.open_links(workbench);
+        self.row_actions(workbench);
+        let mut shown = Shown::Open;
+        if let Some(edit) = &mut self.edit {
+            shown = edit.show(ctx);
+            if !matches!(shown, Shown::Open) {
+                self.edit = None;
+            }
+        }
+        if let Some(add) = &mut self.add {
+            shown = add.show(ctx);
+            if !matches!(shown, Shown::Open) {
+                self.add = None;
+            }
+        }
+        if matches!(shown, Shown::Refresh) && self.refresh.is_none() && !workbench.busy() {
+            self.refresh = Refresh::start(workbench, &mut self.server);
+        }
         if let Some(viewer) = &mut self.viewer {
             let session = workbench
                 .document()

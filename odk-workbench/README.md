@@ -66,7 +66,29 @@ A project's entity lists, such as households or samplers shared between forms, a
 - The server keeps every property as text. A property is read as a number, date or location when the forms that fill the list ask for one, and every value is one. Other properties, such as IDs, stay text.
 - The dataset has a view of the list, and a map if its entities have locations.
 - **ODK → Refresh from server** downloads the list again and keeps your views, as for a form.
-- Lists are only read: nothing is changed on the server. Only each entity's current values are included, not its earlier versions.
+- Only each entity's current values are included, not its earlier versions.
+
+## Changing the server
+
+ODK Workbench only reads from the server until you tick **Allow changes** in the Server tab. That lasts until you sign out or close the app. What you can change also depends on your role in the project.
+
+Open the form or list as a dataset, then right-click a row of a table and choose **Change on the server…**. To change many rows, filter a view to those rows and choose **ODK → Change these rows on the server…**, up to 1,000 submissions or entities at a time.
+
+| For submissions | For entities |
+| --- | --- |
+| Set the review state: approved, has issues or rejected | Change a property |
+| Add a comment | Change the label |
+| Change an answer | Delete |
+| Delete | **ODK → Add entities…**: one, or many from a CSV file |
+
+- **You see every change before it is sent:** each row as it is on the server now, and what it becomes. Untick any you don't want. Nothing is sent until you press the button that names the server.
+- **Someone else's change isn't overwritten.** If an answer or entity changed after you looked, the server refuses yours, and the window says so. Look again to redo it. Review states and comments have no such check: the last one stands.
+- **Changing an answer** changes only that answer. Questions calculated from it, or shown because of it, are not worked out again; edit the submission on the server's website for that. The new answer must suit the question's type and choices. Photos, recordings, files, lines and areas can't be changed here, nor answers in encrypted submissions.
+- **Deleted** submissions and entities can be put back for 30 days, with **ODK → Restore deleted…**.
+- **If the connection drops** while a change is being sent, it may or may not have been made. The app says so, sends no more, and doesn't try again: refresh to see.
+- **The tables show the changes** once the dataset is refreshed.
+
+Try it first on a test project with a copy of a form, especially before changing many rows.
 
 ## Questions removed from a form
 
