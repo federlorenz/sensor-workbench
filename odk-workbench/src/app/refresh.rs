@@ -119,6 +119,11 @@ impl Refresh {
         self.stage = Stage::Running { done, cancellation };
     }
 
+    /// Whether it rebuilt the dataset.
+    pub fn refreshed(&self) -> bool {
+        matches!(self.stage, Stage::Reopening(_))
+    }
+
     /// Block the workbench while it runs, since reopening the dataset would
     /// lose changes made meanwhile; returns whether it still runs.
     pub fn show(&mut self, ctx: &egui::Context, workbench: &mut Workbench<'_>) -> bool {
