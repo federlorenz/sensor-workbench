@@ -10,7 +10,7 @@
 use crate::{export::Export, form::Form};
 use anyhow::{bail, ensure, Context, Result};
 use sensor_workbench::ingest::ScanCancellation;
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -22,6 +22,8 @@ use std::{
 
 /// The largest form definition or JSON reply read.
 const JSON_LIMIT: u64 = 64 * 1024 * 1024;
+/// The largest list of a form's submissions read.
+const LIST_LIMIT: u64 = 1024 * 1024 * 1024;
 /// The largest export ZIP downloaded.
 const EXPORT_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
 
@@ -246,6 +248,47 @@ pub struct EncryptionKey {
     pub hint: Option<String>,
 }
 
+/// A submission as listed: what tells whether it changed.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionSummary {
+    pub instance_id: String,
+    /// When the server received it, as ISO 8601.
+    pub created_at: String,
+    /// When it was last edited or reviewed; none if never.
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub review_state: Option<String>,
+    #[serde(default)]
+    pub submitter: Option<Submitter>,
+    #[serde(default)]
+    pub current_version: Option<SubmissionVersion>,
+}
+
+/// Who sent a submission.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Submitter {
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+/// A submission's current version, which each edit replaces.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionVersion {
+    pub instance_id: String,
+}
+
+/// A media file a submission names.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Attachment {
+    pub name: String,
+    /// Whether the server has received it.
+    pub exists: bool,
+}
+
 /// A form's definition and its submissions, as downloaded.
 #[derive(Clone, Debug)]
 pub struct Download {
@@ -414,6 +457,37 @@ impl Session {
             ),
             failure => self.failure(failure),
         })
+    }
+
+    /// A form's submissions as listed, without their answers. Stops when
+    /// `cancellation` asks.
+    pub fn submissions(
+        &self,
+        project: u64,
+        form: &str,
+        cancellation: &ScanCancellation,
+    ) -> Result<Vec<SubmissionSummary>> {
+        let path = format!("/v1/projects/{project}/forms/{}/submissions", segment(form));
+        let response = self
+            .get(&path)
+            .header("X-Extended-Metadata", "true")
+            .call()
+            .map_err(|error| unreachable(&self.server, error))?;
+        let body = read_body(response, LIST_LIMIT, Some(cancellation))
+            .map_err(|failure| self.failure(failure))?;
+        serde_json::from_slice(&body).context("The server's reply is not what Central sends")
+    }
+
+    /// The media files a submission names, and whether they have arrived.
+    pub fn attachments(&self, project: u64, form: &str, instance: &str) -> Result<Vec<Attachment>> {
+        self.get_json(
+            &format!(
+                "/v1/projects/{project}/forms/{}/submissions/{}/attachments",
+                segment(form),
+                segment(instance)
+            ),
+            false,
+        )
     }
 
     /// One file of a submission, by its name, as `1717000000001.jpg`.

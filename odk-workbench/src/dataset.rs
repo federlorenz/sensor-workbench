@@ -117,6 +117,8 @@ pub struct Refreshed {
     pub info_kept: bool,
     /// Encrypted submissions that came without answers.
     pub not_decrypted: usize,
+    /// How the submissions were downloaded, if they were.
+    pub fetched: Option<crate::changes::Fetched>,
 }
 
 fn now() -> String {

@@ -285,8 +285,8 @@ impl Extension for Odk {
                 }
             }
             if ui
-                .button("Media on this computer…")
-                .on_hover_text("How much media is kept here, and removing it")
+                .button("Kept on this computer…")
+                .on_hover_text("How much media and downloaded data is kept here, and removing it")
                 .clicked()
             {
                 self.store_window = Some(StoreWindow::new(media_store()));

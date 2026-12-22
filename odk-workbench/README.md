@@ -73,7 +73,7 @@ The dataset keeps only the files' names. The files themselves are kept on this c
 - **A dataset from a server:** each file is downloaded when you first open it. Sign in to the dataset's server for that. Once kept, it opens without signing in.
 - **A dataset from an export:** the files come from the export ZIP it was made from, if it was downloaded with its media (Central's **Download** has an option for it).
 - **ODK → Download all media** keeps every file of the dataset's form at once: for working offline, or before moving the export ZIP. It runs in the background, with **Stop**. For an encrypted form it asks for the passphrase, since Central decrypts files only in an export.
-- **ODK → Media on this computer…** shows how much is kept, and **Remove all…** clears it. Datasets keep their files' names, and download them again when shown.
+- **ODK → Kept on this computer…** shows how much is kept, and **Remove all…** clears it. Datasets keep their files' names, and download them again when shown.
 
 ### Sending a dataset with its media
 
@@ -97,7 +97,9 @@ A dataset opened from a server remembers its server, form and choices. **ODK →
 - The views and info made when it was opened are rebuilt, unless you changed them. Views you changed, and your own views and figures, are kept as they are. A view you deleted stays deleted.
 - Save the dataset first, and sign in to its server in the Server tab.
 - **Stop** ends a refresh; the dataset then stays as it was.
-- A refresh downloads every submission, not only the new ones, so it also picks up edits, deletions and review changes made on the server.
+- A refresh downloads only what changed since the form was last downloaded on this computer: it compares the server's list of submissions with the last one, downloads from the oldest change on, and takes out what was deleted. Edits, deletions, review changes and photos that arrived later are all picked up, and the dataset is the same as after a full download. The status bar says what changed.
+- Everything is downloaded the first time, when the form has a new version, when much has changed, and whenever the app can't be sure of the result. An encrypted form downloaded with its passphrase is always downloaded in full, and its decrypted answers are not kept outside the dataset.
+- For this, each form's last submissions are kept on this computer, in ODK Workbench's data folder. **ODK → Kept on this computer… → Remove all…** clears them, and the next refresh is then a full one.
 - Changes made in the **Sources** tab, such as deleted sources or added columns, are not carried over.
 
 ## Building

@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use odk_workbench::{
     central::{EncryptionKey, ExportQuery, Session},
+    changes::Fetched,
     dataset::{self, Origin, Refreshed, Source},
 };
 use sensor_workbench::{desktop::Workbench, ingest::ScanCancellation, model::Document};
@@ -108,11 +109,20 @@ impl Refresh {
                 passphrases,
                 ..ExportQuery::default()
             };
-            let refreshed = session
-                .download(project, &form, &query, &stop)
-                .and_then(|download| {
+            let refreshed = super::media_store()
+                .downloads()
+                .download(&session, project, &form, &query, &stop)
+                .and_then(|(download, fetched)| {
                     drop(query);
-                    dataset::refresh(&document, &download.form, &download.export, &target, &stop)
+                    let mut refreshed = dataset::refresh(
+                        &document,
+                        &download.form,
+                        &download.export,
+                        &target,
+                        &stop,
+                    )?;
+                    refreshed.fetched = Some(fetched);
+                    Ok(refreshed)
                 });
             let _ = send.send(refreshed);
         });
@@ -181,9 +191,7 @@ impl Refresh {
                 Stage::Running { .. } => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(format!(
-                            "Downloading the form and its submissions from {host}…"
-                        ));
+                        ui.label(format!("Downloading what changed in {form} on {host}…"));
                     });
                     ui.weak("The dataset opens again when its file has been rebuilt.");
                     stop = ui
@@ -224,7 +232,7 @@ fn failed(workbench: &mut Workbench<'_>, error: anyhow::Error) -> bool {
 pub(super) fn summary(done: &str, refreshed: &Refreshed) -> String {
     let (before, now) = (refreshed.submissions_before, refreshed.submissions);
     let change = match now.cmp(&before) {
-        std::cmp::Ordering::Greater => format!(" ({} new)", now - before),
+        std::cmp::Ordering::Greater => format!(" ({} more)", now - before),
         std::cmp::Ordering::Less => format!(" ({} fewer)", before - now),
         std::cmp::Ordering::Equal => String::new(),
     };
@@ -232,6 +240,23 @@ pub(super) fn summary(done: &str, refreshed: &Refreshed) -> String {
         "{done}: {now} submission{}{change}.",
         if now == 1 { "" } else { "s" }
     );
+    if let Some(Fetched::Changes {
+        new,
+        changed,
+        deleted,
+    }) = refreshed.fetched
+    {
+        let counts: Vec<String> = [(new, "new"), (changed, "changed"), (deleted, "deleted")]
+            .into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, what)| format!("{count} {what}"))
+            .collect();
+        text.push_str(&if counts.is_empty() {
+            " Nothing changed on the server since the last download.".to_owned()
+        } else {
+            format!(" Since the last download: {}.", counts.join(", "))
+        });
+    }
     if refreshed.not_decrypted > 0 {
         text.push_str(&format!(
             " {} came encrypted, without answers.",
@@ -254,4 +279,36 @@ pub(super) fn summary(done: &str, refreshed: &Refreshed) -> String {
         text.push_str(" Your dataset info was kept.");
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refresh_says_what_changed() {
+        let said = |now, new, changed, deleted| {
+            summary(
+                "Refreshed",
+                &Refreshed {
+                    submissions_before: 10,
+                    submissions: now,
+                    fetched: Some(Fetched::Changes {
+                        new,
+                        changed,
+                        deleted,
+                    }),
+                    ..Refreshed::default()
+                },
+            )
+        };
+        assert_eq!(
+            said(11, 2, 0, 1),
+            "Refreshed: 11 submissions (1 more). Since the last download: 2 new, 1 deleted."
+        );
+        assert_eq!(
+            said(10, 0, 0, 0),
+            "Refreshed: 10 submissions. Nothing changed on the server since the last download."
+        );
+    }
 }

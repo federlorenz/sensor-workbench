@@ -49,7 +49,7 @@ const FIELDWORK_COUNT: &str = "submissions";
 const HIDDEN: [&str; 5] = ["elapsed", "start", "end", "length", "sensor"];
 
 /// One file of an export: its header and rows.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExportTable {
     /// The repeat it holds, by name; empty for the submissions.
     pub repeat: String,
