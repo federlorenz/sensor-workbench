@@ -3,26 +3,45 @@
 //! its submissions. Everything here reads; nothing changes the server.
 //!
 //! The password goes to the server once and is then forgotten; the session's
-//! token stays in memory. The server's address and the email are remembered
-//! between runs, in the app's settings folder.
-use super::OpenExport;
+//! token stays in memory. The servers' addresses and emails signed in with
+//! are remembered between runs, in the app's settings folder. An encrypted
+//! form's passphrases go with its download and are then forgotten.
+use super::{
+    passphrase::{Answer, PassphrasePrompt},
+    OpenExport,
+};
 use anyhow::Result;
 use eframe::egui;
 use odk_workbench::{
-    central::{Download, ExportQuery, FormSummary, Project, Server, Session, SessionEnded, User},
+    central::{
+        Download, EncryptionKey, ExportQuery, FormSummary, Project, Server, Session, SessionEnded,
+        User,
+    },
     dataset::Source,
 };
-use sensor_workbench::desktop::Workbench;
+use sensor_workbench::{desktop::Workbench, ingest::ScanCancellation};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{mpsc, Arc},
+    time::Duration,
+};
+
+/// How many servers are remembered.
+const REMEMBERED: usize = 8;
 
 pub struct ServerTab {
     address: String,
     email: String,
     password: String,
+    /// Servers signed in to before, the latest first.
+    recent: Vec<RecentServer>,
     signed_in: Option<SignedIn>,
     /// What runs in the background, one thing at a time.
     job: Option<Job>,
+    /// An encrypted form waiting for its passphrases.
+    asking: Option<(FormSummary, PassphrasePrompt)>,
     message: Option<(String, bool)>,
 }
 
@@ -39,6 +58,8 @@ struct Job {
     /// What it does, as "Signing in…".
     what: String,
     done: mpsc::Receiver<Result<Done>>,
+    /// Set for a job that can be stopped, such as a download.
+    cancellation: Option<Arc<ScanCancellation>>,
 }
 
 enum Done {
@@ -53,16 +74,26 @@ enum Done {
         forms: Option<(u64, Vec<FormSummary>)>,
     },
     Forms(u64, Vec<FormSummary>),
+    Keys(FormSummary, Vec<EncryptionKey>),
     Downloaded(Box<Download>, String, Source),
     SignedOut,
 }
 
-/// What is remembered between runs: never the password or the token.
+/// What is remembered between runs: never a password, passphrase or token.
 #[derive(Default, Deserialize, Serialize)]
 struct Remembered {
     #[serde(default)]
+    servers: Vec<RecentServer>,
+    /// The one server remembered before there were several.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     address: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    email: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+struct RecentServer {
+    address: String,
     email: String,
 }
 
@@ -77,12 +108,22 @@ impl Default for ServerTab {
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let mut recent = remembered.servers;
+        if recent.is_empty() && !remembered.address.is_empty() {
+            recent.push(RecentServer {
+                address: remembered.address,
+                email: remembered.email,
+            });
+        }
+        let last = recent.first().cloned().unwrap_or_default();
         Self {
-            address: remembered.address,
-            email: remembered.email,
+            address: last.address,
+            email: last.email,
             password: String::new(),
+            recent,
             signed_in: None,
             job: None,
+            asking: None,
             message: None,
         }
     }
@@ -137,6 +178,16 @@ impl ServerTab {
     }
 
     fn run(&mut self, what: &str, work: impl FnOnce() -> Result<Done> + Send + 'static) {
+        self.run_stoppable(what, None, work);
+    }
+
+    /// Run `work` in the background; with a cancellation, it can be stopped.
+    fn run_stoppable(
+        &mut self,
+        what: &str,
+        cancellation: Option<Arc<ScanCancellation>>,
+        work: impl FnOnce() -> Result<Done> + Send + 'static,
+    ) {
         let (send, done) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = send.send(work());
@@ -145,7 +196,19 @@ impl ServerTab {
         self.job = Some(Job {
             what: what.to_owned(),
             done,
+            cancellation,
         });
+    }
+
+    /// Stop the running job. A request already waiting for the server
+    /// ends when it answers; nothing it brings is used.
+    fn stop(&mut self) {
+        if let Some(job) = self.job.take() {
+            if let Some(cancellation) = &job.cancellation {
+                cancellation.cancel();
+            }
+            self.message = Some(("Stopped.".into(), false));
+        }
     }
 
     fn sign_in(&mut self) {
@@ -211,7 +274,20 @@ impl ServerTab {
         });
     }
 
+    /// Download `form`, once its passphrases are known if it is encrypted.
     fn download(&mut self, form: &FormSummary) {
+        let Some(signed_in) = &self.signed_in else {
+            return;
+        };
+        let session = signed_in.session.clone();
+        let form = form.clone();
+        self.run(&format!("Opening {}…", form.title()), move || {
+            let keys = session.encryption_keys(form.project_id, &form.xml_form_id)?;
+            Ok(Done::Keys(form, keys))
+        });
+    }
+
+    fn start_download(&mut self, form: &FormSummary, passphrases: BTreeMap<u64, String>) {
         let Some(signed_in) = &self.signed_in else {
             return;
         };
@@ -227,8 +303,16 @@ impl ServerTab {
             Some(count) => format!("Downloading {} and its {count} submissions…", form.title()),
             None => format!("Downloading {} and its submissions…", form.title()),
         };
-        self.run(&what, move || {
-            let download = session.download(project, &id, &ExportQuery::default())?;
+        let cancellation = Arc::new(ScanCancellation::default());
+        let stop = Arc::clone(&cancellation);
+        self.run_stoppable(&what, Some(cancellation), move || {
+            let query = ExportQuery {
+                passphrases,
+                ..ExportQuery::default()
+            };
+            let download = session.download(project, &id, &query, &stop)?;
+            // The passphrases are forgotten with the query.
+            drop(query);
             Ok(Done::Downloaded(Box::new(download), from, source))
         });
     }
@@ -243,13 +327,25 @@ impl ServerTab {
         });
     }
 
-    fn remember(&self) {
+    fn remember(&mut self) {
+        let server = RecentServer {
+            address: self.address.clone(),
+            email: self.email.trim().to_owned(),
+        };
+        self.recent
+            .retain(|recent| recent.address != server.address);
+        self.recent.insert(0, server);
+        self.recent.truncate(REMEMBERED);
+        self.save_recent();
+    }
+
+    fn save_recent(&self) {
         let Some(path) = remembered_path() else {
             return;
         };
         let remembered = Remembered {
-            address: self.address.clone(),
-            email: self.email.trim().to_owned(),
+            servers: self.recent.clone(),
+            ..Remembered::default()
         };
         if let Some(folder) = path.parent() {
             let _ = std::fs::create_dir_all(folder);
@@ -261,6 +357,23 @@ impl ServerTab {
 
     /// Take a finished job's outcome; returns the window for a download.
     pub fn poll(&mut self, ctx: &egui::Context) -> Option<OpenExport> {
+        if let Some((form, prompt)) = &mut self.asking {
+            let mut answer = None;
+            egui::Window::new("Encrypted form")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| answer = prompt.show(ui));
+            match answer {
+                Some(Answer::Download(passphrases)) => {
+                    let form = form.clone();
+                    self.asking = None;
+                    self.start_download(&form, passphrases);
+                }
+                Some(Answer::Cancel) => self.asking = None,
+                None => {}
+            }
+        }
         let job = self.job.as_ref()?;
         let done = match job.done.try_recv() {
             Ok(done) => done,
@@ -300,6 +413,10 @@ impl ServerTab {
                     signed_in.forms.extend(forms);
                 }
             }
+            Ok(Done::Keys(form, keys)) => match PassphrasePrompt::new(form.title(), keys) {
+                Some(prompt) => self.asking = Some((form, prompt)),
+                None => self.start_download(&form, BTreeMap::new()),
+            },
             Ok(Done::Forms(project, forms)) => {
                 if let Some(signed_in) = &mut self.signed_in {
                     signed_in.forms.insert(project, forms);
@@ -330,12 +447,22 @@ impl ServerTab {
         }
     }
 
-    fn status(&self, ui: &mut egui::Ui) {
+    fn status(&mut self, ui: &mut egui::Ui) {
+        let mut stop = false;
         if let Some(job) = &self.job {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(&job.what);
+                if job.cancellation.is_some() {
+                    stop = ui
+                        .button("Stop")
+                        .on_hover_text("Stop the download; nothing it brought is kept")
+                        .clicked();
+                }
             });
+        }
+        if stop {
+            self.stop();
         }
         if let Some((message, error)) = &self.message {
             if *error {
@@ -346,11 +473,57 @@ impl ServerTab {
         }
     }
 
+    /// The servers signed in to before, to choose one.
+    fn recent_menu(&mut self, ui: &mut egui::Ui) {
+        if self.recent.is_empty() {
+            return;
+        }
+        let mut chosen = None;
+        let mut forget = false;
+        ui.menu_button("Recent", |ui| {
+            for recent in &self.recent {
+                let host = recent
+                    .address
+                    .split_once("://")
+                    .map_or(recent.address.as_str(), |(_, host)| host);
+                let label = if recent.email.is_empty() {
+                    host.to_owned()
+                } else {
+                    format!("{host}  ·  {}", recent.email)
+                };
+                if ui.button(label).clicked() {
+                    chosen = Some(recent.clone());
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            if ui
+                .button("Forget these")
+                .on_hover_text("Clear the list of servers and emails")
+                .clicked()
+            {
+                forget = true;
+                ui.close_menu();
+            }
+        })
+        .response
+        .on_hover_text("Servers you signed in to before");
+        if let Some(recent) = chosen {
+            self.address = recent.address;
+            self.email = recent.email;
+        }
+        if forget {
+            self.recent.clear();
+            self.save_recent();
+        }
+    }
+
     fn sign_in_view(&mut self, ui: &mut egui::Ui) {
         ui.label("Sign in to ODK Central with your web account, to see its projects and open their forms.");
         ui.weak(
             "Your password goes to the server only, and isn't saved. The session lasts until \
-             you sign out or close the app. The server's address and your email are remembered.",
+             you sign out or close the app. Servers and emails you sign in with are remembered, \
+             under Recent.",
         );
         ui.add_space(8.0);
         let busy = self.job.is_some();
@@ -364,12 +537,15 @@ impl ServerTab {
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     ui.label("Server");
-                    ui.add_sized(
-                        [360.0, 20.0],
-                        egui::TextEdit::singleline(&mut self.address)
-                            .hint_text("https://central.example.org")
-                            .background_color(field),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [360.0, 20.0],
+                            egui::TextEdit::singleline(&mut self.address)
+                                .hint_text("https://central.example.org")
+                                .background_color(field),
+                        );
+                        self.recent_menu(ui);
+                    });
                     ui.end_row();
                     ui.label("Email");
                     ui.add_sized(
@@ -405,7 +581,7 @@ impl ServerTab {
     }
 
     fn signed_in_view(&mut self, ui: &mut egui::Ui, workbench: &mut Workbench<'_>) {
-        let busy = self.job.is_some();
+        let busy = self.job.is_some() || self.asking.is_some();
         let Some(signed_in) = &self.signed_in else {
             return;
         };
@@ -413,12 +589,13 @@ impl ServerTab {
         let mut sign_out = false;
         let mut pick = None;
         let mut open = None;
+        let who = format!(
+            "Signed in to {} as {}.",
+            signed_in.session.server().host(),
+            signed_in.user.display_name
+        );
         ui.horizontal(|ui| {
-            ui.label(format!(
-                "Signed in to {} as {}.",
-                signed_in.session.server().host(),
-                signed_in.user.display_name
-            ));
+            ui.label(who);
             ui.add_enabled_ui(!busy, |ui| {
                 refresh = ui
                     .button("Refresh")
@@ -432,6 +609,9 @@ impl ServerTab {
         });
         self.status(ui);
         ui.separator();
+        let Some(signed_in) = &self.signed_in else {
+            return;
+        };
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(240.0);

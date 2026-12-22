@@ -1,9 +1,10 @@
 //! The Central client against a small stand-in for a Central server, which
 //! answers as Central does and records what it was asked.
 use odk_workbench::{
-    central::{ExportQuery, Server, SessionEnded},
+    central::{EncryptionKey, ExportQuery, Server, SessionEnded, Stopped},
     export::{self, Options},
 };
+use sensor_workbench::ingest::ScanCancellation;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
@@ -17,6 +18,7 @@ use std::{
 const EMAIL: &str = "lead@example.org";
 const PASSWORD: &str = "made-up-test-value";
 const TOKEN: &str = "made-up-token";
+const PASSPHRASE: &str = "made-up-passphrase";
 
 /// A request as the stand-in received it.
 #[derive(Clone, Debug)]
@@ -239,6 +241,28 @@ fn answer(request: &Request, signed_out: &AtomicBool) -> (u16, Vec<u8>) {
         ("GET", "/v1/projects/3/forms/sample_tracking/submissions.csv.zip") => {
             (200, fixture("sample_tracking.zip"))
         }
+        ("GET", "/v1/projects/3/forms/sample_tracking/submissions/keys") => {
+            (200, json(serde_json::json!([])))
+        }
+        // An encrypted form, with the project's managed key.
+        ("GET", "/v1/projects/3/forms/secret_form/submissions/keys") => (
+            200,
+            json(serde_json::json!([
+                { "id": 1, "public": "bWFkZS11cA==", "managed": true, "hint": "the usual one" },
+                { "id": 4, "public": "b3du", "managed": false },
+            ])),
+        ),
+        ("POST", "/v1/projects/3/forms/secret_form/submissions.csv.zip") => {
+            let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+            if body == serde_json::json!({ "1": PASSPHRASE }) {
+                (200, fixture("sample_tracking.zip"))
+            } else {
+                failed(
+                    400,
+                    "Could not perform decryption. Double check your passphrase.",
+                )
+            }
+        }
         _ => failed(404, "Could not find the resource you were looking for."),
     }
 }
@@ -276,9 +300,11 @@ fn a_session_reads_projects_forms_and_submissions() {
 
     let query = ExportQuery {
         filter: Some("__system/submissionDate gt 2026-03-01T00:00:00Z".into()),
-        deleted_fields: false,
+        ..ExportQuery::default()
     };
-    let download = session.download(3, "sample_tracking", &query).unwrap();
+    let download = session
+        .download(3, "sample_tracking", &query, &ScanCancellation::default())
+        .unwrap();
     assert_eq!(download.form.id, "sample_tracking");
     assert_eq!(download.export.tables.len(), 4);
     let prepared = export::prepare(&download.form, &download.export, &Options::default()).unwrap();
@@ -356,4 +382,69 @@ fn nothing_answering_is_explained() {
     let server = Server::parse(&format!("http://localhost:{port}")).unwrap();
     let error = server.sign_in(EMAIL, PASSWORD).unwrap_err().to_string();
     assert!(error.starts_with("Could not reach localhost"), "{error}");
+}
+
+#[test]
+fn encrypted_forms_are_decrypted_with_their_passphrases() {
+    let central = central();
+    let session = central.server.sign_in(EMAIL, PASSWORD).unwrap();
+    assert!(session
+        .encryption_keys(3, "sample_tracking")
+        .unwrap()
+        .is_empty());
+    let keys = session.encryption_keys(3, "secret_form").unwrap();
+    assert_eq!(
+        keys,
+        [
+            EncryptionKey {
+                id: 1,
+                managed: true,
+                hint: Some("the usual one".into()),
+            },
+            EncryptionKey {
+                id: 4,
+                managed: false,
+                hint: None,
+            },
+        ]
+    );
+
+    let query = ExportQuery {
+        passphrases: [(1, PASSPHRASE.to_owned())].into(),
+        ..ExportQuery::default()
+    };
+    let zip = session
+        .submissions_zip(3, "secret_form", &query, &ScanCancellation::default())
+        .unwrap();
+    assert_eq!(zip, fixture("sample_tracking.zip"));
+    // The passphrase goes in the body, with the export's choices still in
+    // the address, and nowhere else.
+    let sent = central.request("/v1/projects/3/forms/secret_form/submissions.csv.zip");
+    assert_eq!(sent.method, "POST");
+    assert_eq!(sent.parameter("attachments"), Some("false"));
+    assert!(sent.query.iter().all(|(_, value)| value != PASSPHRASE));
+    assert!(sent.body.contains(PASSPHRASE));
+    assert!(!format!("{query:?}").contains(PASSPHRASE));
+
+    let wrong = ExportQuery {
+        passphrases: [(1, "not-it".to_owned())].into(),
+        ..ExportQuery::default()
+    };
+    let error = session
+        .submissions_zip(3, "secret_form", &wrong, &ScanCancellation::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("check the passphrase"), "{error}");
+}
+
+#[test]
+fn a_download_can_be_stopped() {
+    let central = central();
+    let session = central.server.sign_in(EMAIL, PASSWORD).unwrap();
+    let stop = ScanCancellation::default();
+    stop.cancel();
+    let error = session
+        .download(3, "sample_tracking", &ExportQuery::default(), &stop)
+        .unwrap_err();
+    assert!(error.is::<Stopped>(), "{error:#}");
 }
