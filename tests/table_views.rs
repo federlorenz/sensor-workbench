@@ -3054,3 +3054,49 @@ fn apps_keep_their_data_with_the_dataset() -> anyhow::Result<()> {
     assert!(opened.app_data("other-app").is_some());
     Ok(())
 }
+
+#[test]
+fn columns_can_be_put_in_an_order() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cache = temp.path().join("cache");
+    let revision = ingest::scan(
+        Path::new("demo/logs"),
+        &cache,
+        &Config::load(Path::new("demo/schemas.toml"))?,
+    )?;
+    let names = |revision: &sensor_workbench::model::Revision| -> Vec<String> {
+        sensor_workbench::model::DatasetColumns::new(revision)
+            .schema
+            .fields
+            .into_iter()
+            .map(|field| field.name)
+            .collect()
+    };
+    let before = names(&revision);
+    assert!(before.len() >= 6, "{before:?}");
+    // The second, fourth and fifth columns, the other way round, with a
+    // name that is no column and one listed twice.
+    let order = [
+        before[4].clone(),
+        "no-such-column".to_owned(),
+        before[3].clone(),
+        before[1].clone(),
+        before[4].clone(),
+    ];
+    let ordered = sensor_workbench::dataset::order_columns(&cache, &revision, &order)?;
+    assert_ne!(ordered.id, revision.id);
+    let mut expected = vec![before[0].clone(), before[4].clone(), before[3].clone()];
+    expected.push(before[1].clone());
+    expected.push(before[2].clone());
+    expected.extend(before[5..].iter().cloned());
+    assert_eq!(names(&ordered), expected);
+
+    // The order is the dataset's: it is saved, and the readings are the same.
+    let doc = Document::new(cache.clone(), ordered.id.clone());
+    let path = temp.path().join("ordered.swb");
+    project::save(&path, &doc, &ordered)?;
+    let (_, opened, _workspace) = project::open(&path)?;
+    assert_eq!(names(&opened), expected);
+    assert_eq!(opened.sources.len(), revision.sources.len());
+    Ok(())
+}

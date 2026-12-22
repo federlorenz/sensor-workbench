@@ -270,6 +270,10 @@ pub struct PreparedColumn {
     pub label: Option<String>,
     /// Whether it is copied from the parent table.
     pub from_parent: bool,
+    /// Its question's place among the form's fields (a repeat's count
+    /// takes its repeat's); none for the server's columns (`KEY`,
+    /// `SubmitterName`) and the form's meta group (`instanceID`).
+    pub place: Option<usize>,
 }
 
 /// An export file ready to import: its columns and rows as stored.
@@ -451,12 +455,33 @@ fn prepare_table(
             }
         };
         let time = repeat.is_none() && *header == options.time;
+        // The form's meta group, as instanceID, goes with the server's IDs.
+        let place = match source {
+            _ if header.starts_with("meta-") => None,
+            Some(Source::Field(field) | Source::GeoPart(field, _)) => form
+                .fields
+                .iter()
+                .position(|listed| listed.path == field.path),
+            None => {
+                let last = header.rsplit('-').next().unwrap_or(header);
+                repeat_counts
+                    .contains(last)
+                    .then(|| {
+                        form.fields.iter().position(|listed| {
+                            listed.kind == FieldKind::Repeat
+                                && format!("{}_count", listed.name()) == last
+                        })
+                    })
+                    .flatten()
+            }
+        };
         let column = |name: String, kind, label| PreparedColumn {
             name,
             kind,
             time,
             label,
             from_parent: false,
+            place,
         };
         let plan = match source {
             Some(Source::Field(field)) => match field.kind {
@@ -770,11 +795,43 @@ impl Prepared {
             });
         }
         let revision = revision.context("The export has no submissions")?;
+        // As the form has them, rather than as the tables came in.
+        let revision =
+            sensor_workbench::dataset::order_columns(workspace, &revision, &self.column_order())?;
         Ok(Imported {
             info: self.info(&revision),
             views: self.views(&revision),
             revision,
         })
+    }
+
+    /// The dataset's columns in the form's order: each question's where
+    /// the form has it, a repeat's questions after the questions before the
+    /// repeat, then the server's columns as the export has them. A
+    /// repeat's copies of its parents' columns come once, in their place.
+    pub fn column_order(&self) -> Vec<String> {
+        let own = || {
+            self.tables.iter().flat_map(|table| {
+                table
+                    .columns
+                    .iter()
+                    .filter(|column| !column.from_parent && !column.time)
+            })
+        };
+        // A question's columns keep their export order: a select-multiple's
+        // choices after it, a location's parts in turn.
+        let mut questions: Vec<(usize, &PreparedColumn)> = own()
+            .filter_map(|column| Some((column.place?, column)))
+            .collect();
+        questions.sort_by_key(|(place, _)| *place);
+        let mut seen = BTreeSet::new();
+        questions
+            .into_iter()
+            .map(|(_, column)| column)
+            .chain(own().filter(|column| column.place.is_none()))
+            .map(|column| format!("{SENSOR_TYPE}_{}", column.name))
+            .filter(|name| seen.insert(name.clone()))
+            .collect()
     }
 
     /// A view of each table, then the fieldwork views.
