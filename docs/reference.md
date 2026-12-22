@@ -1123,6 +1123,12 @@ demo's views or how plots are drawn, draw them again with
    up from their starts. Such bins start at zero whatever the unit, and
    **Window start** is a duration. Calendar parts, completeness and
    **Minimum completeness** need a datetime.
+   **Show empty windows** also gives the time bins with no readings
+   between each group's first and last, so counts over time read zero
+   rather than skipping: their `count` and `sum` are 0, and their other
+   statistics blank. No bins are added before a group's first or after its
+   last, and at most a million are added in all. It needs time bins of a
+   datetime, without calendar parts.
    `completeness` gives the share of the readings expected in a row that
    are there, in percent (`pm25_completeness`, unit %). Each monitor is
    expected to read once per cadence of the value column (its
