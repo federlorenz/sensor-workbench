@@ -88,6 +88,10 @@ pub trait Extension {
     /// Tab `tab`'s contents, below its title, while it is shown.
     fn tab(&mut self, _tab: usize, _ui: &mut egui::Ui, _workbench: &mut Workbench<'_>) {}
 
+    /// The left sidebar beside tab `tab`, under the workbench's toolbar,
+    /// while the tab is shown.
+    fn sidebar(&mut self, _tab: usize, _ui: &mut egui::Ui, _workbench: &mut Workbench<'_>) {}
+
     /// Its own windows and dialogs, drawn after the workbench's.
     fn windows(&mut self, _ctx: &egui::Context, _workbench: &mut Workbench<'_>) {}
 }
@@ -278,6 +282,16 @@ impl<'a> Workbench<'a> {
     /// The link cells clicked since the last call.
     pub fn take_cell_links(&mut self) -> Vec<CellLink> {
         std::mem::take(&mut self.desktop.cell_links)
+    }
+
+    /// Say what columns hold, by name, such as the questions they answer. The
+    /// tables' sidebar then offers to show it in a row under the columns'
+    /// names, with a checkbox of this label. None offers nothing.
+    pub fn set_column_notes(
+        &mut self,
+        notes: Option<(String, std::collections::BTreeMap<String, String>)>,
+    ) {
+        self.desktop.column_notes = notes;
     }
 
     /// Put these items in the right-click menu of every table cell: choosing

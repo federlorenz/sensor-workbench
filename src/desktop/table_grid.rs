@@ -5,6 +5,8 @@ use egui_extras::{Column, TableBuilder};
 
 const TYPE_HEIGHT: f32 = 18.0;
 const HEADER_HEIGHT: f32 = 25.0;
+/// The notes row: three lines of text.
+const NOTES_HEIGHT: f32 = 50.0;
 const CELL_GAP: f32 = 8.0;
 const MIN_WIDTH: f32 = 32.0;
 
@@ -155,9 +157,32 @@ impl TableGrid {
         cell.add(label.truncate())
     }
 
+    /// A column's note in the notes row, in up to three lines, with all of it
+    /// on hovering.
+    fn draw_note(&self, ui: &mut egui::Ui, row: Rect, column: usize, note: &str) {
+        let rect = Rect::from_min_max(
+            pos2(row.left() + self.edges[column], row.top()),
+            pos2(row.left() + self.edges[column + 1] - CELL_GAP, row.bottom()),
+        );
+        let mut text = egui::text::LayoutJob::simple(
+            note.to_owned(),
+            egui::FontId::proportional(12.0),
+            ui.visuals().text_color(),
+            rect.width(),
+        );
+        text.wrap.max_rows = 3;
+        let galley = ui.fonts(|fonts| fonts.layout_job(text));
+        ui.painter()
+            .with_clip_rect(rect.intersect(ui.clip_rect()))
+            .galley(rect.min, galley, ui.visuals().text_color());
+        ui.interact(rect, ui.id().with(("note", column)), egui::Sense::hover())
+            .on_hover_text(note);
+    }
+
     /// Draw the grid; returns the rows and columns drawn, and what was
     /// clicked. Cells of columns named in `links` that hold a value are
-    /// links, and `actions` are in every cell's right-click menu.
+    /// links, and `actions` are in every cell's right-click menu. With
+    /// `notes`, a row under the names says what each column holds.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn show(
         &mut self,
@@ -169,7 +194,9 @@ impl TableGrid {
         highlights: &Highlights,
         links: &std::collections::BTreeSet<String>,
         actions: &[String],
+        notes: Option<&std::collections::BTreeMap<String, String>>,
     ) -> (TableRange, TableRange, Clicked) {
+        let notes_height = notes.map_or(0.0, |_| NOTES_HEIGHT);
         let mut rows = 0..0;
         let mut columns = 0..0;
         let mut clicked = Clicked::default();
@@ -184,12 +211,17 @@ impl TableGrid {
                 .id_salt(id)
                 .striped(true)
                 .column(Column::exact(*self.edges.last().unwrap()).clip(true))
-                .header(TYPE_HEIGHT + HEADER_HEIGHT, |mut row| {
+                .header(TYPE_HEIGHT + HEADER_HEIGHT + notes_height, |mut row| {
                     row.col(|ui| {
                         let header = ui.max_rect();
                         let split = header.top() + TYPE_HEIGHT;
                         let types = Rect::from_min_max(header.min, pos2(header.right(), split));
-                        let names_rect = Rect::from_min_max(pos2(header.left(), split), header.max);
+                        let under = split + HEADER_HEIGHT;
+                        let names_rect = Rect::from_min_max(
+                            pos2(header.left(), split),
+                            pos2(header.right(), under),
+                        );
+                        let notes_rect = Rect::from_min_max(pos2(header.left(), under), header.max);
                         ui.painter()
                             .rect_filled(types, 0.0, ui.visuals().faint_bg_color);
                         let mut type_row =
@@ -213,6 +245,9 @@ impl TableGrid {
                                 egui::Label::new(title),
                                 tint,
                             );
+                            if let Some(note) = notes.and_then(|notes| notes.get(names[column])) {
+                                self.draw_note(ui, notes_rect, column, note);
+                            }
                         }
                     });
                 })
@@ -392,6 +427,7 @@ mod tests {
                         &Highlights::default(),
                         &Default::default(),
                         &[],
+                        None,
                     );
                     assert!(rows.len() < 30 && rows.start == 0, "{rows:?}");
                     assert!(

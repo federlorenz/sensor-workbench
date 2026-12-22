@@ -955,6 +955,9 @@ struct Desktop {
     /// The app's items in the tables' right-click menu, and those chosen.
     row_actions: Vec<String>,
     chosen_actions: Vec<extension::RowAction>,
+    /// What the app says each column holds, with the name of the setting
+    /// that shows it under the columns' names.
+    column_notes: Option<(String, std::collections::BTreeMap<String, String>)>,
     /// The table drawn last, for an app with row actions.
     shown_table: Option<extension::TableReader>,
     prepared_table: Option<table_controls::PreparedTable>,
@@ -1160,6 +1163,7 @@ impl Default for Desktop {
             cell_links: Vec::new(),
             row_actions: Vec::new(),
             chosen_actions: Vec::new(),
+            column_notes: None,
             shown_table: None,
             loading_table_categories: false,
             tab: Tab::Empty,
@@ -1911,6 +1915,10 @@ impl Desktop {
             &painted,
             &self.link_columns,
             &self.row_actions,
+            self.column_notes
+                .as_ref()
+                .filter(|_| self.app_settings.column_notes)
+                .map(|(_, notes)| notes),
         );
         if !self.row_actions.is_empty() {
             let shown = extension::TableReader::new(
