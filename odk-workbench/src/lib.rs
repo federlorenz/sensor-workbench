@@ -4,6 +4,7 @@
 //! into a Sensor Workbench dataset.
 pub mod audio;
 pub mod central;
+pub mod changes;
 pub mod dataset;
 pub mod export;
 pub mod form;

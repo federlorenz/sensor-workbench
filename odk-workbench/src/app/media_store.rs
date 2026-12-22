@@ -1,7 +1,7 @@
 //! **ODK → Download all media**: every media file of the open dataset's
 //! form, kept on this computer; **Keep media in the dataset** and **Save
 //! media folder…**: the same files inside the dataset's file, or copied to a
-//! folder; and **ODK → Media on this computer…**: how much is kept, and
+//! folder; and **ODK → Kept on this computer…**: how much is kept, and
 //! removing it.
 use super::passphrase::{Answer, PassphrasePrompt};
 use anyhow::{Context, Result};
@@ -624,7 +624,7 @@ impl StoreWindow {
         }
         let mut open = true;
         let mut remove = false;
-        egui::Window::new("Media on this computer")
+        egui::Window::new("Kept on this computer")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -632,7 +632,8 @@ impl StoreWindow {
             .show(ctx, |ui| {
                 ui.label(
                     "Photos, recordings and files downloaded from servers or kept from exports, \
-                     to show them without signing in. They stay on this computer only.",
+                     to show them without signing in; and each server form's last submissions, so \
+                     a refresh downloads only what changed. They stay on this computer only.",
                 );
                 ui.add_space(4.0);
                 match self.bytes {
@@ -650,8 +651,9 @@ impl StoreWindow {
                 if self.confirming {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
-                        "Remove them all? Datasets keep their files' names, and download them \
-                         again when shown; files kept in a dataset stay in it.",
+                        "Remove them all? Datasets keep their answers and their files' names, and \
+                         download the files again when shown; files kept in a dataset stay in it. \
+                         The next refresh downloads everything.",
                     );
                     ui.horizontal(|ui| {
                         remove = ui.button("Remove").clicked();

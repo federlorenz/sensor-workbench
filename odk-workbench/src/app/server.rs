@@ -308,7 +308,9 @@ impl ServerTab {
                 passphrases,
                 ..ExportQuery::default()
             };
-            let download = session.download(project, &id, &query, &stop)?;
+            let (download, _) = super::media_store()
+                .downloads()
+                .download(&session, project, &id, &query, &stop)?;
             // The passphrases are forgotten with the query.
             drop(query);
             Ok(Done::Downloaded(Box::new(download), from, source))

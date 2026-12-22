@@ -81,6 +81,12 @@ impl MediaStore {
         Ok(path)
     }
 
+    /// Each form's last download, kept beside the media so both are measured
+    /// and removed together.
+    pub fn downloads(&self) -> crate::changes::Downloads {
+        crate::changes::Downloads::new(self.root.join("downloads"))
+    }
+
     /// How many bytes all the kept files take.
     pub fn size(&self) -> u64 {
         fn size(path: &Path) -> u64 {
@@ -406,7 +412,7 @@ pub fn file_name(name: &str) -> Option<&str> {
 }
 
 /// A name as a folder name: letters, digits and `-._` kept, others `_`.
-fn safe_part(text: &str) -> String {
+pub(crate) fn safe_part(text: &str) -> String {
     let safe: String = text
         .chars()
         .map(|c| {
@@ -424,7 +430,7 @@ fn safe_part(text: &str) -> String {
 }
 
 /// Write `bytes` to `path` whole: to a file beside it, then in its place.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     let folder = path.parent().context("No folder to keep the file in")?;
     std::fs::create_dir_all(folder)
         .with_context(|| format!("Could not make {}", folder.display()))?;
