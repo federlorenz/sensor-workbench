@@ -34,7 +34,8 @@ The dataset has a source for each table in the export: the submissions, plus one
 - Notes, which hold no answers, are left out.
 - A select-multiple question gives a column of the labels chosen, plus a true or false column for each choice.
 - A geopoint question gives latitude, longitude, altitude and accuracy columns.
-- A repeat's rows also carry their submission's answers.
+- A repeat's rows also carry their submission's answers, and their parent repeat's.
+- Columns follow the form's order, with a repeat's questions where the repeat is. Central's own columns, such as `KEY` and `SubmitterName`, come last.
 
 The dataset's **Info** lists every column with its question and choices.
 

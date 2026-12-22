@@ -431,3 +431,74 @@ fn rows_can_take_their_time_from_a_question() -> anyhow::Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn the_datasets_columns_follow_the_form() -> anyhow::Result<()> {
+    let (form, export) = inputs();
+    let folder = tempfile::tempdir()?;
+    let imported = dataset::save(
+        &form,
+        &export,
+        &Options::default(),
+        Source::Files,
+        &folder.path().join("ordered.swb"),
+        &ScanCancellation::default(),
+    )?;
+    let columns: Vec<String> = sensor_workbench::model::DatasetColumns::new(&imported.revision)
+        .schema
+        .fields
+        .into_iter()
+        .map(|field| field.name)
+        .collect();
+    let expected: Vec<String> = ["start", "end", "form", "sensor"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(
+            [
+                // As the form has them: a repeat's questions where the
+                // repeat is, after its count.
+                "form_start",
+                "form_end",
+                "today",
+                "deviceid",
+                "visit_time",
+                "visit_type",
+                "deploy_count",
+                "sampler_count",
+                "sampler_id",
+                "cartridge",
+                "sampler_checks",
+                "sampler_checks_battery",
+                "sampler_checks_seal",
+                "sampler_checks_clean",
+                "location_latitude",
+                "location_longitude",
+                "location_altitude",
+                "location_accuracy",
+                "flow",
+                "read_time",
+                "collect_count",
+                "collected_count",
+                "collected_cartridge",
+                "collect_notes",
+                "next_visit",
+                "comments",
+                // Then the IDs and the server's columns.
+                "instanceID",
+                "KEY",
+                "SubmitterID",
+                "SubmitterName",
+                "AttachmentsPresent",
+                "AttachmentsExpected",
+                "server_DeviceID",
+                "Edits",
+                "FormVersion",
+                "PARENT_KEY",
+            ]
+            .into_iter()
+            .map(|name| format!("odk_{name}")),
+        )
+        .collect();
+    assert_eq!(columns, expected);
+    Ok(())
+}
