@@ -762,7 +762,7 @@ mod coverage_view;
 mod dataset_dialogs;
 mod exports;
 mod extension;
-pub use extension::{App, CellLink, ColumnReader, Extension, Workbench};
+pub use extension::{App, CellLink, ColumnReader, Extension, RowAction, TableReader, Workbench};
 mod help;
 mod import_form;
 mod info_tab;
@@ -952,6 +952,11 @@ struct Desktop {
     /// looked.
     link_columns: BTreeSet<String>,
     cell_links: Vec<extension::CellLink>,
+    /// The app's items in the tables' right-click menu, and those chosen.
+    row_actions: Vec<String>,
+    chosen_actions: Vec<extension::RowAction>,
+    /// The table drawn last, for an app with row actions.
+    shown_table: Option<extension::TableReader>,
     prepared_table: Option<table_controls::PreparedTable>,
     preparing_table: bool,
     view_displays: BTreeMap<u64, ViewDisplay>,
@@ -1153,6 +1158,9 @@ impl Default for Desktop {
             table_state: None,
             link_columns: BTreeSet::new(),
             cell_links: Vec::new(),
+            row_actions: Vec::new(),
+            chosen_actions: Vec::new(),
+            shown_table: None,
             loading_table_categories: false,
             tab: Tab::Empty,
             status: "Scan a folder or open a saved dataset.".into(),
@@ -1902,8 +1910,30 @@ impl Desktop {
             &table.cache,
             &painted,
             &self.link_columns,
+            &self.row_actions,
         );
-        if let Some((row, column)) = clicked {
+        if !self.row_actions.is_empty() {
+            let shown = extension::TableReader::new(
+                names.iter().map(|name| (*name).to_owned()).collect(),
+                extension::ColumnReader::new(
+                    Arc::clone(&table.index),
+                    0,
+                    doc.workspace.clone(),
+                    Arc::clone(revision),
+                    self.project_workspace.clone(),
+                ),
+            );
+            if let Some((row, column, action)) = clicked.action {
+                self.chosen_actions.push(extension::RowAction {
+                    action,
+                    row,
+                    column: names[column].to_owned(),
+                    table: shown.clone(),
+                });
+            }
+            self.shown_table = Some(shown);
+        }
+        if let Some((row, column)) = clicked.link {
             let value = table
                 .cache
                 .row(row)

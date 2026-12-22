@@ -177,6 +177,57 @@ impl CellLink {
     }
 }
 
+/// Reads a table's columns, from any thread.
+#[derive(Clone)]
+pub struct TableReader {
+    columns: Vec<String>,
+    reader: ColumnReader,
+}
+
+impl TableReader {
+    pub(super) fn new(columns: Vec<String>, reader: ColumnReader) -> Self {
+        Self { columns, reader }
+    }
+
+    /// The table's columns, in order.
+    pub fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    /// How many rows the table has.
+    pub fn row_count(&self) -> usize {
+        self.reader.row_count()
+    }
+
+    /// The values of `column`, as the table shows them, in `rows` (cut to
+    /// the table's rows); none if the table has no such column.
+    pub fn read(
+        &self,
+        column: &str,
+        rows: std::ops::Range<usize>,
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        let Some(index) = self.columns.iter().position(|name| name == column) else {
+            return Ok(None);
+        };
+        let reader = ColumnReader {
+            column: index,
+            ..self.reader.clone()
+        };
+        reader.read(rows).map(Some)
+    }
+}
+
+/// A row action ([`Workbench::set_row_actions`]) chosen on a cell.
+#[derive(Clone)]
+pub struct RowAction {
+    /// Which of the actions, counted from 0.
+    pub action: usize,
+    /// The row, counted from 0 in the table as shown, and the column.
+    pub row: usize,
+    pub column: String,
+    pub table: TableReader,
+}
+
 /// What an app can see and do in the workbench.
 pub struct Workbench<'a> {
     desktop: &'a mut Desktop,
@@ -227,6 +278,25 @@ impl<'a> Workbench<'a> {
     /// The link cells clicked since the last call.
     pub fn take_cell_links(&mut self) -> Vec<CellLink> {
         std::mem::take(&mut self.desktop.cell_links)
+    }
+
+    /// Put these items in the right-click menu of every table cell: choosing
+    /// one queues a [`RowAction`] for [`take_row_actions`]. Replaces those
+    /// set before; none for no menu.
+    ///
+    /// [`take_row_actions`]: Self::take_row_actions
+    pub fn set_row_actions(&mut self, actions: Vec<String>) {
+        self.desktop.row_actions = actions;
+    }
+
+    /// The row actions chosen since the last call.
+    pub fn take_row_actions(&mut self) -> Vec<RowAction> {
+        std::mem::take(&mut self.desktop.chosen_actions)
+    }
+
+    /// The table being shown, while there are row actions.
+    pub fn shown_table(&self) -> Option<TableReader> {
+        self.desktop.shown_table.clone()
     }
 
     /// Whether the open dataset has changes not saved to its file, or was
