@@ -289,7 +289,10 @@ fn the_dataset_has_a_source_and_a_view_for_each_table() -> anyhow::Result<()> {
         &form,
         &export,
         &Options::default(),
-        Source::Files,
+        Source::Files {
+            export: None,
+            form: None,
+        },
         &path,
         &ScanCancellation::default(),
     )?;
@@ -400,7 +403,10 @@ fn rows_can_take_their_time_from_a_question() -> anyhow::Result<()> {
             time_zone: Some(chrono_tz::Africa::Nairobi),
             ..Options::default()
         },
-        Source::Files,
+        Source::Files {
+            export: None,
+            form: None,
+        },
         &path,
         &ScanCancellation::default(),
     )?;
@@ -431,7 +437,10 @@ fn the_datasets_columns_follow_the_form() -> anyhow::Result<()> {
         &form,
         &export,
         &Options::default(),
-        Source::Files,
+        Source::Files {
+            export: None,
+            form: None,
+        },
         &folder.path().join("ordered.swb"),
         &ScanCancellation::default(),
     )?;

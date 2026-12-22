@@ -1,29 +1,52 @@
 //! **ODK → Refresh from server**: download the open dataset's form again
-//! and rebuild the dataset's file under its views, then open it again.
-use super::server::ServerTab;
+//! (asking for its passphrases if it is encrypted) and rebuild the
+//! dataset's file under its views, then open it again.
+use super::{
+    passphrase::{Answer, PassphrasePrompt},
+    server::ServerTab,
+};
 use anyhow::{Context, Result};
 use eframe::egui;
 use odk_workbench::{
-    central::ExportQuery,
+    central::{EncryptionKey, ExportQuery, Session},
     dataset::{self, Origin, Refreshed, Source},
 };
-use sensor_workbench::{desktop::Workbench, ingest::ScanCancellation};
-use std::{path::PathBuf, sync::mpsc, time::Duration};
+use sensor_workbench::{desktop::Workbench, ingest::ScanCancellation, model::Document};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{mpsc, Arc},
+    time::Duration,
+};
 
-/// A refresh running in the background.
+/// A refresh under way.
 pub struct Refresh {
     path: PathBuf,
-    what: String,
-    done: mpsc::Receiver<Result<Refreshed>>,
+    session: Session,
+    project: u64,
+    form: String,
+    host: String,
+    document: Document,
+    stage: Stage,
+}
+
+enum Stage {
+    /// Asking the server whether the form is encrypted.
+    Checking(mpsc::Receiver<Result<Vec<EncryptionKey>>>),
+    Asking(PassphrasePrompt),
+    Running {
+        done: mpsc::Receiver<Result<Refreshed>>,
+        cancellation: Arc<ScanCancellation>,
+    },
     /// What it did, said once the dataset has opened again.
-    reopening: Option<String>,
+    Reopening(String),
 }
 
 /// The open dataset's server and form, if it came from one.
 pub fn server_origin(workbench: &Workbench<'_>) -> Option<(String, u64, String)> {
     match Origin::of(workbench.document()?)?.source {
         Source::Server { url, project, form } => Some((url, project, form)),
-        Source::Files => None,
+        Source::Files { .. } => None,
     }
 }
 
@@ -46,28 +69,20 @@ impl Refresh {
                 return Ok(None);
             };
             let document = workbench.document().context("No dataset is open")?.clone();
-            let (send, done) = mpsc::channel();
-            let target = path.clone();
+            let (send, keys) = mpsc::channel();
+            let (checking, id) = (session.clone(), form.clone());
             std::thread::spawn(move || {
-                let refreshed = session
-                    .download(project, &form, &ExportQuery::default())
-                    .and_then(|download| {
-                        dataset::refresh(
-                            &document,
-                            &download.form,
-                            &download.export,
-                            &target,
-                            &ScanCancellation::default(),
-                        )
-                    });
-                let _ = send.send(refreshed);
+                let _ = send.send(checking.encryption_keys(project, &id));
             });
-            let host = url.split_once("://").map_or(url.as_str(), |(_, host)| host);
+            let host = session.server().host().to_owned();
             Ok(Some(Self {
                 path,
-                what: format!("Downloading the form and its submissions from {host}…"),
-                done,
-                reopening: None,
+                session,
+                project,
+                form,
+                host,
+                document,
+                stage: Stage::Checking(keys),
             }))
         })();
         match started {
@@ -79,11 +94,36 @@ impl Refresh {
         }
     }
 
+    fn run(&mut self, passphrases: BTreeMap<u64, String>) {
+        let cancellation = Arc::new(ScanCancellation::default());
+        let (send, done) = mpsc::channel();
+        let (session, project, form) = (self.session.clone(), self.project, self.form.clone());
+        let (document, target, stop) = (
+            self.document.clone(),
+            self.path.clone(),
+            Arc::clone(&cancellation),
+        );
+        std::thread::spawn(move || {
+            let query = ExportQuery {
+                passphrases,
+                ..ExportQuery::default()
+            };
+            let refreshed = session
+                .download(project, &form, &query, &stop)
+                .and_then(|download| {
+                    drop(query);
+                    dataset::refresh(&document, &download.form, &download.export, &target, &stop)
+                });
+            let _ = send.send(refreshed);
+        });
+        self.stage = Stage::Running { done, cancellation };
+    }
+
     /// Block the workbench while it runs, since reopening the dataset would
     /// lose changes made meanwhile; returns whether it still runs.
     pub fn show(&mut self, ctx: &egui::Context, workbench: &mut Workbench<'_>) -> bool {
         // Opening says what it opened: say what the refresh did after.
-        if let Some(summary) = &self.reopening {
+        if let Stage::Reopening(summary) = &self.stage {
             if workbench.busy() {
                 ctx.request_repaint_after(Duration::from_millis(100));
                 return true;
@@ -91,43 +131,92 @@ impl Refresh {
             workbench.set_status(summary.clone());
             return false;
         }
-        let finished = match self.done.try_recv() {
-            Ok(refreshed) => Some(refreshed),
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Some(Err(anyhow::anyhow!("The refresh stopped unexpectedly")))
-            }
-        };
-        match finished {
-            None => {
-                egui::Modal::new(egui::Id::new("odk_refresh")).show(ctx, |ui| {
-                    ui.set_width(380.0);
-                    ui.heading("Refreshing");
+        // What the background work has finished.
+        match &self.stage {
+            Stage::Checking(keys) => match keys.try_recv() {
+                Ok(Ok(keys)) => match PassphrasePrompt::new(&self.form, keys) {
+                    Some(prompt) => self.stage = Stage::Asking(prompt),
+                    None => self.run(BTreeMap::new()),
+                },
+                Ok(Err(error)) => return failed(workbench, error),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return failed(workbench, anyhow::anyhow!("The refresh stopped"))
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            },
+            Stage::Running { done, .. } => match done.try_recv() {
+                Ok(Ok(refreshed)) => {
+                    workbench.open_dataset(&self.path);
+                    self.stage = Stage::Reopening(summary("Refreshed", &refreshed));
+                    ctx.request_repaint();
+                    return true;
+                }
+                Ok(Err(error)) => return failed(workbench, error),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return failed(workbench, anyhow::anyhow!("The refresh stopped"))
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            },
+            Stage::Asking(_) | Stage::Reopening(_) => {}
+        }
+        let mut stop = false;
+        let mut answer = None;
+        let (form, host) = (&self.form, &self.host);
+        egui::Modal::new(egui::Id::new("odk_refresh")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading("Refreshing");
+            match &mut self.stage {
+                Stage::Checking(_) => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(&self.what);
+                        ui.label(format!("Opening {form} on {host}…"));
+                    });
+                }
+                Stage::Asking(prompt) => answer = prompt.show(ui),
+                Stage::Running { .. } => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!(
+                            "Downloading the form and its submissions from {host}…"
+                        ));
                     });
                     ui.weak("The dataset opens again when its file has been rebuilt.");
-                });
-                ctx.request_repaint_after(Duration::from_millis(100));
-                true
+                    stop = ui
+                        .button("Stop")
+                        .on_hover_text("Stop the refresh; the dataset stays as it is")
+                        .clicked();
+                }
+                Stage::Reopening(_) => {}
             }
-            Some(Ok(refreshed)) => {
-                workbench.open_dataset(&self.path);
-                self.reopening = Some(summary(&refreshed));
-                ctx.request_repaint();
-                true
+        });
+        match answer {
+            Some(Answer::Download(passphrases)) => self.run(passphrases),
+            Some(Answer::Cancel) => {
+                workbench.set_status("Refresh cancelled: the dataset is as it was.".to_owned());
+                return false;
             }
-            Some(Err(error)) => {
-                workbench.show_error(error.context("Could not refresh the dataset"));
-                false
-            }
+            None => {}
         }
+        if stop {
+            if let Stage::Running { cancellation, .. } = &self.stage {
+                cancellation.cancel();
+            }
+            workbench.set_status("Refresh stopped: the dataset is as it was.".to_owned());
+            return false;
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+        true
     }
 }
 
-/// What a refresh did, in a line for the status bar.
-fn summary(refreshed: &Refreshed) -> String {
+fn failed(workbench: &mut Workbench<'_>, error: anyhow::Error) -> bool {
+    workbench.show_error(error.context("Could not refresh the dataset"));
+    false
+}
+
+/// What a refresh or update did, in a line for the status bar, after
+/// `done`, as "Refreshed".
+pub(super) fn summary(done: &str, refreshed: &Refreshed) -> String {
     let (before, now) = (refreshed.submissions_before, refreshed.submissions);
     let change = match now.cmp(&before) {
         std::cmp::Ordering::Greater => format!(" ({} new)", now - before),
@@ -135,9 +224,15 @@ fn summary(refreshed: &Refreshed) -> String {
         std::cmp::Ordering::Equal => String::new(),
     };
     let mut text = format!(
-        "Refreshed: {now} submission{}{change}.",
+        "{done}: {now} submission{}{change}.",
         if now == 1 { "" } else { "s" }
     );
+    if refreshed.not_decrypted > 0 {
+        text.push_str(&format!(
+            " {} came encrypted, without answers.",
+            refreshed.not_decrypted
+        ));
+    }
     if !refreshed.views_added.is_empty() {
         text.push_str(&format!(
             " New views: {}.",

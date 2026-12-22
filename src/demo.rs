@@ -204,6 +204,7 @@ fn hourly() -> TableEdit {
             threshold: None,
             time_basis: TimeBasis::SourceLocal,
             confidence: Aggregation::DEFAULT_CONFIDENCE,
+            empty_windows: false,
         },
     }
 }
@@ -283,6 +284,7 @@ pub fn views() -> Result<Vec<(&'static str, TableHistory)>> {
                         threshold: None,
                         time_basis: TimeBasis::SourceLocal,
                         confidence: Aggregation::DEFAULT_CONFIDENCE,
+                        empty_windows: false,
                     },
                 },
                 plot(PlotEdit::General {

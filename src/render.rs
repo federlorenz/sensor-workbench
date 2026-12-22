@@ -6113,6 +6113,7 @@ mod tests {
                 completeness: None,
                 events: None,
                 threshold: None,
+                empty_windows: false,
             },
         })?;
         let table = history.settings()?;
@@ -6227,6 +6228,7 @@ mod tests {
                 completeness: None,
                 events: None,
                 threshold: None,
+                empty_windows: false,
             },
         })?;
         let table = history.settings()?;

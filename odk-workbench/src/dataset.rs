@@ -14,7 +14,10 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use sensor_workbench::{ingest::ScanCancellation, model::Document};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 /// The app's slug, under which a dataset keeps its origin.
 pub const APP: &str = "odk-workbench";
@@ -23,8 +26,13 @@ pub const APP: &str = "odk-workbench";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Source {
-    /// An export and a form definition read from files.
-    Files,
+    /// An export and a form definition read from files, where they were.
+    Files {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        export: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form: Option<PathBuf>,
+    },
     /// A form on a Central server.
     Server {
         /// The server's address, such as `https://central.example.org`.
@@ -103,6 +111,8 @@ pub struct Refreshed {
     pub views_kept: Vec<String>,
     /// Whether the info was changed since import, and so kept as it is.
     pub info_kept: bool,
+    /// Encrypted submissions that came without answers.
+    pub not_decrypted: usize,
 }
 
 fn now() -> String {
@@ -146,6 +156,7 @@ pub fn save(
         document.add_saved_table(name, history.clone())?;
     }
     Origin::new(source, &prepared, &imported)?.keep_in(&mut document)?;
+    ensure!(!cancellation.requested(), "The import was cancelled");
     sensor_workbench::project::save(path, &document, &imported.revision)?;
     Ok(imported)
 }
@@ -157,6 +168,19 @@ pub fn refresh(
     document: &Document,
     form: &Form,
     export: &Export,
+    path: &Path,
+    cancellation: &ScanCancellation,
+) -> Result<Refreshed> {
+    update(document, form, export, None, path, cancellation)
+}
+
+/// [`refresh`] from a newer export, which `source` says came from where it
+/// did; none keeps the dataset's own.
+pub fn update(
+    document: &Document,
+    form: &Form,
+    export: &Export,
+    source: Option<Source>,
     path: &Path,
     cancellation: &ScanCancellation,
 ) -> Result<Refreshed> {
@@ -176,6 +200,7 @@ pub fn refresh(
     let mut refreshed = Refreshed {
         submissions_before: origin.submissions,
         submissions: submissions(&prepared),
+        not_decrypted: prepared.not_decrypted,
         ..Refreshed::default()
     };
     let mut document = document.clone();
@@ -209,7 +234,9 @@ pub fn refresh(
     } else {
         refreshed.info_kept = true;
     }
-    Origin::new(origin.source, &prepared, &imported)?.keep_in(&mut document)?;
+    Origin::new(source.unwrap_or(origin.source), &prepared, &imported)?.keep_in(&mut document)?;
+    // A stop asked for now still leaves the file as it was.
+    ensure!(!cancellation.requested(), "The refresh was stopped");
     sensor_workbench::project::save(path, &document, &imported.revision)?;
     Ok(refreshed)
 }

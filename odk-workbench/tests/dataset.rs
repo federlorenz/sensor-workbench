@@ -112,11 +112,15 @@ fn fieldwork_views_count_submissions() {
         .any(|view| view == "Submissions by review state"));
     assert!(!names.iter().any(|view| view == "Submission locations"));
 
+    // Submissions came on 2, 4 and 9 March: the days between count zero.
     let daily = view_rows(&path, "Submissions per day");
-    assert_eq!(daily.1.len(), 3);
-    for row in 0..3 {
-        assert_eq!(cell(&daily, row, "submissions_sum"), &Value::Number(1.0));
-    }
+    let counts: Vec<_> = (0..daily.1.len())
+        .map(|row| cell(&daily, row, "submissions_sum").clone())
+        .collect();
+    assert_eq!(
+        counts,
+        [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0].map(Value::Number)
+    );
 
     let submitters = view_rows(&path, "Submissions by submitter");
     let counts: Vec<_> = (0..2)
@@ -223,7 +227,8 @@ fn a_refresh_keeps_the_views_changed_since() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("refresh.swb");
     save(&form, &earlier(&export), &path);
-    assert_eq!(view_rows(&path, "Submissions per day").1.len(), 2);
+    // 2 to 4 March.
+    assert_eq!(view_rows(&path, "Submissions per day").1.len(), 3);
 
     // Change one view made at import, delete another, and add one.
     let (mut document, revision, _workspace) = project::open(&path).unwrap();
@@ -276,7 +281,8 @@ fn a_refresh_keeps_the_views_changed_since() {
     assert!(!names
         .iter()
         .any(|view| view == "Sampler locations (sampler)"));
-    assert_eq!(view_rows(&path, "Submissions per day").1.len(), 3);
+    // 2 to 9 March.
+    assert_eq!(view_rows(&path, "Submissions per day").1.len(), 8);
     assert_eq!(view_rows(&path, "My view").1.len(), 3);
     let (document, _, _workspace) = project::open(&path).unwrap();
     assert_eq!(
@@ -327,4 +333,90 @@ fn a_refresh_needs_the_same_form() {
     let error =
         dataset::refresh(&plain, &form, &export, &path, &ScanCancellation::default()).unwrap_err();
     assert!(error.to_string().contains("doesn't say"), "{error:#}");
+}
+
+#[test]
+fn an_update_from_files_rebuilds_the_dataset_and_remembers_them() {
+    let (form, export) = inputs();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("files.swb");
+    let files = |export: &str| Source::Files {
+        export: Some(folder.path().join(export)),
+        form: Some(fixture("sample_tracking.xml")),
+    };
+    dataset::save(
+        &form,
+        &earlier(&export),
+        &Options::default(),
+        files("march.zip"),
+        &path,
+        &ScanCancellation::default(),
+    )
+    .unwrap();
+    let (document, _, _workspace) = project::open(&path).unwrap();
+    let updated = dataset::update(
+        &document,
+        &form,
+        &export,
+        Some(files("april.zip")),
+        &path,
+        &ScanCancellation::default(),
+    )
+    .unwrap();
+    assert_eq!((updated.submissions_before, updated.submissions), (2, 3));
+    let (document, _, _workspace) = project::open(&path).unwrap();
+    assert_eq!(Origin::of(&document).unwrap().source, files("april.zip"));
+}
+
+#[test]
+fn an_update_keeps_a_servers_dataset_the_servers() {
+    let (form, export) = inputs();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("server.swb");
+    save(&form, &earlier(&export), &path);
+    let (document, _, _workspace) = project::open(&path).unwrap();
+    let before = Origin::of(&document).unwrap().source;
+    dataset::update(
+        &document,
+        &form,
+        &export,
+        None,
+        &path,
+        &ScanCancellation::default(),
+    )
+    .unwrap();
+    let (document, _, _workspace) = project::open(&path).unwrap();
+    assert_eq!(Origin::of(&document).unwrap().source, before);
+}
+
+#[test]
+fn a_stopped_refresh_leaves_the_dataset_as_it_was() {
+    let (form, export) = inputs();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("stopped.swb");
+    save(&form, &earlier(&export), &path);
+    let saved = std::fs::read(&path).unwrap();
+    let (document, _, _workspace) = project::open(&path).unwrap();
+    let stop = ScanCancellation::default();
+    stop.cancel();
+    assert!(dataset::refresh(&document, &form, &export, &path, &stop).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+}
+
+#[test]
+fn submissions_central_did_not_decrypt_are_counted() {
+    let (form, mut export) = inputs();
+    let submissions = &mut export.tables[0];
+    let status = column(submissions, "Status");
+    submissions.rows[2][status] = "not decrypted".into();
+    let prepared = odk_workbench::export::prepare(&form, &export, &Options::default()).unwrap();
+    assert_eq!(prepared.not_decrypted, 1);
+    assert!(prepared
+        .not_decrypted_note()
+        .starts_with("1 encrypted submission came without answers"));
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("encrypted.swb");
+    save(&form, &export, &path);
+    let (document, _, _workspace) = project::open(&path).unwrap();
+    assert!(document.info().contains("came without answers"));
 }

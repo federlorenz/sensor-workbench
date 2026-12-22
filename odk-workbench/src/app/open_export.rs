@@ -1,15 +1,19 @@
 //! **Open export…**: an export and its form, from files or downloaded
-//! from a server, saved as a dataset that opens in the workbench.
+//! from a server, saved as a dataset that opens in the workbench. **Update
+//! from export…**: a newer export of the open dataset's form, rebuilt under
+//! its views as a refresh is.
+use anyhow::Context;
 use eframe::egui;
 use odk_workbench::{
-    dataset::{self, Source},
+    dataset::{self, Origin, Source},
     export::{self, Export, Options, TimeColumn},
     form::Form,
 };
-use sensor_workbench::{desktop::Workbench, ingest::ScanCancellation};
+use sensor_workbench::{desktop::Workbench, ingest::ScanCancellation, model::Document};
 use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc},
+    time::Duration,
 };
 
 /// The **Open export** window: the files chosen, what they hold, and the
@@ -27,7 +31,17 @@ pub struct OpenExport {
     time_zone: String,
     /// The save running in the background, and its outcome.
     saving: Option<Saving>,
+    /// The open dataset, when updating it rather than making one.
+    updating: Option<Updating>,
+    /// What was done, said once the dataset has opened.
+    reopening: Option<String>,
     message: Option<(String, bool)>,
+}
+
+struct Updating {
+    document: Document,
+    path: PathBuf,
+    origin: Origin,
 }
 
 struct Inputs {
@@ -41,7 +55,8 @@ struct Inputs {
 struct Saving {
     path: PathBuf,
     cancellation: Arc<ScanCancellation>,
-    done: mpsc::Receiver<anyhow::Result<()>>,
+    /// What was done, for the status bar.
+    done: mpsc::Receiver<anyhow::Result<String>>,
 }
 
 impl OpenExport {
@@ -54,6 +69,39 @@ impl OpenExport {
         let read = inputs(form, export);
         window.set_read(read);
         window
+    }
+
+    /// The window for updating the open dataset from a newer export, or why
+    /// it can't be.
+    pub fn update(workbench: &Workbench<'_>) -> anyhow::Result<Self> {
+        let document = workbench.document().context("No dataset is open")?;
+        let origin = Origin::of(document)
+            .context("This dataset wasn't made from an ODK export, so it can't be updated")?;
+        let path = workbench
+            .dataset_path()
+            .context("Save the dataset first: an update rebuilds its file")?;
+        anyhow::ensure!(
+            !workbench.has_unsaved_changes(),
+            "Save your changes first: an update rebuilds the dataset's file from what is saved"
+        );
+        let (export_path, form_path) = match &origin.source {
+            Source::Files { export, form } => (export.clone(), form.clone()),
+            Source::Server { .. } => (None, None),
+        };
+        let shown = |path: Option<PathBuf>| path.map(|path| path.display().to_string());
+        let mut window = Self {
+            export_path: shown(export_path).unwrap_or_default(),
+            form_path: shown(form_path).unwrap_or_default(),
+            options: origin.options.clone(),
+            updating: Some(Updating {
+                document: document.clone(),
+                path,
+                origin,
+            }),
+            ..Self::default()
+        };
+        window.read();
+        Ok(window)
     }
 
     /// Read both files, once both are chosen.
@@ -73,7 +121,23 @@ impl OpenExport {
 
     /// Take what was read, and fit the choices to it.
     fn set_read(&mut self, read: anyhow::Result<Inputs>) {
+        let read = read.and_then(|inputs| {
+            // An update keeps the dataset's choices, and needs its form.
+            if let Some(updating) = &self.updating {
+                anyhow::ensure!(
+                    inputs.form.id == updating.origin.form_id,
+                    "The dataset holds the form {:?}, and these files are of {:?}",
+                    updating.origin.form_id,
+                    inputs.form.id
+                );
+            }
+            Ok(inputs)
+        });
         let read = read.map_err(|error| format!("{error:#}"));
+        if self.updating.is_some() {
+            self.read = Some(read);
+            return;
+        }
         if let Ok(inputs) = &read {
             if !inputs
                 .times
@@ -108,16 +172,57 @@ impl OpenExport {
             }
         };
         let (form, export) = (inputs.form.clone(), inputs.export.clone());
-        let source = self
-            .downloaded_from
-            .as_ref()
-            .map_or(Source::Files, |(_, source)| source.clone());
+        let source = match &self.downloaded_from {
+            Some((_, source)) => source.clone(),
+            None => self.files(),
+        };
         let cancellation = Arc::new(ScanCancellation::default());
         let (send, done) = mpsc::channel();
         let (target, running) = (path.clone(), Arc::clone(&cancellation));
         std::thread::spawn(move || {
-            let saved = dataset::save(&form, &export, &options, source, &target, &running);
-            let _ = send.send(saved.map(|_| ()));
+            let saved = dataset::save(&form, &export, &options, source, &target, &running)
+                .map(|_| format!("Saved the export as {}", target.display()));
+            let _ = send.send(saved);
+        });
+        self.message = None;
+        self.saving = Some(Saving {
+            path,
+            cancellation,
+            done,
+        });
+    }
+
+    /// The chosen files, as a dataset's source.
+    fn files(&self) -> Source {
+        let path = |text: &str| {
+            let path = Path::new(text.trim());
+            Some(path.canonicalize().unwrap_or_else(|_| path.to_owned()))
+        };
+        Source::Files {
+            export: path(&self.export_path),
+            form: path(&self.form_path),
+        }
+    }
+
+    /// Rebuild the open dataset from the export read, under its views.
+    fn start_update(&mut self) {
+        let (Some(Ok(inputs)), Some(updating)) = (&self.read, &self.updating) else {
+            return;
+        };
+        let (form, export) = (inputs.form.clone(), inputs.export.clone());
+        // A server's dataset stays the server's, to refresh from it again.
+        let source = match updating.origin.source {
+            Source::Files { .. } => Some(self.files()),
+            Source::Server { .. } => None,
+        };
+        let (document, path) = (updating.document.clone(), updating.path.clone());
+        let cancellation = Arc::new(ScanCancellation::default());
+        let (send, done) = mpsc::channel();
+        let (target, running) = (path.clone(), Arc::clone(&cancellation));
+        std::thread::spawn(move || {
+            let updated = dataset::update(&document, &form, &export, source, &target, &running)
+                .map(|refreshed| super::refresh::summary("Updated", &refreshed));
+            let _ = send.send(updated);
         });
         self.message = None;
         self.saving = Some(Saving {
@@ -129,15 +234,25 @@ impl OpenExport {
 
     /// Draw the window; returns whether it stays open.
     pub fn show(&mut self, ctx: &egui::Context, workbench: &mut Workbench<'_>) -> bool {
+        // Opening says what it opened: say what was done after.
+        if let Some(summary) = &self.reopening {
+            if workbench.busy() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return true;
+            }
+            workbench.set_status(summary.clone());
+            return false;
+        }
         // A finished save opens its dataset.
         if let Some(saving) = &self.saving {
             match saving.done.try_recv() {
-                Ok(Ok(())) => {
+                Ok(Ok(summary)) => {
                     let path = saving.path.clone();
                     self.saving = None;
-                    workbench.set_status(format!("Saved the export as {}", path.display()));
                     workbench.open_dataset(&path);
-                    return false;
+                    self.reopening = Some(summary);
+                    ctx.request_repaint();
+                    return true;
                 }
                 Ok(Err(error)) => {
                     self.saving = None;
@@ -150,10 +265,37 @@ impl OpenExport {
                 }
             }
         }
+        let saving = self.saving.is_some();
+        // An update blocks the workbench, since reopening the dataset would
+        // lose changes made meanwhile.
+        if saving && self.updating.is_some() {
+            let mut stop = false;
+            egui::Modal::new(egui::Id::new("odk_update")).show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.heading("Updating");
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Rebuilding the dataset from the export…");
+                });
+                stop = ui
+                    .button("Stop")
+                    .on_hover_text("Stop the update; the dataset stays as it is")
+                    .clicked();
+            });
+            if stop {
+                if let Some(saving) = &self.saving {
+                    saving.cancellation.cancel();
+                }
+                workbench.set_status("Update stopped: the dataset is as it was.".to_owned());
+                return false;
+            }
+            return true;
+        }
         let mut open = true;
         let mut close = false;
-        let saving = self.saving.is_some();
-        let title = if self.downloaded_from.is_some() {
+        let title = if self.updating.is_some() {
+            "Update from export"
+        } else if self.downloaded_from.is_some() {
             "Open ODK form"
         } else {
             "Open ODK export"
@@ -169,11 +311,20 @@ impl OpenExport {
                         "Downloaded from {from}: the published form and all its submissions."
                     ));
                 } else {
-                    ui.label(
-                        "Choose the export ZIP that ODK Central's Download gives, and the form's \
-                         definition: its XML or its XLSForm. The form gives each column its type \
-                         and choices their labels.",
-                    );
+                    if let Some(updating) = &self.updating {
+                        ui.label(format!(
+                            "Choose a newer export of {} and its form's definition. The dataset \
+                             is rebuilt with the choices it was made with, under its views: \
+                             those you changed are kept as they are.",
+                            updating.origin.form_id
+                        ));
+                    } else {
+                        ui.label(
+                            "Choose the export ZIP that ODK Central's Download gives, and the \
+                             form's definition: its XML or its XLSForm. The form gives each \
+                             column its type and choices their labels.",
+                        );
+                    }
                     ui.add_space(6.0);
                     let mut changed = false;
                     ui.add_enabled_ui(!saving, |ui| {
@@ -208,6 +359,11 @@ impl OpenExport {
                     }
                     Some(Err(error)) => {
                         ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    Some(Ok(inputs)) if self.updating.is_some() => {
+                        ui.label(&inputs.summary);
+                        ui.add_space(6.0);
+                        ui.weak(choices(&self.options));
                     }
                     Some(Ok(inputs)) => {
                         ui.label(&inputs.summary);
@@ -286,7 +442,15 @@ impl OpenExport {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let ready = matches!(self.read, Some(Ok(_))) && !saving && !workbench.busy();
-                    if ui
+                    if self.updating.is_some() {
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Update dataset"))
+                            .on_hover_text("Rebuild the dataset's file from this export")
+                            .clicked()
+                        {
+                            self.start_update();
+                        }
+                    } else if ui
                         .add_enabled(ready, egui::Button::new("Save as dataset…"))
                         .on_hover_text("Choose where to save the dataset; it then opens here.")
                         .clicked()
@@ -323,6 +487,23 @@ impl OpenExport {
             });
         open && !close
     }
+}
+
+/// The choices a dataset was made with, in a sentence.
+fn choices(options: &Options) -> String {
+    let mut text = format!(
+        "With the dataset's own choices: rows' time from {}, choices shown by their {}",
+        options.time,
+        if options.labels { "labels" } else { "values" }
+    );
+    if let Some(language) = &options.language {
+        text.push_str(&format!(" in {language}"));
+    }
+    match options.time_zone {
+        Some(zone) => text.push_str(&format!(", times in {zone}.")),
+        None => text.push_str(", times in UTC."),
+    }
+    text
 }
 
 /// What a form and its export make, or why they don't fit.

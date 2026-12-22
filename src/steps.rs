@@ -291,6 +291,7 @@ mod tests {
                     completeness: None,
                     events: None,
                     threshold: None,
+                    empty_windows: false,
                 },
             },
             TableEdit::Sort {

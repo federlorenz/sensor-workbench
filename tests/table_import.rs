@@ -302,3 +302,125 @@ fn columns_can_go_without_the_sensor_type_and_built_ins_can_be_hidden() -> anyho
     assert_eq!(shown.selected, [IDENTIFIER, "start", "CO"]);
     Ok(())
 }
+
+#[test]
+fn aggregations_can_show_their_empty_windows() -> anyhow::Result<()> {
+    use sensor_workbench::table_view::{Aggregation, Statistic, TimeBasis, TimeBin, TimeUnit};
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("counts.csv");
+    std::fs::write(
+        &path,
+        "identifier,timestamp,value\n\
+         a,2026-01-01T08:00:00Z,1\n\
+         a,2026-01-02T09:00:00Z,2\n\
+         a,2026-01-05T10:00:00Z,3\n\
+         b,2026-01-03T10:00:00Z,4\n\
+         b,2026-01-04T11:00:00Z,5\n",
+    )?;
+    let file = ImportFile { path, sheet: None };
+    let (_, plan) = table_import::read(&file, None, &ScanCancellation::default())?;
+    let cache = temp.path().join("cache");
+    let revision = table_import::import(&plan, &cache, &ScanCancellation::default())?;
+    let value = DatasetColumns::new(&revision)
+        .schema
+        .fields
+        .into_iter()
+        .map(|field| field.name)
+        .find(|name| name.ends_with("value"))
+        .expect("a value column");
+    let daily = |empty_windows: bool| -> anyhow::Result<Vec<Vec<Value>>> {
+        let mut view = TableHistory::new(TableLayout::Full);
+        view.push(TableEdit::Aggregate {
+            specification: Aggregation {
+                group_by: vec![IDENTIFIER.into()],
+                values: vec![value.clone()],
+                statistics: vec![Statistic::Count, Statistic::Sum, Statistic::Mean],
+                time: Some(TimeBin {
+                    field: "timestamp".into(),
+                    amount: 1,
+                    unit: TimeUnit::Day,
+                }),
+                calendar: None,
+                completeness: None,
+                events: None,
+                threshold: None,
+                time_basis: TimeBasis::Utc,
+                confidence: Aggregation::DEFAULT_CONFIDENCE,
+                empty_windows,
+            },
+        })?;
+        let settings = view.settings()?;
+        let index = ViewIndex::new(&cache, &revision, &settings)?;
+        index.read(&cache, &revision, 0..index.row_count())
+    };
+    assert_eq!(daily(false)?.len(), 5);
+    let rows = daily(true)?;
+    let day = |day: u32| {
+        Value::Timestamp(
+            chrono::NaiveDate::from_ymd_opt(2026, 1, day)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis(),
+        )
+    };
+    let text = |text: &str| Value::Text(text.into());
+    // Each monitor's empty days between its first and last count zero; none
+    // are added before or after them.
+    assert_eq!(
+        rows,
+        [
+            vec![
+                text("a"),
+                day(1),
+                Value::Record(1),
+                Value::Number(1.0),
+                Value::Number(1.0)
+            ],
+            vec![
+                text("a"),
+                day(2),
+                Value::Record(1),
+                Value::Number(2.0),
+                Value::Number(2.0)
+            ],
+            vec![
+                text("a"),
+                day(3),
+                Value::Record(0),
+                Value::Number(0.0),
+                Value::Missing
+            ],
+            vec![
+                text("a"),
+                day(4),
+                Value::Record(0),
+                Value::Number(0.0),
+                Value::Missing
+            ],
+            vec![
+                text("a"),
+                day(5),
+                Value::Record(1),
+                Value::Number(3.0),
+                Value::Number(3.0)
+            ],
+            vec![
+                text("b"),
+                day(3),
+                Value::Record(1),
+                Value::Number(4.0),
+                Value::Number(4.0)
+            ],
+            vec![
+                text("b"),
+                day(4),
+                Value::Record(1),
+                Value::Number(5.0),
+                Value::Number(5.0)
+            ],
+        ]
+    );
+    Ok(())
+}

@@ -29,6 +29,7 @@ pub(super) struct AggregateControls {
     unit: TimeUnit,
     calendar: BTreeSet<CalendarComponent>,
     screen_enabled: bool,
+    empty_windows: bool,
     minimum_percent: u8,
     screening_amount: u32,
     screening_unit: TimeUnit,
@@ -53,6 +54,7 @@ impl Default for AggregateControls {
             unit: TimeUnit::Hour,
             calendar: BTreeSet::new(),
             screen_enabled: false,
+            empty_windows: false,
             minimum_percent: 100,
             screening_amount: 1,
             screening_unit: TimeUnit::Hour,
@@ -74,6 +76,7 @@ impl AggregateControls {
             values: spec.values.iter().cloned().collect(),
             statistics: spec.statistics.iter().copied().collect(),
             confidence: spec.confidence,
+            empty_windows: spec.empty_windows,
             ..Self::default()
         };
         if let Some(time) = &spec.time {
@@ -410,6 +413,11 @@ impl AggregateControls {
         let time = (self.time_enabled && has_time).then(|| {
             ui.label("Bin width");
             interval_picker(ui, "aggregate_unit", &mut self.amount, &mut self.unit);
+            ui.checkbox(&mut self.empty_windows, "Show empty windows")
+                .on_hover_text(
+                    "Windows with no readings between a group's first and last, \
+                     with counts and sums of zero",
+                );
             TimeBin {
                 field: self.time_field.clone(),
                 amount: self.amount,
@@ -476,6 +484,7 @@ impl AggregateControls {
             completeness,
             events: events.flatten().map(Box::new),
             threshold: threshold.filter(|_| needs_threshold),
+            empty_windows: self.empty_windows,
         })
     }
 }

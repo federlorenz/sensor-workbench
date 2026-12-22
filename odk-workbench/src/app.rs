@@ -3,6 +3,7 @@
 //! Open export…** opens an export downloaded before. Either way the form and
 //! its submissions are saved as a dataset that opens in the workbench.
 mod open_export;
+mod passphrase;
 mod refresh;
 mod server;
 
@@ -61,6 +62,27 @@ impl Extension for Odk {
                 .clicked()
             {
                 self.open.get_or_insert_with(OpenExport::default);
+                ui.close_menu();
+            }
+            let from_odk = workbench
+                .document()
+                .and_then(odk_workbench::dataset::Origin::of)
+                .is_some();
+            if ui
+                .add_enabled(
+                    from_odk && self.open.is_none() && !workbench.busy(),
+                    egui::Button::new("Update from export…"),
+                )
+                .on_hover_text(
+                    "Rebuild this dataset from a newer export of its form, under its views",
+                )
+                .on_disabled_hover_text("For a dataset made from an ODK export or server")
+                .clicked()
+            {
+                match OpenExport::update(workbench) {
+                    Ok(window) => self.open = Some(window),
+                    Err(error) => workbench.show_error(error),
+                }
                 ui.close_menu();
             }
             ui.separator();

@@ -10,11 +10,19 @@ The app opens on its **Server** tab (also under **ODK → Server**).
 
 1. Write the server's address, such as `https://central.example.org`. You can paste it from your browser's address bar. Then write your web account's email and password, and choose **Sign in**.
 2. Your projects are listed on the left, and the chosen project's published forms on the right, with their number of submissions and when the latest arrived. **Refresh** lists them again.
-3. **Open…** downloads the form's published definition and all its submissions. It then shows the same choices as **Open export** below.
+3. **Open…** downloads the form's published definition and all its submissions. It then shows the same choices as **Open export** below. **Stop** ends a download you no longer want.
 
-The password goes to the server once and isn't saved. The session's token is kept in memory only, and ends when you choose **Sign out** or close the app. The server's address and your email are remembered for next time.
+The password goes to the server once and isn't saved. The session's token is kept in memory only, and ends when you choose **Sign out** or close the app. The servers and emails you sign in with are remembered: **Recent**, beside the address, lists them, and **Forget these** clears the list.
 
-Password sign-in works for Central's web users. Servers that sign in through single sign-on (OIDC) turn it off. The address must use https, except for a server on your own computer.
+Password sign-in works for Central's web users. The address must use https, except for a server on your own computer.
+
+Servers that sign in through single sign-on (OIDC) can't be used. Central turns off password sign-in on them, and offers no other way for an app to sign in.
+
+### Encrypted forms
+
+When a form's submissions are encrypted, **Open…** asks for the project's encryption passphrase, showing its hint if there is one. Central decrypts the submissions with it as they download. The passphrase goes to the server in the download's request and isn't saved, so a refresh asks for it again.
+
+Central can't decrypt submissions encrypted with a key of the form's own, rather than the project's managed encryption. Those, and any downloaded without the passphrase, come without answers, and the dataset's **Info** says how many.
 
 ## Open an export
 
@@ -45,10 +53,14 @@ The dataset's **Info** lists every column with its question and choices.
 
 Each dataset also gets views for following fieldwork, under the folder button:
 
-- **Submissions per day**, by the rows' time.
+- **Submissions per day**, by the rows' time. Days with none count zero.
 - **Submissions per day by submitter**, and **Submissions by submitter** in all, when submissions have submitter names.
 - **Submissions by review state**, once some are reviewed.
 - A map of each table with a location question, such as **Sampler locations**.
+
+## Update from export
+
+**ODK → Update from export…** rebuilds an ODK dataset from a newer export of its form, as a refresh does, without signing in. It suggests the files the dataset was made from: choose the newer export ZIP and the form's definition, then **Update dataset**. The dataset keeps the choices it was made with, and its views as a refresh keeps them. A dataset opened from a server can be updated from an export too, and can still be refreshed from the server after.
 
 ## Refresh from server
 
@@ -56,6 +68,7 @@ A dataset opened from a server remembers its server, form and choices. **ODK →
 
 - The views and info made when it was opened are rebuilt, unless you changed them. Views you changed, and your own views and figures, are kept as they are. A view you deleted stays deleted.
 - Save the dataset first, and sign in to its server in the Server tab.
+- **Stop** ends a refresh; the dataset then stays as it was.
 - A refresh downloads every submission, not only the new ones, so it also picks up edits, deletions and review changes made on the server.
 - Changes made in the **Sources** tab, such as deleted sources or added columns, are not carried over.
 

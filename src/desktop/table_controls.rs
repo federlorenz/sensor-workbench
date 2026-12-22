@@ -3444,6 +3444,7 @@ mod tests {
                     completeness: None,
                     events: None,
                     threshold: None,
+                    empty_windows: false,
                 },
             }),
         )?;
@@ -3705,6 +3706,7 @@ mod tests {
             completeness: None,
             events: None,
             threshold: None,
+            empty_windows: false,
         };
         // The disabled interval controls and another form carry unsent values.
         let mut aggregate =

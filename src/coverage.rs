@@ -394,6 +394,7 @@ fn aggregate(
             completeness: None,
             events: None,
             threshold: None,
+            empty_windows: false,
         },
     })?;
     let index = ViewIndex::new(workspace, revision, &history.settings()?)?;

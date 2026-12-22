@@ -712,6 +712,60 @@ fn bin_start(key: i64) -> i64 {
     key.div_euclid(2)
 }
 
+/// The most windows [`fill_empty_windows`] adds, against narrow windows
+/// over a long span.
+const EMPTY_WINDOWS_LIMIT: usize = 1_000_000;
+
+/// Give each group, keyed by its first `window` values then its window, a
+/// row for every window with no readings between its first and last.
+fn fill_empty_windows(
+    groups: &mut BTreeMap<Vec<Value>, Vec<Measures>>,
+    window: usize,
+    bin: &TimeBin,
+    local_bins: bool,
+    fresh: &dyn Fn() -> Vec<Measures>,
+) -> Result<()> {
+    // Local windows are keyed at twice their start, plus one for the second
+    // pass of a repeated hour.
+    let scale = if local_bins { 2 } else { 1 };
+    let step = bin
+        .width_ms()
+        .checked_mul(scale)
+        .context("Time bin width is outside the supported range")?;
+    let mut spans = BTreeMap::<Vec<Value>, (i64, i64)>::new();
+    for key in groups.keys() {
+        let Some(Value::Timestamp(at)) = key.get(window) else {
+            continue;
+        };
+        let at = at - at.rem_euclid(scale);
+        let span = spans.entry(key[..window].to_vec()).or_insert((at, at));
+        span.0 = span.0.min(at);
+        span.1 = span.1.max(at);
+    }
+    let mut added = 0;
+    for (group, (first, last)) in spans {
+        let mut at = first;
+        while let Some(next) = at.checked_add(step).filter(|next| *next < last) {
+            at = next;
+            let key = |at: i64| {
+                let mut key = group.clone();
+                key.push(Value::Timestamp(at));
+                key
+            };
+            if groups.contains_key(&key(at)) || (local_bins && groups.contains_key(&key(at + 1))) {
+                continue;
+            }
+            added += 1;
+            ensure!(
+                added <= EMPTY_WINDOWS_LIMIT,
+                "Too many empty windows to show: choose wider windows, or leave them out"
+            );
+            groups.insert(key(at), fresh());
+        }
+    }
+    Ok(())
+}
+
 fn compute(
     workspace: &Path,
     revision: &Revision,
@@ -1044,6 +1098,11 @@ fn compute(
             Ok(())
         })?;
     }
+    if spec.empty_windows && calendar.is_none() {
+        if let Some(bin) = &spec.time {
+            fill_empty_windows(&mut groups, keys.len(), bin, local_bins, &fresh)?;
+        }
+    }
     // The completeness statistic compares each row's readings with those
     // its monitor was expected to have in its window.
     let expectation = spec
@@ -1212,6 +1271,7 @@ mod cache_tests {
                 completeness: None,
                 events: None,
                 threshold: None,
+                empty_windows: false,
             },
         })?;
         let settings = history.settings()?;

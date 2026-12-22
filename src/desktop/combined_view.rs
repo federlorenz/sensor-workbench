@@ -2426,6 +2426,7 @@ mod tests {
             }),
             events: None,
             threshold: None,
+            empty_windows: false,
         };
         let raw = view("Raw CO", None, line("timestamp", co), true);
         let hourly = view(

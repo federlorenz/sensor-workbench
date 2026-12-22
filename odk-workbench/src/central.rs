@@ -9,8 +9,9 @@
 //! reads here.
 use crate::{export::Export, form::Form};
 use anyhow::{bail, ensure, Context, Result};
+use sensor_workbench::ingest::ScanCancellation;
 use serde::{de::DeserializeOwned, Deserialize};
-use std::{fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, io::Read, time::Duration};
 
 /// The largest form definition or JSON reply read.
 const JSON_LIMIT: u64 = 64 * 1024 * 1024;
@@ -200,13 +201,42 @@ impl FormSummary {
 
 /// What an export holds, besides each submission's answers. These are
 /// Central's own export choices; the defaults are the Download dialog's.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ExportQuery {
     /// Only the submissions this OData `$filter` matches, such as
     /// `__system/submissionDate gt 2026-03-01T00:00:00Z`.
     pub filter: Option<String>,
     /// Answers to questions taken out of the form in earlier versions.
     pub deleted_fields: bool,
+    /// The passphrase of each managed encryption key, by key ID, for Central
+    /// to decrypt submissions with. Sent in the request's body, never its
+    /// address, and shown nowhere.
+    pub passphrases: BTreeMap<u64, String>,
+}
+
+impl fmt::Debug for ExportQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExportQuery")
+            .field("filter", &self.filter)
+            .field("deleted_fields", &self.deleted_fields)
+            .field("passphrases", &self.passphrases.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// A key a form's submissions are encrypted with.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptionKey {
+    pub id: u64,
+    /// Whether Central made it, for a project's managed encryption, and so
+    /// can decrypt with its passphrase. Central can't decrypt submissions
+    /// encrypted with a key of the form's own.
+    #[serde(default)]
+    pub managed: bool,
+    /// The reminder of its passphrase, if given.
+    #[serde(default)]
+    pub hint: Option<String>,
 }
 
 /// A form's definition and its submissions, as downloaded.
@@ -251,17 +281,30 @@ impl Session {
     /// The published version of a form's definition, as XForm XML.
     pub fn form_xml(&self, project: u64, form: &str) -> Result<String> {
         let path = format!("/v1/projects/{project}/forms/{}.xml", segment(form));
-        let bytes = self.get_bytes(&path, &[], JSON_LIMIT)?;
+        let bytes = self.get_bytes(&path, &[], JSON_LIMIT, &ScanCancellation::default())?;
         String::from_utf8(bytes).context("The form's definition is not UTF-8 text")
     }
 
+    /// The keys a form's submissions are encrypted with; none for a form
+    /// that isn't encrypted.
+    pub fn encryption_keys(&self, project: u64, form: &str) -> Result<Vec<EncryptionKey>> {
+        self.get_json(
+            &format!(
+                "/v1/projects/{project}/forms/{}/submissions/keys",
+                segment(form)
+            ),
+            false,
+        )
+    }
+
     /// A form's submissions, as the CSV export ZIP that Central's Download
-    /// gives, without attachments.
+    /// gives, without attachments. Stops when `cancellation` asks.
     pub fn submissions_zip(
         &self,
         project: u64,
         form: &str,
         query: &ExportQuery,
+        cancellation: &ScanCancellation,
     ) -> Result<Vec<u8>> {
         let path = format!(
             "/v1/projects/{project}/forms/{}/submissions.csv.zip",
@@ -276,14 +319,50 @@ impl Session {
         if let Some(filter) = &query.filter {
             parameters.push(("$filter", filter.clone()));
         }
-        self.get_bytes(&path, &parameters, EXPORT_LIMIT)
+        if query.passphrases.is_empty() {
+            return self.get_bytes(&path, &parameters, EXPORT_LIMIT, cancellation);
+        }
+        // Passphrases go in the body, keyed by key ID, so no address or log
+        // holds them.
+        let body: serde_json::Map<String, serde_json::Value> = query
+            .passphrases
+            .iter()
+            .map(|(key, passphrase)| (key.to_string(), passphrase.clone().into()))
+            .collect();
+        let mut request = self
+            .agent
+            .post(format!("{}{path}", self.server.url))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json");
+        for (name, value) in &parameters {
+            request = request.query(*name, value);
+        }
+        let response = request
+            .send(serde_json::Value::Object(body).to_string())
+            .map_err(|error| unreachable(&self.server, error))?;
+        read_body(response, EXPORT_LIMIT, Some(cancellation)).map_err(|failure| match failure {
+            Failure::Status(400, reason) => anyhow::anyhow!(
+                "Central could not decrypt the submissions: check the passphrase{}",
+                reason
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default()
+            ),
+            failure => self.failure(failure),
+        })
     }
 
     /// A form's definition and submissions, read and ready for a dataset.
-    pub fn download(&self, project: u64, form: &str, query: &ExportQuery) -> Result<Download> {
+    /// Stops when `cancellation` asks.
+    pub fn download(
+        &self,
+        project: u64,
+        form: &str,
+        query: &ExportQuery,
+        cancellation: &ScanCancellation,
+    ) -> Result<Download> {
         let xml = self.form_xml(project, form)?;
         let definition = Form::from_xform(&xml).context("Could not read the form's definition")?;
-        let zip = self.submissions_zip(project, form, query)?;
+        let zip = self.submissions_zip(project, form, query, cancellation)?;
         let export = Export::from_zip(&zip).context("Could not read the submissions' export")?;
         Ok(Download {
             form: definition,
@@ -299,7 +378,7 @@ impl Session {
             .header("Authorization", format!("Bearer {}", self.token))
             .call()
             .map_err(|error| unreachable(&self.server, error))?;
-        match read_body(response, JSON_LIMIT) {
+        match read_body(response, JSON_LIMIT, None) {
             // Already ended counts as signed out.
             Ok(_) | Err(Failure::Status(401 | 403 | 404, _)) => Ok(()),
             Err(failure) => Err(failure.into_error(&self.server)),
@@ -317,7 +396,13 @@ impl Session {
         read_json(response).map_err(|failure| self.failure(failure))
     }
 
-    fn get_bytes(&self, path: &str, parameters: &[(&str, String)], limit: u64) -> Result<Vec<u8>> {
+    fn get_bytes(
+        &self,
+        path: &str,
+        parameters: &[(&str, String)],
+        limit: u64,
+        cancellation: &ScanCancellation,
+    ) -> Result<Vec<u8>> {
         let mut request = self.get(path);
         for (name, value) in parameters {
             request = request.query(*name, value);
@@ -325,7 +410,7 @@ impl Session {
         let response = request
             .call()
             .map_err(|error| unreachable(&self.server, error))?;
-        read_body(response, limit).map_err(|failure| self.failure(failure))
+        read_body(response, limit, Some(cancellation)).map_err(|failure| self.failure(failure))
     }
 
     fn get(&self, path: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
@@ -392,12 +477,43 @@ impl Failure {
     }
 }
 
+/// The signal that a download was stopped when asked.
+#[derive(Debug)]
+pub struct Stopped;
+
+impl fmt::Display for Stopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("The download was stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
 fn read_body(
     mut response: ureq::http::Response<ureq::Body>,
     limit: u64,
+    cancellation: Option<&ScanCancellation>,
 ) -> Result<Vec<u8>, Failure> {
     let status = response.status().as_u16();
-    let body = response.body_mut().with_config().limit(limit).read_to_vec();
+    let stopped = || cancellation.is_some_and(ScanCancellation::requested);
+    if stopped() {
+        return Err(Failure::Other(anyhow::Error::new(Stopped)));
+    }
+    // Read in pieces, so a stop is seen while a large export comes in.
+    let mut reader = response.body_mut().with_config().limit(limit).reader();
+    let mut body = Vec::new();
+    let mut piece = vec![0; 256 * 1024];
+    let body = loop {
+        match reader.read(&mut piece) {
+            Ok(0) => break Ok(body),
+            Ok(read) => body.extend_from_slice(&piece[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => break Err(error),
+        }
+        if stopped() {
+            return Err(Failure::Other(anyhow::Error::new(Stopped)));
+        }
+    };
     if !(200..300).contains(&status) {
         // Central explains its errors as `{"code": …, "message": …}`.
         let reason = body
@@ -413,7 +529,7 @@ fn read_body(
 fn read_json<T: DeserializeOwned>(
     response: ureq::http::Response<ureq::Body>,
 ) -> Result<T, Failure> {
-    let body = read_body(response, JSON_LIMIT)?;
+    let body = read_body(response, JSON_LIMIT, None)?;
     serde_json::from_slice(&body)
         .context("The server's reply is not what Central sends")
         .map_err(Failure::Other)

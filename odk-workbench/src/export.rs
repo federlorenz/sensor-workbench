@@ -20,7 +20,9 @@ use sensor_workbench::{
         ScanCancellation,
     },
     model::{Revision, IDENTIFIER},
-    plot_view::{BarStatistic, PlotComponents, PlotEdit, PlotGeneral, PlotType},
+    plot_view::{
+        BarStatistic, PlotAxes, PlotComponents, PlotEdit, PlotGeneral, PlotLegend, PlotType,
+    },
     table_view::{
         Aggregation, ColumnCast, ColumnEdit, ColumnKind, OwnedFilter, Sort, Statistic, TableEdit,
         TableHistory, TableLayout, TimeBasis, TimeBin, TimeUnit, WINDOW_START,
@@ -37,6 +39,8 @@ use std::{
 pub const SENSOR_TYPE: &str = "odk";
 /// The identifier of the submissions' table.
 pub const SUBMISSIONS: &str = "submissions";
+/// The `Status` Central gives encrypted submissions it didn't decrypt.
+const NOT_DECRYPTED: &str = "not decrypted";
 /// The fieldwork views' column of ones, summed to count submissions,
 /// unless a question has that name.
 const FIELDWORK_COUNT: &str = "submissions";
@@ -303,6 +307,9 @@ pub struct Prepared {
     pub notes: Vec<String>,
     /// Export columns the form doesn't define, kept as text.
     pub unknown: Vec<String>,
+    /// Encrypted submissions Central didn't decrypt, so with no answers: it
+    /// had no passphrase for them, or they use a key of the form's own.
+    pub not_decrypted: usize,
 }
 
 /// The names that a column can't take, in any case, and what they become.
@@ -343,10 +350,18 @@ pub fn prepare(form: &Form, export: &Export, options: &Options) -> Result<Prepar
         tables: Vec::new(),
         notes: Vec::new(),
         unknown: Vec::new(),
+        not_decrypted: 0,
     };
     let main = export
         .table("")
         .context("The export has no file of submissions")?;
+    if let Some(status) = main.headers.iter().position(|header| header == "Status") {
+        prepared.not_decrypted = main
+            .rows
+            .iter()
+            .filter(|row| row.get(status).is_some_and(|value| value == NOT_DECRYPTED))
+            .count();
+    }
     ensure!(
         main.headers.contains(&options.time),
         "The submissions have no column {:?} to take times from",
@@ -741,6 +756,17 @@ pub struct Imported {
 }
 
 impl Prepared {
+    /// What the submissions Central didn't decrypt mean, in a sentence.
+    pub fn not_decrypted_note(&self) -> String {
+        format!(
+            "{} encrypted submission{} came without answers: Central decrypts them only with \
+             the passphrase of the project's managed encryption, and never those encrypted \
+             with a key of the form's own.",
+            self.not_decrypted,
+            if self.not_decrypted == 1 { "" } else { "s" }
+        )
+    }
+
     /// Import the tables into `workspace` (an empty folder for the
     /// dataset's readings), with a view of each table and the dataset's
     /// info.
@@ -990,6 +1016,7 @@ impl Prepared {
                 threshold: None,
                 time_basis: TimeBasis::SourceLocal,
                 confidence: Aggregation::DEFAULT_CONFIDENCE,
+                empty_windows: daily,
             },
         };
         let plot = |plot_type: PlotType, x: &str, y: &str| TableEdit::Plot {
@@ -999,6 +1026,26 @@ impl Prepared {
                     x: vec![x.into()],
                     y: vec![y.into()],
                     ..PlotGeneral::default()
+                },
+            },
+        };
+        // Plain axis titles, counts from zero.
+        let titled = |x: &str| TableEdit::Plot {
+            edit: PlotEdit::Axes {
+                settings: PlotAxes {
+                    x_title: x.into(),
+                    y_title: "Submissions".into(),
+                    y_min: "0".into(),
+                    ..PlotAxes::default()
+                },
+            },
+        };
+        // One series needs no legend.
+        let no_legend = || TableEdit::Plot {
+            edit: PlotEdit::Legend {
+                settings: PlotLegend {
+                    show: false,
+                    ..PlotLegend::default()
                 },
             },
         };
@@ -1026,6 +1073,8 @@ impl Prepared {
                     counted(Vec::new(), true),
                     // Bars need text categories, so days are a line.
                     plot(PlotType::Line, WINDOW_START, &count),
+                    titled("Day"),
+                    no_legend(),
                     info("How many submissions each day, by the rows' time."),
                 ],
             ]
@@ -1039,6 +1088,7 @@ impl Prepared {
                     vec![
                         counted(vec![submitter.clone()], true),
                         plot(PlotType::Line, WINDOW_START, &count),
+                        titled("Day"),
                         TableEdit::Plot {
                             edit: PlotEdit::Grouping {
                                 columns: [submitter.clone()].into(),
@@ -1057,6 +1107,8 @@ impl Prepared {
                         counted(vec![submitter.clone()], false),
                         largest_first(),
                         plot(PlotType::Bar, &submitter, &count),
+                        titled("Submitter"),
+                        no_legend(),
                         bars_of_sums(),
                         info("How many submissions each submitter made in all."),
                     ],
@@ -1073,6 +1125,8 @@ impl Prepared {
                         counted(vec![review.clone()], false),
                         largest_first(),
                         plot(PlotType::Bar, &review, &count),
+                        titled("Review state"),
+                        no_legend(),
                         bars_of_sums(),
                         info(
                             "How many submissions are in each review state. Those not \
@@ -1166,6 +1220,9 @@ impl Prepared {
             "Each table is a source, named in the identifier column: submissions, and each \
              repeat group's rows, which carry their parent's columns.\n",
         );
+        if self.not_decrypted > 0 {
+            text.push_str(&format!("{}\n", self.not_decrypted_note()));
+        }
         for table in &self.tables {
             let rows = revision
                 .sources
