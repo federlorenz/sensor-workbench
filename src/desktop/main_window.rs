@@ -383,6 +383,7 @@ impl Desktop {
         modal_open: bool,
         display: ViewDisplay,
     ) {
+        self.shown_table = None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(&ctx.style())

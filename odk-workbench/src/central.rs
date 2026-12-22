@@ -1,12 +1,11 @@
-//! ODK Central's API, read only: sign in with an email and password, then
+//! ODK Central's API: sign in with an email and password, then
 //! list projects and forms and download a form's definition and its
 //! submissions. See <https://docs.getodk.org/central-api/>.
 //!
 //! A [`Session`] holds the token Central gives at sign-in, in memory only:
-//! the password is sent once and kept nowhere. Every request after that is a
-//! read. Changes to the server, when they are added, will be typed requests
-//! of their own that the app shows before it sends them, kept apart from the
-//! reads here.
+//! the password is sent once and kept nowhere. Everything a session does is a
+//! read. Changes to the server are requests of their own, kept apart, which
+//! [`crate::edits`] makes after showing what they will do.
 use crate::{entities::EntityList, export::Export, form::Form};
 use anyhow::{bail, ensure, Context, Result};
 use sensor_workbench::ingest::ScanCancellation;
@@ -19,6 +18,9 @@ use std::{
     sync::atomic::AtomicU64,
     time::Duration,
 };
+
+pub(crate) mod editor;
+pub use editor::Unsure;
 
 /// The largest form definition or JSON reply read.
 const JSON_LIMIT: u64 = 64 * 1024 * 1024;
@@ -283,6 +285,37 @@ pub struct EntityListSummary {
     pub conflicts: Option<u64>,
 }
 
+/// An entity, as it is now.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Entity {
+    pub uuid: String,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
+    pub current_version: EntityVersion,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityVersion {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub version: u64,
+    /// Its properties; not in lists of entities.
+    #[serde(default)]
+    pub data: BTreeMap<String, Option<String>>,
+}
+
+/// An entity to add.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct NewEntity {
+    /// Given here, so sending it twice can't add it twice.
+    pub uuid: String,
+    pub label: String,
+    pub data: BTreeMap<String, String>,
+}
+
 /// The forms that fill a list, from its own details.
 #[derive(Deserialize)]
 struct ListDetails {
@@ -292,6 +325,8 @@ struct ListDetails {
 
 #[derive(Deserialize)]
 struct ListProperty {
+    #[serde(default)]
+    name: String,
     #[serde(default)]
     forms: Vec<ListForm>,
 }
@@ -327,6 +362,9 @@ pub struct SubmissionSummary {
     /// When it was last edited or reviewed; none if never.
     #[serde(default)]
     pub updated_at: Option<String>,
+    /// When it was deleted, for one listed among the deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
     #[serde(default)]
     pub review_state: Option<String>,
     #[serde(default)]
@@ -637,15 +675,90 @@ impl Session {
         form: &str,
         cancellation: &ScanCancellation,
     ) -> Result<Vec<SubmissionSummary>> {
+        self.list_submissions(project, form, false, cancellation)
+    }
+
+    /// A form's deleted submissions, which can still be restored.
+    pub fn deleted_submissions(
+        &self,
+        project: u64,
+        form: &str,
+        cancellation: &ScanCancellation,
+    ) -> Result<Vec<SubmissionSummary>> {
+        self.list_submissions(project, form, true, cancellation)
+    }
+
+    fn list_submissions(
+        &self,
+        project: u64,
+        form: &str,
+        deleted: bool,
+        cancellation: &ScanCancellation,
+    ) -> Result<Vec<SubmissionSummary>> {
         let path = format!("/v1/projects/{project}/forms/{}/submissions", segment(form));
-        let response = self
-            .get(&path)
-            .header("X-Extended-Metadata", "true")
+        let mut request = self.get(&path).header("X-Extended-Metadata", "true");
+        if deleted {
+            request = request.query("deleted", "true");
+        }
+        let response = request
             .call()
             .map_err(|error| unreachable(&self.server, error))?;
         let body = read_body(response, LIST_LIMIT, Some(cancellation))
             .map_err(|failure| self.failure(failure))?;
         serde_json::from_slice(&body).context("The server's reply is not what Central sends")
+    }
+
+    /// A submission's current version, as XML.
+    pub fn submission_xml(
+        &self,
+        project: u64,
+        form: &str,
+        instance: &str,
+        cancellation: &ScanCancellation,
+    ) -> Result<String> {
+        let path = format!(
+            "/v1/projects/{project}/forms/{}/submissions/{}.xml",
+            segment(form),
+            segment(instance)
+        );
+        String::from_utf8(self.get_bytes(&path, &[], JSON_LIMIT, cancellation)?)
+            .context("The submission is not UTF-8 text")
+    }
+
+    /// An entity as it is now.
+    pub fn entity(&self, project: u64, list: &str, uuid: &str) -> Result<Entity> {
+        self.get_json(
+            &format!(
+                "/v1/projects/{project}/datasets/{}/entities/{}",
+                segment(list),
+                segment(uuid)
+            ),
+            false,
+        )
+    }
+
+    /// A list's deleted entities, which can still be restored.
+    pub fn deleted_entities(&self, project: u64, list: &str) -> Result<Vec<Entity>> {
+        self.get_json(
+            &format!(
+                "/v1/projects/{project}/datasets/{}/entities?deleted=true",
+                segment(list)
+            ),
+            false,
+        )
+    }
+
+    /// The names of a list's properties.
+    pub fn entity_properties(&self, project: u64, list: &str) -> Result<Vec<String>> {
+        let details: ListDetails = self.get_json(
+            &format!("/v1/projects/{project}/datasets/{}", segment(list)),
+            false,
+        )?;
+        Ok(details
+            .properties
+            .into_iter()
+            .map(|property| property.name)
+            .collect())
     }
 
     /// The media files a submission names, and whether they have arrived.

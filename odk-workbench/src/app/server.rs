@@ -1,6 +1,8 @@
 //! The **Server** tab: sign in to ODK Central with a web user's email and
 //! password, then see its projects, their forms and entity lists, and open a
-//! form with its submissions, or a list with its entities. Everything here reads; nothing changes the server.
+//! form with its submissions, or a list with its entities. Everything here reads. **Allow
+//! changes** lets the open dataset's tables change the server, through
+//! windows that show each change first.
 //!
 //! The password goes to the server once and is then forgotten; the session's
 //! token stays in memory. The servers' addresses and emails signed in with
@@ -48,6 +50,9 @@ pub struct ServerTab {
 
 struct SignedIn {
     session: Session,
+    /// Whether the server's submissions and entities may be changed: asked
+    /// for at each sign-in, never remembered.
+    changes: bool,
     user: User,
     projects: Vec<Project>,
     project: Option<u64>,
@@ -175,6 +180,15 @@ impl ServerTab {
     pub fn session_for(&self, url: &str) -> Option<Session> {
         let signed_in = self.signed_in.as_ref()?;
         (signed_in.session.server().url() == url).then(|| signed_in.session.clone())
+    }
+
+    /// The session on the server at `url`, if changes to it are allowed.
+    pub fn session_to_change(&self, url: &str) -> Option<Session> {
+        self.session_for(url).filter(|_| {
+            self.signed_in
+                .as_ref()
+                .is_some_and(|signed_in| signed_in.changes)
+        })
     }
 
     /// Ask to sign in to the server at `url`, to do `what` with the open
@@ -439,6 +453,7 @@ impl ServerTab {
                 forms,
             }) => {
                 let mut signed_in = SignedIn {
+                    changes: false,
                     session,
                     user,
                     project: forms.as_ref().map(|(project, _)| *project),
@@ -629,7 +644,7 @@ impl ServerTab {
 
     fn signed_in_view(&mut self, ui: &mut egui::Ui, workbench: &mut Workbench<'_>) {
         let busy = self.job.is_some() || self.asking.is_some();
-        let Some(signed_in) = &self.signed_in else {
+        let Some(signed_in) = &mut self.signed_in else {
             return;
         };
         let mut refresh = false;
@@ -654,6 +669,11 @@ impl ServerTab {
                     .on_hover_text("End the session on the server")
                     .clicked();
             });
+            ui.checkbox(&mut signed_in.changes, "Allow changes")
+                .on_hover_text(
+                    "Let this session change submissions and entities on the server, from an \
+                     open dataset's tables. Every change is shown before it is sent.",
+                );
         });
         self.status(ui);
         ui.separator();

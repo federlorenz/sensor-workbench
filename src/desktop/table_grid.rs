@@ -78,6 +78,15 @@ impl Highlights {
     }
 }
 
+/// What was clicked in the grid.
+#[derive(Default)]
+pub(super) struct Clicked {
+    /// A link cell's row and column.
+    pub(super) link: Option<(usize, usize)>,
+    /// A row and column, and which of the actions was chosen there.
+    pub(super) action: Option<(usize, usize, usize)>,
+}
+
 /// Column positions for the entire table. egui lays out one strip per row,
 /// with labels and resize handles only for the intersecting columns.
 pub(super) struct TableGrid {
@@ -146,9 +155,9 @@ impl TableGrid {
         cell.add(label.truncate())
     }
 
-    /// Draw the grid; returns the rows and columns drawn, and the row and
-    /// column of a link cell clicked. Cells of columns named in `links` that
-    /// hold a value are links.
+    /// Draw the grid; returns the rows and columns drawn, and what was
+    /// clicked. Cells of columns named in `links` that hold a value are
+    /// links, and `actions` are in every cell's right-click menu.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn show(
         &mut self,
@@ -159,10 +168,11 @@ impl TableGrid {
         cache: &RowCache,
         highlights: &Highlights,
         links: &std::collections::BTreeSet<String>,
-    ) -> (TableRange, TableRange, Option<(usize, usize)>) {
+        actions: &[String],
+    ) -> (TableRange, TableRange, Clicked) {
         let mut rows = 0..0;
         let mut columns = 0..0;
-        let mut clicked = None;
+        let mut clicked = Clicked::default();
         egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
             let left = ui.cursor().left();
             let top = ui.cursor().top();
@@ -237,7 +247,7 @@ impl TableGrid {
                                 }
                                 let link = links.contains(names[column])
                                     && value.is_some_and(|value| !value.is_empty());
-                                if link {
+                                let response = if link {
                                     let color = ui.visuals().hyperlink_color;
                                     let label = egui::Label::new(shown.color(color).underline())
                                         .sense(egui::Sense::click());
@@ -246,16 +256,22 @@ impl TableGrid {
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text(format!("{text}: click to open"));
                                     if response.clicked() {
-                                        clicked = Some((index, column));
+                                        clicked.link = Some((index, column));
                                     }
+                                    response
                                 } else {
-                                    self.draw_tinted_cell(
-                                        ui,
-                                        column,
-                                        egui::Label::new(shown),
-                                        tint,
-                                    )
-                                    .on_hover_text(text);
+                                    self.draw_tinted_cell(ui, column, egui::Label::new(shown), tint)
+                                        .on_hover_text(text)
+                                };
+                                if !actions.is_empty() && value.is_some() {
+                                    response.interact(egui::Sense::click()).context_menu(|ui| {
+                                        for (action, label) in actions.iter().enumerate() {
+                                            if ui.button(label).clicked() {
+                                                clicked.action = Some((index, column, action));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
                                 }
                             }
                         });
@@ -375,6 +391,7 @@ mod tests {
                         &RowCache::default(),
                         &Highlights::default(),
                         &Default::default(),
+                        &[],
                     );
                     assert!(rows.len() < 30 && rows.start == 0, "{rows:?}");
                     assert!(
