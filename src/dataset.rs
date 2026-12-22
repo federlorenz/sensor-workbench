@@ -484,6 +484,47 @@ fn read_from(source: &Source) -> Option<(&str, Option<&str>)> {
     Some((source.content_hash.as_deref()?, source.sheet.as_deref()))
 }
 
+/// Put the dataset's columns named in `order` in that order, from where the
+/// first of them is now; the other columns keep their places around them.
+/// Names that are not columns are passed over. The order is the one the
+/// Full View and column lists show; the readings are not changed.
+pub fn order_columns(workspace: &Path, current: &Revision, order: &[String]) -> Result<Revision> {
+    // A name listed twice keeps its first place.
+    let rank: std::collections::BTreeMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(rank, name)| (name.as_str(), rank))
+        .collect();
+    let mut columns = DatasetColumns::new(current);
+    let fields = std::mem::take(&mut columns.schema.fields);
+    let first = fields
+        .iter()
+        .position(|field| rank.contains_key(field.name.as_str()));
+    let (mut listed, others): (Vec<_>, Vec<_>) = fields
+        .into_iter()
+        .enumerate()
+        .partition(|(_, field)| rank.contains_key(field.name.as_str()));
+    listed.sort_by_key(|(_, field)| rank[field.name.as_str()]);
+    let first = first.unwrap_or(usize::MAX);
+    let (before, after): (Vec<_>, Vec<_>) =
+        others.into_iter().partition(|(index, _)| *index < first);
+    columns.schema.fields = before
+        .into_iter()
+        .chain(listed)
+        .chain(after)
+        .map(|(_, field)| field)
+        .collect();
+    let mut revision = current.clone();
+    revision.columns = Some(columns);
+    revision.id = digest(&("order_columns", &current.id, order))?;
+    catalog(workspace)?.execute(
+        "INSERT OR IGNORE INTO revisions (id, payload) VALUES (?1, ?2)",
+        params![revision.id, serde_json::to_string(&revision)?],
+    )?;
+    Ok(revision)
+}
+
 /// Add an imported batch to the current workspace while keeping the existing
 /// revision and source identifiers available to saved views.
 ///
