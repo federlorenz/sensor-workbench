@@ -3115,3 +3115,81 @@ fn columns_can_be_put_in_an_order() -> anyhow::Result<()> {
     assert_eq!(opened.sources.len(), revision.sources.len());
     Ok(())
 }
+
+#[test]
+fn apps_keep_files_in_a_dataset_through_its_saves() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cache = temp.path().join("cache");
+    let config = Config::load(Path::new("demo/schemas.toml"))?;
+    let revision = ingest::scan(Path::new("demo/logs"), &cache, &config)?;
+    let doc = Document::new(cache.clone(), revision.id.clone());
+    let path = temp.path().join("with files.swb");
+    project::save(&path, &doc, &revision)?;
+    assert!(project::files(&path, "odk-workbench")?.is_empty());
+
+    let photo = vec![7_u8; 2 * 1024 * 1024 + 5];
+    let written = project::write_files(
+        &path,
+        "odk-workbench",
+        [
+            Ok(("1.jpg".to_owned(), photo.clone())),
+            Ok(("2.wav".to_owned(), b"RIFF".to_vec())),
+        ],
+    )?;
+    assert_eq!(written, 2);
+    project::write_files(
+        &path,
+        "other-app",
+        [Ok(("1.jpg".to_owned(), b"x".to_vec()))],
+    )?;
+    let listed = project::files(&path, "odk-workbench")?;
+    assert_eq!(
+        listed.into_iter().collect::<Vec<_>>(),
+        [
+            ("1.jpg".to_owned(), photo.len() as u64),
+            ("2.wav".to_owned(), 4)
+        ]
+    );
+    assert_eq!(
+        project::read_file(&path, "odk-workbench", "1.jpg")?,
+        Some(photo.clone())
+    );
+    assert_eq!(project::read_file(&path, "odk-workbench", "3.jpg")?, None);
+
+    // Saved again in place, as another file, or as a new revision that
+    // replaces it, the files stay.
+    let (mut opened, opened_revision, workspace) = project::open(&path)?;
+    opened.set_info("Changed.");
+    project::save(&path, &opened, &opened_revision)?;
+    let copy = temp.path().join("copy.swb");
+    project::save(&copy, &opened, &opened_revision)?;
+    drop(workspace);
+    let rescanned_cache = temp.path().join("rescanned");
+    let rescanned = ingest::scan(Path::new("demo/logs"), &rescanned_cache, &config)?;
+    let fresh = Document::new(rescanned_cache.clone(), rescanned.id.clone());
+    project::save_keeping_files(&path, &fresh, &rescanned, Some(&path))?;
+    for file in [&path, &copy] {
+        assert_eq!(
+            project::read_file(file, "odk-workbench", "1.jpg")?,
+            Some(photo.clone()),
+            "{}",
+            file.display()
+        );
+        assert_eq!(
+            project::read_file(file, "other-app", "1.jpg")?,
+            Some(b"x".to_vec())
+        );
+    }
+    // A new save of a fresh revision keeps none.
+    let unrelated = temp.path().join("unrelated.swb");
+    project::save(&unrelated, &fresh, &rescanned)?;
+    assert!(project::files(&unrelated, "odk-workbench")?.is_empty());
+
+    let before = std::fs::metadata(&path)?.len();
+    project::remove_files(&path, "odk-workbench")?;
+    assert!(project::files(&path, "odk-workbench")?.is_empty());
+    assert_eq!(project::files(&path, "other-app")?.len(), 1);
+    assert!(std::fs::metadata(&path)?.len() < before - 2 * 1024 * 1024);
+    project::open(&path)?;
+    Ok(())
+}
