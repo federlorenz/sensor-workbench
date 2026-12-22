@@ -1,6 +1,7 @@
 //! The media viewer: a window showing the file a media cell names, a photo
 //! drawn in it and any other file opened in the system's default app, with
 //! Previous and Next through the same column in the table's other rows.
+use super::player::Recording;
 use anyhow::Result;
 use eframe::egui;
 use odk_workbench::{
@@ -46,11 +47,15 @@ type Step = (usize, String);
 struct Loaded {
     path: PathBuf,
     image: Option<egui::ColorImage>,
+    /// For a recording: how long it lasts if it says, or why the app can't
+    /// play it.
+    audio: Option<Result<Option<Duration>, String>>,
 }
 
 struct Shown {
     path: PathBuf,
     texture: Option<egui::TextureHandle>,
+    recording: Option<Result<Recording, String>>,
 }
 
 struct Failed {
@@ -132,7 +137,12 @@ impl Viewer {
                 let is_image =
                     kind == MediaKind::Image || MediaKind::of_file_name(&name) == MediaKind::Image;
                 let image = if is_image { Some(decode(&path)?) } else { None };
-                Ok(Loaded { path, image })
+                let is_audio =
+                    kind == MediaKind::Audio || MediaKind::of_file_name(&name) == MediaKind::Audio;
+                let audio = is_audio.then(|| {
+                    odk_workbench::audio::duration(&path).map_err(|error| format!("{error:#}"))
+                });
+                Ok(Loaded { path, image, audio })
             })();
             let _ = send.send(loaded);
             ctx.request_repaint();
@@ -199,7 +209,10 @@ impl Viewer {
                 Ok(loaded) => {
                     self.loading = None;
                     self.shown = Some(match loaded {
-                        Ok(Loaded { path, image }) => Ok(Shown {
+                        Ok(Loaded { path, image, audio }) => Ok(Shown {
+                            recording: audio.map(|audio| {
+                                audio.map(|duration| Recording::new(path.clone(), duration))
+                            }),
                             texture: image.map(|image| {
                                 ctx.load_texture(
                                     format!("odk-media-{}", path.display()),
@@ -279,7 +292,7 @@ impl Viewer {
                     .min(screen.height() - 230.0)
                     .max(120.0);
                 let room = egui::vec2(ui.available_width(), height);
-                match &self.shown {
+                match &mut self.shown {
                     None => {
                         // Centred in the photo's room: a justified layout
                         // would widen the window to the screen.
@@ -325,14 +338,33 @@ impl Viewer {
                                 });
                             });
                     }
+                    Some(Ok(Shown {
+                        recording: Some(Ok(recording)),
+                        ..
+                    })) => {
+                        ui.allocate_ui(room, |ui| {
+                            ui.set_min_size(room);
+                            ui.add_space(room.y / 3.0);
+                            recording.show(ui);
+                        });
+                    }
+                    Some(Ok(Shown {
+                        recording: Some(Err(why)),
+                        ..
+                    })) => {
+                        ui.allocate_ui(room, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(room.y / 3.0);
+                                ui.label("A recording: open it in your system's player.");
+                                ui.weak(why.as_str());
+                            });
+                        });
+                    }
                     Some(Ok(Shown { texture: None, .. })) => {
                         ui.allocate_ui(room, |ui| {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(room.y / 3.0);
                                 ui.label(match self.kind {
-                                    MediaKind::Audio => {
-                                        "A recording: open it in your system's player."
-                                    }
                                     MediaKind::Video => "A video: open it in your system's player.",
                                     _ => "A file: open it in your system's default app.",
                                 });
