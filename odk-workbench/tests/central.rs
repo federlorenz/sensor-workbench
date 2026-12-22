@@ -263,6 +263,21 @@ fn answer(request: &Request, signed_out: &AtomicBool) -> (u16, Vec<u8>) {
                 )
             }
         }
+        // A form with media.
+        ("GET", "/v1/projects/3/forms/site_photos/submissions/uuid:bbbb0001/attachments/1717000000001.jpg") => (
+            200,
+            odk_workbench::media::from_zip(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/site_photos.zip"),
+                "1717000000001.jpg",
+            )
+            .unwrap()
+            .unwrap(),
+        ),
+        ("GET", "/v1/projects/3/forms/site_photos/submissions.csv.zip")
+            if request.parameter("attachments") == Some("true") =>
+        {
+            (200, fixture("site_photos.zip"))
+        }
         _ => failed(404, "Could not find the resource you were looking for."),
     }
 }
@@ -447,4 +462,112 @@ fn a_download_can_be_stopped() {
         .download(3, "sample_tracking", &ExportQuery::default(), &stop)
         .unwrap_err();
     assert!(error.is::<Stopped>(), "{error:#}");
+}
+
+#[test]
+fn media_files_come_one_at_a_time_or_with_the_export() {
+    let central = central();
+    let session = central.server.sign_in(EMAIL, PASSWORD).unwrap();
+    let photo = session
+        .attachment(
+            3,
+            "site_photos",
+            "uuid:bbbb0001",
+            "1717000000001.jpg",
+            &ScanCancellation::default(),
+        )
+        .unwrap();
+    assert_eq!(&photo[..3], [0xFF, 0xD8, 0xFF], "a JPEG");
+    let error = session
+        .attachment(
+            3,
+            "site_photos",
+            "uuid:bbbb0001",
+            "missing.jpg",
+            &ScanCancellation::default(),
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("missing.jpg"), "{error:#}");
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("export.zip");
+    let progress = std::sync::atomic::AtomicU64::new(0);
+    session
+        .export_with_media(
+            3,
+            "site_photos",
+            &ExportQuery::default(),
+            &path,
+            &ScanCancellation::default(),
+            &progress,
+        )
+        .unwrap();
+    let written = std::fs::read(&path).unwrap();
+    assert_eq!(written, fixture("site_photos.zip"));
+    assert_eq!(
+        progress.load(std::sync::atomic::Ordering::Relaxed),
+        written.len() as u64
+    );
+}
+
+#[test]
+fn a_servers_media_file_is_downloaded_once_and_kept() {
+    use odk_workbench::{
+        dataset::{self, Origin, Source},
+        export::Export,
+        form::Form,
+        media::{Fetch, MediaStore, NeedsSignIn},
+    };
+    let central = central();
+    let session = central.server.sign_in(EMAIL, PASSWORD).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("photos.swb");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    dataset::save(
+        &Form::read(&fixtures.join("site_photos.xml")).unwrap(),
+        &Export::read_zip(&fixtures.join("site_photos_no_media.zip")).unwrap(),
+        &Options::default(),
+        Source::Server {
+            url: central.server.url().to_owned(),
+            project: 3,
+            form: "site_photos".into(),
+        },
+        &path,
+        &ScanCancellation::default(),
+    )
+    .unwrap();
+    let (document, revision, _workspace) = sensor_workbench::project::open(&path).unwrap();
+    let origin = Origin::of(&document).unwrap();
+    let store = MediaStore::new(folder.path().join("media"));
+    let fetch = |session| Fetch {
+        store: &store,
+        origin: &origin,
+        session,
+        workspace: &document.workspace,
+        revision: &revision,
+    };
+
+    // Signed out, a file not kept yet needs a sign-in.
+    let error = fetch(None)
+        .file("photo", "1717000000001.jpg", &ScanCancellation::default())
+        .unwrap_err();
+    assert!(error.downcast_ref::<NeedsSignIn>().is_some(), "{error:#}");
+
+    let kept = fetch(Some(&session))
+        .file("photo", "1717000000001.jpg", &ScanCancellation::default())
+        .unwrap();
+    assert_eq!(&std::fs::read(&kept).unwrap()[..3], [0xFF, 0xD8, 0xFF]);
+    let asked = |requests: &[Request]| {
+        requests
+            .iter()
+            .filter(|request| request.path.ends_with("/attachments/1717000000001.jpg"))
+            .count()
+    };
+    assert_eq!(asked(&central.requests()), 1);
+    // Kept, it is shown again without the server, signed in or not.
+    let again = fetch(None)
+        .file("photo", "1717000000001.jpg", &ScanCancellation::default())
+        .unwrap();
+    assert_eq!(again, kept);
+    assert_eq!(asked(&central.requests()), 1);
 }

@@ -1,7 +1,7 @@
 //! Reading an XForm: the primary instance gives the fields and their order,
 //! the binds their types, the body their controls, labels and choices, and
 //! `itext` the labels' translations.
-use super::{Choice, FieldKind, Form, FormField};
+use super::{Choice, FieldKind, Form, FormField, MediaKind};
 use anyhow::{bail, Context, Result};
 use quick_xml::events::Event;
 use std::collections::{BTreeMap, BTreeSet};
@@ -142,6 +142,8 @@ struct Control {
     /// The control's element: `input`, `select1`, `select`, `upload`,
     /// `trigger`, `range`, `rank`, `group` or `repeat`.
     element: String,
+    /// An upload's `mediatype`, such as `image/*`.
+    media_type: Option<String>,
     label: Option<Label>,
     choices: Option<Choices>,
 }
@@ -196,6 +198,9 @@ fn controls(element: &Element, into: &mut BTreeMap<String, Control>) {
         // A repeat sits in a group of the same path: the repeat wins.
         if control.element != "repeat" {
             control.element = element.name.clone();
+        }
+        if let Some(media_type) = element.attribute("mediatype") {
+            control.media_type = Some(media_type.to_owned());
         }
         if control.label.is_none() {
             control.label = label_of(element);
@@ -352,11 +357,19 @@ pub(super) fn read(xml: &str) -> Result<Form> {
                 }
             }
         }
+        // An upload says what it takes; a file kept without one, as
+        // background audio, is audio.
+        let media = (kind == FieldKind::Media).then(|| {
+            control
+                .and_then(|control| control.media_type.as_deref())
+                .map_or(MediaKind::Audio, MediaKind::of_media_type)
+        });
         form.fields.push(FormField {
             path: path.to_vec(),
             kind,
             labels,
             choice_list,
+            media,
         });
     });
     // Choice lists in secondary instances, with labels written in them or

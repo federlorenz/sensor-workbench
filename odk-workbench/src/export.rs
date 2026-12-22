@@ -11,7 +11,7 @@
 //! latitude, longitude, altitude and accuracy columns; and each repeat row
 //! carries its parent's columns, its submission's time among them, so it can
 //! be plotted and grouped like a submission.
-use crate::form::{label_in, FieldKind, Form, FormField};
+use crate::form::{label_in, FieldKind, Form, FormField, MediaKind};
 use anyhow::{bail, ensure, Context, Result};
 use sensor_workbench::{
     dataset::{Condition, Value},
@@ -282,6 +282,8 @@ pub struct PreparedColumn {
     /// takes its repeat's); none for the server's columns (`KEY`,
     /// `SubmitterName`) and the form's meta group (`instanceID`).
     pub place: Option<usize>,
+    /// What a media question's file is; its value is the file's name.
+    pub media: Option<MediaKind>,
 }
 
 /// An export file ready to import: its columns and rows as stored.
@@ -495,6 +497,10 @@ fn prepare_table(
                     .flatten()
             }
         };
+        let media = match source {
+            Some(Source::Field(field)) => field.media,
+            _ => None,
+        };
         let column = |name: String, kind, label| PreparedColumn {
             name,
             kind,
@@ -502,6 +508,7 @@ fn prepare_table(
             label,
             from_parent: false,
             place,
+            media,
         };
         let plan = match source {
             Some(Source::Field(field)) => match field.kind {
@@ -842,6 +849,15 @@ impl Prepared {
             views: self.views(&revision),
             revision,
         })
+    }
+
+    /// The columns that hold media files' names, with what the files are.
+    pub fn media_columns(&self) -> BTreeMap<String, MediaKind> {
+        self.tables
+            .iter()
+            .flat_map(|table| &table.columns)
+            .filter_map(|column| Some((column.name.clone(), column.media?)))
+            .collect()
     }
 
     /// The dataset's columns in the form's order: each question's where

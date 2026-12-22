@@ -762,7 +762,7 @@ mod coverage_view;
 mod dataset_dialogs;
 mod exports;
 mod extension;
-pub use extension::{App, Extension, Workbench};
+pub use extension::{App, CellLink, ColumnReader, Extension, Workbench};
 mod help;
 mod import_form;
 mod info_tab;
@@ -948,6 +948,10 @@ struct Desktop {
     document: Option<Document>,
     view_name: String,
     table: Option<RawTable>,
+    /// Columns an app shows as links, and the links clicked since it last
+    /// looked.
+    link_columns: BTreeSet<String>,
+    cell_links: Vec<extension::CellLink>,
     prepared_table: Option<table_controls::PreparedTable>,
     preparing_table: bool,
     view_displays: BTreeMap<u64, ViewDisplay>,
@@ -1147,6 +1151,8 @@ impl Default for Desktop {
             table_controls: table_controls::Controls::default(),
             table_session: 0,
             table_state: None,
+            link_columns: BTreeSet::new(),
+            cell_links: Vec::new(),
             loading_table_categories: false,
             tab: Tab::Empty,
             status: "Scan a folder or open a saved dataset.".into(),
@@ -1888,14 +1894,41 @@ impl Desktop {
         table.set_highlights(highlights);
         let names = table.index.fields();
         let column_count = names.len();
-        let (drawn, visible_columns) = table.grid.show(
+        let (drawn, visible_columns, clicked) = table.grid.show(
             ui,
             egui::Id::new(("records", session, doc.active_view())),
             &names,
             table.index.row_count(),
             &table.cache,
             &painted,
+            &self.link_columns,
         );
+        if let Some((row, column)) = clicked {
+            let value = table
+                .cache
+                .row(row)
+                .and_then(|(start, cached)| cached.cells.get(column.checked_sub(start)?))
+                .cloned()
+                .unwrap_or_default();
+            let view = if configured {
+                self.view_name.clone()
+            } else {
+                String::new()
+            };
+            self.cell_links.push(extension::CellLink::new(
+                names[column].to_owned(),
+                value,
+                row,
+                view,
+                extension::ColumnReader::new(
+                    Arc::clone(&table.index),
+                    column,
+                    doc.workspace.clone(),
+                    Arc::clone(revision),
+                    self.project_workspace.clone(),
+                ),
+            ));
+        }
         if !drawn.is_empty() && !visible_columns.is_empty() && ui.is_enabled() {
             table.prefetch(
                 drawn,

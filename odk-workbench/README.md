@@ -58,6 +58,22 @@ Each dataset also gets views for following fieldwork, under the folder button:
 - **Submissions by review state**, once some are reviewed.
 - A map of each table with a location question, such as **Sampler locations**.
 
+## Photos and other media
+
+A form's photo, audio, video and file questions hold their files' names. In a table, those names are links: click one to open the file in a viewer window.
+
+- **Photos** are shown in the window: fitted to it, or at their own size with **Actual size**.
+- **Recordings, videos and other files** open in your system's default app.
+- **Previous** and **Next** step through the same question in the table's other rows, skipping rows without a file. A filtered view gives, for example, one submitter's photos.
+- **Open in default app** and **Save a copy…** work for any file.
+
+The dataset keeps only the files' names. The files themselves are kept on this computer, in ODK Workbench's data folder, with a folder for each server's form:
+
+- **A dataset from a server:** each file is downloaded when you first open it. Sign in to the dataset's server for that. Once kept, it opens without signing in.
+- **A dataset from an export:** the files come from the export ZIP it was made from, if it was downloaded with its media (Central's **Download** has an option for it).
+- **ODK → Download all media** keeps every file of the dataset's form at once: for working offline, or before moving the export ZIP. It runs in the background, with **Stop**. For an encrypted form it asks for the passphrase, since Central decrypts files only in an export.
+- **ODK → Media on this computer…** shows how much is kept, and **Remove all…** clears it. Datasets keep their files' names, and download them again when shown.
+
 ## Update from export
 
 **ODK → Update from export…** rebuilds an ODK dataset from a newer export of its form, as a refresh does, without signing in. It suggests the files the dataset was made from: choose the newer export ZIP and the form's definition, then **Update dataset**. The dataset keeps the choices it was made with, and its views as a refresh keeps them. A dataset opened from a server can be updated from an export too, and can still be refreshed from the server after.
