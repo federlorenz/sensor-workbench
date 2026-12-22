@@ -9,7 +9,7 @@
 //! everything else is kept as it is.
 use crate::{
     export::{prepare, Export, Imported, Options, Prepared, SUBMISSIONS},
-    form::Form,
+    form::{Form, MediaKind},
 };
 use anyhow::{ensure, Context, Result};
 use sensor_workbench::{ingest::ScanCancellation, model::Document};
@@ -57,6 +57,9 @@ pub struct Origin {
     /// The info and views as made at import, to tell later whether they were
     /// changed since.
     pub generated: Generated,
+    /// The columns holding media files' names, and what the files are.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub media: BTreeMap<String, MediaKind>,
 }
 
 /// The info and views an import made.
@@ -85,6 +88,7 @@ impl Origin {
             options: prepared.options.clone(),
             read_at: now(),
             submissions: submissions(prepared),
+            media: prepared.media_columns(),
             generated: Generated {
                 info: imported.info.trim().to_owned(),
                 views,

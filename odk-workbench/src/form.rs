@@ -36,6 +36,50 @@ pub struct FormField {
     pub labels: BTreeMap<String, String>,
     /// The choice list of a select question.
     pub choice_list: Option<String>,
+    /// What a media question takes.
+    pub media: Option<MediaKind>,
+}
+
+/// What a media question takes: its answer is a file's name, the file
+/// coming with the submission.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Image,
+    Audio,
+    Video,
+    /// Any other file.
+    File,
+}
+
+impl MediaKind {
+    /// What an XForm upload's `mediatype` takes, such as `image/*`.
+    pub fn of_media_type(media_type: &str) -> Self {
+        match media_type.split('/').next().unwrap_or_default() {
+            "image" => Self::Image,
+            "audio" => Self::Audio,
+            "video" => Self::Video,
+            _ => Self::File,
+        }
+    }
+
+    /// What a file is by its name's extension, for a file that came without
+    /// its question's kind.
+    pub fn of_file_name(name: &str) -> Self {
+        let extension = name
+            .rsplit_once('.')
+            .map(|(_, extension)| extension.to_lowercase());
+        match extension.as_deref() {
+            Some("jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "webp") => Self::Image,
+            Some("m4a" | "aac" | "mp3" | "wav" | "ogg" | "oga" | "opus" | "flac" | "amr") => {
+                Self::Audio
+            }
+            Some("mp4" | "3gp" | "3gpp" | "webm" | "mkv" | "mov" | "avi") => Self::Video,
+            _ => Self::File,
+        }
+    }
 }
 
 /// What a field records.

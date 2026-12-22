@@ -157,23 +157,21 @@ impl ServerTab {
         (signed_in.session.server().url() == url).then(|| signed_in.session.clone())
     }
 
-    /// Ask to sign in to the server at `url`, for a refresh.
-    pub fn ask_to_sign_in(&mut self, url: &str) {
+    /// Ask to sign in to the server at `url`, to do `what` with the open
+    /// dataset, as "refresh the open dataset".
+    pub fn ask_to_sign_in(&mut self, url: &str, what: &str) {
         let host = url.split_once("://").map_or(url, |(_, host)| host);
         if self.signed_in.is_some() {
             self.message = Some((
                 format!(
                     "The open dataset comes from {host}: sign out, then sign in there to \
-                     refresh it."
+                     {what}."
                 ),
                 true,
             ));
         } else {
             self.address = url.to_owned();
-            self.message = Some((
-                format!("Sign in to {host} to refresh the open dataset."),
-                false,
-            ));
+            self.message = Some((format!("Sign in to {host} to {what}."), false));
         }
     }
 

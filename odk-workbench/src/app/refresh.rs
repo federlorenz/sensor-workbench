@@ -64,7 +64,7 @@ impl Refresh {
                 "Save your changes first: a refresh rebuilds the dataset's file from what is saved"
             );
             let Some(session) = server.session_for(&url) else {
-                server.ask_to_sign_in(&url);
+                server.ask_to_sign_in(&url, "refresh the open dataset");
                 workbench.show_tab(super::SERVER_TAB);
                 return Ok(None);
             };

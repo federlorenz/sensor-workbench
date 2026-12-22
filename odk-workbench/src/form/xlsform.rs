@@ -1,6 +1,6 @@
 //! Reading an XLSForm: the `survey` sheet's rows give the fields, `choices`
 //! the choice lists and `settings` the form's ID, title and version.
-use super::{Choice, FieldKind, Form, FormField};
+use super::{Choice, FieldKind, Form, FormField, MediaKind};
 use anyhow::{bail, Context, Result};
 use calamine::{Data, Reader};
 use std::{collections::BTreeMap, path::Path};
@@ -205,6 +205,7 @@ pub(super) fn read(path: &Path) -> Result<Form> {
                     },
                     labels: survey.labels(row, &label_columns),
                     choice_list: None,
+                    media: None,
                 });
                 continue;
             }
@@ -224,11 +225,18 @@ pub(super) fn read(path: &Path) -> Result<Form> {
         };
         let mut field_path = path.clone();
         field_path.push(name.to_owned());
+        let media = (kind == FieldKind::Media).then_some(match lower.as_str() {
+            "image" => MediaKind::Image,
+            "audio" | "background-audio" | "background_audio" => MediaKind::Audio,
+            "video" => MediaKind::Video,
+            _ => MediaKind::File,
+        });
         form.fields.push(FormField {
             path: field_path,
             kind,
             labels: survey.labels(row, &label_columns),
             choice_list,
+            media,
         });
     }
     if let Some(choices) = sheet(&mut workbook, "choices")? {
