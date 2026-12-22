@@ -29,6 +29,7 @@ fn aggregate(threshold: f64) -> TableEdit {
             completeness: None,
             events: None,
             threshold: Some(threshold),
+            empty_windows: false,
         },
     }
 }

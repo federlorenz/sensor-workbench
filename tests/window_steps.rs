@@ -263,6 +263,7 @@ fn after_an_aggregation_each_group_is_a_timeline() -> anyhow::Result<()> {
             completeness: None,
             events: None,
             threshold: None,
+            empty_windows: false,
         },
     })?;
     let mean = format!("{PM}_mean");

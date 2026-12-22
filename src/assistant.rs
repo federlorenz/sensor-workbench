@@ -342,6 +342,7 @@ fn examples() -> Result<String> {
         threshold: None,
         time_basis: TimeBasis::default(),
         confidence: Aggregation::DEFAULT_CONFIDENCE,
+        empty_windows: false,
     };
     // An aggregation's table has only its output columns.
     let outputs: Vec<String> = aggregation.output_names().collect();

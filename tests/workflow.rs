@@ -1014,6 +1014,7 @@ fn apply_steps_command_writes_the_resulting_table() -> anyhow::Result<()> {
             completeness: None,
             events: None,
             threshold: None,
+            empty_windows: false,
         },
     })?;
     let steps_path = temp.path().join("steps.json");

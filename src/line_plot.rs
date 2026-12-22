@@ -1421,6 +1421,7 @@ mod tests {
                 events: None,
                 threshold: None,
                 time_basis: Default::default(),
+                empty_windows: false,
             },
         })?;
         let table = history.settings()?;
@@ -1541,6 +1542,7 @@ mod tests {
                 completeness: None,
                 events: None,
                 threshold: None,
+                empty_windows: false,
             },
         })?;
         let table = history.settings()?;
@@ -1672,6 +1674,7 @@ mod tests {
                 completeness: None,
                 events: None,
                 threshold: None,
+                empty_windows: false,
             },
         })?;
         let table = history.settings()?;
@@ -1809,6 +1812,7 @@ mod tests {
                 completeness: None,
                 events: None,
                 threshold: None,
+                empty_windows: false,
             },
         })?;
         let table = history.settings()?;

@@ -294,6 +294,7 @@ fn matches_that_cannot_apply_say_why() -> anyhow::Result<()> {
             completeness: None,
             events: None,
             threshold: None,
+            empty_windows: false,
         },
     })?;
     let mean = format!("{PM}_mean");

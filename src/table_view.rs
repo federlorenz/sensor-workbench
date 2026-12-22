@@ -796,6 +796,11 @@ pub struct Aggregation {
     /// The level `time_above` and `pct_above` count readings above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold: Option<f64>,
+    /// Also give the time windows with no readings, between each group's
+    /// first and last: their counts and sums are zero, other statistics
+    /// blank. For counting things, as submissions a day.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty_windows: bool,
     /// The clock the windows and calendar parts follow. Give the table's own
     /// time basis; when left out it is UTC, as in aggregations saved before
     /// this setting existed.

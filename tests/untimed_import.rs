@@ -178,6 +178,7 @@ fn aggregation(group_by: &str, value: &str, time: Option<TimeBin>) -> TableEdit 
             threshold: None,
             time_basis: TimeBasis::SourceLocal,
             confidence: Aggregation::DEFAULT_CONFIDENCE,
+            empty_windows: false,
         },
     }
 }
