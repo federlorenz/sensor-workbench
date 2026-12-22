@@ -41,7 +41,7 @@ use crate::{
     AppIdentity,
 };
 use eframe::egui;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 /// An app on the workbench: who it is and what it adds.
 pub struct App {
@@ -92,6 +92,91 @@ pub trait Extension {
     fn windows(&mut self, _ctx: &egui::Context, _workbench: &mut Workbench<'_>) {}
 }
 
+/// Reads one column of a table's rows, from any thread: the values a link
+/// cell's column has in other rows.
+#[derive(Clone)]
+pub struct ColumnReader {
+    index: Arc<super::table_rows::TableRows>,
+    column: usize,
+    workspace: std::path::PathBuf,
+    revision: Arc<Revision>,
+    // Keeps a portable dataset's extracted files while reads may run.
+    _project: Option<Arc<crate::project::ProjectWorkspace>>,
+}
+
+impl ColumnReader {
+    pub(super) fn new(
+        index: Arc<super::table_rows::TableRows>,
+        column: usize,
+        workspace: std::path::PathBuf,
+        revision: Arc<Revision>,
+        project: Option<Arc<crate::project::ProjectWorkspace>>,
+    ) -> Self {
+        Self {
+            index,
+            column,
+            workspace,
+            revision,
+            _project: project,
+        }
+    }
+
+    /// How many rows the table has.
+    pub fn row_count(&self) -> usize {
+        self.index.row_count()
+    }
+
+    /// The column's values, as the table shows them, in `rows` (cut to the
+    /// table's rows).
+    pub fn read(&self, rows: std::ops::Range<usize>) -> anyhow::Result<Vec<String>> {
+        let rows = rows.start.min(self.row_count())..rows.end.min(self.row_count());
+        let read = self.index.read(
+            &self.workspace,
+            &self.revision,
+            rows,
+            self.column..self.column + 1,
+            &[],
+        )?;
+        Ok(read
+            .into_iter()
+            .map(|row| row.cells.into_iter().next().unwrap_or_default())
+            .collect())
+    }
+}
+
+/// A click on a cell of one of an app's link columns
+/// ([`Workbench::set_link_columns`]).
+#[derive(Clone)]
+pub struct CellLink {
+    /// The column and the value clicked, as the table shows it.
+    pub column: String,
+    pub value: String,
+    /// The row clicked, counted from 0 in the table as shown.
+    pub row: usize,
+    /// The saved view's name, if the table was one.
+    pub view: String,
+    /// The column's values in the table's other rows.
+    pub reader: ColumnReader,
+}
+
+impl CellLink {
+    pub(super) fn new(
+        column: String,
+        value: String,
+        row: usize,
+        view: String,
+        reader: ColumnReader,
+    ) -> Self {
+        Self {
+            column,
+            value,
+            row,
+            view,
+            reader,
+        }
+    }
+}
+
 /// What an app can see and do in the workbench.
 pub struct Workbench<'a> {
     desktop: &'a mut Desktop,
@@ -128,6 +213,20 @@ impl<'a> Workbench<'a> {
     /// when no dataset is open or it was never saved.
     pub fn dataset_path(&self) -> Option<std::path::PathBuf> {
         crate::project::dataset_file(&self.desktop.document.as_ref()?.workspace)
+    }
+
+    /// Show the cells of these columns that hold a value as links, in any
+    /// table: clicking one queues a [`CellLink`] for [`take_cell_links`].
+    /// Replaces the columns set before.
+    ///
+    /// [`take_cell_links`]: Self::take_cell_links
+    pub fn set_link_columns(&mut self, columns: std::collections::BTreeSet<String>) {
+        self.desktop.link_columns = columns;
+    }
+
+    /// The link cells clicked since the last call.
+    pub fn take_cell_links(&mut self) -> Vec<CellLink> {
+        std::mem::take(&mut self.desktop.cell_links)
     }
 
     /// Whether the open dataset has changes not saved to its file, or was

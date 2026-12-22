@@ -146,6 +146,10 @@ impl TableGrid {
         cell.add(label.truncate())
     }
 
+    /// Draw the grid; returns the rows and columns drawn, and the row and
+    /// column of a link cell clicked. Cells of columns named in `links` that
+    /// hold a value are links.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -154,9 +158,11 @@ impl TableGrid {
         row_count: usize,
         cache: &RowCache,
         highlights: &Highlights,
-    ) -> (TableRange, TableRange) {
+        links: &std::collections::BTreeSet<String>,
+    ) -> (TableRange, TableRange, Option<(usize, usize)>) {
         let mut rows = 0..0;
         let mut columns = 0..0;
+        let mut clicked = None;
         egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
             let left = ui.cursor().left();
             let top = ui.cursor().top();
@@ -229,8 +235,28 @@ impl TableGrid {
                                 if let Some((_, color)) = tint {
                                     shown = shown.color(color);
                                 }
-                                self.draw_tinted_cell(ui, column, egui::Label::new(shown), tint)
+                                let link = links.contains(names[column])
+                                    && value.is_some_and(|value| !value.is_empty());
+                                if link {
+                                    let color = ui.visuals().hyperlink_color;
+                                    let label = egui::Label::new(shown.color(color).underline())
+                                        .sense(egui::Sense::click());
+                                    let response = self
+                                        .draw_tinted_cell(ui, column, label, tint)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!("{text}: click to open"));
+                                    if response.clicked() {
+                                        clicked = Some((index, column));
+                                    }
+                                } else {
+                                    self.draw_tinted_cell(
+                                        ui,
+                                        column,
+                                        egui::Label::new(shown),
+                                        tint,
+                                    )
                                     .on_hover_text(text);
+                                }
                             }
                         });
                     });
@@ -291,7 +317,7 @@ impl TableGrid {
                 ui.ctx().request_repaint();
             }
         });
-        (rows, columns)
+        (rows, columns, clicked)
     }
 }
 
@@ -341,13 +367,14 @@ mod tests {
                     let mut horizontal = egui::scroll_area::State::default();
                     horizontal.offset.x = grid.edges[120];
                     horizontal.store(ctx, ui.make_persistent_id(egui::Id::new(id)));
-                    let (rows, columns) = grid.show(
+                    let (rows, columns, _) = grid.show(
                         ui,
                         id,
                         &names,
                         1_000_000,
                         &RowCache::default(),
                         &Highlights::default(),
+                        &Default::default(),
                     );
                     assert!(rows.len() < 30 && rows.start == 0, "{rows:?}");
                     assert!(
