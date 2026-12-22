@@ -279,7 +279,7 @@ impl Connection {
 /// it and as **Copy problems** copies it.
 pub fn correction(problems: &str) -> String {
     format!(
-        "Sensor Workbench could not apply your steps:\n{problems}\n\
+        "WBench could not apply your steps:\n{problems}\n\
          Reply again with the corrected JSON object, and nothing else."
     )
 }

@@ -28,7 +28,11 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --release --no-fail-fast
+      # For the sound of recordings.
+      - name: Sound library
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: cargo test --locked --release --workspace --no-fail-fast
 
   package:
     strategy:
@@ -48,6 +52,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: dist
+      # For the sound of recordings.
+      - name: Sound library
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked --version 0.11.8
 
@@ -60,9 +68,9 @@ jobs:
           cargo build --locked --profile dist --target aarch64-apple-darwin
           cargo build --locked --profile dist --target x86_64-apple-darwin
           mkdir -p target/dist
-          lipo -create -output target/dist/sensor-workbench \
-            target/aarch64-apple-darwin/dist/sensor-workbench \
-            target/x86_64-apple-darwin/dist/sensor-workbench
+          lipo -create -output target/dist/wbench \
+            target/aarch64-apple-darwin/dist/wbench \
+            target/x86_64-apple-darwin/dist/wbench
 
       # cargo-packager 0.11.8 saves AppRun without execute permission for
       # others, which appimagetool now refuses: fetch the tools it would
@@ -91,16 +99,16 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
-            sed -i.bak "s|^signing-identity = \"-\"|signing-identity = \"$APPLE_SIGNING_IDENTITY\"|" Cargo.toml
+            sed -i.bak "s|^signing-identity = \"-\"|signing-identity = \"$APPLE_SIGNING_IDENTITY\"|" wbench/Cargo.toml
           else
             # Unset secrets would read as empty values.
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
           fi
-          cargo packager --profile dist --formats ${{ matrix.formats }}
+          cargo packager -p wbench --profile dist --formats ${{ matrix.formats }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sensor-workbench-${{ matrix.name }}
+          name: wbench-${{ matrix.name }}
           path: |
             target/packages/*.deb
             target/packages/*.AppImage

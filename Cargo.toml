@@ -1,7 +1,9 @@
-# The repository's apps: Sensor Workbench (this package, at the root) and
-# ODK Workbench, built on its library.
+# WBench is the app, in `wbench/`. This package, at the root, is the library it
+# is built on, still under the name of the app it began as: datasets, tables,
+# plots, figures and the desktop windows. `cargo run --release` runs WBench.
 [workspace]
-members = ["odk-workbench"]
+members = ["wbench"]
+default-members = [".", "wbench"]
 
 [package]
 name = "sensor-workbench"
@@ -19,11 +21,6 @@ repository = "https://github.com/federlorenz/sensor-workbench"
 [features]
 default = ["desktop"]
 desktop = ["dep:eframe", "dep:egui_extras", "dep:rfd", "dep:sysinfo"]
-
-[[bin]]
-name = "sensor-workbench"
-path = "src/main.rs"
-required-features = ["desktop"]
 
 [dependencies]
 anyhow = "1"
@@ -73,9 +70,6 @@ debug = 0
 [profile.test]
 debug = 0
 
-[target.'cfg(windows)'.build-dependencies]
-winresource = { version = "0.1.34", default-features = false }
-
 # The installers' build: smaller and faster than `release`, but slow to
 # build, so tests keep using `release`.
 [profile.dist]
@@ -83,42 +77,3 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 strip = true
-
-# Installers, made by cargo-packager after `cargo build --locked --profile
-# dist` (see README.md and docs/reference.md, "Packaging").
-[package.metadata.packager]
-product-name = "Sensor Workbench"
-identifier = "org.sensorworkbench.app"
-publisher = "bof"
-category = "Productivity"
-long-description = """
-Sensor Workbench reads folders of sensor logfiles (CSV and Excel files from \
-loggers, and SUMs export zips) or a single CSV or Excel file, imports the \
-readings into a fast local cache, and keeps metadata, tables, plots and \
-figures in one dataset file."""
-icons = ["assets/icon/icon.png", "assets/icon/icon-256.png", "assets/icon/icon.icns"]
-binaries = [{ path = "sensor-workbench", main = true }]
-out-dir = "target/packages"
-
-[package.metadata.packager.macos]
-minimum-system-version = "11.0"
-# "-" signs the app ad hoc: without a signature, macOS on Apple silicon calls
-# a downloaded app damaged. The release workflow puts the Developer ID here
-# when the APPLE_SIGNING_IDENTITY secret is set (see docs/reference.md, "Packaging").
-signing-identity = "-"
-
-[package.metadata.packager.nsis]
-installMode = "currentUser"
-
-[package.metadata.packager.deb]
-# X11, Wayland and OpenGL are loaded when the app starts, not linked.
-depends = [
-    "libgl1",
-    "libegl1",
-    "libxkbcommon0",
-    "libxkbcommon-x11-0",
-    "libxcursor1",
-    "libxi6",
-    "libxrandr2",
-    "libwayland-client0",
-]

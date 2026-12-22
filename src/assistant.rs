@@ -292,7 +292,7 @@ pub fn prompt_parts(
         _ => format!("# How steps work\n\n{GUIDE}\n"),
     };
     let fixed = format!(
-        "You set up tables and plots in Sensor Workbench, an app for sensor \
+        "You set up tables and plots in WBench, an app for sensor \
          logfiles, by proposing steps for one of its views. The app checks \
          your steps against the dataset and shows them to the user, who \
          decides whether to keep them.\n\

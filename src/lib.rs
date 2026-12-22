@@ -1,6 +1,7 @@
 pub mod assistant;
 mod cadence;
 pub mod calculated;
+pub mod cli;
 pub mod colormap;
 pub mod combined;
 pub mod coverage;

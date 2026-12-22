@@ -34,7 +34,7 @@ fn window_icon(png_bytes: &[u8]) -> Option<egui::IconData> {
     })
 }
 
-/// Open Sensor Workbench.
+/// Open WBench.
 pub fn launch() -> eframe::Result {
     launch_app(App::sensor_workbench())
 }
@@ -762,7 +762,9 @@ mod coverage_view;
 mod dataset_dialogs;
 mod exports;
 mod extension;
-pub use extension::{App, CellLink, ColumnReader, Extension, RowAction, TableReader, Workbench};
+pub use extension::{
+    App, CellLink, ColumnReader, Extension, NewDataset, RowAction, TableReader, Workbench,
+};
 mod help;
 mod import_form;
 mod info_tab;
@@ -1167,7 +1169,7 @@ impl Default for Desktop {
             shown_table: None,
             loading_table_categories: false,
             tab: Tab::Empty,
-            status: "Scan a folder or open a saved dataset.".into(),
+            status: "Make a dataset, or open a saved one.".into(),
             error: false,
             job: None,
             operation_started: None,

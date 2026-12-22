@@ -1,10 +1,12 @@
-# Sensor Workbench
+# WBench
 
-A desktop app for turning folders of sensor logfiles into tables, plots and figures.
+A desktop app for turning field data into tables, plots and figures: sensor logfiles, CSV and Excel files, and forms from ODK Central.
 
-Point it at a folder of CSV and Excel files from your loggers. It recognises each file, imports the readings into a fast local cache, and keeps your metadata, tables, plots and figures together in one dataset file that opens on any computer.
+Point it at a folder of logfiles from your loggers, or sign in to your ODK server. It imports the data into a fast local cache, and keeps your metadata, tables, plots and figures together in one dataset file that opens on any computer.
 
-![Sensor Workbench showing hourly mean PM2.5 at two sites](docs/screenshot.png)
+> WBench takes the place of **Sensor Workbench** and **ODK Workbench**, which it combines. It opens their datasets as they are, starts with their settings, and uses the media and models they kept.
+
+![WBench showing hourly mean PM2.5 at two sites](docs/screenshot.png)
 
 [![CI](https://github.com/federlorenz/sensor-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/federlorenz/sensor-workbench/actions/workflows/ci.yml)
 
@@ -14,6 +16,7 @@ Point it at a folder of CSV and Excel files from your loggers. It recognises eac
 
 - **Scan folders of logfiles.** Each file is matched to a schema by its columns, and folder names become metadata tags, such as site and room. Built-in schemas cover UPAS, PurpleAir, LCM, Lascar and SUMs loggers.
 - **Import a single CSV or Excel file** without a schema. Column types are worked out for you, and identifier and sensor columns split the rows into sources.
+- **Open forms and entity lists from ODK Central**, or an export: submissions and repeats with their types, labels and choices, refreshed with only what changed. See photos and play recordings, read the form itself, follow fieldwork, and review or correct submissions on the server.
 - **Check and edit sources**: a sortable, filterable table of sources and their metadata, editable in place or as CSV, and a **summary** of the dataset (time span, monitors, measurements and logging intervals, size on disk) ready to copy into a methods section.
 
 **Shape tables**
@@ -37,7 +40,7 @@ Point it at a folder of CSV and Excel files from your loggers. It recognises eac
 - **Steps from an assistant:** ask a language model for a view's steps (the app downloads and runs suggested models on your computer, or asks a server you run or Anthropic's API), or copy a prompt into any chat assistant and paste its reply; the app checks the steps it proposes before applying them.
 - **Export** tables as CSV or Parquet (with typed columns, for Python and R), and plots and figures as PNG or SVG. The command line redraws a paper's tables and figures from the dataset.
 - **Handles time zones properly**: each source keeps its own clock, and tables show source-local time or UTC.
-- **Works offline.** Your data stays in your files; the app goes online only when you ask it to fetch a street map.
+- **Works offline.** Your data stays in your files; the app goes online only when you ask it to, such as for a street map or an ODK server.
 - **Built-in help and a demo dataset**, with an example of every plot type.
 
 ## Download
@@ -53,7 +56,7 @@ Installers for Windows, macOS and Linux are on the [Releases page](https://githu
 ## Quick start
 
 1. Open the app and choose **Help → Open demo dataset** to explore with sample data, or
-2. choose **Dataset → Scan folder** and pick a folder of logfiles, or **Dataset → Import CSV or Excel…** for a single file.
+2. choose what to make a dataset from, on the first screen or under **Dataset → New dataset**: a folder of logfiles, a CSV or Excel file, or an ODK form, entity list or export.
 3. Check the sources and their metadata on the **Sources** tab.
 4. Use the **+** icon in the left sidebar to open a **Full** or **Simplified** view of the readings, then shape the table.
 5. Set up a plot in the right sidebar and press **Show plot**.
@@ -67,6 +70,7 @@ Installers for Windows, macOS and Linux are on the [Releases page](https://githu
   - [Getting started](help/getting-started.md)
   - [Scanning files](help/scanning.md)
   - [Importing a CSV or Excel file](help/importing.md)
+  - [ODK forms and entities](help/odk.md)
   - [Sources and metadata](help/sources.md)
   - [Tables](help/tables.md)
   - [Calculated columns](help/calculations.md)
@@ -98,7 +102,7 @@ For other loggers, write a schema: a short TOML file naming the timestamp column
 
 ## Building from source
 
-You need [Rust](https://rustup.rs) (stable, 1.88 or newer) and a C compiler. On Linux, you also need a desktop with X11 or Wayland and OpenGL.
+You need [Rust](https://rustup.rs) (stable, 1.88 or newer) and a C compiler. On Linux, you also need a desktop with X11 or Wayland and OpenGL, and ALSA's development files for sound: `libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora.
 
 ```bash
 git clone https://github.com/federlorenz/sensor-workbench
@@ -111,22 +115,22 @@ cargo run --release --locked
 The same binary can scan and export without the window:
 
 ```bash
-sensor-workbench scan <logs-folder> <schemas> <cache-folder> <dataset.swb>
-sensor-workbench export <dataset.swb> <records.csv>
-sensor-workbench apply-steps <dataset.swb> <steps.json> <table.csv|table.parquet>
-sensor-workbench export-views <dataset.swb> <views.json>
-sensor-workbench import-views <dataset.swb> <views.json> <output.swb>
-sensor-workbench render <dataset.swb> "<saved view>" <figure.png|svg> [--dpi N]
-sensor-workbench render-all <dataset.swb> <folder> [--svg] [--dpi N]
-sensor-workbench summary <dataset.swb>
-sensor-workbench propose <sample.csv> <timestamp-column>
-sensor-workbench eval-prompts <set.toml> <folder> [--prompt full|compact|bare]
-sensor-workbench eval-score <set.toml> <folder>|--answers [report.md]
-sensor-workbench models [download ID|all | serve ID | remove ID]
-sensor-workbench eval-run <set.toml> <folder> (--local ID | --model NAME (--url URL | --anthropic))
-sensor-workbench eval-plan-prompts <plans.toml> <folder>
-sensor-workbench eval-plan-run <plans.toml> <folder> (--local ID | --model NAME (--url URL | --anthropic)) [--make]
-sensor-workbench eval-plan-score <plans.toml> <folder> [report.md]
+wbench scan <logs-folder> <schemas> <cache-folder> <dataset.swb>
+wbench export <dataset.swb> <records.csv>
+wbench apply-steps <dataset.swb> <steps.json> <table.csv|table.parquet>
+wbench export-views <dataset.swb> <views.json>
+wbench import-views <dataset.swb> <views.json> <output.swb>
+wbench render <dataset.swb> "<saved view>" <figure.png|svg> [--dpi N]
+wbench render-all <dataset.swb> <folder> [--svg] [--dpi N]
+wbench summary <dataset.swb>
+wbench propose <sample.csv> <timestamp-column>
+wbench eval-prompts <set.toml> <folder> [--prompt full|compact|bare]
+wbench eval-score <set.toml> <folder>|--answers [report.md]
+wbench models [download ID|all | serve ID | remove ID]
+wbench eval-run <set.toml> <folder> (--local ID | --model NAME (--url URL | --anthropic))
+wbench eval-plan-prompts <plans.toml> <folder>
+wbench eval-plan-run <plans.toml> <folder> (--local ID | --model NAME (--url URL | --anthropic)) [--make]
+wbench eval-plan-score <plans.toml> <folder> [report.md]
 ```
 
 `render` draws a saved view's plot, or a saved combined figure, exactly as the app's **Export** does. `render-all` draws every one into a folder, each file named after its view. `export-views` writes the dataset's saved table views to a views file, and `import-views` adds a views file's views to a copy of the dataset as saved views, saying what became of each. Together with `apply-steps` and `import-views`, a script can rebuild a paper's tables and figures from the dataset. `summary` prints what the dataset holds: time span, monitors and schemas, measurements with units and logging intervals, and size on disk. `eval-prompts`, `eval-score` and `eval-run` try an assistant on a set of requests and score its replies, and the `eval-plan-` commands do the same for the Analysis assistant's plans; see [`docs/assistant-eval.md`](docs/assistant-eval.md).
@@ -136,7 +140,7 @@ See the [reference](docs/reference.md#command-line) for all commands.
 ## Development
 
 - **Tests:** `cargo test --release --locked --workspace`. CI runs formatting, clippy (warnings count as errors) and the tests on Linux, macOS and Windows for every pull request.
-- **ODK Workbench:** the repository is a Cargo workspace. [`odk-workbench`](odk-workbench/README.md) is a second app built on this one's library, for ODK Central's forms and submissions.
+- **Layout:** the repository is a Cargo workspace. [`wbench`](wbench/README.md) is the app, with everything for ODK. The package at the root is the library it is built on: datasets, tables, plots and windows. It is still named `sensor-workbench`, after the app it began as.
 - **Reference renders:** the plot tests compare what they draw with the pictures in `tests/renders`. A plot that changes fails its test and is written to `target/render-diffs`. After a change meant to alter how plots look, redraw them with `RENDERS_WRITE=1 cargo test --release` and review the pictures.
 - **Older datasets:** `tests/compatibility.rs` checks that datasets saved by earlier releases (`tests/fixtures`) still open with their saved views.
 - **Help figures:** the pictures in `help/figures/` are the demo's views as the app draws them, and a test checks they still match. After changing the demo or how plots are drawn, redraw them with `HELP_FIGURES_WRITE=1 cargo test --release help_figures`.
@@ -144,24 +148,24 @@ See the [reference](docs/reference.md#command-line) for all commands.
 
 ### Releasing
 
-1. Change `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and commit both files.
+1. Change `version` in `wbench/Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and commit both files.
 2. Wait for CI on `main` to pass.
 3. Create a release with a new tag such as `v0.2.0` on `main`. The [release workflow](.github/workflows/release.yml) builds the installers and attaches them.
 
 ### Packaging
 
-Installers are made with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager), configured in `Cargo.toml`. To build one locally, on the system it is for:
+Installers are made with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager), configured in `wbench/Cargo.toml`. To build one locally, on the system it is for:
 
 ```bash
 cargo install cargo-packager --locked
 cargo build --locked --profile dist
-cargo packager --profile dist --formats deb,appimage   # or app,dmg / nsis
+cargo packager -p wbench --profile dist --formats deb,appimage   # or app,dmg / nsis
 ```
 
 The installers are written to `target/packages`. macOS builds are signed ad hoc; the [reference](docs/reference.md#packaging) explains how to sign and notarize them with an Apple Developer ID.
 
 ## License
 
-Sensor Workbench is released under the [MIT License](LICENSE).
+WBench is released under the [MIT License](LICENSE).
 
 It bundles the DejaVu Sans fonts ([licence](assets/fonts/DejaVuSans-LICENSE.txt)) and icons from [Phosphor Icons](https://github.com/phosphor-icons/core) (MIT, [licence](assets/phosphor/LICENSE)).

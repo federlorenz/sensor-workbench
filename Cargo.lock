@@ -2758,32 +2758,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "odk-workbench"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "calamine",
- "chrono",
- "chrono-tz",
- "csv",
- "eframe",
- "egui_extras",
- "image",
- "open",
- "quick-xml 0.42.0",
- "rfd",
- "rodio",
- "rusqlite",
- "sensor-workbench",
- "serde",
- "serde_json",
- "tempfile",
- "ureq",
- "uuid",
- "zip",
-]
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4072,7 +4046,6 @@ dependencies = [
  "uuid",
  "walkdir",
  "windows-sys 0.61.2",
- "winresource",
  "zip",
 ]
 
@@ -5175,6 +5148,33 @@ dependencies = [
  "log",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "wbench"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "calamine",
+ "chrono",
+ "chrono-tz",
+ "csv",
+ "eframe",
+ "egui_extras",
+ "image",
+ "open",
+ "quick-xml 0.42.0",
+ "rfd",
+ "rodio",
+ "rusqlite",
+ "sensor-workbench",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+ "uuid",
+ "winresource",
+ "zip",
 ]
 
 [[package]]

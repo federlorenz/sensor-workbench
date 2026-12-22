@@ -1,6 +1,6 @@
 # Importing a CSV or Excel file
 
-**Dataset → Import CSV or Excel…** imports one file without a schema: the app works out how the file is written and what each column holds, and you correct it before importing. Use it for a one-off export, or a file that holds many loggers at once. For folders of logfiles that come in the same layout again and again, **Scan folder** with a schema is quicker.
+**Dataset → New dataset → Import CSV or Excel…** imports one file without a schema: the app works out how the file is written and what each column holds, and you correct it before importing. Use it for a one-off export, or a file that holds many loggers at once. For folders of logfiles that come in the same layout again and again, **Scan folder** with a schema is quicker.
 
 [[import: households.csv]]
 

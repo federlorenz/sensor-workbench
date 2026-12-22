@@ -1,10 +1,10 @@
 # Getting started
 
-Sensor Workbench is for folders of sensor logfiles: CSV and Excel files from loggers, and SUMs export zips. It checks each file against a **schema** that says what its columns are, imports the readings once into a fast local cache (a single CSV or Excel file can also be imported without a schema), and keeps everything you do with them (metadata edits, tables, plots and figures) in one dataset file that opens on any computer.
+WBench is for field data: sensor logfiles, CSV and Excel files, and ODK forms. This page follows folders of sensor logfiles: CSV and Excel files from loggers, and SUMs export zips. It checks each file against a **schema** that says what its columns are, imports the readings once into a fast local cache (a single CSV or Excel file can also be imported without a schema), and keeps everything you do with them (metadata edits, tables, plots and figures) in one dataset file that opens on any computer.
 
 ## How the app is laid out
 
-- **The menu bar**: **Dataset** (scan, import a file, open, save, merge, metadata import and export), **Tools** (**Export table…**, **Dataset tools…** and **Analysis assistant…**), **Settings** and **Help**.
+- **The menu bar**: **Dataset** (**New dataset**, open, save, merge, metadata import and export), **Tools** (**Export table…**, **Dataset tools…** and **Analysis assistant…**), **Settings** and **Help**. An **ODK** menu joins them once you use ODK.
 - **Tabs** under the menu bar: **Sources**, **Info** with the dataset's notes (**New → Info View**), **Help** while these pages are open, one tab for each view or combined figure you open, and **Scan report** after a scan. Double-click a tab to rename it, right-click it for **Duplicate tab**, **Save tab** and **Combine with…**, and close it with its **×**.
 - **The left sidebar** of a view shapes its table, in groups: **Columns** (choose, add, map, calculate and cast columns), **Over time and other tables** (values over time, joined tables and matched readings), **Rows** (aggregation, filters, sorting), **Look** (highlights and the view's info text) and **Steps** (an assistant's steps and **History**). Its icons at the top make, load and save views, undo and redo, export the table as CSV, and switch between table and plot.
 - **The middle** shows the table or its plot. The display icon beside **Undo** and **Redo** switches between them.
@@ -15,7 +15,7 @@ Sensor Workbench is for folders of sensor logfiles: CSV and Excel files from log
 
 ## The main steps
 
-1. **Scan** a folder of logfiles: **Dataset → Scan folder**. Folder names become metadata tags, such as site and room. See **Scanning files**. Or import one CSV or Excel file: **Dataset → Import CSV or Excel…**; see **Importing a CSV or Excel file**.
+1. **Scan** a folder of logfiles: **Dataset → New dataset → Scan folder**. Folder names become metadata tags, such as site and room. See **Scanning files**. Or import one CSV or Excel file: **Dataset → New dataset → Import CSV or Excel…**; see **Importing a CSV or Excel file**. For an ODK Central server or export, see **ODK forms and entities**.
 2. **Check the sources** on the **Sources** tab: one row per source, with its time range, length and metadata, which you can edit. See **Sources and metadata**.
 3. **Explore the readings** in a view: **New → Full View** or **Simplified View**. Filter, sort, highlight and calculate new columns. See **Tables**, **Calculated columns** and **Values over time**.
 4. **Bring in other data** if you need it: a table of households or sites with **Join table**, or another monitor's readings at the same times with **Match readings**. See **Joining and matching data**.

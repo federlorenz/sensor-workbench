@@ -3,7 +3,89 @@
 //! dialogs. `update` puts them together.
 use super::*;
 
+/// The workbench's own ways to make a dataset.
+const NEW_DATASETS: [(DatasetDialog, &str); 2] = [
+    (
+        DatasetDialog::Scan,
+        "From a folder of sensor logfiles: CSV, Excel, or SUMs export zips.",
+    ),
+    (
+        DatasetDialog::Import,
+        "From one CSV or Excel file of any kind.",
+    ),
+];
+
 impl Desktop {
+    /// Every way to make a dataset: the workbench's, then the app's.
+    fn new_datasets(&self) -> Vec<extension::NewDataset> {
+        NEW_DATASETS
+            .iter()
+            .map(|(dialog, about)| extension::NewDataset {
+                title: dialog.label(),
+                about,
+            })
+            .chain(self.extension.iter().flat_map(|app| app.new_datasets()))
+            .collect()
+    }
+
+    /// Start making a dataset in way `index` of [`Self::new_datasets`].
+    fn new_dataset(&mut self, ctx: &egui::Context, index: usize) {
+        match NEW_DATASETS.get(index) {
+            Some((dialog, _)) => self.dataset_dialog = Some(*dialog),
+            None => self.with_extension(ctx, |extension, workbench| {
+                extension.new_dataset(index - NEW_DATASETS.len(), workbench)
+            }),
+        }
+    }
+
+    /// What to start with, when no dataset is open: each way to make one,
+    /// or open one.
+    fn welcome(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space(18.0);
+        let mut chosen = None;
+        let width = ui.available_width().min(620.0);
+        let button = |ui: &mut egui::Ui, title: &str, about: &str| {
+            let mut clicked = false;
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 30.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(width);
+                    clicked = ui
+                        .add_sized([190.0, 28.0], egui::Button::new(title))
+                        .clicked();
+                    ui.add(egui::Label::new(egui::RichText::new(about).weak()).wrap());
+                },
+            );
+            clicked
+        };
+        ui.strong("New dataset");
+        for (index, way) in self.new_datasets().into_iter().enumerate() {
+            if button(ui, way.title, way.about) {
+                chosen = Some(index);
+            }
+        }
+        ui.add_space(12.0);
+        ui.strong("Or open one");
+        if button(
+            ui,
+            "Open dataset",
+            "A dataset saved before, as a .swb file.",
+        ) {
+            self.dataset_dialog = Some(DatasetDialog::OpenDataset);
+        }
+        if button(
+            ui,
+            "Open demo dataset",
+            "A small built-in dataset of sensor readings, to look around with.",
+        ) {
+            self.open_demo(ctx, None);
+        }
+        if let Some(index) = chosen {
+            self.new_dataset(ctx, index);
+        }
+    }
+
     /// The menu bar: Dataset, Tools, Settings and Help, and the Activity
     /// toggle. Menus are disabled while a dialog is open.
     pub(super) fn menu_bar(&mut self, ctx: &egui::Context, modal_open: bool) {
@@ -11,9 +93,23 @@ impl Desktop {
             egui::menu::bar(ui, |ui| {
                 ui.add_enabled_ui(!modal_open, |ui| {
                     ui.menu_button("Dataset", |ui| {
+                        ui.add_enabled_ui(self.job.is_none(), |ui| {
+                            ui.menu_button("New dataset", |ui| {
+                                for (index, way) in self.new_datasets().into_iter().enumerate() {
+                                    let adds = if index < NEW_DATASETS.len() {
+                                        " Also adds to the open dataset."
+                                    } else {
+                                        ""
+                                    };
+                                    let about = format!("{}{adds}", way.about);
+                                    if ui.button(way.title).on_hover_text(about).clicked() {
+                                        self.new_dataset(ctx, index);
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
                         for dialog in [
-                            DatasetDialog::Scan,
-                            DatasetDialog::Import,
                             DatasetDialog::OpenDataset,
                             DatasetDialog::SaveDataset,
                             DatasetDialog::Merge,
@@ -427,6 +523,9 @@ impl Desktop {
                                 } else {
                                     self.words.welcome
                                 });
+                                if self.document.is_none() && self.tab == Tab::Empty {
+                                    self.welcome(ui, ctx);
+                                }
                             });
                             return;
                         }

@@ -64,7 +64,7 @@ impl Desktop {
             let mut picker = rfd::FileDialog::new()
                 .set_parent(parent)
                 .set_title("Select datasets to merge")
-                .add_filter("Sensor Workbench datasets", &[project::EXTENSION]);
+                .add_filter("WBench datasets", &[project::EXTENSION]);
             if let Some(folder) = self.merge_paths.last().and_then(|path| path.parent()) {
                 picker = picker.set_directory(folder);
             }

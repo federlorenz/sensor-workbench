@@ -1,6 +1,6 @@
 # Scanning files
 
-**Dataset → Scan folder** imports a folder of logfiles, and the folders inside it, as sources: one source per file, per Excel worksheet, or per SUMs mission.
+**Dataset → New dataset → Scan folder** imports a folder of logfiles, and the folders inside it, as sources: one source per file, per Excel worksheet, or per SUMs mission.
 
 ## What to fill in
 

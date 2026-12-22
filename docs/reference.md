@@ -1,4 +1,4 @@
-# Sensor Workbench reference
+# WBench reference
 
 The full description of every feature, file format and option, for looking things up.
 For an overview, see the [README](../README.md); for guides, the app's **Help** (also in [`help/`](../help)).
@@ -21,10 +21,10 @@ or make one (see [Packaging](#packaging)).
 
 The app suggests the user's own folders, whatever folder it was started
 from: scans and imports cache their readings in `cache` in the app's data
-folder (`%LOCALAPPDATA%\Sensor Workbench` on Windows,
-`~/Library/Application Support/Sensor Workbench` on macOS,
-`$XDG_DATA_HOME/sensor-workbench` or `~/.local/share/sensor-workbench` on
-Linux; `SENSOR_WORKBENCH_DATA` overrides it), datasets, views, tables and
+folder (`%LOCALAPPDATA%\WBench` on Windows,
+`~/Library/Application Support/WBench` on macOS,
+`$XDG_DATA_HOME/wbench` or `~/.local/share/wbench` on
+Linux; `WBENCH_DATA` overrides it), datasets, views, tables and
 schema drafts are saved in `Documents` (the home folder without one), and
 **Scan folder** starts at the demo's logfiles and schemas, unpacked into
 the demo's folder when first scanned.
@@ -52,7 +52,7 @@ draws them, and a test checks that they still are. After changing the
 demo's views or how plots are drawn, draw them again with
 `HELP_FIGURES_WRITE=1 cargo test --release help_figures`.
 
-1. Choose **Dataset → Scan folder**. The defaults use the bundled CSV and
+1. Choose **Dataset → New dataset → Scan folder**. The defaults use the bundled CSV and
    Excel demo and its schema folder. The scan opens **Sources**, showing each
    imported source’s identifier, sensor filter value, row count, tags, UTC
    start and end times, and length. Columns run: identifier, monitor/sensor name, rows, start, end,
@@ -116,7 +116,7 @@ demo's views or how plots are drawn, draw them again with
    reuses valid Parquet imports. Up to four files are processed concurrently,
    and sources and issues are published in discovery order.
    To import a single CSV or Excel file without a schema, choose
-   **Dataset → Import CSV or Excel…** instead (see
+   **Dataset → New dataset → Import CSV or Excel…** instead (see
    [Import CSV or Excel](#import-csv-or-excel)).
 2. Select **Main view** to browse the imported records. Choose **New → Full View**
    to start with all measurements and metadata, or **New → Simplified View**
@@ -184,10 +184,10 @@ demo's views or how plots are drawn, draw them again with
    so one very large plot cannot push out every other tab. Sizes are
    estimated from rows, points and cached pages, so the cap is approximate.
    The window shows what is kept now. The choice is saved in `settings.toml`
-   in the user's configuration folder (`~/.config/sensor-workbench` on
-   Linux, `~/Library/Application Support/Sensor Workbench` on macOS,
-   `%APPDATA%\Sensor Workbench` on Windows, or the file named by
-   `SENSOR_WORKBENCH_SETTINGS`). The right sidebar shows the
+   in the user's configuration folder (`~/.config/wbench` on
+   Linux, `~/Library/Application Support/WBench` on macOS,
+   `%APPDATA%\WBench` on Windows, or the file named by
+   `WBENCH_SETTINGS`). The right sidebar shows the
    **General** and **Grouping** (What is plotted), **Axes**, **Reference
    lines** and **Legend** (Axes and legend), and **Visual**, **Canvas**,
    **Components**, **Panel** and **Style** (Look) sections, in **Table** mode
@@ -491,7 +491,7 @@ demo's views or how plots are drawn, draw them again with
      whose tiles number at most 36 (OpenStreetMap) or 64 (custom) and
      stops at the first that draws the area at least as wide as the
      plotting box is drawn; downloads them one at a time, on the click
-     only, with a `SensorWorkbench/<version>` User-Agent and a 30-second
+     only, with a `WBench/<version>` User-Agent and a 30-second
      limit (cancellable between tiles); stitches them (256- or 512-pixel
      tiles), crops to the area, and places the result as a Web Mercator
      image with the source's credit, in the draft, to Apply. Nothing is
@@ -1366,7 +1366,7 @@ backend that supports file selection, with Zenity available as a fallback.
 
 ## Import CSV or Excel
 
-**Dataset → Import CSV or Excel…** imports one `.csv`, `.txt`, `.tsv` or
+**Dataset → New dataset → Import CSV or Excel…** imports one `.csv`, `.txt`, `.tsv` or
 `.xlsx` file (one worksheet) without a schema. **Read file** reads the whole
 file and shows an import screen:
 
@@ -1917,8 +1917,8 @@ field name. Preparation and page timings start after the dataset opens.
 
 ## Dataset methods in Rust
 
-The `sensor-workbench` package is a library (`sensor_workbench`) and the
-app. The library's `desktop` module is the app's windows, behind the
+The `sensor-workbench` package at the repository's root is the library
+(`sensor_workbench`) that the app, in `wbench/`, is built on. The library's `desktop` module is the app's windows, behind the
 `desktop` feature, which is on by default; `desktop::launch()` opens them.
 Without the feature (`default-features = false`) the library has no GUI
 dependencies: datasets, imports, queries and plot rendering only.
@@ -1926,18 +1926,20 @@ dependencies: datasets, imports, queries and plot rendering only.
 ### Apps built on the workbench
 
 `desktop::launch_app(App { … })` opens the same windows as another app.
-`App` has its `identity` (`AppIdentity { name, slug }`), the window icon
+`App` has its `identity` (`AppIdentity { name, slug, replaces }`), the window icon
 (`icon_png`), the About dialog's `tagline`, the `welcome` line shown when
 nothing is open, and an optional `extension`. The identity names the app
 everywhere it shows, and the per-user folders and environment variables:
-for the slug `odk-workbench`, settings in `~/.config/odk-workbench` (the
-name in `%APPDATA%` on Windows and in `~/Library/Application Support` on
-macOS), data in `~/.local/share/odk-workbench`, and `ODK_WORKBENCH_DATA`
-and `ODK_WORKBENCH_SETTINGS` in place of `SENSOR_WORKBENCH_DATA` and
-`SENSOR_WORKBENCH_SETTINGS`. The file formats are the same for every app,
+for the slug `wbench`, settings in `~/.config/wbench` (the name in
+`%APPDATA%` on Windows and in `~/Library/Application Support` on macOS),
+data in `~/.local/share/wbench`, and the variables `WBENCH_DATA` and
+`WBENCH_SETTINGS`. An app that `replaces` others starts with a copy of
+their settings, and uses the local models and media they kept where they
+are. The file formats are the same for every app,
 so each opens the others' datasets, views and steps.
 
-An `Extension` adds the app's own menus (after Settings), tabs (first in
+An `Extension` adds ways to make a dataset (`new_datasets`), the app's own
+menus (after Settings), tabs (first in
 the tab bar) and windows. Each hook gets a `Workbench`, through which it
 reads the open `document()` and `revision()`, checks whether the workbench
 is `busy()`, opens a dataset file (`open_dataset`, asking about unsaved

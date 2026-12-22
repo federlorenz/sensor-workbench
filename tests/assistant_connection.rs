@@ -157,9 +157,7 @@ fn replies_that_do_not_fit_are_sent_back_to_be_corrected() -> anyhow::Result<()>
     assert_eq!(third.len(), 6);
     assert_eq!(third[2]["content"], "I would sort it.");
     let correction = third[5]["content"].as_str().unwrap();
-    assert!(
-        correction.starts_with("Sensor Workbench could not apply your steps:\nStep 1 (Sort pm25")
-    );
+    assert!(correction.starts_with("WBench could not apply your steps:\nStep 1 (Sort pm25"));
     assert!(!received[0].headers.contains_key("authorization"));
     Ok(())
 }
