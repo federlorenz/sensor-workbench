@@ -43,6 +43,8 @@ pub struct FormField {
     /// For a question since taken out of the form, the last version that
     /// had it.
     pub removed: Option<String>,
+    /// The entity property its answer is saved to.
+    pub saves_to: Option<String>,
 }
 
 /// What a media question takes: its answer is a file's name, the file

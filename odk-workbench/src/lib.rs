@@ -6,6 +6,7 @@ pub mod audio;
 pub mod central;
 pub mod changes;
 pub mod dataset;
+pub mod entities;
 pub mod export;
 pub mod form;
 pub mod media;

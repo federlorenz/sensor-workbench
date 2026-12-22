@@ -7,7 +7,7 @@
 //! read. Changes to the server, when they are added, will be typed requests
 //! of their own that the app shows before it sends them, kept apart from the
 //! reads here.
-use crate::{export::Export, form::Form};
+use crate::{entities::EntityList, export::Export, form::Form};
 use anyhow::{bail, ensure, Context, Result};
 use sensor_workbench::ingest::ScanCancellation;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -267,6 +267,41 @@ impl Definition {
     }
 }
 
+/// An entity list of a project, as listed.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityListSummary {
+    pub name: String,
+    pub project_id: u64,
+    #[serde(default)]
+    pub entities: Option<u64>,
+    /// When its latest entity was made, as ISO 8601.
+    #[serde(default)]
+    pub last_entity: Option<String>,
+    /// How many entities have conflicting updates to settle.
+    #[serde(default)]
+    pub conflicts: Option<u64>,
+}
+
+/// The forms that fill a list, from its own details.
+#[derive(Deserialize)]
+struct ListDetails {
+    #[serde(default)]
+    properties: Vec<ListProperty>,
+}
+
+#[derive(Deserialize)]
+struct ListProperty {
+    #[serde(default)]
+    forms: Vec<ListForm>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListForm {
+    xml_form_id: String,
+}
+
 /// A key a form's submissions are encrypted with.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -425,6 +460,49 @@ impl Session {
             older.push((version, xml));
         }
         Ok(Definition { xml, older })
+    }
+
+    /// Project `project`'s entity lists, with how many entities each has.
+    pub fn entity_lists(&self, project: u64) -> Result<Vec<EntityListSummary>> {
+        self.get_json(&format!("/v1/projects/{project}/datasets"), true)
+    }
+
+    /// An entity list with all its entities, and what the forms that fill
+    /// it ask for each property. Stops when `cancellation` asks.
+    pub fn entity_list(
+        &self,
+        project: u64,
+        name: &str,
+        cancellation: &ScanCancellation,
+    ) -> Result<EntityList> {
+        let path = format!("/v1/projects/{project}/datasets/{}", segment(name));
+        let csv = self.get_bytes(
+            &format!("{path}/entities.csv"),
+            &[],
+            EXPORT_LIMIT,
+            cancellation,
+        )?;
+        let mut list = EntityList::from_csv(name, &csv)?;
+        let details: ListDetails = self.get_json(&path, false)?;
+        let ids: std::collections::BTreeSet<String> = details
+            .properties
+            .into_iter()
+            .flat_map(|property| property.forms)
+            .map(|form| form.xml_form_id)
+            .collect();
+        let mut forms = Vec::new();
+        for id in ids {
+            ensure!(!cancellation.requested(), Stopped);
+            match self.form_xml(project, &id) {
+                Ok(xml) => forms.extend(Form::from_xform(&xml).ok()),
+                // A form since deleted, or hidden from the account, only
+                // says less about the properties.
+                Err(error) if error.is::<Unavailable>() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        list.take_kinds(&forms);
+        Ok(list)
     }
 
     /// The keys a form's submissions are encrypted with; none for a form
@@ -747,15 +825,31 @@ impl Failure {
                     404 => "The server has no such project or form".to_owned(),
                     status => format!("{} answered with error {status}", server.host()),
                 };
-                match reason {
-                    Some(reason) => anyhow::anyhow!("{what}: {reason}"),
-                    None => anyhow::anyhow!("{what}"),
+                let what = match reason {
+                    Some(reason) => format!("{what}: {reason}"),
+                    None => what,
+                };
+                match status {
+                    403 | 404 => anyhow::Error::new(Unavailable(what)),
+                    _ => anyhow::anyhow!(what),
                 }
             }
             Failure::Other(error) => error,
         }
     }
 }
+
+/// Signals that the server has no such thing, or the account can't see it.
+#[derive(Debug)]
+pub struct Unavailable(String);
+
+impl fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
 
 /// The signal that a download was stopped when asked.
 #[derive(Debug)]

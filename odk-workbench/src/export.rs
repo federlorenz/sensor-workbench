@@ -237,7 +237,7 @@ pub(crate) enum Source<'a> {
     GeoPart(&'a FormField, usize),
 }
 
-const GEO_PARTS: [&str; 4] = ["Latitude", "Longitude", "Altitude", "Accuracy"];
+pub(crate) const GEO_PARTS: [&str; 4] = ["Latitude", "Longitude", "Altitude", "Accuracy"];
 
 /// The export headers of the fields of a table: the submissions' (`repeat`
 /// `None`) or a repeat's, as Central writes them with group paths (joined
@@ -328,10 +328,13 @@ pub struct Prepared {
     /// Encrypted submissions Central didn't decrypt, so with no answers: it
     /// had no passphrase for them, or they use a key of the form's own.
     pub not_decrypted: usize,
+    /// Whether it is an entity list, one table of entities, rather than a
+    /// form's submissions.
+    pub entities: bool,
 }
 
 /// The names that a column can't take, in any case, and what they become.
-fn unreserved(name: &str) -> String {
+pub(crate) fn unreserved(name: &str) -> String {
     if sensor_workbench::model::is_reserved_metadata_name(name) {
         format!("form_{name}")
     } else {
@@ -376,6 +379,7 @@ pub fn prepare(form: &Form, export: &Export, options: &Options) -> Result<Prepar
         notes: Vec::new(),
         unknown: Vec::new(),
         not_decrypted: 0,
+        entities: false,
     };
     let main = export
         .table("")
@@ -799,6 +803,34 @@ fn copy_parent(table: &mut PreparedTable, parent: &PreparedTable) {
     table.orphans = orphans;
 }
 
+/// A plot of one column against another.
+fn plot(plot_type: PlotType, x: &str, y: &str) -> TableEdit {
+    TableEdit::Plot {
+        edit: PlotEdit::General {
+            settings: PlotGeneral {
+                plot_type,
+                x: vec![x.into()],
+                y: vec![y.into()],
+                ..PlotGeneral::default()
+            },
+        },
+    }
+}
+
+/// Views from their steps; one whose steps don't fit is left out.
+fn histories(views: Vec<(String, Vec<TableEdit>)>) -> Vec<(String, TableHistory)> {
+    views
+        .into_iter()
+        .filter_map(|(name, steps)| {
+            let mut history = TableHistory::new(TableLayout::Full);
+            for step in steps {
+                history.push(step).ok()?;
+            }
+            Some((name, history))
+        })
+        .collect()
+}
+
 /// What an import made.
 #[derive(Clone, Debug)]
 pub struct Imported {
@@ -1004,7 +1036,7 @@ impl Prepared {
                 for step in steps {
                     history.push(step).ok()?;
                 }
-                let name = if table.name == SUBMISSIONS {
+                let name = if table.name == SUBMISSIONS || self.entities {
                     table.title.clone()
                 } else {
                     format!("{} ({})", table.title, table.name)
@@ -1019,6 +1051,9 @@ impl Prepared {
     /// table with a location question. Each needs its columns, so a form without
     /// submitter names or locations gets fewer.
     fn fieldwork_views(&self, revision: &Revision) -> Vec<(String, TableHistory)> {
+        if self.entities {
+            return histories(self.map_views(revision));
+        }
         if !self
             .tables
             .iter()
@@ -1080,16 +1115,6 @@ impl Prepared {
                 time_basis: TimeBasis::SourceLocal,
                 confidence: Aggregation::DEFAULT_CONFIDENCE,
                 empty_windows: daily,
-            },
-        };
-        let plot = |plot_type: PlotType, x: &str, y: &str| TableEdit::Plot {
-            edit: PlotEdit::General {
-                settings: PlotGeneral {
-                    plot_type,
-                    x: vec![x.into()],
-                    y: vec![y.into()],
-                    ..PlotGeneral::default()
-                },
             },
         };
         // Plain axis titles, counts from zero.
@@ -1200,8 +1225,20 @@ impl Prepared {
                 .concat(),
             ));
         }
-        // A map of each table with a location question answered, by its
-        // first such question.
+        views.extend(self.map_views(revision));
+        histories(views)
+    }
+
+    /// A map of each table with a location question answered, by its first
+    /// such question.
+    fn map_views(&self, revision: &Revision) -> Vec<(String, Vec<TableEdit>)> {
+        let present: BTreeSet<String> = sensor_workbench::model::DatasetColumns::new(revision)
+            .schema
+            .fields
+            .into_iter()
+            .map(|field| field.name)
+            .collect();
+        let mut views = Vec::new();
         for table in self.tables.iter().filter(|table| !table.rows.is_empty()) {
             let location = table.columns.iter().find_map(|column| {
                 let field = column.name.strip_suffix("_latitude")?;
@@ -1213,7 +1250,12 @@ impl Prepared {
             let Some((latitude, longitude)) = location else {
                 continue;
             };
-            let (name, what) = if table.name == SUBMISSIONS {
+            let (name, what) = if self.entities {
+                (
+                    format!("{} locations", table.title),
+                    "each entity".to_owned(),
+                )
+            } else if table.name == SUBMISSIONS {
                 (
                     "Submission locations".to_owned(),
                     "each submission".to_owned(),
@@ -1234,20 +1276,17 @@ impl Prepared {
                         },
                     },
                     plot(PlotType::Map, &longitude, &latitude),
-                    info(&format!("Where {what} was recorded.")),
+                    TableEdit::Info {
+                        text: if self.entities {
+                            format!("Where {what} is.")
+                        } else {
+                            format!("Where {what} was recorded.")
+                        },
+                    },
                 ],
             ));
         }
         views
-            .into_iter()
-            .filter_map(|(name, steps)| {
-                let mut history = TableHistory::new(TableLayout::Full);
-                for step in steps {
-                    history.push(step).ok()?;
-                }
-                Some((name, history))
-            })
-            .collect()
     }
 
     /// The dataset's info: the form, its tables, their columns' questions
@@ -1260,15 +1299,25 @@ impl Prepared {
             .into_iter()
             .map(|field| field.name)
             .collect();
-        let mut text = format!(
-            "ODK form {:?} ({}), version {}.\n",
-            form.title, form.id, form.version
-        );
+        let mut text = if self.entities {
+            format!("ODK entity list {:?}.\n", form.title)
+        } else {
+            format!(
+                "ODK form {:?} ({}), version {}.\n",
+                form.title, form.id, form.version
+            )
+        };
         let time = self
             .tables
             .first()
             .and_then(|table| table.columns.iter().find(|column| column.time));
-        if let Some(time) = time {
+        if self.entities {
+            text.push_str(
+                "Each row is an entity, and its time is when it was created. Properties are \
+                 text, except those the forms that fill the list ask for as numbers, dates or \
+                 locations.\n",
+            );
+        } else if let Some(time) = time {
             text.push_str(&format!(
                 "Each row's time is the submission's {}{}; repeat rows take their \
                  submission's.\n",
@@ -1279,10 +1328,12 @@ impl Prepared {
                     .unwrap_or_default()
             ));
         }
-        text.push_str(
-            "Each table is a source, named in the identifier column: submissions, and each \
-             repeat group's rows, which carry their parent's columns.\n",
-        );
+        if !self.entities {
+            text.push_str(
+                "Each table is a source, named in the identifier column: submissions, and each \
+                 repeat group's rows, which carry their parent's columns.\n",
+            );
+        }
         if self.not_decrypted > 0 {
             text.push_str(&format!("{}\n", self.not_decrypted_note()));
         }

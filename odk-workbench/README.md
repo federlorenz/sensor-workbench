@@ -58,6 +58,16 @@ Each dataset also gets views for following fieldwork, under the folder button:
 - **Submissions by review state**, once some are reviewed.
 - A map of each table with a location question, such as **Sampler locations**.
 
+## Entity lists
+
+A project's entity lists, such as households or samplers shared between forms, are listed under its forms in the Server tab. **Open…** downloads a list with all its entities, to save as a dataset of its own:
+
+- Each entity is a row, and its time is when it was created. The list's properties come first, then the server's columns: creator, updates and version.
+- The server keeps every property as text. A property is read as a number, date or location when the forms that fill the list ask for one, and every value is one. Other properties, such as IDs, stay text.
+- The dataset has a view of the list, and a map if its entities have locations.
+- **ODK → Refresh from server** downloads the list again and keeps your views, as for a form.
+- Lists are only read: nothing is changed on the server. Only each entity's current values are included, not its earlier versions.
+
 ## Questions removed from a form
 
 A new version of a form can take questions or choices out. Answers given before are still on the server, and a dataset opened from a server includes them:

@@ -8,6 +8,7 @@
 //! unless they were changed since, the views deleted stay deleted, and
 //! everything else is kept as it is.
 use crate::{
+    entities::EntityList,
     export::{prepare, Export, Imported, Options, Prepared, SUBMISSIONS},
     form::{Form, MediaKind},
 };
@@ -40,6 +41,13 @@ pub enum Source {
         project: u64,
         /// The form's ID.
         form: String,
+    },
+    /// An entity list on a Central server.
+    Entities {
+        url: String,
+        project: u64,
+        /// The list's name.
+        list: String,
     },
 }
 
@@ -119,6 +127,8 @@ pub struct Refreshed {
     pub not_decrypted: usize,
     /// How the submissions were downloaded, if they were.
     pub fetched: Option<crate::changes::Fetched>,
+    /// Whether they are a list's entities, rather than submissions.
+    pub entities: bool,
 }
 
 fn now() -> String {
@@ -130,12 +140,12 @@ fn now() -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// How many submissions an export holds.
+/// How many submissions, or entities, there are.
 fn submissions(prepared: &Prepared) -> usize {
     prepared
         .tables
         .iter()
-        .filter(|table| table.name == SUBMISSIONS)
+        .filter(|table| table.name == SUBMISSIONS || prepared.entities)
         .map(|table| table.rows.len())
         .sum()
 }
@@ -150,7 +160,16 @@ pub fn save(
     path: &Path,
     cancellation: &ScanCancellation,
 ) -> Result<Imported> {
-    let prepared = prepare(form, export, options)?;
+    save_prepared(&prepare(form, export, options)?, source, path, cancellation)
+}
+
+/// [`save`] what was prepared, such as an entity list.
+pub fn save_prepared(
+    prepared: &Prepared,
+    source: Source,
+    path: &Path,
+    cancellation: &ScanCancellation,
+) -> Result<Imported> {
     let workspace = tempfile::tempdir()?;
     let imported = prepared.import(workspace.path(), cancellation)?;
     let mut document = Document::new(
@@ -161,7 +180,7 @@ pub fn save(
     for (name, history) in &imported.views {
         document.add_saved_table(name, history.clone())?;
     }
-    Origin::new(source, &prepared, &imported)?.keep_in(&mut document)?;
+    Origin::new(source, prepared, &imported)?.keep_in(&mut document)?;
     ensure!(!cancellation.requested(), "The import was cancelled");
     sensor_workbench::project::save(path, &document, &imported.revision)?;
     Ok(imported)
@@ -190,10 +209,7 @@ pub fn update(
     path: &Path,
     cancellation: &ScanCancellation,
 ) -> Result<Refreshed> {
-    let origin = Origin::of(document).context(
-        "This dataset doesn't say which form it holds: open the form again to make a \
-         dataset that can be refreshed",
-    )?;
+    let origin = origin_of(document)?;
     ensure!(
         form.id == origin.form_id,
         "The dataset holds form {:?}, not {:?}",
@@ -201,11 +217,48 @@ pub fn update(
         form.id
     );
     let prepared = prepare(form, export, &origin.options)?;
+    rebuild(document, origin, &prepared, source, path, cancellation)
+}
+
+/// [`refresh`] of an entity list's dataset.
+pub fn refresh_entities(
+    document: &Document,
+    list: &EntityList,
+    path: &Path,
+    cancellation: &ScanCancellation,
+) -> Result<Refreshed> {
+    let origin = origin_of(document)?;
+    ensure!(
+        list.name == origin.form_id,
+        "The dataset holds the list {:?}, not {:?}",
+        origin.form_id,
+        list.name
+    );
+    let prepared = list.prepare(&origin.options)?;
+    rebuild(document, origin, &prepared, None, path, cancellation)
+}
+
+fn origin_of(document: &Document) -> Result<Origin> {
+    Origin::of(document).context(
+        "This dataset doesn't say which form it holds: open the form again to make a \
+         dataset that can be refreshed",
+    )
+}
+
+fn rebuild(
+    document: &Document,
+    origin: Origin,
+    prepared: &Prepared,
+    source: Option<Source>,
+    path: &Path,
+    cancellation: &ScanCancellation,
+) -> Result<Refreshed> {
     let workspace = tempfile::tempdir()?;
     let imported = prepared.import(workspace.path(), cancellation)?;
     let mut refreshed = Refreshed {
         submissions_before: origin.submissions,
-        submissions: submissions(&prepared),
+        submissions: submissions(prepared),
+        entities: prepared.entities,
         not_decrypted: prepared.not_decrypted,
         ..Refreshed::default()
     };
@@ -240,7 +293,7 @@ pub fn update(
     } else {
         refreshed.info_kept = true;
     }
-    Origin::new(source.unwrap_or(origin.source), &prepared, &imported)?.keep_in(&mut document)?;
+    Origin::new(source.unwrap_or(origin.source), prepared, &imported)?.keep_in(&mut document)?;
     // A stop asked for now still leaves the file as it was.
     ensure!(!cancellation.requested(), "The refresh was stopped");
     // Media kept in the dataset stay in it.

@@ -17,7 +17,7 @@ use odk_workbench::{
     media::MediaStore,
 };
 use open_export::OpenExport;
-use refresh::Refresh;
+use refresh::{Holds, Refresh};
 use sensor_workbench::{
     desktop::{App, Extension, Workbench},
     project, AppIdentity,
@@ -85,7 +85,9 @@ impl Odk {
             dataset: workbench.dataset_path(),
         };
         let session = match &origin.source {
-            Source::Server { url, .. } => self.server.session_for(url),
+            Source::Server { url, .. } | Source::Entities { url, .. } => {
+                self.server.session_for(url)
+            }
             Source::Files { .. } => None,
         };
         match MediaDownload::start(origin, media_store(), session, goal, rows) {
@@ -153,7 +155,7 @@ impl Extension for Odk {
         ui.menu_button("ODK", |ui| {
             if ui
                 .button("Server")
-                .on_hover_text("Sign in to ODK Central, and open its forms")
+                .on_hover_text("Sign in to ODK Central, and open its forms and entity lists")
                 .clicked()
             {
                 workbench.show_tab(SERVER_TAB);
@@ -170,7 +172,7 @@ impl Extension for Odk {
             let from_odk = workbench
                 .document()
                 .and_then(odk_workbench::dataset::Origin::of)
-                .is_some();
+                .is_some_and(|origin| !matches!(origin.source, Source::Entities { .. }));
             if ui
                 .add_enabled(
                     from_odk && self.open.is_none() && !workbench.busy(),
@@ -179,7 +181,7 @@ impl Extension for Odk {
                 .on_hover_text(
                     "Rebuild this dataset from a newer export of its form, under its views",
                 )
-                .on_disabled_hover_text("For a dataset made from an ODK export or server")
+                .on_disabled_hover_text("For a dataset made from an ODK form's submissions")
                 .clicked()
             {
                 match OpenExport::update(workbench) {
@@ -191,11 +193,11 @@ impl Extension for Odk {
             ui.separator();
             let origin = refresh::server_origin(workbench);
             let hover = match &origin {
-                Some((url, _, form)) => format!(
-                    "Download {form} from {url} again, and rebuild this dataset with it under \
+                Some((url, _, Holds::Form(name) | Holds::List(name))) => format!(
+                    "Download {name} from {url} again, and rebuild this dataset with it under \
                      its views"
                 ),
-                None => "For a dataset opened from a server's form".into(),
+                None => "For a dataset opened from a server".into(),
             };
             if ui
                 .add_enabled(
@@ -203,7 +205,7 @@ impl Extension for Odk {
                     egui::Button::new("Refresh from server"),
                 )
                 .on_hover_text(hover)
-                .on_disabled_hover_text("For a dataset opened from a server's form")
+                .on_disabled_hover_text("For a dataset opened from a server")
                 .clicked()
             {
                 self.refresh = Refresh::start(workbench, &mut self.server);
@@ -326,7 +328,9 @@ impl Extension for Odk {
                 .document()
                 .and_then(Origin::of)
                 .and_then(|origin| match origin.source {
-                    Source::Server { url, .. } => self.server.session_for(&url),
+                    Source::Server { url, .. } | Source::Entities { url, .. } => {
+                        self.server.session_for(&url)
+                    }
                     Source::Files { .. } => None,
                 });
             let (open, request) = viewer.show(ctx, session);

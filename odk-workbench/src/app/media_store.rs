@@ -202,6 +202,7 @@ impl MediaDownload {
                         );
                         store.keep_from_zip(&origin, zip, &stop, &kept)
                     }
+                    Source::Entities { .. } => Ok(0),
                     Source::Server { project, form, .. } => {
                         let session = session.context("Not signed in")?;
                         std::fs::create_dir_all(store.root())?;
