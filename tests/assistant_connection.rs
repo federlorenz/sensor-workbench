@@ -1,5 +1,6 @@
 //! Asking models for steps, against a server on this computer that answers
 //! as an OpenAI-compatible server or Anthropic's API would.
+use sensor_workbench::assistant::links::AssistantLinks;
 use sensor_workbench::{
     assistant::{
         connection::{ask_for_steps, Connection, Provider},
@@ -109,6 +110,7 @@ fn replies_that_do_not_fit_are_sent_back_to_be_corrected() -> anyhow::Result<()>
         &history,
         "Sort by PM2.5, highest first",
         PromptStyle::Full,
+        &AssistantLinks::default(),
         &|| false,
     )?;
     assert_eq!(attempt.rounds.len(), 3);
@@ -185,6 +187,7 @@ fn corrections_stop_at_the_connections_limit() -> anyhow::Result<()> {
         &history,
         "Sort",
         PromptStyle::Compact,
+        &AssistantLinks::default(),
         &|| false,
     )?;
     assert_eq!(attempt.rounds.len(), 2);
@@ -234,6 +237,7 @@ fn anthropic_is_asked_with_its_key_and_a_cached_system_prompt() -> anyhow::Resul
             &history,
             "Sort by PM2.5",
             PromptStyle::Full,
+            &AssistantLinks::default(),
             &|| false,
         )
     };
@@ -421,6 +425,7 @@ fn a_plans_views_are_made_in_order_each_from_its_own_request() -> anyhow::Result
         &plan,
         |name| document.table_view_named(name),
         PromptStyle::Compact,
+        &AssistantLinks::default(),
         &|| false,
         |view| made.push(view),
     )?;
@@ -491,6 +496,7 @@ fn a_plans_views_are_made_in_order_each_from_its_own_request() -> anyhow::Result
         &plan,
         |name| document.table_view_named(name),
         PromptStyle::Compact,
+        &AssistantLinks::default(),
         &|| count.get() >= 2,
         |_| count.set(count.get() + 1),
     )
@@ -642,5 +648,69 @@ fn a_plan_run_asks_for_plans_makes_their_views_and_reports() -> anyhow::Result<(
         "{lines:?}"
     );
     assert_eq!(received.lock().unwrap().len(), 2 * set.cases.len());
+    Ok(())
+}
+
+/// A model is told of the project's links, held to a format with the step
+/// that uses them, and corrected with their names.
+#[test]
+fn a_model_can_use_a_projects_links() -> anyhow::Result<()> {
+    use sensor_workbench::{
+        linked::{LinkPair, LinkRule, Several},
+        project,
+        projects::ProjectLink,
+    };
+    let temp = tempfile::tempdir()?;
+    let (document, revision) = demo::open(temp.path())?;
+    let other = temp.path().join("sites.swb");
+    project::save(&other, &document, &revision)?;
+    let rule = ProjectLink {
+        from: "readings".into(),
+        to: "sites".into(),
+        view: None,
+        pairs: vec![LinkPair {
+            column: "site".into(),
+            other: "site".into(),
+            rule: LinkRule::Equal,
+            within: None,
+        }],
+        several: Several::Summarise,
+    };
+    let offers = [("same site".to_owned(), other, rule)];
+    let links = AssistantLinks::read(&document.workspace, &offers, true);
+    let step = |link: &str| {
+        format!(
+            r#"[{{"operation":"use_link","link":"{link}","columns":[{{"column":"particle-monitor_PM2.5","name":"site_pm","summary":"mean"}}]}}]"#
+        )
+    };
+    let replies = Arc::new(Mutex::new(vec![step("sites"), step("same site")]));
+    let (url, received) = serve(Arc::new(move |_| {
+        (200, openai(&replies.lock().unwrap().remove(0), 15_000))
+    }));
+    let connection = Connection {
+        url,
+        model: "small-model".into(),
+        ..Connection::default()
+    };
+    let attempt = ask_for_steps(
+        &connection,
+        None,
+        &revision,
+        &TableHistory::new(TableLayout::Full),
+        "Each site's mean PM2.5",
+        PromptStyle::Compact,
+        &links,
+        &|| false,
+    )?;
+    assert_eq!(attempt.rounds.len(), 2);
+    let problems = attempt.rounds[0].problems.as_ref().unwrap();
+    assert!(problems.contains("there are \"same site\""), "{problems}");
+    assert!(attempt.reply.unwrap().1.fits());
+    let body = received.lock().unwrap()[0].body.clone();
+    let messages = body["messages"].to_string();
+    assert!(messages.contains("Link \\\"same site\\\""));
+    let mut format = body.clone();
+    format.as_object_mut().unwrap().remove("messages");
+    assert!(format.to_string().contains("\"use_link\""));
     Ok(())
 }

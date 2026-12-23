@@ -111,7 +111,7 @@ pub struct LinkColumn {
 }
 
 /// What a link does with a row that matches several.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Several {
     /// Nothing: the link does not apply while any row does.
@@ -125,7 +125,9 @@ pub enum Several {
     Summarise,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkSummary {
     /// How many matches have a value.
@@ -660,7 +662,7 @@ pub struct Linkable {
 }
 
 pub fn linkable(path: &Path, view: Option<&str>) -> Result<Linkable> {
-    let (document, revision, _workspace) = project::open(path)?;
+    let (document, revision) = project::contents(path)?;
     let settings = table_settings(&document, view)?;
     let available = view_columns(&revision, &settings).available;
     let kinds = crate::query::table_field_kinds(&revision, &settings, &available)?;

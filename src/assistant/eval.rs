@@ -9,7 +9,7 @@
 use super::{
     check,
     connection::{ask_for_steps, Connection},
-    parse_reply, prompt_in_style, steps_for, PromptStyle,
+    links, parse_reply, prompt_in_style, steps_for, PromptStyle,
 };
 use crate::{
     dataset::{Condition, Value},
@@ -231,6 +231,7 @@ pub fn run(
             &history,
             &case.request,
             style,
+            &links::AssistantLinks::default(),
             &|| false,
         )
         .with_context(|| format!("{}: could not ask the model", case.id))?;

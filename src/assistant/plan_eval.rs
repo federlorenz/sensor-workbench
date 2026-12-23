@@ -4,6 +4,7 @@
 //! statistics its views use, or that the question cannot be answered with
 //! the dataset. Plans are judged on the views made from them, when they
 //! were made, and otherwise on the views' requests.
+use super::links::AssistantLinks;
 use super::{
     analysis::{self, MadeView, Plan},
     connection::Connection,
@@ -127,7 +128,12 @@ pub fn prompts(set: &PlanSet, dataset: &Dataset) -> Result<Vec<(String, String)>
             let document = set.document(case, dataset);
             Ok((
                 case.id.clone(),
-                analysis::prompt(&document, &dataset.revision, &case.request)?,
+                analysis::prompt(
+                    &document,
+                    &dataset.revision,
+                    &case.request,
+                    &AssistantLinks::default(),
+                )?,
             ))
         })
         .collect()
@@ -179,7 +185,12 @@ pub fn run(
             .collect();
         let has_plan = plan_file(folder, &case.id).is_some();
         if again || !has_plan {
-            let parts = analysis::prompt_parts(&document, &dataset.revision, &case.request)?;
+            let parts = analysis::prompt_parts(
+                &document,
+                &dataset.revision,
+                &case.request,
+                &AssistantLinks::default(),
+            )?;
             let prompt = format!("{}{}", parts.fixed, parts.view);
             std::fs::write(folder.join(format!("{}.prompt.md", case.id)), &prompt)?;
             let attempt = analysis::ask_for_plan(connection, key, parts, &names, &|| false)
@@ -238,6 +249,7 @@ pub fn run(
             &plan,
             |name| document.table_view_named(name),
             style,
+            &AssistantLinks::default(),
             &|| false,
             |view| {
                 progress(&format!("  {}", view.summary));

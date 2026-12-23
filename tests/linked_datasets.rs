@@ -1,6 +1,11 @@
 //! Links to other datasets: columns brought into a view by a rule over any
 //! columns, read again from the other dataset each time.
 use sensor_workbench::{
+    assistant::{
+        self,
+        links::{several_in_words, AssistantLinks},
+        PromptStyle,
+    },
     dataset::{Condition, Value},
     ingest::{
         table_import::{self, ImportFile, Role},
@@ -13,7 +18,7 @@ use sensor_workbench::{
     model::{parse_metadata_time, Document, MetadataTime, Revision},
     project::{self, ProjectWorkspace},
     project_versions::{UsedDataset, Versions},
-    projects::{collect, Project, ProjectStep},
+    projects::{collect, Project, ProjectLink, ProjectStep},
     query::ViewIndex,
     table_view::{
         Aggregation, ColumnEdit, ColumnKind, OwnedFilter, Statistic, TableEdit, TableHistory,
@@ -999,4 +1004,122 @@ fn a_projects_view_tells_when_its_datasets_changed() {
     assert_eq!(changes(&project), 0);
     project.undo().unwrap();
     assert_eq!(changes(&project), 2);
+}
+
+/// An assistant uses a project's links by name, and no other file.
+#[test]
+fn an_assistant_uses_a_projects_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let (households, visits) = trial(temp.path());
+    let rule = ProjectLink {
+        from: "visits".into(),
+        to: "households".into(),
+        view: None,
+        pairs: vec![pair("household", LinkRule::Equal, "home")],
+        several: Several::Summarise,
+    };
+    let base = open(&visits);
+    let read = |base: &Open, path: &Path, rule: ProjectLink, proposes| {
+        let offers = [("visited".to_owned(), path.to_owned(), rule)];
+        AssistantLinks::read(&base.document.workspace, &offers, proposes)
+    };
+    let links = read(&base, &households, rule.clone(), true);
+    let history = TableHistory::new(TableLayout::Full);
+    let prompt = |base: &Open, links: &AssistantLinks| {
+        let style = PromptStyle::Full;
+        assistant::prompt_with(&base.revision, &history, "Stoves", style, links).unwrap()
+    };
+    let asked = prompt(&base, &links);
+    for expected in [
+        "\"const\":\"use_link\"",
+        "Link \"visited\": a row of households matches where its `household` equals this table's \
+         `home`. Several matches are summarised",
+        "- `stove`: text\n",
+    ] {
+        assert!(asked.contains(expected), "{expected}");
+    }
+    assert!(!asked.contains("households.swb"));
+    assert!(!prompt(&base, &AssistantLinks::default()).contains("use_link"));
+
+    // Its step becomes an ordinary link step.
+    let reply = r#"{"steps":[{"operation":"use_link","link":"visited","columns":[
+        {"column":"stove","summary":"list"},
+        {"column":"members","name":"people","summary":"mean"}]},
+        {"operation":"columns","fields":["home","stove","people"]}],"explanation":"Stoves."}"#;
+    let steps = assistant::parse_reply_with(reply, &links).unwrap().steps;
+    assert_eq!(
+        several_in_words(&steps[0]).unwrap(),
+        "It summarises several matches: stove (list of values), people (mean)."
+    );
+    let checked = assistant::check(&history, &base.revision, &steps);
+    let made = checked.history.clone().unwrap();
+    assert_eq!(base.rows(&made)[0], [text("H1"), text("lpg"), number(4.0)]);
+    // A later prompt tells of it without the file.
+    let style = PromptStyle::Full;
+    let later = assistant::prompt_with(&base.revision, &made, "Sort", style, &links).unwrap();
+    assert!(later.contains("adds [\"stove\",\"people\"]"));
+    assert!(!later.contains("households.swb"));
+
+    // What it gets wrong is told, for it to correct.
+    let problem = |links: &AssistantLinks, step: &str| {
+        let error = assistant::parse_reply_with(&format!("[{step}]"), links).unwrap_err();
+        format!("{error:#}")
+    };
+    let used = |link: &str, rest: &str| {
+        format!(r#"{{"operation":"use_link","link":"{link}","columns":[{rest}}}"#)
+    };
+    for (step, expected) in [
+        (
+            used("nurses", r#"{"column":"stove"}]"#),
+            "there is no link \"nurses\"; there are \"visited\"",
+        ),
+        (
+            used("visited", r#"{"column":"fuel","summary":"list"}]"#),
+            "households has no column \"fuel\"",
+        ),
+        (
+            used("visited", r#"{"column":"stove"}]"#),
+            "give \"stove\" a summary",
+        ),
+        (
+            used(
+                "visited",
+                r#"{"column":"stove"}],"several":{"first":{"by":"round"}}"#,
+            ),
+            "already says what to do",
+        ),
+    ] {
+        let said = problem(&links, &step);
+        assert!(said.contains(expected), "{said}");
+    }
+    let own = serde_json::to_string(&step(&link(
+        "households.swb",
+        vec![pair("household", LinkRule::Equal, "home")],
+        vec![bring("stove", ColumnKind::Text)],
+    )))
+    .unwrap();
+    assert!(problem(&links, &own).contains("use_link"));
+    let none = AssistantLinks::default();
+    assert!(problem(&none, &used("visited", r#"{"column":"stove"}]"#)).contains("no links to use"));
+
+    // From the households, several visits match one, which the link leaves
+    // open: an answer may be proposed only where the user sees it first.
+    let survey = open(&households);
+    let links = read(&survey, &visits, rule.reversed(), true);
+    assert!(prompt(&survey, &links).contains("the user will be asked to agree to"));
+    let latest = used(
+        "visited",
+        r#"{"column":"weight"}],"several":{"last":{"by":"visit"}}"#,
+    );
+    let steps = assistant::parse_reply_with(&latest, &links).unwrap().steps;
+    let checked = assistant::check(&history, &survey.revision, &steps);
+    let made = survey.rows(&checked.history.clone().unwrap());
+    assert_eq!(made[0].last(), Some(&number(62.0)));
+    let unseen = read(&survey, &visits, rule.reversed(), false);
+    assert!(!prompt(&survey, &unseen).contains("the user will be asked to agree to"));
+    assert!(problem(&unseen, &latest).contains("for the user to decide"));
+    let left = used("visited", r#"{"column":"weight"}]"#);
+    let steps = assistant::parse_reply_with(&left, &unseen).unwrap().steps;
+    let checked = assistant::check(&history, &survey.revision, &steps);
+    assert!(survey.index(&checked.history.clone().unwrap()).is_err());
 }

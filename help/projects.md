@@ -28,6 +28,7 @@ A link says how two of the project's datasets match, once, for all their views t
 
 In a view of either dataset, open **Link dataset** and choose it under **Project's links**. The form is filled in, and you tick the columns to bring in. From the second dataset's side the pairs are turned around, and you choose again what to do if a row matches several.
 
+- The assistant can use the project's links too: see **Asking an assistant for steps**.
 - **Check** counts the matches again, as the datasets were last saved.
 - A view keeps its own copy of the rule, so its dataset also works without the project. Changing or removing a project's link does not change views already made with it.
 - Removing a dataset from the project removes its links; **Undo** brings both back.

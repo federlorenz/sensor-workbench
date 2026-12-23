@@ -6,6 +6,7 @@ use super::*;
 use crate::assistant::{
     analysis::{self, MadeView, Plan, PlanLayout, PlannedView},
     connection::Attempt,
+    links::AssistantLinks,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -228,8 +229,9 @@ impl Desktop {
                 .clicked();
         });
         if copy || show {
+            let links = self.planning_links();
             let doc = self.open.document.as_ref().unwrap();
-            match analysis::prompt(doc, &revision, &self.open.analysis.request) {
+            match analysis::prompt(doc, &revision, &self.open.analysis.request, &links) {
                 Ok(prompt) if show => self.open.analysis.shown_prompt = Some(prompt),
                 Ok(prompt) => {
                     self.status = format!(
@@ -322,12 +324,24 @@ impl Desktop {
         }
     }
 
+    /// The project's links for planned views, whose steps are applied
+    /// without being seen first: what to do with a row that matches several
+    /// is left to the user where a link does not say.
+    fn planning_links(&self) -> AssistantLinks {
+        let Some(document) = &self.open.document else {
+            return AssistantLinks::default();
+        };
+        AssistantLinks::read(&document.workspace, &self.link_offers().links, false)
+    }
+
     fn start_planning(&mut self, ctx: &egui::Context, revision: &Revision) {
+        let links = self.planning_links();
         let Some(doc) = &self.open.document else {
             return;
         };
         let settings = &self.app_settings.assistant;
-        let parts = match analysis::prompt_parts(doc, revision, &self.open.analysis.request) {
+        let request = &self.open.analysis.request;
+        let parts = match analysis::prompt_parts(doc, revision, request, &links) {
             Ok(parts) => parts,
             Err(error) => {
                 self.show_error(error);
@@ -577,6 +591,7 @@ impl Desktop {
     /// Make the ticked views of the plan in the background, asking the
     /// model for each one's steps in turn.
     pub(super) fn make_plan(&mut self, ctx: &egui::Context) {
+        let links = self.planning_links();
         let (Some(doc), Some(revision), Some(edited)) = (
             &self.open.document,
             self.open.revision.clone(),
@@ -618,6 +633,7 @@ impl Desktop {
                         .map(|(_, history)| history.clone())
                 },
                 style,
+                &links,
                 &|| stop.load(Ordering::Relaxed),
                 |view| {
                     let _ = sender.send(MakeEvent::Made(view));
@@ -759,7 +775,8 @@ impl Desktop {
             .show(ctx, |ui| {
                 ui.weak(format!(
                     "{} characters, about {} tokens. The dataset's description, columns, \
-                     metadata values and views are sent, never its readings.",
+                     metadata values and views are sent, with the columns of datasets its \
+                     project links, never readings.",
                     prompt.chars().count(),
                     prompt.len() / 4
                 ));

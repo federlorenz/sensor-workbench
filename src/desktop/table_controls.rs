@@ -2132,6 +2132,7 @@ impl Desktop {
                         history,
                         revision,
                         assistant_access.take(),
+                        (&doc.workspace, &link_offers.links),
                         idle,
                     );
                 }
