@@ -9,30 +9,30 @@ impl Desktop {
         ui.horizontal(|ui| {
             // The app's own tabs come first and stay while it lists them.
             for (index, title) in self.extension_tabs().into_iter().enumerate() {
-                ui.selectable_value(&mut self.tab, Tab::Extension(index), title);
+                ui.selectable_value(&mut self.open.tab, Tab::Extension(index), title);
             }
-            if self.sources_open {
+            if self.open.sources_open {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tab, Tab::Sources, "Sources");
+                    ui.selectable_value(&mut self.open.tab, Tab::Sources, "Sources");
                     if ui
                         .small_button("×")
                         .on_hover_text("Close Sources")
                         .clicked()
                     {
-                        self.sources_open = false;
-                        if self.tab == Tab::Sources {
-                            if self.document.is_some() {
+                        self.open.sources_open = false;
+                        if self.open.tab == Tab::Sources {
+                            if self.open.document.is_some() {
                                 changed = true;
                             } else {
-                                self.tab = Tab::ScanReport;
+                                self.open.tab = Tab::ScanReport;
                             }
                         }
                     }
                 });
             }
-            if self.info_open {
+            if self.open.info_open {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tab, Tab::Info, "Info");
+                    ui.selectable_value(&mut self.open.tab, Tab::Info, "Info");
                     if ui.small_button("×").on_hover_text("Close Info").clicked() {
                         changed |= self.close_info();
                     }
@@ -40,7 +40,7 @@ impl Desktop {
             }
             if self.help_open {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tab, Tab::Help, "Help");
+                    ui.selectable_value(&mut self.open.tab, Tab::Help, "Help");
                     if ui.small_button("×").on_hover_text("Close Help").clicked() {
                         changed |= self.close_help();
                     }
@@ -54,13 +54,13 @@ impl Desktop {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let views = self.visible_views();
-                        if let Some(doc) = &mut self.document {
+                        if let Some(doc) = &mut self.open.document {
                             let mut close_error = None;
                             for (id, name, pane) in views {
                                 ui.push_id(id, |ui| {
                                     ui.horizontal(|ui| {
                                         let selected = matches!(
-                                            self.tab,
+                                            self.open.tab,
                                             Tab::Table
                                                 | Tab::Figure
                                                 | Tab::Coverage
@@ -70,6 +70,7 @@ impl Desktop {
                                         // Enter or clicking away keeps the name,
                                         // Escape keeps the old one.
                                         if let Some((_, text, focus)) = self
+                                            .open
                                             .renaming
                                             .as_mut()
                                             .filter(|(renaming, _, _)| *renaming == id)
@@ -144,10 +145,10 @@ impl Desktop {
                                             let active = selected;
                                             match doc.close_view(id) {
                                                 Ok(()) => {
-                                                    self.view_displays.remove(&id);
-                                                    self.figures.remove_view(id);
-                                                    self.plot_controls.remove(&id);
-                                                    self.plot_display.remove_view(id);
+                                                    self.open.view_displays.remove(&id);
+                                                    self.open.figures.remove_view(id);
+                                                    self.open.plot_controls.remove(&id);
+                                                    self.open.plot_display.remove_view(id);
                                                     self.background.forget_view(id);
                                                     changed |= active;
                                                 }
@@ -165,13 +166,14 @@ impl Desktop {
                 });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.revision.is_some() || self.repaired_revision.is_some() {
+                if self.open.revision.is_some() || self.open.repaired_revision.is_some() {
                     let issues = self
+                        .open
                         .repaired_revision
                         .as_ref()
-                        .or(self.latest_scan.as_ref())
+                        .or(self.open.latest_scan.as_ref())
                         .map(|(_, revision)| revision)
-                        .or(self.revision.as_ref())
+                        .or(self.open.revision.as_ref())
                         .map_or(0, |revision| revision.issues.len());
                     let label = if issues == 0 {
                         "Scan report".into()
@@ -179,10 +181,10 @@ impl Desktop {
                         format!("Needs attention ({issues})")
                     };
                     if ui
-                        .selectable_label(self.tab == Tab::ScanReport, label)
+                        .selectable_label(self.open.tab == Tab::ScanReport, label)
                         .clicked()
                     {
-                        self.tab = Tab::ScanReport;
+                        self.open.tab = Tab::ScanReport;
                     }
                 }
             });
@@ -198,7 +200,7 @@ impl Desktop {
     /// Rename, duplicate or save a view tab; returns whether another view
     /// was selected.
     pub(super) fn apply_tab_action(&mut self, action: TabAction) -> bool {
-        let Some(doc) = self.document.as_mut() else {
+        let Some(doc) = self.open.document.as_mut() else {
             return false;
         };
         let name_of = |doc: &crate::model::Document, id: u64| {
@@ -210,19 +212,19 @@ impl Desktop {
         };
         let result = match action {
             TabAction::StartRename(id, name) => {
-                self.renaming = Some((id, name, true));
+                self.open.renaming = Some((id, name, true));
                 return false;
             }
             TabAction::CancelRename => {
-                self.renaming = None;
+                self.open.renaming = None;
                 return false;
             }
             TabAction::Rename(id, name) => {
-                self.renaming = None;
+                self.open.renaming = None;
                 doc.rename_view(id, &name).map(|()| {
                     let name = name_of(doc, id);
                     if doc.active_view() == id {
-                        self.view_name.clone_from(&name);
+                        self.open.view_name.clone_from(&name);
                     }
                     (format!("Renamed the view “{name}”."), false)
                 })
@@ -230,8 +232,8 @@ impl Desktop {
             TabAction::Duplicate(id) => {
                 let original = name_of(doc, id);
                 doc.duplicate_view(id).map(|copy| {
-                    if let Some(display) = self.view_displays.get(&id).copied() {
-                        self.view_displays.insert(copy, display);
+                    if let Some(display) = self.open.view_displays.get(&id).copied() {
+                        self.open.view_displays.insert(copy, display);
                     }
                     let name = name_of(doc, copy);
                     (format!("Opened a copy of “{original}” as “{name}”."), true)

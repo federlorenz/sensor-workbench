@@ -10,13 +10,14 @@ impl Desktop {
         parent: &eframe::Frame,
     ) {
         let local_time = self
+            .open
             .revision
             .as_ref()
             .is_some_and(|revision| revision.has_local_time());
         let configured = self
             .active_table_state()
             .filter(|state| local_time || state.settings != Default::default());
-        if self.document.is_none() || self.revision.is_none() {
+        if self.open.document.is_none() || self.open.revision.is_none() {
             return;
         }
         let label = if configured.is_some() {
@@ -43,13 +44,14 @@ impl Desktop {
     /// Parquet file with typed columns when the name ends in `.parquet`.
     pub(super) fn export_table(&mut self, ctx: &egui::Context, path: PathBuf) {
         let local_time = self
+            .open
             .revision
             .as_ref()
             .is_some_and(|revision| revision.has_local_time());
         let configured = self
             .active_table_state()
             .filter(|state| local_time || state.settings != Default::default());
-        let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
+        let (Some(doc), Some(revision)) = (&self.open.document, &self.open.revision) else {
             return;
         };
         let doc = doc.clone();
@@ -58,7 +60,7 @@ impl Desktop {
             .prepared_for_current_view()
             .and_then(|prepared| prepared.result.as_ref().ok())
             .map(|table| Arc::clone(&table.index));
-        let workspace = self.project_workspace.clone();
+        let workspace = self.open.project_workspace.clone();
         let parquet = path
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("parquet"));
@@ -95,6 +97,7 @@ impl Desktop {
     /// export the table there.
     pub(super) fn export_table_with_dialog(&mut self, ctx: &egui::Context, parent: &eframe::Frame) {
         let name: String = self
+            .open
             .view_name
             .chars()
             .map(|c| {
@@ -137,7 +140,7 @@ impl Desktop {
     }
 
     pub(super) fn export_metadata(&mut self, parent: &eframe::Frame) {
-        let Some(revision) = self.revision.clone() else {
+        let Some(revision) = self.open.revision.clone() else {
             return;
         };
         let Some(mut path) = choose_path(
@@ -172,7 +175,7 @@ impl Desktop {
     }
 
     pub(super) fn import_metadata(&mut self, parent: &eframe::Frame) {
-        let Some(revision) = self.revision.clone() else {
+        let Some(revision) = self.open.revision.clone() else {
             return;
         };
         let Some(path) = choose_path(

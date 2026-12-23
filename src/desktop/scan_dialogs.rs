@@ -5,7 +5,7 @@ use super::*;
 
 impl Desktop {
     pub(super) fn scan_options(&mut self, ui: &mut egui::Ui, parent: &eframe::Frame) {
-        if self.document.is_some() {
+        if self.open.document.is_some() {
             ui.label("This scan adds sources to the open dataset.");
         }
         ui.horizontal_wrapped(|ui| {
@@ -73,7 +73,7 @@ impl Desktop {
         );
         ui.checkbox(&mut self.verify_scan_contents, "Verify source contents")
             .on_hover_text("Hash every source file, including files whose size and timestamps match the scan cache.");
-        if self.document.is_some() {
+        if self.open.document.is_some() {
             ui.checkbox(
                 &mut self.import_again,
                 "Import files already in the dataset again",
@@ -129,8 +129,8 @@ impl Desktop {
         }
         if let Some(documents) = app_settings::AppSettings::documents_folder() {
             for path in [
-                &mut self.project_path,
-                &mut self.document_path,
+                &mut self.open.project_path,
+                &mut self.open.document_path,
                 &mut self.table_path,
                 &mut self.proposal_path,
             ] {
@@ -189,9 +189,10 @@ impl Desktop {
         let verify_contents = self.verify_scan_contents;
         // Missions already in the dataset are skipped when appending.
         let known_missions: BTreeSet<String> = self
+            .open
             .revision
             .as_ref()
-            .filter(|_| repair.is_none() && self.document.is_some() && !self.import_again)
+            .filter(|_| repair.is_none() && self.open.document.is_some() && !self.import_again)
             .map(|revision| {
                 revision
                     .sources
@@ -279,12 +280,12 @@ impl Desktop {
             + 'static,
     ) {
         let import_again = self.import_again;
-        let active = if !repaired && self.document.is_some() {
-            self.revision.clone().map(|revision| {
+        let active = if !repaired && self.open.document.is_some() {
+            self.open.revision.clone().map(|revision| {
                 (
-                    self.revision_cache.clone(),
+                    self.open.revision_cache.clone(),
                     revision,
-                    self.project_workspace.clone(),
+                    self.open.project_workspace.clone(),
                 )
             })
         } else {
@@ -399,36 +400,37 @@ impl Desktop {
 
     pub(super) fn report(&mut self, ui: &mut egui::Ui) {
         let scan = self
+            .open
             .repaired_revision
             .as_ref()
-            .or(self.latest_scan.as_ref());
-        let can_review = scan.is_some() || self.project_workspace.is_none();
+            .or(self.open.latest_scan.as_ref());
+        let can_review = scan.is_some() || self.open.project_workspace.is_none();
         let (cache, revision) = if let Some((cache, revision)) = scan {
             (cache.clone(), Arc::clone(revision))
-        } else if let Some(revision) = &self.revision {
-            (self.revision_cache.clone(), Arc::clone(revision))
+        } else if let Some(revision) = &self.open.revision {
+            (self.open.revision_cache.clone(), Arc::clone(revision))
         } else {
             return;
         };
-        if !self.sources_open && ui.button("Show Sources").clicked() {
-            self.sources_open = true;
-            self.tab = Tab::Sources;
+        if !self.open.sources_open && ui.button("Show Sources").clicked() {
+            self.open.sources_open = true;
+            self.open.tab = Tab::Sources;
         }
-        if self.repaired_revision.is_some() && !revision.sources.is_empty() {
+        if self.open.repaired_revision.is_some() && !revision.sources.is_empty() {
             ui.label("Open the repaired revision as a new dataset. Save your current dataset before switching.");
             if ui.button("Open repaired revision").clicked() {
                 let doc = Document::new(cache.clone(), revision.id.clone());
-                self.repaired_revision = None;
-                self.view_displays.clear();
-                self.plot_controls.clear();
-                self.plot_display = plot_display::PlotDisplay::default();
-                self.hidden_views.clear();
+                self.open.repaired_revision = None;
+                self.open.view_displays.clear();
+                self.open.plot_controls.clear();
+                self.open.plot_display = plot_display::PlotDisplay::default();
+                self.open.hidden_views.clear();
                 self.start_document(doc, (*revision).clone());
-                self.tab = Tab::Sources;
+                self.open.tab = Tab::Sources;
                 return;
             }
         }
-        if self.latest_scan.is_some() && self.repaired_revision.is_none() {
+        if self.open.latest_scan.is_some() && self.open.repaired_revision.is_none() {
             ui.label("Latest scan");
         }
         let rows: usize = revision
@@ -502,17 +504,18 @@ impl Desktop {
     }
 
     pub(super) fn show_attention_dialog(&mut self, ctx: &egui::Context) {
-        if self.attention.is_none() {
+        if self.open.attention.is_none() {
             return;
         }
         let scan = self
+            .open
             .repaired_revision
             .as_ref()
-            .or(self.latest_scan.as_ref());
+            .or(self.open.latest_scan.as_ref());
         let (cache, revision) = if let Some((cache, revision)) = scan {
             (cache.clone(), Arc::clone(revision))
-        } else if let Some(revision) = &self.revision {
-            (self.revision_cache.clone(), Arc::clone(revision))
+        } else if let Some(revision) = &self.open.revision {
+            (self.open.revision_cache.clone(), Arc::clone(revision))
         } else {
             return;
         };
@@ -547,7 +550,7 @@ impl Desktop {
             .issues
             .iter()
             .any(|issue| issue.clock_unset && issue.input.as_ref() == Some(&input));
-        self.attention = Some(AttentionForm {
+        self.open.attention = Some(AttentionForm {
             input,
             clock_unset: clock_unset || accept_unset_clock,
             accept_unset_clock,
@@ -570,7 +573,7 @@ impl Desktop {
         cache: PathBuf,
         settings: &ScanSettings,
     ) {
-        let Some(form) = &mut self.attention else {
+        let Some(form) = &mut self.open.attention else {
             return;
         };
         let is_excel = form
@@ -784,7 +787,7 @@ impl Desktop {
         });
         let (preview, apply, aside, reset, close) = reply.inner;
         if close || reply.should_close() {
-            self.attention = None;
+            self.open.attention = None;
         } else if draft {
             let delimiter = form.draft_delimiter.chars().next().unwrap_or(',');
             let timestamp = form.draft_timestamp.trim().to_owned();

@@ -1727,12 +1727,12 @@ impl Desktop {
     pub(super) fn plot_rail(&mut self, ui: &mut egui::Ui) -> bool {
         let controls = self
             .selectable_display_view()
-            .and_then(|view| self.plot_controls.get(&view));
+            .and_then(|view| self.open.plot_controls.get(&view));
         let chosen = super::section_rail(ui, &Section::TABS, |section| {
             controls.is_some_and(|controls| controls.unapplied(section))
         });
         if let Some(section) = chosen {
-            self.plot_section = Some(section);
+            self.open.plot_section = Some(section);
         }
         chosen.is_some()
     }
@@ -1747,10 +1747,11 @@ impl Desktop {
         let Some(state) = self.active_table_state() else {
             return;
         };
-        let Some(revision) = &self.revision else {
+        let Some(revision) = &self.open.revision else {
             return;
         };
         let Some(history) = self
+            .open
             .document
             .as_ref()
             .and_then(|doc| doc.table_history(view))
@@ -1774,10 +1775,11 @@ impl Desktop {
         let mut action = None;
 
         let controls = self
+            .open
             .plot_controls
             .entry(view)
             .or_insert_with(|| Controls::new(history.plot_settings()));
-        let display = &mut self.plot_display;
+        let display = &mut self.open.plot_display;
         let (presets, preset_form) = (&mut self.style_presets, &mut self.preset_form);
         let mut preset_message = None;
         let panel_titles = display.panel_keys(view);
@@ -1876,7 +1878,7 @@ impl Desktop {
             .collect();
         let (open, discard) = super::unapplied_bar(ui, "plot", &unapplied);
         if let Some(section) = open {
-            self.plot_section = Some(section);
+            self.open.plot_section = Some(section);
         }
         if discard {
             for (section, _) in &unapplied {
@@ -1911,7 +1913,7 @@ impl Desktop {
         sidebar_sections(
             ui,
             ("plot_sections", view),
-            &mut self.plot_section,
+            &mut self.open.plot_section,
             headers,
             |ui, section| {
                 let problems = match section {
@@ -2244,7 +2246,7 @@ impl Desktop {
                 });
             },
         );
-        if let Some(controls) = self.plot_controls.get_mut(&view) {
+        if let Some(controls) = self.open.plot_controls.get_mut(&view) {
             let Controls {
                 draft,
                 applied,
@@ -2344,8 +2346,9 @@ mod tests {
         let view = doc.add_table(TableLayout::Full)?;
         let mut desktop = Desktop::default();
         desktop.start_document(doc, revision);
-        desktop.plot_controls.insert(view, Controls::default());
+        desktop.open.plot_controls.insert(view, Controls::default());
         desktop
+            .open
             .plot_controls
             .get_mut(&view)
             .unwrap()
@@ -2376,7 +2379,7 @@ mod tests {
             &original_table,
             &desktop.active_table_state().unwrap()
         ));
-        assert!(!desktop.plot_controls[&view].draft.legend.show);
+        assert!(!desktop.open.plot_controls[&view].draft.legend.show);
         desktop.apply_table_action(
             view,
             Action::Edit(TableEdit::Plot {
@@ -2402,17 +2405,17 @@ mod tests {
                 },
             }),
         )?;
-        assert_eq!(desktop.plot_controls[&view].draft.legend, legend);
+        assert_eq!(desktop.open.plot_controls[&view].draft.legend, legend);
 
         // Going back to the legend step shows its section as just before
         // Apply, while the legend in effect is the default again.
         desktop.apply_table_action(view, Action::Undo)?;
-        assert_eq!(desktop.plot_controls[&view].draft.legend, legend);
+        assert_eq!(desktop.open.plot_controls[&view].draft.legend, legend);
         assert_eq!(
-            desktop.plot_controls[&view].applied.legend,
+            desktop.open.plot_controls[&view].applied.legend,
             PlotLegend::default()
         );
-        assert!(desktop.plot_section == Some(Section::Legend));
+        assert!(desktop.open.plot_section == Some(Section::Legend));
         assert!(desktop
             .active_table_state()
             .unwrap()
@@ -2426,7 +2429,7 @@ mod tests {
             .settings
             .sort
             .is_none());
-        assert!(desktop.plot_controls[&view]
+        assert!(desktop.open.plot_controls[&view]
             .draft
             .groups
             .contains("timestamp"));
@@ -2438,13 +2441,13 @@ mod tests {
             .sort
             .is_some());
 
-        let doc = desktop.document.as_mut().unwrap();
+        let doc = desktop.open.document.as_mut().unwrap();
         doc.save_view(view, "Plot and table", false)?;
         let path = temp.path().join("project.swb");
-        project::save(&path, doc, desktop.revision.as_ref().unwrap())?;
+        project::save(&path, doc, desktop.open.revision.as_ref().unwrap())?;
         let (doc, revision, workspace) = project::open(&path)?;
         desktop.open_document(doc, revision, Some(workspace));
-        let doc = desktop.document.as_mut().unwrap();
+        let doc = desktop.open.document.as_mut().unwrap();
         let loaded = doc.load_view("Plot and table")?;
         let history = doc.table_history(loaded).unwrap();
         assert_eq!(history.cursor(), 3);
@@ -2468,9 +2471,9 @@ mod tests {
 
         desktop.activate_view();
         assert_eq!(desktop.selectable_display_view(), Some(loaded));
-        desktop.plot_controls.insert(loaded, controls);
+        desktop.open.plot_controls.insert(loaded, controls);
         desktop.apply_table_action(loaded, Action::Redo)?;
-        assert_eq!(desktop.plot_controls[&loaded].draft.legend, legend);
+        assert_eq!(desktop.open.plot_controls[&loaded].draft.legend, legend);
         assert!(desktop
             .active_table_state()
             .unwrap()
@@ -2494,11 +2497,11 @@ mod tests {
             }),
         )?;
         assert_eq!(desktop.plot_generation, plot_generation);
-        assert_eq!(desktop.plot_controls[&loaded].draft.visual, visual);
+        assert_eq!(desktop.open.plot_controls[&loaded].draft.visual, visual);
         desktop.apply_table_action(loaded, Action::Undo)?;
-        assert_eq!(desktop.plot_controls[&loaded].draft.visual, visual);
+        assert_eq!(desktop.open.plot_controls[&loaded].draft.visual, visual);
         assert_eq!(
-            desktop.plot_controls[&loaded].applied.visual,
+            desktop.open.plot_controls[&loaded].applied.visual,
             PlotVisual::default()
         );
         desktop.apply_table_action(loaded, Action::Redo)?;
@@ -2519,11 +2522,11 @@ mod tests {
             }),
         )?;
         assert_eq!(desktop.plot_generation, plot_generation);
-        assert_eq!(desktop.plot_controls[&loaded].draft.axes, axes);
+        assert_eq!(desktop.open.plot_controls[&loaded].draft.axes, axes);
         desktop.apply_table_action(loaded, Action::Undo)?;
-        assert_eq!(desktop.plot_controls[&loaded].draft.axes, axes);
+        assert_eq!(desktop.open.plot_controls[&loaded].draft.axes, axes);
         assert_eq!(
-            desktop.plot_controls[&loaded].applied.axes,
+            desktop.open.plot_controls[&loaded].applied.axes,
             PlotAxes::default()
         );
         // Limits that are not numbers are refused.
@@ -2541,7 +2544,7 @@ mod tests {
             )
             .is_err());
         desktop.apply_table_action(loaded, Action::Redo)?;
-        assert_eq!(desktop.plot_controls[&loaded].draft.axes, axes);
+        assert_eq!(desktop.open.plot_controls[&loaded].draft.axes, axes);
 
         let canvas = crate::plot_view::PlotCanvas {
             background: [230, 240, 250],
@@ -2558,9 +2561,9 @@ mod tests {
         )?;
         assert_eq!(desktop.plot_generation, plot_generation);
         desktop.apply_table_action(loaded, Action::Undo)?;
-        assert_eq!(desktop.plot_controls[&loaded].draft.canvas, canvas);
+        assert_eq!(desktop.open.plot_controls[&loaded].draft.canvas, canvas);
         assert_eq!(
-            desktop.plot_controls[&loaded].applied.canvas,
+            desktop.open.plot_controls[&loaded].applied.canvas,
             Default::default()
         );
         desktop.apply_table_action(loaded, Action::Redo)?;
@@ -2590,13 +2593,13 @@ mod tests {
         )?;
         assert_eq!(desktop.plot_generation, plot_generation);
         desktop.apply_table_action(loaded, Action::Undo)?;
-        assert!(desktop.plot_controls[&loaded].draft.panel.enabled);
-        assert!(!desktop.plot_controls[&loaded].applied.panel.enabled);
-        assert!(desktop.plot_section == Some(Section::Panel));
+        assert!(desktop.open.plot_controls[&loaded].draft.panel.enabled);
+        assert!(!desktop.open.plot_controls[&loaded].applied.panel.enabled);
+        assert!(desktop.open.plot_section == Some(Section::Panel));
         desktop.apply_table_action(loaded, Action::Redo)?;
-        let doc = desktop.document.as_mut().unwrap();
+        let doc = desktop.open.document.as_mut().unwrap();
         doc.save_view(loaded, "Custom appearance", false)?;
-        project::save(&path, doc, desktop.revision.as_ref().unwrap())?;
+        project::save(&path, doc, desktop.open.revision.as_ref().unwrap())?;
         let (mut doc, _, _workspace) = project::open(&path)?;
         let saved = doc.load_view("Custom appearance")?;
         assert_eq!(

@@ -557,7 +557,7 @@ impl PlotDisplay {
 impl Desktop {
     /// Keep the shown plot in the background, if it is finished.
     pub(super) fn keep_plot_in_background(&mut self) {
-        if let Some((view, prepared, kept, bytes)) = self.plot_display.take_for_background() {
+        if let Some((view, prepared, kept, bytes)) = self.open.plot_display.take_for_background() {
             self.background.keep(
                 view,
                 Part::Plot,
@@ -579,20 +579,25 @@ impl Desktop {
         };
         let available = ui.available_size();
         let pixels_per_point = ui.ctx().pixels_per_point();
-        if self.plot_display.key != Some(key) {
+        if self.open.plot_display.key != Some(key) {
             // Another view's plot is kept in the background.
-            if self.plot_display.view().is_some_and(|shown| shown != view) {
+            if self
+                .open
+                .plot_display
+                .view()
+                .is_some_and(|shown| shown != view)
+            {
                 self.keep_plot_in_background();
             }
-            self.plot_display.hide();
-            self.plot_display.key = Some(key);
+            self.open.plot_display.hide();
+            self.open.plot_display.key = Some(key);
             if let Err(error) = self.start_line_plot(ui.ctx(), view, available) {
-                self.plot_display.message = format!("{error:#}");
+                self.open.plot_display.message = format!("{error:#}");
             }
         }
-        self.plot_display.poll(ui.ctx(), view);
+        self.open.plot_display.poll(ui.ctx(), view);
         self.keep_series_colors(view);
-        let plot = &mut self.plot_display;
+        let plot = &mut self.open.plot_display;
         plot.poll_export();
         let dpi = plot.preview_dpi(available, pixels_per_point);
         plot.redraw_appearance(ui.ctx(), dpi);
@@ -626,8 +631,10 @@ impl Desktop {
     /// Keep the colours `view`'s plot gave its groups with the view, so it
     /// opens again, and the command line draws it, with the same colours.
     fn keep_series_colors(&mut self, view: u64) {
-        let (Some(colors), Some(doc)) = (self.plot_display.colors.get(&view), &mut self.document)
-        else {
+        let (Some(colors), Some(doc)) = (
+            self.open.plot_display.colors.get(&view),
+            &mut self.open.document,
+        ) else {
             return;
         };
         if let Ok(history) = doc.table_history_mut(view) {
@@ -646,7 +653,7 @@ impl Desktop {
         let Some(table) = self.active_table_state() else {
             return Ok(());
         };
-        let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
+        let (Some(doc), Some(revision)) = (&self.open.document, &self.open.revision) else {
             return Ok(());
         };
         let Some(history) = doc.table_history(view) else {
@@ -658,7 +665,7 @@ impl Desktop {
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let problems = validate_plot(fields, kinds, &settings);
         if !problems.is_empty() {
-            self.plot_display.message = problems
+            self.open.plot_display.message = problems
                 .general
                 .into_iter()
                 .chain(problems.grouping)
@@ -672,30 +679,32 @@ impl Desktop {
             plot: Some(settings.clone()),
         };
         if let Some(Kept::Plot(kept)) = self.background.take(view, Part::Plot, &prepared) {
-            self.plot_display.restore(prepared, *kept);
-            self.plot_display.update_appearance(view, &settings);
+            self.open.plot_display.restore(prepared, *kept);
+            self.open.plot_display.update_appearance(view, &settings);
             return Ok(());
         }
-        self.plot_display.prepared = Some(prepared);
-        self.plot_display.update_appearance(view, &settings);
+        self.open.plot_display.prepared = Some(prepared);
+        self.open.plot_display.update_appearance(view, &settings);
         let workspace = doc.workspace.clone();
-        let keep_alive = self.project_workspace.clone();
+        let keep_alive = self.open.project_workspace.clone();
         let revision = Arc::clone(revision);
         // The colours the view's groups already have, this session or as
         // the view was saved.
         let colors = self
+            .open
             .plot_display
             .colors
             .get(&view)
             .cloned()
             .unwrap_or_else(|| history.series_colors().clone());
         let dpi = self
+            .open
             .plot_display
             .preview_dpi(available, ctx.pixels_per_point());
         let shared = self.shared_plots.clone();
-        self.plot_display.pending = Some(Pending::start(
+        self.open.plot_display.pending = Some(Pending::start(
             ctx,
-            self.plot_display.appearance.clone(),
+            self.open.plot_display.appearance.clone(),
             dpi,
             move |style| {
                 let _keep_alive = keep_alive;
@@ -721,6 +730,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::DatasetState;
     use crate::table_view::TableSettings;
 
     #[test]
@@ -772,13 +782,17 @@ mod tests {
             .clone();
         assert!(!picked.is_empty());
         let mut app = Desktop {
-            document: Some(document),
+            open: DatasetState {
+                document: Some(document),
+                ..Default::default()
+            },
             ..Desktop::default()
         };
         // Nothing drawn yet: nothing to keep.
         app.keep_series_colors(view);
         let kept = |app: &Desktop| {
-            app.document
+            app.open
+                .document
                 .as_ref()
                 .unwrap()
                 .table_history(view)
@@ -788,10 +802,10 @@ mod tests {
         };
         assert!(kept(&app).is_empty());
         // Drawn: the view keeps them, and saving it keeps them too.
-        app.plot_display.colors.insert(view, picked.clone());
+        app.open.plot_display.colors.insert(view, picked.clone());
         app.keep_series_colors(view);
         assert_eq!(kept(&app), picked);
-        let doc = app.document.as_mut().unwrap();
+        let doc = app.open.document.as_mut().unwrap();
         doc.save_view(view, "Kept", false)?;
         assert_eq!(doc.saved_table("Kept").unwrap().series_colors(), &picked);
         Ok(())

@@ -315,7 +315,12 @@ fn column_picker(ui: &mut egui::Ui, id: &str, selected: &mut Option<Field>, fiel
 
 impl Desktop {
     pub(in crate::desktop) fn map_column_sidebar(&mut self, ui: &mut egui::Ui) {
-        let Some(revision) = self.revision.clone().filter(|_| self.document.is_some()) else {
+        let Some(revision) = self
+            .open
+            .revision
+            .clone()
+            .filter(|_| self.open.document.is_some())
+        else {
             return;
         };
         let kinds = revision.metadata_kinds();
@@ -339,7 +344,7 @@ impl Desktop {
         .into_iter()
         .chain(tags.iter().cloned())
         .collect();
-        let mut mapping = std::mem::take(&mut self.source_table.mapping);
+        let mut mapping = std::mem::take(&mut self.open.source_table.mapping);
         let apply = egui::ScrollArea::vertical()
             .id_salt("source_mapping")
             .show(ui, |ui| mapping.show(ui, &tags, &fields))
@@ -379,7 +384,7 @@ impl Desktop {
             })();
             mapping.error = result.err().map(|error| format!("{error:#}"));
         }
-        self.source_table.mapping = mapping;
+        self.open.source_table.mapping = mapping;
     }
 }
 

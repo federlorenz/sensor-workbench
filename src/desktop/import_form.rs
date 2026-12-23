@@ -222,7 +222,7 @@ impl Desktop {
         let modal = egui::Modal::new(egui::Id::new("import_dialog")).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 40.0).clamp(320.0, 1100.0));
             ui.heading("Import CSV or Excel");
-            if self.document.is_some() {
+            if self.open.document.is_some() {
                 ui.label("The import adds sources to the open dataset.");
             }
             let width = (ui.available_width() - 330.0).clamp(120.0, 520.0);
@@ -407,7 +407,7 @@ impl Desktop {
                             PathDialog::Save("toml"),
                         );
                     });
-                if self.document.is_some() {
+                if self.open.document.is_some() {
                     ui.checkbox(
                         &mut self.import_again,
                         "Import files already in the dataset again",

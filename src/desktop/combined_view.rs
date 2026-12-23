@@ -483,13 +483,13 @@ fn schema_axes(
 
 impl Desktop {
     fn figure_view(&self) -> Option<u64> {
-        let doc = self.document.as_ref()?;
-        (self.tab == Tab::Combined).then(|| doc.active_view())
+        let doc = self.open.document.as_ref()?;
+        (self.open.tab == Tab::Combined).then(|| doc.active_view())
     }
 
     /// Open views with a plot, to combine: (view, name, plot type, Y columns).
     fn plot_views(&self) -> Vec<PlotView> {
-        let Some(doc) = &self.document else {
+        let Some(doc) = &self.open.document else {
             return Vec::new();
         };
         doc.views()
@@ -507,7 +507,7 @@ impl Desktop {
     }
 
     pub(super) fn open_combine_dialog(&mut self, preselected: Option<u64>) {
-        self.figures.dialog = Some(CombineDialog {
+        self.open.figures.dialog = Some(CombineDialog {
             selected: preselected.into_iter().collect(),
             mode: FigureMode::Grid,
             different_x: false,
@@ -515,7 +515,7 @@ impl Desktop {
     }
 
     pub(super) fn combine_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.figures.dialog.take() else {
+        let Some(mut dialog) = self.open.figures.dialog.take() else {
             return;
         };
         let views = self.plot_views();
@@ -523,7 +523,7 @@ impl Desktop {
         // overlay before the figure is made. None for a plot whose columns'
         // types are known only from its data.
         let axes: Vec<Option<std::result::Result<PartAxes, String>>> =
-            match (&self.document, &self.revision) {
+            match (&self.open.document, &self.open.revision) {
                 (Some(doc), Some(revision)) => views
                     .iter()
                     .filter(|(id, _, _)| dialog.selected.contains(id))
@@ -642,12 +642,16 @@ impl Desktop {
             return;
         }
         if !modal.inner && !modal.should_close() {
-            self.figures.dialog = Some(dialog);
+            self.open.figures.dialog = Some(dialog);
         }
     }
 
     fn create_figure(&mut self, dialog: &CombineDialog) -> Result<()> {
-        let doc = self.document.as_mut().context("Open a dataset first")?;
+        let doc = self
+            .open
+            .document
+            .as_mut()
+            .context("Open a dataset first")?;
         let views = doc.views();
         let parts = views
             .iter()
@@ -671,7 +675,7 @@ impl Desktop {
             .map(|(_, name, _)| name)
             .unwrap_or_default();
         self.activate_view();
-        self.figures.open_section(FigureSection::Parts);
+        self.open.figures.open_section(FigureSection::Parts);
         self.status = format!("Combined {count} plots as “{name}”.");
         self.error = false;
         Ok(())
@@ -680,7 +684,11 @@ impl Desktop {
     /// Apply a change to a figure's steps, and show its section as the
     /// change leaves it.
     pub(super) fn apply_figure_action(&mut self, view: u64, action: FigureAction) -> Result<()> {
-        let doc = self.document.as_mut().context("Open a dataset first")?;
+        let doc = self
+            .open
+            .document
+            .as_mut()
+            .context("Open a dataset first")?;
         let history = doc.figure_history_mut(view)?;
         // The step whose section to show, with the values it sets.
         let shown = match action {
@@ -727,6 +735,7 @@ impl Desktop {
         self.error = false;
         let settings = history.settings();
         let controls = self
+            .open
             .figures
             .controls
             .entry(view)
@@ -754,9 +763,9 @@ impl Desktop {
             edit.apply(draft);
             let section = FigureSection::of(edit);
             if section.is_layout() {
-                self.figures.layout_section = Some(section);
+                self.open.figures.layout_section = Some(section);
             } else {
-                self.figures.section = Some(section);
+                self.open.figures.section = Some(section);
             }
         }
         controls.refresh_problem = None;
@@ -768,7 +777,7 @@ impl Desktop {
         let Some(view) = self.figure_view() else {
             return;
         };
-        let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
+        let (Some(doc), Some(revision)) = (&self.open.document, &self.open.revision) else {
             return;
         };
         let Some(history) = doc.figure_history(view) else {
@@ -776,7 +785,7 @@ impl Desktop {
             return;
         };
         let settings = history.settings();
-        let figures = &mut self.figures;
+        let figures = &mut self.open.figures;
         if figures.view != Some(view) {
             figures.forget_drawing();
             figures.view = Some(view);
@@ -851,7 +860,7 @@ impl Desktop {
             let planned = figures.plan(&revision.id, &settings);
             let workspace = doc.workspace.clone();
             let shared = self.shared_plots.clone();
-            let keep_alive = self.project_workspace.clone();
+            let keep_alive = self.open.project_workspace.clone();
             let revision_id = revision.id.clone();
             let revision = Arc::clone(revision);
             let cancel = Arc::new(ReadCancellation::default());
@@ -923,12 +932,12 @@ impl Desktop {
         };
         let controls = self
             .figure_view()
-            .and_then(|view| self.figures.controls.get(&view));
+            .and_then(|view| self.open.figures.controls.get(&view));
         let chosen = super::section_rail(ui, sections, |section| {
             controls.is_some_and(|controls| controls.unapplied(section))
         });
         if let Some(section) = chosen {
-            self.figures.open_section(section);
+            self.open.figures.open_section(section);
         }
         chosen.is_some()
     }
@@ -939,6 +948,7 @@ impl Desktop {
             return;
         };
         let Some(history) = self
+            .open
             .document
             .as_ref()
             .and_then(|doc| doc.figure_history(view))
@@ -947,10 +957,14 @@ impl Desktop {
             return;
         };
         let plot_views = self.plot_views();
-        let layout_space = self.figures.space;
-        let revision_id = self.revision.as_ref().map(|revision| revision.id.clone());
+        let layout_space = self.open.figures.space;
+        let revision_id = self
+            .open
+            .revision
+            .as_ref()
+            .map(|revision| revision.id.clone());
         let idle = self.job.is_none();
-        let figures = &mut self.figures;
+        let figures = &mut self.open.figures;
         let (presets, preset_form) = (&mut self.style_presets, &mut self.preset_form);
         let mut preset_message = None;
         let controls = figures
@@ -994,6 +1008,7 @@ impl Desktop {
             &FigureSection::LAYOUT_TABS
         };
         let doc_views: Vec<(String, Option<Vec<TableEdit>>, TableLayout)> = self
+            .open
             .document
             .as_ref()
             .map(|doc| {
@@ -1608,19 +1623,24 @@ impl Desktop {
         // The finished drawing of the applied figure, its settings and plots
         // together, so a change still being drawn cannot mix with the last.
         let applied = self
+            .open
             .document
             .as_ref()
             .and_then(|doc| doc.figure_history(view))
             .map(FigureHistory::settings);
-        let revision = self.revision.as_ref().map(|revision| revision.id.as_str());
+        let revision = self
+            .open
+            .revision
+            .as_ref()
+            .map(|revision| revision.id.as_str());
         let ready = match &applied {
-            Some(applied) => self.figures.exportable(revision, applied),
+            Some(applied) => self.open.figures.exportable(revision, applied),
             None => Err("This figure is unavailable.".to_owned()),
         };
         let drawn = match ready {
             Ok(drawn) => drawn,
             Err(reason) => {
-                self.figures.export_message = reason;
+                self.open.figures.export_message = reason;
                 return;
             }
         };
@@ -1661,12 +1681,13 @@ impl Desktop {
             let _ = send.send(written);
             ctx.request_repaint();
         });
-        self.figures.export_message = format!("Exporting {}…", path.display());
-        self.figures.export = Some((path, result));
+        self.open.figures.export_message = format!("Exporting {}…", path.display());
+        self.open.figures.export = Some((path, result));
     }
 
     fn export_figure_steps(&mut self, view: u64) -> Result<()> {
         let history = self
+            .open
             .document
             .as_ref()
             .and_then(|doc| doc.figure_history(view))
@@ -1674,7 +1695,7 @@ impl Desktop {
         let Some(path) = rfd::FileDialog::new()
             .set_title("Export figure steps")
             .add_filter("JSON", &["json"])
-            .set_file_name(format!("{}.json", self.view_name))
+            .set_file_name(format!("{}.json", self.open.view_name))
             .save_file()
         else {
             return Ok(());
@@ -1708,14 +1729,18 @@ impl Desktop {
             return Ok(false);
         };
         let history = steps.history()?;
-        let doc = self.document.as_mut().context("Open a dataset first")?;
+        let doc = self
+            .open
+            .document
+            .as_mut()
+            .context("Open a dataset first")?;
         doc.add_figure(history)?;
         self.activate_view();
         let file = path.file_name().map_or_else(
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        self.status = format!("Imported {file} as {}.", self.view_name);
+        self.status = format!("Imported {file} as {}.", self.open.view_name);
         self.error = false;
         Ok(true)
     }

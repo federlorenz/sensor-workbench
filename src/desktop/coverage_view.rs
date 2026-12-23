@@ -48,6 +48,12 @@ struct Pending {
     result: mpsc::Receiver<Result<Coverage>>,
 }
 
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// The map drawn, at a width in points.
 struct Map {
     key: Key,
@@ -80,16 +86,6 @@ pub(super) struct CoverageViews {
     map: Option<Map>,
     sort: (SortBy, bool),
     message: String,
-}
-
-impl CoverageViews {
-    /// Forget the open dataset's coverage.
-    pub(super) fn clear(&mut self) {
-        if let Some(pending) = self.pending.take() {
-            pending.cancel.cancel();
-        }
-        *self = Self::default();
-    }
 }
 
 /// The settings a coverage map is drawn with: a heatmap of completeness,
@@ -183,7 +179,7 @@ impl Desktop {
     /// The coverage of the active Coverages View, worked out in the
     /// background when its settings or the dataset change.
     pub(super) fn show_coverage(&mut self, ui: &mut egui::Ui) {
-        let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
+        let (Some(doc), Some(revision)) = (&self.open.document, &self.open.revision) else {
             return;
         };
         let view = doc.active_view();
@@ -192,7 +188,7 @@ impl Desktop {
             revision: revision.id.clone(),
             settings: doc.coverage_settings(view),
         };
-        let coverage = &mut self.coverage;
+        let coverage = &mut self.open.coverage;
         if let Some(pending) = &coverage.pending {
             if let Ok(result) = pending.result.try_recv() {
                 let pending = coverage.pending.take().expect("pending");
@@ -204,13 +200,15 @@ impl Desktop {
                             vec![Some("%".into())],
                         );
                         coverage.done = Some(Done {
-                            key: pending.key,
+                            key: pending.key.clone(),
                             coverage: Arc::new(done),
                             plot: Arc::new(plot),
                         });
                         coverage.failed = None;
                     }
-                    Err(error) => coverage.failed = Some((pending.key, format!("{error:#}"))),
+                    Err(error) => {
+                        coverage.failed = Some((pending.key.clone(), format!("{error:#}")))
+                    }
                 }
             }
         }
@@ -219,13 +217,11 @@ impl Desktop {
             || current(coverage.failed.as_ref().map(|(key, _)| key));
         let running = current(coverage.pending.as_ref().map(|pending| &pending.key));
         if !up_to_date && !running {
-            if let Some(pending) = coverage.pending.take() {
-                pending.cancel.cancel();
-            }
+            coverage.pending = None;
             let workspace = doc.workspace.clone();
             let revision = Arc::clone(revision);
             let settings = key.settings.clone();
-            let keep_alive = self.project_workspace.clone();
+            let keep_alive = self.open.project_workspace.clone();
             let cancel = Arc::new(ReadCancellation::default());
             let token = Arc::clone(&cancel);
             let ctx = ui.ctx().clone();
@@ -294,7 +290,7 @@ impl Desktop {
                     .clicked()
                 {
                     let message = export_map(&shown, &plot, format);
-                    self.coverage.message = message;
+                    self.open.coverage.message = message;
                 }
             }
             for (label, name, table) in [
@@ -308,12 +304,12 @@ impl Desktop {
                         1 => shown.windows_csv(),
                         _ => shown.gaps_csv(),
                     };
-                    self.coverage.message = save_csv(text, name);
+                    self.open.coverage.message = save_csv(text, name);
                 }
             }
         });
-        if !self.coverage.message.is_empty() {
-            ui.weak(&self.coverage.message);
+        if !self.open.coverage.message.is_empty() {
+            ui.weak(&self.open.coverage.message);
         }
         egui::ScrollArea::both()
             .id_salt(("coverage", view))
@@ -340,6 +336,7 @@ impl Desktop {
         let width = width.clamp(*PlotVisual::WIDTH.start(), *PlotVisual::WIDTH.end());
         let pixels_per_point = ui.ctx().pixels_per_point();
         let stale = self
+            .open
             .coverage
             .map
             .as_ref()
@@ -374,7 +371,7 @@ impl Desktop {
                     let texture =
                         ui.ctx()
                             .load_texture("coverage_map", image, egui::TextureOptions::LINEAR);
-                    self.coverage.map = Some(Map {
+                    self.open.coverage.map = Some(Map {
                         key: key.clone(),
                         width,
                         texture,
@@ -387,7 +384,7 @@ impl Desktop {
                 }
             }
         }
-        let Some(map) = &self.coverage.map else {
+        let Some(map) = &self.open.coverage.map else {
             return;
         };
         let size = map.texture.size_vec2() / pixels_per_point;
@@ -437,7 +434,7 @@ impl Desktop {
     fn coverage_summary(&mut self, ui: &mut egui::Ui, coverage: &Coverage) {
         let minimum = coverage.settings.minimum_percent;
         let mut order: Vec<usize> = (0..coverage.monitors.len()).collect();
-        let (by, descending) = self.coverage.sort;
+        let (by, descending) = self.open.coverage.sort;
         order.sort_by(|&a, &b| {
             let (a, b) = (&coverage.monitors[a], &coverage.monitors[b]);
             let ordering = match by {
@@ -558,7 +555,7 @@ impl Desktop {
                 }
             });
         if let Some(column) = clicked {
-            self.coverage.sort = if by == column {
+            self.open.coverage.sort = if by == column {
                 (column, !descending)
             } else {
                 (column, false)
@@ -569,21 +566,22 @@ impl Desktop {
     /// The active Coverages View's settings: what counts, the windows, the
     /// minimum, the rows' names and the monitors shown.
     pub(super) fn coverage_sidebar(&mut self, ui: &mut egui::Ui) {
-        let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
+        let (Some(doc), Some(revision)) = (&self.open.document, &self.open.revision) else {
             return;
         };
         let view = doc.active_view();
         let applied = doc.coverage_settings(view);
         if self
+            .open
             .coverage
             .draft
             .as_ref()
             .is_none_or(|(draft_view, _)| *draft_view != view)
         {
-            self.coverage.draft = Some((view, applied.clone()));
+            self.open.coverage.draft = Some((view, applied.clone()));
         }
         let revision = Arc::clone(revision);
-        let Some((_, draft)) = &mut self.coverage.draft else {
+        let Some((_, draft)) = &mut self.open.coverage.draft else {
             return;
         };
         egui::ScrollArea::vertical()
@@ -733,7 +731,7 @@ impl Desktop {
                         .clicked()
                     {
                         let settings = draft.clone();
-                        if let Some(doc) = &mut self.document {
+                        if let Some(doc) = &mut self.open.document {
                             if let Err(error) = doc.set_coverage_settings(view, settings) {
                                 self.status = format!("{error:#}");
                                 self.error = true;
@@ -1005,5 +1003,24 @@ mod tests {
             assert_eq!(red_in(column, row), 0, "cell {column},{row}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn closing_the_dataset_stops_its_coverage() {
+        let cancel = Arc::new(ReadCancellation::default());
+        let (_send, result) = mpsc::channel();
+        let mut app = Desktop::default();
+        app.open.coverage.pending = Some(Pending {
+            key: Key {
+                view: 1,
+                settings: Default::default(),
+                revision: String::new(),
+            },
+            cancel: Arc::clone(&cancel),
+            result,
+        });
+        assert!(!cancel.requested());
+        app.close_dataset();
+        assert!(cancel.requested());
     }
 }

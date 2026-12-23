@@ -12,21 +12,22 @@ pub(super) struct SummaryCache {
 
 impl Desktop {
     pub(super) fn sources_summary(&mut self, ui: &mut egui::Ui) {
-        let (Some(revision), Some(doc)) = (&self.revision, &self.document) else {
+        let (Some(revision), Some(doc)) = (&self.open.revision, &self.open.document) else {
             return;
         };
         if !self
+            .open
             .summary_cache
             .as_ref()
             .is_some_and(|cache| Arc::ptr_eq(&cache.revision, revision))
         {
-            self.summary_cache = Some(SummaryCache {
+            self.open.summary_cache = Some(SummaryCache {
                 revision: Arc::clone(revision),
                 summary: DatasetSummary::new(revision),
                 disk: DiskUsage::of(&doc.workspace, revision).map_err(|error| format!("{error:#}")),
             });
         }
-        let Some(cache) = &self.summary_cache else {
+        let Some(cache) = &self.open.summary_cache else {
             return;
         };
         let summary = &cache.summary;
@@ -106,7 +107,7 @@ impl Desktop {
     }
 
     fn unreadable_metadata(&self, ui: &mut egui::Ui) {
-        let Some(revision) = &self.revision else {
+        let Some(revision) = &self.open.revision else {
             return;
         };
         let unreadable = revision.unreadable_metadata();
