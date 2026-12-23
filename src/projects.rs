@@ -6,10 +6,14 @@
 //! Everything about a project is a step, as in a view: undone and redone,
 //! and kept in the file. A step is written as it is made, so there is
 //! nothing to save.
-use crate::{linked, project};
+use crate::{
+    linked::{self, LinkPair, LinkRule, Several},
+    project,
+};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
 };
@@ -22,20 +26,102 @@ pub const FORMAT: &str = "wbench-project";
 pub const VERSION: u32 = 1;
 
 /// One change to a project.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProjectStep {
     /// Call the project `name`; at first it has its folder's.
-    Name { name: String },
+    Name {
+        name: String,
+    },
     /// Add the dataset file `file`: from the project's folder, with `/`
     /// between folders, or absolute if they share none.
-    AddDataset { name: String, file: String },
+    AddDataset {
+        name: String,
+        file: String,
+    },
     /// Leave a dataset out; its file stays.
-    RemoveDataset { name: String },
+    RemoveDataset {
+        name: String,
+    },
     /// Call a dataset `to`.
-    RenameDataset { name: String, to: String },
+    RenameDataset {
+        name: String,
+        to: String,
+    },
     /// A dataset's file is now `file`.
-    MoveDataset { name: String, file: String },
+    MoveDataset {
+        name: String,
+        file: String,
+    },
+    /// Copies of the datasets were made in the project's folder, and are its
+    /// datasets from here on: each one's file, by its name.
+    Collect {
+        files: BTreeMap<String, String>,
+    },
+    /// Add the link `name`, or change the one that `was` called.
+    SetLink {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        was: Option<String>,
+        link: ProjectLink,
+    },
+    RemoveLink {
+        name: String,
+    },
+}
+
+/// How two of a project's datasets match: a rule to use in their views,
+/// which bring in the columns they need by it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectLink {
+    /// The dataset whose rows are matched.
+    pub from: String,
+    /// The dataset they are matched with, or a view saved in it.
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    /// Each pair's `column` is one of `from`, and `other` one of `to`.
+    pub pairs: Vec<LinkPair>,
+    #[serde(default)]
+    pub several: Several,
+}
+
+impl ProjectLink {
+    /// The same pairs for the views of `to`. What to do with several matches
+    /// is said of one direction, so it is to be chosen again.
+    pub fn reversed(&self) -> Self {
+        Self {
+            from: self.to.clone(),
+            to: self.from.clone(),
+            view: None,
+            pairs: self
+                .pairs
+                .iter()
+                .map(|pair| LinkPair {
+                    column: pair.other.clone(),
+                    other: pair.column.clone(),
+                    rule: match pair.rule {
+                        LinkRule::AtOrBefore => LinkRule::AtOrAfter,
+                        LinkRule::AtOrAfter => LinkRule::AtOrBefore,
+                        rule => rule,
+                    },
+                    within: pair.within,
+                })
+                .collect(),
+            several: Several::Stop,
+        }
+    }
+
+    /// The rule in words: `home equals household and …`.
+    pub fn rule(&self) -> String {
+        let pairs: Vec<_> = self
+            .pairs
+            .iter()
+            .map(|pair| format!("{} {} {}", pair.other, pair.rule.label(), pair.column))
+            .collect();
+        pairs.join(" and ")
+    }
 }
 
 impl ProjectStep {
@@ -46,6 +132,15 @@ impl ProjectStep {
             Self::RemoveDataset { name } => format!("Remove {name}"),
             Self::RenameDataset { name, to } => format!("Rename {name} to {to}"),
             Self::MoveDataset { name, file } => format!("Find {name} at {file}"),
+            Self::Collect { files } => {
+                let names: Vec<_> = files.keys().map(String::as_str).collect();
+                format!("Collect {} into the folder", names.join(", "))
+            }
+            Self::SetLink {
+                name, was: None, ..
+            } => format!("Link {name}"),
+            Self::SetLink { name, .. } => format!("Change the link {name}"),
+            Self::RemoveLink { name } => format!("Remove the link {name}"),
         }
     }
 }
@@ -59,10 +154,12 @@ pub struct ProjectDataset {
 }
 
 /// What the applied steps make.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Contents {
     pub name: Option<String>,
     pub datasets: Vec<ProjectDataset>,
+    /// The links, by name, in the order made.
+    pub links: Vec<(String, ProjectLink)>,
 }
 
 impl Contents {
@@ -83,16 +180,58 @@ impl Contents {
             ProjectStep::RemoveDataset { name } => {
                 let at = self.position(name)?;
                 self.datasets.remove(at);
+                // A link needs both its datasets.
+                self.links
+                    .retain(|(_, link)| link.from != *name && link.to != *name);
             }
             ProjectStep::RenameDataset { name, to } => {
                 let at = self.position(name)?;
                 self.check_name(to)?;
                 self.datasets[at].name.clone_from(to);
+                for (_, link) in &mut self.links {
+                    for end in [&mut link.from, &mut link.to] {
+                        if end == name {
+                            end.clone_from(to);
+                        }
+                    }
+                }
             }
             ProjectStep::MoveDataset { name, file } => {
                 let at = self.position(name)?;
                 self.check_file(file)?;
                 self.datasets[at].file.clone_from(file);
+            }
+            ProjectStep::Collect { files } => {
+                for (name, file) in files {
+                    let at = self.position(name)?;
+                    self.check_file(file)?;
+                    self.datasets[at].file.clone_from(file);
+                }
+            }
+            ProjectStep::SetLink { name, was, link } => {
+                ensure!(!name.trim().is_empty(), "Enter a name for the link");
+                self.position(&link.from)?;
+                self.position(&link.to)?;
+                linked::check_rule(&link.pairs, &link.several)?;
+                let at = was
+                    .as_deref()
+                    .map(|was| self.link_position(was))
+                    .transpose()?;
+                ensure!(
+                    self.link_position(name)
+                        .ok()
+                        .is_none_or(|of| at == Some(of)),
+                    "The project already has a link {name:?}"
+                );
+                let made = (name.clone(), link.clone());
+                match at {
+                    Some(at) => self.links[at] = made,
+                    None => self.links.push(made),
+                }
+            }
+            ProjectStep::RemoveLink { name } => {
+                let at = self.link_position(name)?;
+                self.links.remove(at);
             }
         }
         Ok(())
@@ -103,6 +242,13 @@ impl Contents {
             .iter()
             .position(|dataset| dataset.name == name)
             .with_context(|| format!("The project has no dataset {name:?}"))
+    }
+
+    fn link_position(&self, name: &str) -> Result<usize> {
+        self.links
+            .iter()
+            .position(|(link, _)| link == name)
+            .with_context(|| format!("The project has no link {name:?}"))
     }
 
     fn check_name(&self, name: &str) -> Result<()> {
@@ -220,6 +366,25 @@ impl Project {
         &self.contents.datasets
     }
 
+    /// The links, by name.
+    pub fn links(&self) -> &[(String, ProjectLink)] {
+        &self.contents.links
+    }
+
+    /// Where the dataset called `name` is.
+    pub fn path_of(&self, name: &str) -> Option<PathBuf> {
+        let mut datasets = self.datasets().iter();
+        let dataset = datasets.find(|dataset| dataset.name == name)?;
+        Some(self.path(dataset))
+    }
+
+    /// Whether a dataset's file is outside the project's folder.
+    pub fn is_outside(&self, dataset: &ProjectDataset) -> bool {
+        self.path(dataset)
+            .canonicalize()
+            .is_ok_and(|path| !path.starts_with(&self.folder))
+    }
+
     /// Where a dataset's file is; it may be missing.
     pub fn path(&self, dataset: &ProjectDataset) -> PathBuf {
         self.folder.join(&dataset.file)
@@ -326,6 +491,129 @@ impl Project {
         self.text = text;
         Ok(())
     }
+}
+
+/// The subfolder of a project that collected datasets go into.
+const COLLECTED: &str = "datasets";
+
+/// What [`collect`] did.
+#[derive(Debug, Default)]
+pub struct Collected {
+    /// The copies made: each dataset's name, and its file from the folder.
+    pub files: BTreeMap<String, String>,
+    /// Datasets already in the folder that were saved again, for their views
+    /// to link to the copies.
+    pub relinked: Vec<PathBuf>,
+    /// Files that views link to and the folder still lacks: they are not of
+    /// the project's datasets, or are missing.
+    pub lacking: BTreeSet<String>,
+}
+
+/// Copy the datasets of a project that are outside its folder into it, for
+/// the folder to be all there is to send. Views that link one of the
+/// project's datasets to another link to the copies. The originals stay as
+/// they are.
+///
+/// `datasets` are all of the project's, by name; the step is still to be
+/// made. Nothing is left behind if it fails before datasets in the folder
+/// are saved again.
+pub fn collect(folder: &Path, datasets: &[(String, PathBuf)]) -> Result<Collected> {
+    let mut collected = Collected::default();
+    // Each dataset's file now, and where it will be.
+    let mut places = BTreeMap::new();
+    for (name, path) in datasets {
+        let from = path
+            .canonicalize()
+            .with_context(|| format!("The file of {name} is missing: {}", path.display()))?;
+        let to = if from.starts_with(folder) {
+            from.clone()
+        } else {
+            let to = free_name(&folder.join(COLLECTED), &from, &places);
+            let file = linked::from_folder(folder, &to);
+            collected.files.insert(name.clone(), file);
+            to
+        };
+        places.insert(from, to);
+    }
+    if collected.files.is_empty() {
+        return Ok(collected);
+    }
+    std::fs::create_dir_all(folder.join(COLLECTED))?;
+    let mut made = Vec::new();
+    let copied = (|| {
+        for (from, to) in places.iter().filter(|(from, to)| from != to) {
+            made.push(to.clone());
+            std::fs::copy(from, to)
+                .with_context(|| format!("Could not copy {}", from.display()))?;
+        }
+        // Once every copy is there to link to.
+        for (from, to) in places.iter().filter(|(from, to)| from != to) {
+            relink(from, to, &places, &mut collected.lacking)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = copied {
+        for path in made {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    for (from, to) in places.iter().filter(|(from, to)| from == to) {
+        if relink(from, to, &places, &mut collected.lacking)? {
+            collected.relinked.push(to.clone());
+        }
+    }
+    Ok(collected)
+}
+
+/// A name in `folder` for a copy of `from` that no file has or will have.
+fn free_name(folder: &Path, from: &Path, places: &BTreeMap<PathBuf, PathBuf>) -> PathBuf {
+    let stem = from.file_stem().unwrap_or_default().to_string_lossy();
+    (1..)
+        .map(|number| match number {
+            1 => folder.join(format!("{stem}.{}", project::EXTENSION)),
+            number => folder.join(format!("{stem} {number}.{}", project::EXTENSION)),
+        })
+        .find(|path| !path.exists() && !places.values().any(|taken| taken == path))
+        .unwrap_or_else(|| folder.join(from.file_name().unwrap_or_default()))
+}
+
+/// Save the dataset at `from` as `to`, with its links to datasets that move
+/// following them. Returns whether there was a need to.
+fn relink(
+    from: &Path,
+    to: &Path,
+    places: &BTreeMap<PathBuf, PathBuf>,
+    lacking: &mut BTreeSet<String>,
+) -> Result<bool> {
+    let (mut document, revision, _workspace) = project::open(from)?;
+    let workspace = document.workspace.clone();
+    // A copy's links are named from another folder.
+    let mut changed = false;
+    for link in document.links_mut() {
+        changed |= from != to;
+        match linked::resolve(&workspace, &link.dataset) {
+            Ok(path) => match places.get(&path) {
+                Some(place) if *place != path => {
+                    // The save names it from the dataset's folder.
+                    link.dataset = place.to_string_lossy().into_owned();
+                    changed = true;
+                }
+                Some(_) => {}
+                None => {
+                    lacking.insert(path.display().to_string());
+                }
+            },
+            Err(_) => {
+                lacking.insert(link.dataset.clone());
+            }
+        }
+    }
+    if changed {
+        project::save(to, &document, &revision)
+            .with_context(|| format!("Could not save {}", to.display()))?;
+    }
+    Ok(changed)
 }
 
 fn read(text: &str) -> Result<ProjectFile> {
@@ -479,5 +767,65 @@ mod tests {
         assert!(why(r#"{"format":"wbench-project","version":99}"#).contains("newer"));
         let damaged = r#"{"format":"wbench-project","version":1,"applied":2,"steps":[]}"#;
         assert!(why(damaged).contains("more steps"));
+    }
+
+    fn link(from: &str, to: &str) -> ProjectLink {
+        ProjectLink {
+            from: from.into(),
+            to: to.into(),
+            view: None,
+            pairs: vec![LinkPair {
+                column: "day".into(),
+                other: "since".into(),
+                rule: LinkRule::AtOrBefore,
+                within: Some(5.0),
+            }],
+            several: Several::Last { by: "since".into() },
+        }
+    }
+
+    #[test]
+    fn links_follow_their_datasets() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut project = Project::create(temp.path()).unwrap();
+        for name in ["a", "b"] {
+            let path = dataset_file(&temp.path().join(format!("{name}.swb")));
+            let step = project.adding(&path).unwrap();
+            project.push(step).unwrap();
+        }
+        let set = |name: &str, was: Option<&str>, link: ProjectLink| ProjectStep::SetLink {
+            name: name.into(),
+            was: was.map(str::to_owned),
+            link,
+        };
+        assert!(project.push(set("x", None, link("a", "gone"))).is_err());
+        let mut blank = link("a", "b");
+        blank.pairs.clear();
+        assert!(project.push(set("x", None, blank)).is_err());
+        project.push(set("stoves", None, link("a", "b"))).unwrap();
+        assert!(project.push(set("stoves", None, link("b", "a"))).is_err());
+        project
+            .push(set("fuels", Some("stoves"), link("a", "b")))
+            .unwrap();
+        project
+            .push(ProjectStep::RenameDataset {
+                name: "b".into(),
+                to: "Survey".into(),
+            })
+            .unwrap();
+        let mut project = Project::open(temp.path()).unwrap();
+        assert_eq!(project.links(), [("fuels".into(), link("a", "Survey"))]);
+        assert_eq!(project.links()[0].1.rule(), "since is at or before day");
+        let back = project.links()[0].1.reversed();
+        assert_eq!((back.from.as_str(), back.to.as_str()), ("Survey", "a"));
+        assert_eq!(back.rule(), "day is at or after since");
+        assert_eq!(back.several, Several::Stop);
+
+        project
+            .push(ProjectStep::RemoveDataset { name: "a".into() })
+            .unwrap();
+        assert!(project.links().is_empty());
+        project.undo().unwrap();
+        assert_eq!(project.links().len(), 1);
     }
 }

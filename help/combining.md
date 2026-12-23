@@ -28,7 +28,7 @@ The file is kept in the step, so the view, the dataset file and exported steps w
 
 ## Linking another dataset
 
-1. Choose the other dataset's `.swb` file with **Browse…**, or pick it under **Open datasets** if it is open and saved. Under **Its table**, link all its data, or the table of a view saved in it, such as one filtered or aggregated to a row per household.
+1. Choose the other dataset's `.swb` file with **Browse…**, or pick it under **Open datasets** if it is open and saved. In a project, **Project's links** fills in this form from a link made on the project's screen. Under **Its table**, link all its data, or the table of a view saved in it, such as one filtered or aggregated to a row per household.
 2. Under **Match rows where**, choose a column of each dataset and how they compare. **Add columns to match** adds another pair; a row must meet them all.
 3. Say what to do **If a row matches several**.
 4. Tick the columns to bring in, and change their names if you like. A name the view already has gets the dataset's name added.

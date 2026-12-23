@@ -1,34 +1,29 @@
 //! **Link dataset**: bring columns into the view from another dataset, by a
 //! rule over any columns of the two.
 use super::column_edits::TableContext;
-use super::column_picker;
 use super::TableVersion;
 use crate::{
     dataset::FieldKind,
+    desktop::link_rule::{counted, kind_of, show_counts, LinkOffers, RuleForm, Sides, Task},
     linked::{
-        self, brought_kind, link_matches, DatasetLink, LinkColumn, LinkCounts, LinkPair, LinkRule,
-        LinkSummary, Linkable, Several,
+        self, brought_kind, link_matches, DatasetLink, LinkColumn, LinkCounts, LinkSummary,
+        Linkable, Several,
     },
-    records::ReadCancellation,
-    table_view::{ColumnEdit, TimeUnit},
+    table_view::ColumnEdit,
 };
 use anyhow::{Context, Result};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct LinkForm {
     path: String,
-    /// The view saved in the dataset; empty for its whole table.
-    view: String,
-    pairs: Vec<PairForm>,
+    #[serde(flatten)]
+    rule: RuleForm,
     columns: Vec<ColumnForm>,
-    several: SeveralForm,
-    /// The column that decides which match is first or last.
-    by: String,
     #[serde(skip)]
     search: String,
     /// What the dataset offers, read in the background.
@@ -36,29 +31,6 @@ pub(super) struct LinkForm {
     other: Option<Task<(String, String), Linkable>>,
     #[serde(skip)]
     check: Option<Task<(DatasetLink, TableVersion), LinkCounts>>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(default)]
-struct PairForm {
-    other: String,
-    rule: LinkRule,
-    column: String,
-    /// How far apart the two may be; empty for any distance.
-    within: String,
-    unit: TimeUnit,
-}
-
-impl Default for PairForm {
-    fn default() -> Self {
-        Self {
-            other: String::new(),
-            rule: LinkRule::Equal,
-            column: String::new(),
-            within: String::new(),
-            unit: TimeUnit::Day,
-        }
-    }
 }
 
 /// A column ticked to bring in.
@@ -70,102 +42,20 @@ struct ColumnForm {
     summary: Option<LinkSummary>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum SeveralForm {
-    #[default]
-    Stop,
-    First,
-    Last,
-    Summarise,
-}
-
-impl SeveralForm {
-    const ALL: [Self; 4] = [Self::Stop, Self::First, Self::Last, Self::Summarise];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Stop => "Don't link; tell me",
-            Self::First => "Take the first by",
-            Self::Last => "Take the last by",
-            Self::Summarise => "Summarise them",
-        }
-    }
-}
-
-/// Work done in the background for `made_for`, until something else is
-/// wanted.
-struct Task<K, T> {
-    made_for: K,
-    cancel: Arc<ReadCancellation>,
-    state: TaskState<T>,
-}
-
-enum TaskState<T> {
-    Pending(mpsc::Receiver<Result<T>>),
-    Done(Result<T, String>),
-}
-
-impl<K, T> Drop for Task<K, T> {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
-impl<K, T: Send + 'static> Task<K, T> {
-    fn start(made_for: K, work: impl FnOnce() -> Result<T> + Send + 'static) -> Self {
-        let cancel = Arc::new(ReadCancellation::default());
-        let (send, receive) = mpsc::channel();
-        let token = Arc::clone(&cancel);
-        std::thread::spawn(move || {
-            let _ = send.send(token.run(work));
-        });
-        Self {
-            made_for,
-            cancel,
-            state: TaskState::Pending(receive),
-        }
-    }
-
-    /// The result, or a spinner saying `doing` until there is one.
-    fn show(&mut self, ui: &mut egui::Ui, doing: &str) -> Option<&Result<T, String>> {
-        if let TaskState::Pending(receive) = &self.state {
-            let result = match receive.try_recv() {
-                Ok(result) => result.map_err(|error| format!("{error:#}")),
-                Err(mpsc::TryRecvError::Disconnected) => Err("It stopped.".into()),
-                Err(mpsc::TryRecvError::Empty) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(doing);
-                    });
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(100));
-                    return None;
-                }
-            };
-            self.state = TaskState::Done(result);
-        }
-        match &self.state {
-            TaskState::Done(result) => Some(result),
-            TaskState::Pending(_) => None,
-        }
-    }
-}
-
 impl LinkForm {
     pub(super) fn reset(&mut self) {
         // The dataset stays chosen, to link more of it.
         *self = Self {
             path: std::mem::take(&mut self.path),
-            view: std::mem::take(&mut self.view),
+            rule: self.rule.cleared(),
             other: self.other.take(),
             ..Self::default()
         };
     }
 
     /// The form, for a table whose columns and types are `columns`; `links`
-    /// says how the links it already has matched, and `open` names the other
-    /// datasets open and their files.
+    /// says how the links it already has matched, and `offers` are the other
+    /// datasets open and the project's links.
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -173,13 +63,33 @@ impl LinkForm {
         table: &TableContext<'_>,
         columns: &[(String, FieldKind)],
         links: &[LinkCounts],
-        open: &[(String, PathBuf)],
+        offers: &LinkOffers,
     ) -> Option<Result<ColumnEdit>> {
         for link in links {
             ui.label(format!("Linked: {}", counted(link)));
         }
         if !links.is_empty() {
             ui.separator();
+        }
+        if !offers.links.is_empty() {
+            egui::ComboBox::from_id_salt("link_project")
+                .selected_text("Project's links")
+                .show_ui(ui, |ui| {
+                    for (name, path, rule) in &offers.links {
+                        if ui
+                            .selectable_label(false, name)
+                            .on_hover_text(rule.rule())
+                            .clicked()
+                        {
+                            self.path = path.display().to_string();
+                            self.rule = RuleForm::of(rule, columns);
+                            self.columns.clear();
+                            self.load();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Fill in the form from a link of the project");
         }
         ui.label("Dataset file (.swb)");
         ui.add(
@@ -195,7 +105,7 @@ impl LinkForm {
                     .pick_file()
                 {
                     self.path = path.display().to_string();
-                    self.view.clear();
+                    self.rule.view.clear();
                     self.load();
                 }
             }
@@ -206,18 +116,18 @@ impl LinkForm {
                 self.load();
             }
         });
-        if !open.is_empty() {
+        if !offers.open.is_empty() {
             egui::ComboBox::from_id_salt("link_open")
                 .selected_text("Open datasets")
                 .show_ui(ui, |ui| {
-                    for (name, path) in open {
+                    for (name, path) in &offers.open {
                         if ui
                             .selectable_label(false, name)
                             .on_hover_text(path.display().to_string())
                             .clicked()
                         {
                             self.path = path.display().to_string();
-                            self.view.clear();
+                            self.rule.view.clear();
                             self.load();
                         }
                     }
@@ -248,7 +158,7 @@ impl LinkForm {
     }
 
     fn load(&mut self) {
-        let made_for = (self.path.trim().to_owned(), self.view.clone());
+        let made_for = (self.path.trim().to_owned(), self.rule.view.clone());
         let (path, view) = (PathBuf::from(&made_for.0), made_for.1.clone());
         self.check = None;
         self.other = Some(Task::start(made_for, move || {
@@ -265,135 +175,25 @@ impl LinkForm {
         columns: &[(String, FieldKind)],
         other: &Linkable,
     ) -> Option<Result<ColumnEdit>> {
-        ui.label("Its table");
-        let whole = "(all its data)";
-        let chosen = self.view.clone();
-        egui::ComboBox::from_id_salt("link_view")
-            .selected_text(if chosen.is_empty() { whole } else { &chosen })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.view, String::new(), whole);
-                for view in &other.views {
-                    ui.selectable_value(&mut self.view, view.clone(), view);
-                }
-            })
-            .response
-            .on_hover_text("All its data, or the table of a view saved in it");
-        if self.view != chosen {
+        if self.rule.choose_view(ui, "Its table", other) {
             self.load();
             return None;
         }
-        let kind_there = |name: &str| kind_of(&other.columns, name);
-        let kind_here = |name: &str| kind_of(columns, name);
-        // Columns another view or dataset had are not offered any more.
-        for pair in &mut self.pairs {
-            if kind_there(&pair.other).is_none() {
-                pair.other.clear();
-            }
-            if kind_here(&pair.column).is_none() {
-                pair.column.clear();
-            }
-        }
+        let sides = Sides {
+            here: "this view's column",
+            there: "its column",
+            wide: false,
+        };
+        self.rule.show(ui, &sides, columns, other);
         self.columns
-            .retain(|column| kind_there(&column.column).is_some());
-        if self.pairs.is_empty() {
-            self.pairs.push(PairForm::default());
-        }
-
-        ui.separator();
-        ui.strong("Match rows where");
-        let mut removed = None;
-        let several_pairs = self.pairs.len() > 1;
-        for (index, pair) in self.pairs.iter_mut().enumerate() {
-            ui.push_id(("link_pair", index), |ui| {
-                if index > 0 {
-                    ui.weak("and");
-                }
-                ui.label("its column");
-                let names = other.columns.iter().map(|(name, _)| name);
-                if column_picker(ui, "other", &mut pair.other, names)
-                    && pair.column.is_empty()
-                    && kind_here(&pair.other).is_some()
-                {
-                    // A column of the same name is the likely match.
-                    pair.column.clone_from(&pair.other);
-                }
-                egui::ComboBox::from_id_salt("rule")
-                    .selected_text(pair.rule.label())
-                    .show_ui(ui, |ui| {
-                        for rule in LinkRule::ALL {
-                            ui.selectable_value(&mut pair.rule, rule, rule.label());
-                        }
-                    });
-                ui.label("this view's column");
-                column_picker(
-                    ui,
-                    "here",
-                    &mut pair.column,
-                    columns.iter().map(|(name, _)| name),
-                );
-                if pair.rule != LinkRule::Equal {
-                    ui.horizontal(|ui| {
-                        ui.label("within");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut pair.within)
-                                .desired_width(50.0)
-                                .hint_text("any"),
-                        )
-                        .on_hover_text("How far apart they may be; empty for any distance");
-                        if kind_here(&pair.column).is_some_and(is_time) {
-                            egui::ComboBox::from_id_salt("unit")
-                                .selected_text(pair.unit.label().to_lowercase())
-                                .width(80.0)
-                                .show_ui(ui, |ui| {
-                                    for unit in TimeUnit::ALL {
-                                        let label = unit.label().to_lowercase();
-                                        ui.selectable_value(&mut pair.unit, unit, label);
-                                    }
-                                });
-                        }
-                    });
-                }
-                if several_pairs && ui.small_button("Remove").clicked() {
-                    removed = Some(index);
-                }
-            });
-        }
-        if let Some(index) = removed {
-            self.pairs.remove(index);
-        }
-        if ui.button("Add columns to match").clicked() {
-            self.pairs.push(PairForm::default());
-        }
-
-        ui.separator();
-        ui.strong("If a row matches several");
-        egui::ComboBox::from_id_salt("link_several")
-            .selected_text(self.several.label())
-            .show_ui(ui, |ui| {
-                for several in SeveralForm::ALL {
-                    ui.selectable_value(&mut self.several, several, several.label());
-                }
-            });
-        if matches!(self.several, SeveralForm::First | SeveralForm::Last) {
-            if kind_there(&self.by).is_none() {
-                self.by.clear();
-            }
-            let names = other.columns.iter().map(|(name, _)| name);
-            column_picker(ui, "link_by", &mut self.by, names);
-        }
+            .retain(|column| kind_of(&other.columns, &column.column).is_some());
 
         ui.separator();
         ui.strong("Bring in");
         self.choose_columns(ui, columns, other);
 
         ui.separator();
-        let ready = self
-            .pairs
-            .iter()
-            .all(|pair| !pair.other.is_empty() && !pair.column.is_empty())
-            && !self.columns.is_empty()
-            && (!matches!(self.several, SeveralForm::First | SeveralForm::Last)
-                || !self.by.is_empty());
+        let ready = self.rule.is_ready() && !self.columns.is_empty();
         let mut link = None;
         ui.horizontal(|ui| {
             if ui
@@ -408,7 +208,7 @@ impl LinkForm {
                 .clicked()
             {
                 link = Some(
-                    self.rule(table, columns, other)
+                    self.described(table, columns, other)
                         .map(|link| ColumnEdit::Link {
                             link: Box::new(link),
                         }),
@@ -419,7 +219,7 @@ impl LinkForm {
         let current = self.check.as_ref().is_some_and(|check| {
             check.made_for.1 == table.version
                 && self
-                    .rule(table, columns, other)
+                    .described(table, columns, other)
                     .is_ok_and(|rule| rule == check.made_for.0)
         });
         if !current
@@ -505,12 +305,13 @@ impl LinkForm {
             return;
         }
         ui.label("As columns named");
+        let summarises = self.rule.summarises();
         for (index, column) in self.columns.iter_mut().enumerate() {
             ui.push_id(("link_column", index), |ui| {
                 ui.add(egui::TextEdit::singleline(&mut column.name).desired_width(f32::INFINITY))
                     .on_hover_text(format!("{} of the dataset", super::heading(&column.column)));
                 let kind = kind_of(&other.columns, &column.column);
-                if let (SeveralForm::Summarise, Some(kind)) = (self.several, kind) {
+                if let Some(kind) = kind.filter(|_| summarises) {
                     let summary = column.summary.get_or_insert_with(|| default_summary(kind));
                     if brought_kind(kind, Some(*summary)).is_err() {
                         *summary = default_summary(kind);
@@ -528,46 +329,21 @@ impl LinkForm {
     }
 
     /// The link the form describes.
-    fn rule(
+    fn described(
         &self,
         table: &TableContext<'_>,
         columns: &[(String, FieldKind)],
         other: &Linkable,
     ) -> Result<DatasetLink> {
-        let pairs = self
-            .pairs
-            .iter()
-            .map(|pair| {
-                let typed = pair.within.trim();
-                let within = if pair.rule == LinkRule::Equal || typed.is_empty() {
-                    None
-                } else {
-                    let amount: f64 = typed
-                        .parse()
-                        .with_context(|| format!("Read {typed:?} as a number"))?;
-                    let time = kind_of(columns, &pair.column).is_some_and(is_time);
-                    let unit = if time {
-                        pair.unit.milliseconds() as f64
-                    } else {
-                        1.0
-                    };
-                    Some(amount * unit)
-                };
-                Ok(LinkPair {
-                    column: pair.column.clone(),
-                    other: pair.other.clone(),
-                    rule: pair.rule,
-                    within,
-                })
-            })
-            .collect::<Result<_>>()?;
         let brought = self
             .columns
             .iter()
             .map(|column| {
                 let kind = kind_of(&other.columns, &column.column)
                     .with_context(|| format!("The dataset has no column {:?}", column.column))?;
-                let summary = (self.several == SeveralForm::Summarise)
+                let summary = self
+                    .rule
+                    .summarises()
                     .then(|| column.summary.unwrap_or_else(|| default_summary(kind)));
                 Ok(LinkColumn {
                     column: column.column.clone(),
@@ -579,19 +355,10 @@ impl LinkForm {
             .collect::<Result<_>>()?;
         Ok(DatasetLink {
             dataset: linked::reference(table.workspace, &PathBuf::from(self.path.trim()))?,
-            view: (!self.view.is_empty()).then(|| self.view.clone()),
-            pairs,
+            view: self.rule.view(),
+            pairs: self.rule.pairs(columns)?,
             columns: brought,
-            several: match self.several {
-                SeveralForm::Stop => Several::Stop,
-                SeveralForm::First => Several::First {
-                    by: self.by.clone(),
-                },
-                SeveralForm::Last => Several::Last {
-                    by: self.by.clone(),
-                },
-                SeveralForm::Summarise => Several::Summarise,
-            },
+            several: self.rule.several(),
         })
     }
 
@@ -601,7 +368,7 @@ impl LinkForm {
         columns: &[(String, FieldKind)],
         other: &Linkable,
     ) {
-        let link = match self.rule(table, columns, other) {
+        let link = match self.described(table, columns, other) {
             Ok(link) => link,
             Err(error) => {
                 self.check = Some(Task::failed(&error, table.version));
@@ -622,8 +389,8 @@ impl LinkForm {
 impl Task<(DatasetLink, TableVersion), LinkCounts> {
     /// A check that could not start, as the form's rule could not be read.
     fn failed(error: &anyhow::Error, version: TableVersion) -> Self {
-        Self {
-            made_for: (
+        Self::failed_with(
+            (
                 DatasetLink {
                     dataset: String::new(),
                     view: None,
@@ -633,25 +400,13 @@ impl Task<(DatasetLink, TableVersion), LinkCounts> {
                 },
                 version,
             ),
-            cancel: Arc::new(ReadCancellation::default()),
-            state: TaskState::Done(Err(format!("{error:#}"))),
-        }
+            format!("{error:#}"),
+        )
     }
 
     fn failed_early(&self) -> bool {
         self.made_for.0.dataset.is_empty()
     }
-}
-
-fn kind_of(columns: &[(String, FieldKind)], name: &str) -> Option<FieldKind> {
-    columns
-        .iter()
-        .find(|(column, _)| column == name)
-        .map(|&(_, kind)| kind)
-}
-
-fn is_time(kind: FieldKind) -> bool {
-    matches!(kind, FieldKind::Timestamp | FieldKind::Duration)
 }
 
 fn default_summary(kind: FieldKind) -> LinkSummary {
@@ -666,37 +421,4 @@ fn file_name(path: &str) -> String {
     std::path::Path::new(path.trim())
         .file_stem()
         .map_or_else(|| "linked".into(), |name| name.to_string_lossy().into())
-}
-
-/// `survey: 120 of 130 rows match`.
-fn counted(counts: &LinkCounts) -> String {
-    let mut text = format!(
-        "{}: {} of {} rows match",
-        counts.source, counts.matched, counts.rows
-    );
-    if counts.unmatched > 0 {
-        text += &format!(", {} without a match", counts.unmatched);
-    }
-    text
-}
-
-fn show_counts(ui: &mut egui::Ui, counts: &LinkCounts) {
-    ui.label(format!("{}.", counted(counts)));
-    if !counts.unmatched_examples.is_empty() {
-        ui.weak(format!(
-            "Without a match: {}",
-            counts.unmatched_examples.join("; ")
-        ));
-    }
-    if counts.several > 0 {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            format!(
-                "Rows that match several: {}, such as {}. Match by another column too, or choose what \
-                 to do if a row matches several.",
-                counts.several,
-                counts.several_examples.join("; ")
-            ),
-        );
-    }
 }
