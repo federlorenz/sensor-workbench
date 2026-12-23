@@ -652,6 +652,9 @@ enum TabAction {
     Rename(u64, String),
     Duplicate(u64),
     Save(u64),
+    /// Keep the view in the project.
+    SaveInProject(u64),
+    Close(u64),
     /// Open Combine plots with this view ticked.
     Combine(u64),
 }
@@ -773,6 +776,7 @@ mod extension;
 mod link_rule;
 mod project_links;
 mod project_view;
+mod project_views;
 pub use extension::{
     App, CellLink, ColumnReader, Extension, NewDataset, RowAction, TableReader, Workbench,
 };
@@ -1250,6 +1254,9 @@ impl Desktop {
 
     /// Go on with what would lose unsaved changes, or ask first.
     fn unless_unsaved(&mut self, ctx: &egui::Context, action: Unsaved) {
+        if self.ask_about_views_before(action) {
+            return;
+        }
         if self.has_unsaved_changes() {
             self.unsaved_prompt = Some(action);
         } else {
@@ -1705,6 +1712,7 @@ impl Desktop {
         self.open.plot_controls.clear();
         self.open.plot_display = plot_display::PlotDisplay::default();
         self.open.hidden_views.clear();
+        self.open.project_views.clear();
         if workspace.is_some() {
             // Keep the document's view history intact. Only Sources opens
             // initially, and explicitly loaded views get fresh tab IDs.
@@ -2125,13 +2133,14 @@ impl eframe::App for Desktop {
             self.after_save = None;
         }
         self.reopen_project_datasets(ctx);
+        self.open_waiting_view(ctx);
         if let Some(action) = self.resume.take() {
             self.proceed(ctx, action);
         }
         // Quitting asks first when the open dataset has unsaved changes.
         if ctx.input(|input| input.viewport().close_requested())
             && !self.quit_confirmed
-            && self.any_unsaved()
+            && (self.any_unsaved() || !self.changed_views(|_| true).is_empty())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.stay();
@@ -2146,6 +2155,7 @@ impl eframe::App for Desktop {
         let modal_open = self.dataset_dialog.is_some()
             || self.unsaved_prompt.is_some()
             || self.projects.dialog.is_some()
+            || self.projects.views_prompt.is_some()
             || self.show_about
             || self.open.attention.is_some()
             || self.show_dataset_tools
@@ -2195,6 +2205,7 @@ impl eframe::App for Desktop {
         self.dataset_popup(ctx, parent);
         self.bundled_schemas_dialog(ctx, parent);
         self.project_popup(ctx, parent);
+        self.views_popup(ctx);
         self.unsaved_popup(ctx, parent);
         self.show_attention_dialog(ctx);
         self.processor_dialog(ctx);

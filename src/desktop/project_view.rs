@@ -17,13 +17,24 @@ pub(super) struct ProjectState {
     /// What to open once the project open now is closed.
     next: Option<Next>,
     /// A name being typed: the project's, or a dataset's.
-    renaming: Option<(Option<String>, String)>,
+    renaming: Option<(Named, String)>,
     links: project_links::ProjectLinks,
+    pub(super) views_prompt: Option<project_views::ViewsPrompt>,
+    /// The view to open once its dataset is.
+    pub(super) opening_view: Option<String>,
     /// Whether the last step from the links was made, which closes the form.
     link_saved: bool,
     /// What was collected, to say once the copies are open in place of the
     /// originals.
     collected: Option<String>,
+}
+
+/// What a name typed on the project's screen is of.
+#[derive(Clone, PartialEq)]
+enum Named {
+    Project,
+    Dataset(String),
+    View(String),
 }
 
 pub(super) struct ProjectDialog {
@@ -50,7 +61,9 @@ enum Act {
     Add(PathBuf),
     AddFile,
     Locate(String),
-    Rename(Option<String>, String),
+    Rename(Named, String),
+    RenameView(String, String),
+    View(project_views::ViewAct),
     StopRenaming,
 }
 
@@ -209,6 +222,9 @@ impl Desktop {
     /// Close the project and its datasets, asking about each with unsaved
     /// changes in turn, then open what was to follow.
     pub(super) fn close_project(&mut self, ctx: &egui::Context) {
+        if self.ask_about_views_before(Unsaved::Project) {
+            return;
+        }
         if let Some(project) = &self.projects.project {
             let members: Vec<u64> = self
                 .datasets()
@@ -351,7 +367,7 @@ impl Desktop {
 
     /// Copy the project's datasets into its folder, if none has unsaved
     /// changes, which a copy would lack.
-    fn collect_project(&mut self, ctx: &egui::Context) {
+    pub(super) fn collect_project(&mut self, ctx: &egui::Context) {
         let Some(project) = &self.projects.project else {
             return;
         };
@@ -370,6 +386,13 @@ impl Desktop {
             self.show_error(anyhow::anyhow!(error));
             return;
         }
+        let changed = self.changed_views(|_| true);
+        if !changed.is_empty() {
+            let names: Vec<_> = changed.into_iter().map(|view| view.name).collect();
+            let error = format!("Save the project's views {} first", names.join(", "));
+            self.show_error(anyhow::anyhow!(error));
+            return;
+        }
         let folder = project.folder().to_owned();
         let datasets: Vec<_> = project
             .datasets()
@@ -385,8 +408,24 @@ impl Desktop {
         let Some(project) = &mut self.projects.project else {
             return;
         };
+        // The project's own views may link to files it does not have too.
+        let mut lacking = collected.lacking;
+        for (_, view) in project.views() {
+            let own = |name: &str| project.datasets().iter().any(|own| own.name == name);
+            let linked = view.linked().into_iter();
+            lacking.extend(linked.filter(|name| !own(name)).map(str::to_owned));
+        }
+        let lacking: Vec<_> = lacking.into_iter().collect();
+        let lacking = if lacking.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Views also link to files the folder lacks: {}.",
+                lacking.join(", ")
+            )
+        };
         if collected.files.is_empty() {
-            self.status = "The project's datasets are all in its folder.".into();
+            self.status = format!("The project's datasets are all in its folder.{lacking}");
             return;
         }
         // The files open now that the copies replace, or that were saved
@@ -410,14 +449,7 @@ impl Desktop {
                 self.drop_dataset(at);
             }
         }
-        let mut said = format!("Copied {count} {copied} into the project's folder.");
-        if !collected.lacking.is_empty() {
-            let lacking: Vec<_> = collected.lacking.into_iter().collect();
-            said += &format!(
-                " Views also link to files the folder lacks: {}.",
-                lacking.join(", ")
-            );
-        }
+        let said = format!("Copied {count} {copied} into the project's folder.{lacking}");
         self.status.clone_from(&said);
         self.error = false;
         self.projects.collected = Some(said);
@@ -449,6 +481,7 @@ impl Desktop {
 
     /// Say how a change to the project went.
     fn said(&mut self, result: Result<()>) {
+        self.forget_removed_views();
         match result {
             Ok(()) => {
                 self.status = "Project saved.".into();
@@ -476,6 +509,7 @@ impl Desktop {
             .datasets()
             .filter_map(|dataset| Some((dataset.title(), dataset.file()?)))
             .collect();
+        let views = self.view_states();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(&ctx.style())
@@ -492,7 +526,7 @@ impl Desktop {
                             act = show_project(
                                 ui,
                                 project,
-                                &open,
+                                (&open, &views),
                                 &mut renaming,
                                 (&mut links, link_saved),
                             );
@@ -568,6 +602,21 @@ impl Desktop {
                 }
                 return;
             }
+            Act::RenameView(name, to) => {
+                let result = self.rename_project_view(&name, &to);
+                if result.is_ok() {
+                    self.projects.renaming = None;
+                }
+                result
+            }
+            Act::View(act) => {
+                let saving = matches!(act, project_views::ViewAct::Save(_));
+                let result = self.act_on_view(ctx, act);
+                if result.is_ok() && !saving {
+                    return;
+                }
+                result
+            }
             Act::Rename(which, name) => {
                 self.projects.renaming = Some((which, name));
                 ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(RENAME_FIELD)));
@@ -601,13 +650,13 @@ fn project_name(projects: &ProjectState) -> String {
 fn name_field(
     ui: &mut egui::Ui,
     name: &str,
-    of: Option<&str>,
+    of: Named,
     heading: bool,
-    renaming: &mut Option<(Option<String>, String)>,
+    renaming: &mut Option<(Named, String)>,
 ) -> Option<Act> {
     let mut act = None;
     match renaming {
-        Some((which, typed)) if which.as_deref() == of => {
+        Some((which, typed)) if *which == of => {
             let field = ui.add(
                 egui::TextEdit::singleline(typed)
                     .id(egui::Id::new(RENAME_FIELD))
@@ -617,16 +666,11 @@ fn name_field(
                 field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if ui.button("Rename").clicked() || entered {
                 let to = typed.trim().to_owned();
-                act = Some(if to == name {
-                    Act::StopRenaming
-                } else {
-                    Act::Step(match of {
-                        None => ProjectStep::Name { name: to },
-                        Some(name) => ProjectStep::RenameDataset {
-                            name: name.to_owned(),
-                            to,
-                        },
-                    })
+                act = Some(match of.clone() {
+                    _ if to == name => Act::StopRenaming,
+                    Named::Project => Act::Step(ProjectStep::Name { name: to }),
+                    Named::Dataset(name) => Act::Step(ProjectStep::RenameDataset { name, to }),
+                    Named::View(name) => Act::RenameView(name, to),
                 });
             }
             if ui.button("Cancel").clicked()
@@ -642,7 +686,7 @@ fn name_field(
                 ui.strong(name);
             }
             if ui.small_button("Rename…").clicked() {
-                act = Some(Act::Rename(of.map(str::to_owned), name.to_owned()));
+                act = Some(Act::Rename(of, name.to_owned()));
             }
         }
     }
@@ -652,13 +696,16 @@ fn name_field(
 fn show_project(
     ui: &mut egui::Ui,
     project: &Project,
-    open: &[(String, PathBuf)],
-    renaming: &mut Option<(Option<String>, String)>,
+    (open, views): (
+        &[(String, PathBuf)],
+        &BTreeMap<String, project_views::ViewState>,
+    ),
+    renaming: &mut Option<(Named, String)>,
     (links, link_saved): (&mut project_links::ProjectLinks, bool),
 ) -> Option<Act> {
     let mut act = None;
     ui.horizontal(|ui| {
-        act = name_field(ui, &project.name(), None, true, renaming);
+        act = name_field(ui, &project.name(), Named::Project, true, renaming);
     });
     ui.weak(project.folder().display().to_string());
     ui.separator();
@@ -682,7 +729,7 @@ fn show_project(
                     act = act.take().or(name_field(
                         ui,
                         &dataset.name,
-                        Some(&dataset.name),
+                        Named::Dataset(dataset.name.clone()),
                         false,
                         renaming,
                     ));
@@ -772,6 +819,59 @@ fn show_project(
 
     ui.add_space(12.0);
     ui.separator();
+    ui.strong("Views");
+    if project.views().is_empty() {
+        ui.weak(
+            "None yet. A view here belongs to the project: its table and plot start from one \
+             dataset and can link others in.",
+        );
+    }
+    egui::Grid::new("project_views")
+        .num_columns(4)
+        .spacing([18.0, 8.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for (name, view) in project.views() {
+                use project_views::{ViewAct, ViewState};
+                let state = views.get(name).copied().unwrap_or(ViewState::Closed);
+                ui.horizontal(|ui| {
+                    let of = Named::View(name.clone());
+                    act = act.take().or(name_field(ui, name, of, false, renaming));
+                });
+                ui.label(project_views::described(view));
+                match state {
+                    ViewState::Closed => ui.weak("Closed"),
+                    ViewState::Open => ui.label("Open"),
+                    ViewState::Changed => {
+                        ui.colored_label(ui.visuals().warn_fg_color, "Unsaved steps")
+                    }
+                };
+                ui.horizontal(|ui| {
+                    let label = if state == ViewState::Closed {
+                        "Open"
+                    } else {
+                        "Show"
+                    };
+                    if ui.button(label).clicked() {
+                        act = Some(Act::View(ViewAct::Open(name.clone())));
+                    }
+                    if state == ViewState::Changed && ui.button("Save").clicked() {
+                        act = Some(Act::View(ViewAct::Save(name.clone())));
+                    }
+                    if ui.button("Remove").clicked() {
+                        act = Some(Act::Step(ProjectStep::RemoveView { name: name.clone() }));
+                    }
+                });
+                ui.end_row();
+            }
+        });
+    ui.add_space(6.0);
+    if let Some(new) = project_views::new_view(ui, project) {
+        act = Some(Act::View(new));
+    }
+
+    ui.add_space(12.0);
+    ui.separator();
     ui.horizontal(|ui| {
         ui.strong("History");
         if ui
@@ -797,8 +897,8 @@ fn show_project(
         }
     }
     ui.weak(format!(
-        "Each step is kept in the project's {} as you make it; there is nothing to save. The \
-         datasets are saved on their own.",
+        "Each step is kept in the project's {} as you make it; the \
+         datasets, and steps in an open view, are saved on their own.",
         projects::FILE
     ));
     act

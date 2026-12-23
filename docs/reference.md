@@ -1202,8 +1202,8 @@ demo's views or how plots are drawn, draw them again with
    **Project** keeps datasets to open and close together: a folder with a
    `project.json` (format `wbench-project`), which lists the steps made
    (`name`, `add_dataset`, `remove_dataset`, `rename_dataset`,
-   `move_dataset`, `collect`, `set_link`, `remove_link`) and how many are
-   applied. Files are named from the
+   `move_dataset`, `collect`, `set_link`, `remove_link`, `set_view`,
+   `rename_view`, `remove_view`) and how many are applied. Files are named from the
    project's folder, or absolutely if they share none. Each step, undo and
    redo is written at once, after checking that the file is as last read;
    otherwise nothing is written. A new step replaces those undone. A link
@@ -1214,6 +1214,12 @@ demo's views or how plots are drawn, draw them again with
    names if taken, and saves again those whose views link to one that
    moved; it needs every dataset present and without unsaved changes. The Rust
    API is `sensor_workbench::projects`.
+   A view of the project (`set_view`) names the dataset its rows start from
+   and holds the steps made on them, as **Export steps** writes, with links
+   to the project's datasets as `project:NAME`. It opens as a tab of that
+   dataset, marked **(project)**. **Save in project** in a tab's menu writes
+   its steps to the project, not to the dataset, and closing the tab, its
+   dataset, the project or the app asks if there are any not saved there.
    Closing one, or quitting, which asks about each in turn, asks to **Save
    dataset…**, **Don’t save** or **Cancel** when it has changes a save keeps:
    one never saved (such as a new scan), or one changed since it was opened

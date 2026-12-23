@@ -54,8 +54,8 @@ impl Desktop {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let views = self.visible_views();
+                        let in_project = self.project_name_of(&self.open).is_some();
                         if let Some(doc) = &mut self.open.document {
-                            let mut close_error = None;
                             for (id, name, pane) in views {
                                 ui.push_id(id, |ui| {
                                     ui.horizontal(|ui| {
@@ -92,7 +92,13 @@ impl Desktop {
                                             }
                                             return;
                                         }
-                                        let tab = ui.selectable_label(selected, &name);
+                                        let of_project = self.open.project_views.contains_key(&id);
+                                        let title = if of_project {
+                                            format!("{name} (project)")
+                                        } else {
+                                            name.clone()
+                                        };
+                                        let tab = ui.selectable_label(selected, title);
                                         let tab = if id == 0 {
                                             tab
                                         } else {
@@ -111,6 +117,20 @@ impl Desktop {
                                         tab.context_menu(|ui| {
                                             if ui.button("Duplicate tab").clicked() {
                                                 tab_action = Some(TabAction::Duplicate(id));
+                                                ui.close_menu();
+                                            }
+                                            if in_project
+                                                && pane == ViewPane::Table
+                                                && id != 0
+                                                && ui
+                                                    .button("Save in project")
+                                                    .on_hover_text(
+                                                        "Keep this view in the project, not in \
+                                                         the dataset",
+                                                    )
+                                                    .clicked()
+                                            {
+                                                tab_action = Some(TabAction::SaveInProject(id));
                                                 ui.close_menu();
                                             }
                                             if ui
@@ -142,24 +162,10 @@ impl Desktop {
                                             .on_hover_text(format!("Close {name}"))
                                             .clicked()
                                         {
-                                            let active = selected;
-                                            match doc.close_view(id) {
-                                                Ok(()) => {
-                                                    self.open.view_displays.remove(&id);
-                                                    self.open.figures.remove_view(id);
-                                                    self.open.plot_controls.remove(&id);
-                                                    self.open.plot_display.remove_view(id);
-                                                    self.background.forget_view((self.open.id, id));
-                                                    changed |= active;
-                                                }
-                                                Err(error) => close_error = Some(error),
-                                            }
+                                            tab_action = Some(TabAction::Close(id));
                                         }
                                     });
                                 });
-                            }
-                            if let Some(error) = close_error {
-                                self.show_error(error);
                             }
                         }
                     });
@@ -200,6 +206,31 @@ impl Desktop {
     /// Rename, duplicate or save a view tab; returns whether another view
     /// was selected.
     pub(super) fn apply_tab_action(&mut self, action: TabAction) -> bool {
+        match &action {
+            TabAction::Close(id) if self.closing_tab_asks(*id) => return false,
+            TabAction::SaveInProject(id) => {
+                match self.save_in_project(*id) {
+                    Ok(name) => {
+                        self.status = format!("Saved the view “{name}” in the project.");
+                        self.error = false;
+                    }
+                    Err(error) => self.show_error(error),
+                }
+                return false;
+            }
+            // A project's view has one name, in the project and on its tab.
+            TabAction::Rename(id, name) => {
+                let of_project = self.open.project_views.get(id).cloned();
+                if let Some(old) = of_project.filter(|old| old != name.trim()) {
+                    if let Err(error) = self.rename_project_view(&old, name.trim()) {
+                        self.open.renaming = None;
+                        self.show_error(error);
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
         let Some(doc) = self.open.document.as_mut() else {
             return false;
         };
@@ -238,6 +269,25 @@ impl Desktop {
                     let name = name_of(doc, copy);
                     (format!("Opened a copy of “{original}” as “{name}”."), true)
                 })
+            }
+            TabAction::SaveInProject(_) => return false,
+            TabAction::Close(id) => {
+                let active = doc.active_view() == id
+                    && matches!(
+                        self.open.tab,
+                        Tab::Table | Tab::Figure | Tab::Coverage | Tab::Combined
+                    );
+                if let Err(error) = doc.close_view(id) {
+                    self.show_error(error);
+                    return false;
+                }
+                self.open.view_displays.remove(&id);
+                self.open.figures.remove_view(id);
+                self.open.plot_controls.remove(&id);
+                self.open.plot_display.remove_view(id);
+                self.open.project_views.remove(&id);
+                self.background.forget_view((self.open.id, id));
+                return active;
             }
             TabAction::Combine(id) => {
                 self.open_combine_dialog(Some(id));

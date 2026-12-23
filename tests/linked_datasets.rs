@@ -769,3 +769,110 @@ fn a_rule_is_checked_between_two_files() {
     assert_eq!(counts(Several::Summarise), (2, 1, 0));
     assert_eq!(counts(Several::Last { by: "visit".into() }), (2, 1, 0));
 }
+
+/// A project's view names datasets as the project does, so it follows them
+/// when they are renamed, moved and collected.
+#[test]
+fn a_projects_view_follows_its_datasets() {
+    let temp = tempfile::tempdir().unwrap();
+    let (households, visits) = trial(&temp.path().join("away"));
+    let mut project = Project::create(&temp.path().join("project")).unwrap();
+    for path in [&visits, &households] {
+        let step = project.adding(path).unwrap();
+        project.push(step).unwrap();
+    }
+    let rule = link(
+        "households.swb",
+        vec![pair("household", LinkRule::Equal, "home")],
+        vec![bring("stove", ColumnKind::Text)],
+    );
+    let history = linked(&rule, &["home"]);
+    let base = open(&visits);
+    let view = project
+        .view_of("visits", &base.document.workspace, &history)
+        .unwrap();
+    assert_eq!(
+        view.linked().into_iter().collect::<Vec<_>>(),
+        ["households"]
+    );
+    project
+        .push(ProjectStep::SetView {
+            name: "Stoves".into(),
+            view,
+        })
+        .unwrap();
+    // Neither dataset can go while the view uses it.
+    for name in ["visits", "households"] {
+        let step = ProjectStep::RemoveDataset { name: name.into() };
+        let error = project.push(step).unwrap_err();
+        assert!(format!("{error:#}").contains("Stoves"), "{error:#}");
+    }
+    project
+        .push(ProjectStep::RenameDataset {
+            name: "households".into(),
+            to: "Homes".into(),
+        })
+        .unwrap();
+    let datasets: Vec<_> = project
+        .datasets()
+        .iter()
+        .map(|dataset| (dataset.name.clone(), project.path(dataset)))
+        .collect();
+    let files = collect(project.folder(), &datasets).unwrap().files;
+    project.push(ProjectStep::Collect { files }).unwrap();
+    drop(base);
+    std::fs::remove_dir_all(temp.path().join("away")).unwrap();
+
+    let project = Project::open(project.folder()).unwrap();
+    let base = open(&project.path_of("visits").unwrap());
+    let kept = project.view("Stoves").unwrap();
+    assert_eq!(kept.linked().into_iter().collect::<Vec<_>>(), ["Homes"]);
+    let opened = project.open_view(kept, &base.document.workspace, &base.revision);
+    assert!(opened.is_complete());
+    assert_eq!(base.rows(&opened.history)[0], [text("H1"), text("lpg")]);
+    // Unchanged, it is the view that is kept.
+    let again = |history: &TableHistory| {
+        project
+            .view_of("visits", &base.document.workspace, history)
+            .unwrap()
+    };
+    let mut history = opened.history;
+    assert_eq!(&again(&history), kept);
+    history.undo();
+    assert_ne!(&again(&history), kept);
+}
+
+/// Every kind of step in the demo's views reads back from a project.
+#[test]
+fn a_project_keeps_every_kind_of_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let (document, revision) = sensor_workbench::demo::open(&temp.path().join("demo")).unwrap();
+    let file = temp.path().join("demo.swb");
+    project::save(&file, &document, &revision).unwrap();
+    let mut project = Project::create(&temp.path().join("project")).unwrap();
+    let step = project.adding(&file).unwrap();
+    project.push(step).unwrap();
+    let mut kept = 0;
+    for name in document.saved_table_names() {
+        let Some(history) = document.table_view_named(name) else {
+            continue;
+        };
+        let view = project
+            .view_of("demo", &document.workspace, &history)
+            .unwrap();
+        project
+            .push(ProjectStep::SetView {
+                name: name.into(),
+                view,
+            })
+            .unwrap();
+        kept += 1;
+    }
+    assert!(kept > 5);
+    let read = Project::open(project.folder()).unwrap();
+    assert_eq!(read.views(), project.views());
+    for (name, view) in read.views() {
+        let opened = read.open_view(view, &document.workspace, &revision);
+        assert!(opened.is_complete(), "{name}: {}", opened.summary());
+    }
+}

@@ -32,11 +32,27 @@ In a view of either dataset, open **Link dataset** and choose it under **Project
 - A view keeps its own copy of the rule, so its dataset also works without the project. Changing or removing a project's link does not change views already made with it.
 - Removing a dataset from the project removes its links; **Undo** brings both back.
 
+## Views of the project
+
+A table or plot that puts several datasets together can belong to the project rather than to one dataset.
+
+1. Under **Views**, choose **New view of…** and the dataset whose rows it starts from. It opens as a tab of that dataset, marked **(project)**.
+2. Open **Link dataset**, choose a link under **Project's links** and tick the columns to bring in. Then filter, aggregate or plot as in any view.
+3. Right-click the tab and choose **Save in project**. A tab you made earlier can be saved in the project the same way.
+
+On the project's screen, **Open** shows a view again, opening its dataset if needed, **Save** keeps steps you added since, and **Rename…** renames its tab too.
+
+- The project keeps the view's steps, not its rows: the view is made again from the datasets each time.
+- Nothing is added to the dataset's file. **Save tab** is what keeps a view there.
+- WBench asks before closing a view with steps that are not saved in the project. **Don't save** leaves the project's view as it was.
+- A dataset that a view uses cannot be removed from the project until the view is.
+- Combined figures belong to a dataset, not to the project.
+
 ## History
 
 Every change to a project is a step, listed under **History**. **Undo** and **Redo**, or **Ctrl+Z** and **Ctrl+Shift+Z**, step through them, also after closing and opening the project. A new step takes the place of those undone.
 
-Each step is written to `project.json` as you make it, so a project is always saved. Its datasets are not: **Project → Close project** closes them too, and asks about each with unsaved changes.
+Each step is written to `project.json` as you make it, so a project is always saved. Its datasets are not, nor are the steps you add in an open view of the project, until you save them. **Project → Close project** closes both, and asks first if they have changes.
 
 ## Sharing a project
 
