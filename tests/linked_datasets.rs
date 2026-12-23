@@ -129,6 +129,7 @@ fn link(dataset: &str, pairs: Vec<LinkPair>, columns: Vec<LinkColumn>) -> Datase
         pairs,
         columns,
         several: Several::Stop,
+        once: false,
     }
 }
 
@@ -768,7 +769,7 @@ fn a_rule_is_checked_between_two_files() {
     let (households, visits) = trial(temp.path());
     let pairs = [pair("home", LinkRule::Equal, "household")];
     let counts = |several: Several| {
-        let counts = rule_matches(&households, &visits, None, &pairs, &several).unwrap();
+        let counts = rule_matches(&households, &visits, None, &pairs, &several, false).unwrap();
         (counts.matched, counts.unmatched, counts.several)
     };
     assert_eq!(counts(Several::Stop), (1, 1, 1));
@@ -1017,6 +1018,7 @@ fn an_assistant_uses_a_projects_links() {
         view: None,
         pairs: vec![pair("household", LinkRule::Equal, "home")],
         several: Several::Summarise,
+        once: false,
     };
     let base = open(&visits);
     let read = |base: &Open, path: &Path, rule: ProjectLink, proposes| {
@@ -1122,4 +1124,84 @@ fn an_assistant_uses_a_projects_links() {
     let steps = assistant::parse_reply_with(&left, &unseen).unwrap().steps;
     let checked = assistant::check(&history, &survey.revision, &steps);
     assert!(survey.index(&checked.history.clone().unwrap()).is_err());
+}
+
+/// Monitors and visits, one row each, whose homes repeat and whose times
+/// differ a little.
+#[test]
+fn a_link_says_which_rows_it_uses_more_than_once_or_never() {
+    let temp = tempfile::tempdir().unwrap();
+    let monitors = dataset(
+        &temp.path().join("monitors.swb"),
+        "timestamp,hhid,pm\n\
+         2026-01-05 08:03:00,H1,10\n\
+         2026-01-05 15:40:00,H1,20\n\
+         2026-02-10 09:12:00,H1,30\n\
+         2026-02-11 23:58:00,H2,50\n",
+        None,
+    );
+    let visits = dataset(
+        &temp.path().join("visits.swb"),
+        "timestamp,home,stove\n\
+         2026-01-05 08:21:00,H1,lpg\n\
+         2026-02-10 08:55:00,H1,wood\n\
+         2026-02-12 00:09:00,H2,lpg\n\
+         2026-05-01 09:00:00,H3,wood\n",
+        None,
+    );
+    let hour = 3_600_000.0;
+    let within = |hours: f64| {
+        let mut near = pair("timestamp", LinkRule::Nearest, "timestamp");
+        near.within = Some(hours * hour);
+        vec![pair("home", LinkRule::Equal, "hhid"), near]
+    };
+    let check = |pairs: &[LinkPair], several, once| {
+        rule_matches(&monitors, &visits, None, pairs, &several, once).unwrap()
+    };
+    // Within two hours, each monitor has its own visit, or none.
+    let counts = check(&within(2.0), Several::Stop, true);
+    assert_eq!((counts.matched, counts.unmatched), (3, 1));
+    assert_eq!((counts.shared, counts.unused), (0, 1));
+    assert_eq!(counts.unused_examples, ["H3 · 2026-05-01 09:00:00.000"]);
+    // Side by side, those furthest apart first.
+    let apart: Vec<_> = counts.pairs.iter().map(|pair| pair.apart.clone()).collect();
+    let minutes = |minutes: i64| Some(Value::Duration(minutes * 60_000));
+    assert_eq!(apart, [minutes(18), minutes(-17), minutes(11)]);
+    assert_eq!(counts.pairs[2].here[0], text("H2"));
+    assert_eq!(counts.columns[0], ("hhid".to_owned(), "home".to_owned()));
+
+    // Within eight, two monitors take one visit: told, and refused when
+    // each is to be used only once.
+    let counts = check(&within(8.0), Several::Stop, false);
+    assert_eq!((counts.matched, counts.shared, counts.unused), (4, 1, 1));
+    assert_eq!(
+        counts.shared_examples,
+        ["H1 · 2026-01-05 08:21:00.000 (by 2 rows)"]
+    );
+    assert_eq!(check(&within(8.0), Several::Stop, true).shared, 1);
+    let base = open(&monitors);
+    let mut rule = link(
+        "visits.swb",
+        within(8.0),
+        vec![bring("stove", ColumnKind::Text)],
+    );
+    assert_eq!(base.rows(&linked(&rule, &["hhid"])).len(), 4);
+    rule.once = true;
+    let error = base.index(&linked(&rule, &["hhid"])).err().unwrap();
+    assert!(error.is::<SeveralMatches>());
+    assert!(
+        error.to_string().starts_with(
+            "1 row of visits is matched by several rows, such as H1 · 2026-01-05 08:21:00.000 \
+             (by 2 rows)."
+        ),
+        "{error}"
+    );
+
+    // Summarised, every match of a row counts as a use.
+    let home = [pair("home", LinkRule::Equal, "hhid")];
+    let counts = check(&home, Several::Summarise, true);
+    assert_eq!((counts.shared, counts.unused), (2, 1));
+    let counts = check(&home, Several::Summarise, false);
+    assert_eq!((counts.shared, counts.unused), (0, 1));
+    assert!(counts.pairs.is_empty());
 }

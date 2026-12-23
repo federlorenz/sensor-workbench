@@ -1024,7 +1024,8 @@ demo's views or how plots are drawn, draw them again with
    datetimes are compared as instants; if either table is aggregated, as
    shown. A row that matches several stops the step, unless it takes the
    first or last by a column (which stops too if the matches tie, equally
-   near ones included), or summarises each column over them. Rows with no
+   near ones included), or summarises each column over them. With `once`,
+   two rows that match the same row of the other dataset stop it too. Rows with no
    match get blanks, also in a count. The step keeps this rule and the
    file's place, relative to the dataset's own folder where they share one;
    saving elsewhere updates it. The other dataset is read as last saved, up

@@ -45,6 +45,10 @@ pub struct DatasetLink {
     pub columns: Vec<LinkColumn>,
     #[serde(default)]
     pub several: Several,
+    /// The link does not apply while two rows of the view match the same row
+    /// of the other dataset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
 }
 
 /// One condition of a link, between a column of the view and one of the
@@ -679,7 +683,7 @@ pub fn linkable(path: &Path, view: Option<&str>) -> Result<Linkable> {
 // Matching.
 
 /// How a link's rows matched.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LinkCounts {
     /// The other dataset, as [`DatasetLink::source_name`] names it, and how
     /// many rows it has.
@@ -691,13 +695,56 @@ pub struct LinkCounts {
     pub matched: usize,
     pub unmatched: usize,
     pub several: usize,
+    /// The other dataset's rows that more than one of the view's took; not
+    /// counted when matches are summarised, unless each may be used only
+    /// once.
+    pub shared: usize,
+    /// The other dataset's rows that none did.
+    pub unused: usize,
     /// A few of the values, different ones, without a match and with
     /// several.
     pub unmatched_examples: Vec<String>,
     pub several_examples: Vec<String>,
+    /// A few of the other dataset's rows, by what they are matched by: with
+    /// how many took each, and that none took.
+    pub shared_examples: Vec<String>,
+    pub unused_examples: Vec<String>,
+    /// Some of the matches, to look at: with a rule on distance, those
+    /// furthest apart first. None when matches are summarised.
+    pub pairs: Arc<Vec<MatchedPair>>,
+    /// The columns matched by, in the view and the other dataset.
+    pub columns: Vec<(String, String)>,
+    /// Whether datetimes above are in UTC, rather than as the tables show
+    /// them.
+    pub utc: bool,
+    datetimes: bool,
+    /// Whether each of the other dataset's rows is to be used only once, so
+    /// that the link does not apply while any is shared.
+    pub once: bool,
 }
 
-/// Why a link does not apply: some rows match several.
+impl LinkCounts {
+    /// Whether the rule compares datetimes, which examples then show.
+    pub fn has_datetimes(&self) -> bool {
+        self.datetimes
+    }
+}
+
+/// A row of the view and the row it matched, by the columns compared.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchedPair {
+    pub here: Vec<Value>,
+    pub there: Vec<Value>,
+    /// How far the other dataset's value is after the view's, or before it
+    /// if negative, for the rule on distance if there is one.
+    pub apart: Option<Value>,
+}
+
+/// The most matches kept to look at.
+const PAIRS: usize = 100;
+
+/// Why a link does not apply: some rows match several, or several match
+/// one that is to be used only once.
 #[derive(Debug)]
 pub struct SeveralMatches {
     pub counts: LinkCounts,
@@ -708,6 +755,21 @@ pub struct SeveralMatches {
 impl fmt::Display for SeveralMatches {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let counts = &self.counts;
+        if counts.several == 0 {
+            return write!(
+                f,
+                "{} {} of {} matched by several rows, such as {}. Add another column or a \
+                 shorter distance to the rule, or let its rows be used more than once",
+                counts.shared,
+                if counts.shared == 1 { "row" } else { "rows" },
+                if counts.shared == 1 {
+                    format!("{} is", counts.source)
+                } else {
+                    format!("{} are", counts.source)
+                },
+                counts.shared_examples.join("; ")
+            );
+        }
         write!(
             f,
             "{} of {} rows match several rows of {}, such as {}. ",
@@ -911,6 +973,13 @@ pub(crate) struct Matcher {
     brought: Brought,
     counts: LinkCounts,
     by: Option<String>,
+    /// The other dataset's columns, in the order of the link's pairs.
+    others: Vec<usize>,
+    /// How many of the view's rows took each of the other dataset's rows.
+    /// When matches are summarised, only whether any did, unless `once`.
+    uses: Vec<u32>,
+    once: bool,
+    pairs: Vec<(f64, MatchedPair)>,
 }
 
 enum Decide {
@@ -941,9 +1010,11 @@ impl Matcher {
         let place = |name: &String| rows.kinds[name];
         let mut equal = Vec::new();
         let mut other = Vec::new();
+        let mut others = Vec::new();
         let mut ordered = Vec::new();
         for (input, (pair, &here)) in link.pairs.iter().zip(inputs).enumerate() {
             let (column, there) = place(&pair.other);
+            others.push(column);
             let compared = Compared::of(pair, here, there)?;
             if pair.rule == LinkRule::Equal {
                 equal.push((input, compared));
@@ -1028,8 +1099,20 @@ impl Matcher {
             counts: LinkCounts {
                 source: link.source_name(),
                 other_rows: rows.rows,
+                columns: link
+                    .pairs
+                    .iter()
+                    .map(|pair| (pair.column.clone(), pair.other.clone()))
+                    .collect(),
+                utc: !rows.shown,
+                datetimes: inputs.contains(&FieldKind::Timestamp),
+                once: link.once,
                 ..LinkCounts::default()
             },
+            uses: vec![0; rows.rows],
+            others,
+            once: link.once,
+            pairs: Vec::new(),
             rows,
             equal,
             ordered,
@@ -1052,7 +1135,8 @@ impl Matcher {
     /// [`UNMATCHED`].
     pub(crate) fn find(&mut self, inputs: &[Value]) -> Result<u32> {
         let found = match &self.last {
-            Some((last, found)) if last == inputs => *found,
+            // Each use counts, when each of its rows is to be used once.
+            Some((last, found)) if last == inputs && !(self.once && self.summarises()) => *found,
             _ => {
                 let found = self.look_up(inputs)?;
                 self.last = Some((inputs.to_vec(), found));
@@ -1066,6 +1150,10 @@ impl Matcher {
         let (count, examples) = match found {
             Found::One(at) => {
                 self.counts.matched += 1;
+                if !self.summarises() {
+                    self.uses[at as usize] = self.uses[at as usize].saturating_add(1);
+                    self.keep_pair(at, inputs);
+                }
                 return Ok(at);
             }
             Found::None => (
@@ -1076,19 +1164,49 @@ impl Matcher {
         };
         *count += 1;
         if examples.len() < EXAMPLES {
-            let text = inputs
-                .iter()
-                .map(|value| match value {
-                    Value::Missing => "(blank)".to_owned(),
-                    value => display_view_value(value.clone()),
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
+            let text = in_words(inputs);
             if !examples.contains(&text) {
                 examples.push(text);
             }
         }
         Ok(UNMATCHED)
+    }
+
+    fn summarises(&self) -> bool {
+        matches!(self.decide, Decide::Summarise)
+    }
+
+    /// Keep the match for the user to look at, if it is among the furthest
+    /// apart, or the first ones where the rule has no distance.
+    fn keep_pair(&mut self, at: u32, inputs: &[Value]) {
+        // Nearest is the last of the ordered pairs.
+        let apart = self.ordered.last().and_then(|pair| {
+            let here = pair.compared.number(&inputs[pair.input])?;
+            Some((pair.compared, pair.values[at as usize] - here))
+        });
+        let distance = apart.map_or(0.0, |(_, apart)| apart.abs());
+        if self.pairs.len() >= PAIRS && distance <= self.pairs[PAIRS - 1].0 {
+            return;
+        }
+        let pair = MatchedPair {
+            here: inputs.to_vec(),
+            there: self.values_of(at),
+            apart: apart.map(|(compared, apart)| match compared {
+                Compared::Timestamp | Compared::Duration => Value::Duration(apart as i64),
+                _ => Value::Number(apart),
+            }),
+        };
+        let place = self.pairs.partition_point(|(kept, _)| *kept >= distance);
+        self.pairs.insert(place, (distance, pair));
+        self.pairs.truncate(PAIRS);
+    }
+
+    /// What a row of the other dataset is matched by.
+    fn values_of(&self, at: u32) -> Vec<Value> {
+        self.others
+            .iter()
+            .map(|&column| self.rows.values[column][at as usize].clone())
+            .collect()
     }
 
     fn look_up(&mut self, inputs: &[Value]) -> Result<Found> {
@@ -1113,6 +1231,10 @@ impl Matcher {
         match (&self.decide, candidates.as_ref()) {
             (_, []) => Ok(Found::None),
             (Decide::Summarise, rows) => {
+                for &row in rows {
+                    let uses = &mut self.uses[row as usize];
+                    *uses = uses.saturating_add(1);
+                }
                 let values = self
                     .summaries
                     .iter()
@@ -1128,7 +1250,7 @@ impl Matcher {
                 for (column, value) in self.brought.columns.iter_mut().zip(values) {
                     column.push(value);
                 }
-                if self.ordered.is_empty() {
+                if self.ordered.is_empty() && !self.once {
                     self.known.insert(key, at);
                 }
                 Ok(Found::One(at))
@@ -1201,8 +1323,31 @@ impl Matcher {
 
     /// The values found, once every row is matched; an error if any row had
     /// several matches.
-    pub(crate) fn finish(self) -> Result<(Brought, LinkCounts)> {
-        if self.counts.several > 0 {
+    pub(crate) fn finish(mut self) -> Result<(Brought, LinkCounts)> {
+        let counted = self.once || !self.summarises();
+        for (row, &uses) in (0..).zip(&self.uses) {
+            let (count, examples) = match uses {
+                0 => (&mut self.counts.unused, &mut self.counts.unused_examples),
+                1 => continue,
+                _ if !counted => continue,
+                _ => (&mut self.counts.shared, &mut self.counts.shared_examples),
+            };
+            *count += 1;
+            if examples.len() < EXAMPLES {
+                let values: Vec<_> = self
+                    .others
+                    .iter()
+                    .map(|&column| self.rows.values[column][row].clone())
+                    .collect();
+                let mut text = in_words(&values);
+                if uses > 1 {
+                    text += &format!(" (by {uses} rows)");
+                }
+                examples.push(text);
+            }
+        }
+        self.counts.pairs = Arc::new(self.pairs.into_iter().map(|(_, pair)| pair).collect());
+        if self.counts.several > 0 || (self.once && self.counts.shared > 0) {
             return Err(SeveralMatches {
                 counts: self.counts,
                 by: self.by,
@@ -1211,6 +1356,18 @@ impl Matcher {
         }
         Ok((self.brought, self.counts))
     }
+}
+
+/// `H1 · 2026-01-05 08:21:00.000`.
+fn in_words(values: &[Value]) -> String {
+    values
+        .iter()
+        .map(|value| match value {
+            Value::Missing => "(blank)".to_owned(),
+            value => display_view_value(value.clone()),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// One value from all the matches'; blanks are left out.
@@ -1298,6 +1455,7 @@ pub fn rule_matches(
     view: Option<&str>,
     pairs: &[LinkPair],
     several: &Several,
+    once: bool,
 ) -> Result<LinkCounts> {
     check_rule(pairs, several)?;
     // Matching needs a column to bring in: that of the first pair.
@@ -1319,6 +1477,7 @@ pub fn rule_matches(
             summary,
         }],
         several: several.clone(),
+        once,
     };
     let (document, revision, _workspace) = project::open(from)?;
     let settings = table_settings(&document, None)?;

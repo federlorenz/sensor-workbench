@@ -675,6 +675,7 @@ fn a_model_can_use_a_projects_links() -> anyhow::Result<()> {
             within: None,
         }],
         several: Several::Summarise,
+        once: false,
     };
     let offers = [("same site".to_owned(), other, rule)];
     let links = AssistantLinks::read(&document.workspace, &offers, true);

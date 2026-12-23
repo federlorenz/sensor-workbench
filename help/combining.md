@@ -32,12 +32,13 @@ The file is kept in the step, so the view, the dataset file and exported steps w
 2. Under **Match rows where**, choose a column of each dataset and how they compare. **Add columns to match** adds another pair; a row must meet them all.
 3. Say what to do **If a row matches several**.
 4. Tick the columns to bring in, and change their names if you like. A name the view already has gets the dataset's name added.
-5. Press **Check matches** to count the rows that match, match nothing or match several, with examples. Then press **Link**.
+5. Press **Check matches** to count the rows that match, match nothing or match several, with examples. It also says how many of the other dataset's rows are used more than once or never. **Matched rows** shows some of the matches side by side, with how far apart they are, furthest first. Then press **Link**.
 
 The other dataset's value can **equal** the row's, be **at or before** it, **at or after** it, or be the **nearest** to it. The last three need numbers, durations or datetimes, and can be limited to **within** a distance. For example:
 
 - *household* equals *household* and *visit date* is nearest to *date*, within 3 days: the visit made around each day.
 - *household* equals *household* and *changed on* is at or before *Datetime*: the changes of stove up to each reading. Take the last by *changed on* for the stove in use.
+- *hhid* equals *hhid* and *visit time* is nearest to *Datetime*, within 6 hours: each monitor's visit, when both datasets have a row per visit and the times differ a little. Set a distance: without one, a row takes the nearest visit however long before or after it was.
 - *from* is at or before *Datetime* and *to* is at or after it: the period each reading falls in.
 
 Text matches exactly, apart from spaces around it; a number matches text that reads as the same number (`07` and `7`). A blank matches nothing. Datetimes match as moments in time, whatever time zone each dataset shows. After an aggregation, on either side, they match as the tables show them.
@@ -52,9 +53,13 @@ A link expects one match for each row, and never picks one silently. Under **If 
 
 Rows without a match stay, with blanks. The section shows how many there are.
 
+### When several rows match the same one
+
+This is often right: every reading of a household takes its one stove type. Where each row should have its own match, such as a monitor for each visit, tick **Use each of its rows only once**. The link then does not apply while two rows match the same one, and says which. Add another column to match, or a shorter distance.
+
 ### When the other dataset changes
 
-The link keeps your rule, not a copy of the data, and always shows the other dataset as it was last saved. When you save or refresh it, tables and plots that link to it are made again. If a row now matches several, the link stops and tells you.
+The link keeps your rule, not a copy of the data, and always shows the other dataset as it was last saved. When you save or refresh it, tables and plots that link to it are made again. If a row now matches several, or two rows match one that is to be used only once, the link stops and tells you.
 
 The other dataset is found from this one's folder, so keep the two together when you move or send them. Without it, the view cannot be shown until you put the file back, or undo the link.
 

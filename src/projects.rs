@@ -160,6 +160,9 @@ pub struct ProjectLink {
     pub pairs: Vec<LinkPair>,
     #[serde(default)]
     pub several: Several,
+    /// Whether each row of `to` may match only one row of `from`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
 }
 
 impl ProjectLink {
@@ -185,6 +188,7 @@ impl ProjectLink {
                 })
                 .collect(),
             several: Several::Stop,
+            once: self.once,
         }
     }
 
@@ -991,6 +995,7 @@ mod tests {
                 within: Some(5.0),
             }],
             several: Several::Last { by: "since".into() },
+            once: false,
         }
     }
 

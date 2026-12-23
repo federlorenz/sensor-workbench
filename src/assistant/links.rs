@@ -318,6 +318,7 @@ impl AssistantLinks {
                     pairs: link.rule.pairs.clone(),
                     columns,
                     several,
+                    once: link.rule.once,
                 }),
             },
         })
@@ -328,7 +329,12 @@ impl AssistantLinks {
 /// see before applying it. None for any other step.
 pub fn several_in_words(step: &TableEdit) -> Option<String> {
     let link = step.link()?;
-    Some(match &link.several {
+    let once = if link.once {
+        " It also stops if two rows match the same one."
+    } else {
+        ""
+    };
+    let several = match &link.several {
         Several::Stop => "It stops if a row matches several.".into(),
         Several::First { by } => {
             format!("Of several matches, it takes the one with the lowest {by}.")
@@ -347,5 +353,6 @@ pub fn several_in_words(step: &TableEdit) -> Option<String> {
                 .collect();
             format!("It summarises several matches: {}.", columns.join(", "))
         }
-    })
+    };
+    Some(several + once)
 }
