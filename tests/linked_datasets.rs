@@ -469,11 +469,15 @@ fn a_period_is_matched_by_its_start_and_end() {
 }
 
 fn by_household(value: &str) -> TableEdit {
+    by("home", value)
+}
+
+fn by(group: &str, value: &str) -> TableEdit {
     TableEdit::Aggregate {
         specification: Aggregation {
             confidence: 95,
             time_basis: Default::default(),
-            group_by: vec!["home".into()],
+            group_by: vec![group.into()],
             values: vec![value.into()],
             statistics: vec![Statistic::Mean],
             time: None,
@@ -1204,4 +1208,138 @@ fn a_link_says_which_rows_it_uses_more_than_once_or_never() {
     let counts = check(&home, Several::Summarise, false);
     assert_eq!((counts.shared, counts.unused), (0, 1));
     assert!(counts.pairs.is_empty());
+}
+
+fn calculated(target: &str, expression: &str, kind: ColumnKind) -> TableEdit {
+    TableEdit::ColumnValues {
+        edit: ColumnEdit::Calculate {
+            target: target.into(),
+            expression: expression.into(),
+            kind,
+        },
+    }
+}
+
+/// Datetimes that differ a little and ids written differently match by a
+/// date and an id worked out on each side, each on its own clock.
+#[test]
+fn calculated_dates_and_ids_match() {
+    let temp = tempfile::tempdir().unwrap();
+    let nairobi = Some(chrono_tz::Africa::Nairobi);
+    let monitors = dataset(
+        &temp.path().join("monitors.swb"),
+        "timestamp,hhid,pm\n\
+         2026-01-05 00:30:00,hh-007,10\n\
+         2026-01-06 23:58:00,HH012,20\n",
+        nairobi,
+    );
+    let visits = dataset(
+        &temp.path().join("visits.swb"),
+        "timestamp,home,stove\n\
+         2026-01-05 08:21:00,HH007,lpg\n\
+         2026-01-06 09:00:00, hh_12 ,wood\n\
+         2026-01-07 09:00:00,HH012,wood\n",
+        None,
+    );
+    let number = |column: &str| format!("number(extract({column}, '[0-9]+'))");
+    let keys = |column: &str| {
+        let mut history = TableHistory::new(TableLayout::Full);
+        for (name, expression, kind) in [
+            ("day", "date(timestamp)", ColumnKind::Text),
+            ("house", number(column).as_str(), ColumnKind::Number),
+        ] {
+            history.push(calculated(name, expression, kind)).unwrap();
+        }
+        history
+    };
+    let mut saved = open(&visits);
+    saved
+        .document
+        .add_saved_table("Keyed", keys("home"))
+        .unwrap();
+    project::save(&visits, &saved.document, &saved.revision).unwrap();
+    let mut rule = link(
+        "visits.swb",
+        vec![
+            pair("house", LinkRule::Equal, "house"),
+            pair("day", LinkRule::Equal, "day"),
+        ],
+        vec![bring("stove", ColumnKind::Text)],
+    );
+    rule.view = Some("Keyed".into());
+    let base = open(&monitors);
+    let mut history = keys("hhid");
+    history
+        .push(calculated(
+            "utc day",
+            "date(timestamp_utc)",
+            ColumnKind::Text,
+        ))
+        .unwrap();
+    history
+        .push(calculated(
+            "late",
+            "hour(timestamp) - mean(hour(timestamp))",
+            ColumnKind::Number,
+        ))
+        .unwrap();
+    history.push(step(&rule)).unwrap();
+    let show = |history: &TableHistory, fields: &[&str]| {
+        let mut shown = history.clone();
+        shown
+            .push(TableEdit::Columns {
+                fields: Some(fields.iter().map(|name| name.to_string()).collect()),
+            })
+            .unwrap();
+        base.rows(&shown)
+    };
+    // Half past midnight in Nairobi is still the day before in UTC.
+    assert_eq!(
+        show(
+            &history,
+            &["day", "utc day", "late", "house", "their_stove"]
+        ),
+        [
+            [
+                text("2026-01-05"),
+                text("2026-01-04"),
+                Value::Number(-11.5),
+                Value::Number(7.0),
+                text("lpg")
+            ],
+            [
+                text("2026-01-06"),
+                text("2026-01-06"),
+                Value::Number(11.5),
+                Value::Number(12.0),
+                text("wood")
+            ],
+        ]
+    );
+    // The text made is a column like any other: filtered and grouped by.
+    history
+        .push(TableEdit::AddFilter {
+            filter: OwnedFilter {
+                field: "day".into(),
+                condition: Condition::Eq(text("2026-01-06")),
+            },
+        })
+        .unwrap();
+    assert_eq!(show(&history, &["day"]), [[text("2026-01-06")]]);
+    let mut grouped = keys("hhid");
+    grouped.push(by("day", "pm")).unwrap();
+    grouped
+        .push(calculated(
+            "month",
+            "extract(day, '^[0-9]+-[0-9]+')",
+            ColumnKind::Text,
+        ))
+        .unwrap();
+    assert_eq!(
+        show(&grouped, &["month", "pm_mean"]),
+        [
+            [text("2026-01"), Value::Number(10.0)],
+            [text("2026-01"), Value::Number(20.0)]
+        ]
+    );
 }

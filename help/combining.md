@@ -41,6 +41,8 @@ The other dataset's value can **equal** the row's, be **at or before** it, **at 
 - *hhid* equals *hhid* and *visit time* is nearest to *Datetime*, within 6 hours: each monitor's visit, when both datasets have a row per visit and the times differ a little. Set a distance: without one, a row takes the nearest visit however long before or after it was.
 - *from* is at or before *Datetime* and *to* is at or after it: the period each reading falls in.
 
+Columns can be tidied first with **Calculate column values**: `date(Datetime)` for the day, or `number(extract(hhid, '[0-9]+'))` for IDs written differently. For the other dataset, save a view with such a column and choose it under **Its table**.
+
 Text matches exactly, apart from spaces around it; a number matches text that reads as the same number (`07` and `7`). A blank matches nothing. Datetimes match as moments in time, whatever time zone each dataset shows. After an aggregation, on either side, they match as the tables show them.
 
 ### When a row matches several

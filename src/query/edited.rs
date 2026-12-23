@@ -374,15 +374,8 @@ impl Plan {
                          elapsed / minutes(1) minutes"
                     );
                     ensure!(
-                        matches!(
-                            kind,
-                            FieldKind::Number
-                                | FieldKind::Boolean
-                                | FieldKind::Duration
-                                | FieldKind::Timestamp
-                        ) && inferred == kind,
-                        "The expression result must match the numeric, boolean, duration or \
-                         datetime output type"
+                        inferred == kind,
+                        "The expression result must match the output type"
                     );
                     if let Some(previous) = known.get(name) {
                         ensure!(
@@ -839,6 +832,7 @@ impl AggregateEdits {
                                     &columns,
                                     &[],
                                     batch.len(),
+                                    None,
                                 )?)?;
                             }
                         }
@@ -850,6 +844,8 @@ impl AggregateEdits {
                             &columns_for(batch),
                             &scalars,
                             batch.len(),
+                            // Datetimes are already as shown.
+                            None,
                         )?;
                         let kind = expression.expr.kind()?;
                         for (index, row) in batch.iter_mut().enumerate() {
@@ -1256,7 +1252,7 @@ impl Transform {
                 scalars,
             } => {
                 // Datetimes are instants here, so durations are real time.
-                row[*target] = match expression.eval(row, scalars) {
+                row[*target] = match expression.eval(row, scalars, clock) {
                     Value::Record(integer) => Value::Number(integer as f64),
                     value => value,
                 };
@@ -1295,7 +1291,7 @@ impl Transform {
 /// the evaluation, and conditions compare datetimes as shown. The
 /// `timestamp_utc` column is always shown and compared in UTC.
 #[derive(Clone, Copy)]
-struct Clock {
+pub(super) struct Clock {
     zone: crate::model::SourceTimeZone,
     /// The slot of `timestamp_utc`, if the evaluation reads it.
     utc_slot: Option<usize>,
@@ -1317,7 +1313,7 @@ impl Clock {
 
     /// A value of `slot` as shown: on this clock, or in UTC for
     /// `timestamp_utc`.
-    fn shown_at(&self, slot: usize, value: Value) -> Value {
+    pub(super) fn shown_at(&self, slot: usize, value: Value) -> Value {
         if self.utc_slot == Some(slot) {
             value
         } else {
@@ -1325,7 +1321,7 @@ impl Clock {
         }
     }
 
-    fn shown(&self, value: Value) -> Value {
+    pub(super) fn shown(&self, value: Value) -> Value {
         match value {
             Value::Timestamp(utc) => Value::Timestamp(self.zone.wall_time(utc)),
             value => value,
@@ -1419,6 +1415,15 @@ struct Evaluation<'a> {
 }
 
 impl Evaluation<'_> {
+    /// Source-local time for `source`'s rows, if the table shows it.
+    fn clock(&self, source: &Source) -> Option<Clock> {
+        let zone = source.time_zone();
+        (self.time_basis == TimeBasis::SourceLocal && !zone.is_utc()).then_some(Clock {
+            zone,
+            utc_slot: self.utc_slot,
+        })
+    }
+
     /// The input kinds, and source-local time for `source`'s rows if the
     /// table shows it.
     fn context(
@@ -1427,7 +1432,6 @@ impl Evaluation<'_> {
         source: &Source,
         shard: &crate::model::Shard,
     ) -> Result<SourceContext> {
-        let zone = source.time_zone();
         let key = shard_key(source, shard);
         Ok(SourceContext {
             found: self
@@ -1444,10 +1448,7 @@ impl Evaluation<'_> {
                 })
                 .collect(),
             kinds: self.kinds(columns)?,
-            clock: (self.time_basis == TimeBasis::SourceLocal && !zone.is_utc()).then_some(Clock {
-                zone,
-                utc_slot: self.utc_slot,
-            }),
+            clock: self.clock(source),
         })
     }
 
@@ -1533,7 +1534,7 @@ impl Evaluation<'_> {
                     ..
                 } => {
                     // Datetimes are instants here, so durations are real time.
-                    let result = expression.eval_columns(&slots, scalars, len)?;
+                    let result = expression.eval_columns(&slots, scalars, len, clock)?;
                     if expression.kind()? == FieldKind::Record {
                         result.cast(&columnar::dtype(FieldKind::Number))?
                     } else {
@@ -1968,6 +1969,7 @@ impl EditedTable {
                                 let source = &revision.sources[block.source];
                                 let shard = &source.shards[block.shard];
                                 let end = block.selection.len(shard);
+                                let clock = evaluation.clock(source);
                                 for start in (0..end).step_by(16_384) {
                                     evaluation.for_each_columns(
                                         ShardRead {
@@ -1986,6 +1988,7 @@ impl EditedTable {
                                                     slots,
                                                     &[],
                                                     len,
+                                                    clock.as_ref(),
                                                 )?)?;
                                             }
                                             Ok(())
@@ -2007,6 +2010,7 @@ impl EditedTable {
                             for block in &blocks {
                                 let source = &revision.sources[block.source];
                                 let shard = &source.shards[block.shard];
+                                let clock = evaluation.clock(source);
                                 evaluation.for_each(
                                     ShardRead {
                                         workspace,
@@ -2021,7 +2025,7 @@ impl EditedTable {
                                         for ((_, expr), summary) in
                                             expression.reductions.iter().zip(&mut summaries)
                                         {
-                                            summary.update(expr.eval(row, &[]));
+                                            summary.update(expr.eval(row, &[], clock.as_ref()));
                                         }
                                         Ok(())
                                     },

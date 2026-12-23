@@ -972,6 +972,13 @@ impl RowCalculation {
             };
             Ok((slot, kind))
         })?;
+        // A schema's calculations have no table to show times.
+        if let Some(function) = expression.reads_clock() {
+            anyhow::bail!(
+                "{function} of a datetime depends on the time a table shows: use it in a view's \
+                 calculated column instead"
+            );
+        }
         Ok(Self {
             expression,
             inputs: inputs.into_inner(),
@@ -998,7 +1005,7 @@ impl RowCalculation {
 
     /// Evaluate with one value per input and the value of each statistic.
     pub fn eval_with(&self, values: &[Value], summaries: &[Value]) -> Value {
-        self.expression.expr.eval(values, summaries)
+        self.expression.expr.eval(values, summaries, None)
     }
 
     /// The columns the expression reads, in the order `eval` takes them.
@@ -1009,12 +1016,12 @@ impl RowCalculation {
     /// Evaluate with one value per input. Missing inputs, and results that
     /// are not finite (such as a division by zero), give a missing value.
     pub fn eval(&self, values: &[Value]) -> Value {
-        self.expression.expr.eval(values, &[])
+        self.expression.expr.eval(values, &[], None)
     }
 
     /// Evaluate a whole column at once, with one column per input.
     pub(crate) fn eval_columns(&self, inputs: &[Column], len: usize) -> Result<Column> {
-        self.expression.expr.eval_columns(inputs, &[], len)
+        self.expression.expr.eval_columns(inputs, &[], len, None)
     }
 }
 
@@ -1065,7 +1072,7 @@ pub(crate) fn source_summaries(
             })
             .collect::<Result<Vec<_>>>()?;
         for ((_, expr), summary) in calculation.expression.reductions.iter().zip(&mut summaries) {
-            summary.update_column(&expr.eval_columns(&columns, &[], len)?)?;
+            summary.update_column(&expr.eval_columns(&columns, &[], len, None)?)?;
         }
     }
     Ok(summaries
@@ -1113,9 +1120,7 @@ pub fn table_calculation_kind(
         FieldKind::Boolean => Ok(ColumnKind::Boolean),
         FieldKind::Duration => Ok(ColumnKind::Duration),
         FieldKind::Timestamp => Ok(ColumnKind::Datetime),
-        FieldKind::Text => {
-            anyhow::bail!("A calculation must return numbers, booleans, durations or datetimes")
-        }
+        FieldKind::Text => Ok(ColumnKind::Text),
     }
 }
 

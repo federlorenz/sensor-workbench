@@ -297,9 +297,11 @@ impl ColumnControls {
             ui.label("Arithmetic: + - * / % **. Comparisons: == != < <= > >=. Boolean: & | ~.");
             ui.label("Text compares exactly and case-sensitively: col('filter type') == 'PTFE'.");
             ui.label("Math: abs, sqrt, exp, ln, log10, floor, ceil, round, sin, cos, tan.");
-            ui.label("Choice: if(condition, value_if_true, value_if_false). Both values must be numbers, or both true/false. A missing condition gives a missing result.");
+            ui.label("Choice: if(condition, value_if_true, value_if_false). Both values must be of one type, such as numbers or text. A missing condition gives a missing result.");
             ui.label("Blanks: is_missing(x) is true where x is missing, e.g. if(is_missing(x), y, x).");
             ui.label("Durations: days(n), hours(n), minutes(n), seconds(n). timestamp - col('start') is a duration; timestamp + hours(2) a datetime; elapsed / hours(1) a number of hours.");
+            ui.label("Dates: date(x) gives the day as text, such as 2026-01-05; year, month, day, hour, minute and weekday (1 is Monday) give numbers. They read the time as the table shows it.");
+            ui.label("Text: lower(x), upper(x), trim(x), replace(x, '-', ''), extract(x, '[0-9]+'), contains(x, 'a'), and + to join. number(x) reads text as a number; text(x) makes text.");
             ui.label("Table statistics: mean, sum, min, max, count. They use the rows remaining at this step.");
         });
         let valid = matches!(check, Some(Ok(_)));
