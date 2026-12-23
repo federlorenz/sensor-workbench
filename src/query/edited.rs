@@ -1,6 +1,7 @@
 //! Compile edited views into row selections and expressions over the imported shards.
 use super::matching;
 use super::*;
+use crate::linked::{Brought, LinkCounts, Matcher, Times, UNMATCHED};
 use crate::table_view::{ColumnCast, ColumnEdit, ColumnKind, OwnedFilter};
 use anyhow::bail;
 use expression::{Expression, Summary};
@@ -66,6 +67,11 @@ fn kind_after(
             ColumnEdit::Join { table, .. } => {
                 if let Some(joined) = table.columns.iter().find(|joined| joined.name == name) {
                     return Ok(column_kind(joined.kind));
+                }
+            }
+            ColumnEdit::Link { link } => {
+                if let Some(column) = link.columns.iter().find(|column| column.name == name) {
+                    return Ok(column_kind(column.kind));
                 }
             }
             _ => {}
@@ -157,6 +163,13 @@ enum Step {
         table: Arc<Lookup>,
         /// Which of the table's columns this target takes.
         column: usize,
+    },
+    Link {
+        /// The columns brought in: their slots and types.
+        targets: Vec<(usize, FieldKind)>,
+        /// The columns matched by, in the order of the link's pairs.
+        inputs: Vec<(usize, FieldKind)>,
+        link: Box<crate::linked::DatasetLink>,
     },
     Match {
         target: usize,
@@ -278,8 +291,9 @@ impl Plan {
             };
             let name = edit.target();
             let written = match edit {
-                // A join writes the columns it brings in, not its key.
-                ColumnEdit::Join { .. } => edit.added_columns(),
+                // These write the columns they bring in, not those they
+                // match by.
+                ColumnEdit::Join { .. } | ColumnEdit::Link { .. } => edit.added_columns(),
                 _ => vec![name],
             };
             for name in written {
@@ -445,6 +459,32 @@ impl Plan {
                         kind,
                     });
                 }
+                ColumnEdit::Link { link } => {
+                    link.check()?;
+                    let inputs = link
+                        .pairs
+                        .iter()
+                        .map(|pair| resolve(&pair.column))
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut targets = Vec::new();
+                    for column in &link.columns {
+                        let name = column.name.as_str();
+                        ensure!(
+                            !known.contains_key(name),
+                            "The view already has a column {name:?}; bring the linked one in \
+                             under another name"
+                        );
+                        let kind = column_kind(column.kind);
+                        slots.indices.insert(name.into(), slots.indices.len());
+                        known.insert(name.into(), kind);
+                        targets.push((slots.indices[name], kind));
+                    }
+                    steps.push(Step::Link {
+                        targets,
+                        inputs,
+                        link: link.clone(),
+                    });
+                }
                 ColumnEdit::Join { key, table } => {
                     let (key, key_kind) = resolve(key)?;
                     let lookup = Arc::new(Lookup::new(table, key_kind)?);
@@ -583,6 +623,13 @@ impl Plan {
                         *slot = remap[*slot];
                     }
                 }
+                Step::Link {
+                    targets, inputs, ..
+                } => {
+                    for (slot, _) in targets.iter_mut().chain(inputs) {
+                        *slot = remap[*slot];
+                    }
+                }
                 Step::Lookup { target, key, .. } => {
                     *target = remap[*target];
                     *key = remap[*key];
@@ -667,9 +714,15 @@ impl AggregateEdits {
     /// Apply the edits after an aggregation. Rows are shared with the
     /// aggregation cache, so they pass through unchanged when there is
     /// nothing to do, and otherwise only the needed values are copied.
-    pub fn apply(self, rows: Arc<Rows>) -> Result<Arc<Rows>> {
+    pub fn apply(
+        self,
+        rows: Arc<Rows>,
+        workspace: &Path,
+        settings: &TableSettings,
+    ) -> Result<(Arc<Rows>, Vec<LinkCounts>)> {
+        let mut links = Vec::new();
         if self.passthrough {
-            return Ok(rows);
+            return Ok((rows, links));
         }
         let Plan {
             width,
@@ -733,6 +786,30 @@ impl AggregateEdits {
                     column,
                 },
                 Step::Match { .. } => bail!("Match readings before an aggregation"),
+                Step::Link {
+                    targets,
+                    inputs,
+                    link,
+                } => {
+                    let kinds: Vec<_> = inputs.iter().map(|&(_, kind)| kind).collect();
+                    let times = Times::Shown(settings.time_basis);
+                    let mut matcher = Matcher::new(workspace, &link, &kinds, times)?;
+                    let mut found = Vec::with_capacity(output.len());
+                    let mut values = Vec::new();
+                    for row in &output {
+                        values.clear();
+                        values.extend(inputs.iter().map(|&(slot, _)| row[slot].clone()));
+                        found.push(matcher.find(&values)?);
+                    }
+                    let (brought, counts) = matcher.finish()?;
+                    links.push(counts);
+                    for (row, at) in output.iter_mut().zip(found) {
+                        for (&(slot, _), column) in targets.iter().zip(&brought.columns) {
+                            row[slot] = column.get(at as usize).cloned().unwrap_or(Value::Missing);
+                        }
+                    }
+                    continue;
+                }
                 Step::Calculate { target, expression } => {
                     let kinds = expression.slot_kinds();
                     let columns_for = |batch: &[Vec<Value>]| {
@@ -834,7 +911,7 @@ impl AggregateEdits {
             }
             projected.push(fields.iter().map(|&slot| row[slot].clone()).collect());
         }
-        Ok(Arc::new(projected))
+        Ok((Arc::new(projected), links))
     }
 }
 
@@ -869,6 +946,52 @@ enum Transform {
         kind: FieldKind,
         values: HashMap<ShardKey, Arc<Vec<f64>>>,
     },
+    /// Values brought in from another dataset, whose match for each row was
+    /// found when the table was prepared.
+    Linked {
+        target: usize,
+        kind: FieldKind,
+        /// Which of the columns brought in.
+        column: usize,
+        brought: Arc<Brought>,
+        /// Each row's match, by shard and row.
+        found: Arc<HashMap<ShardKey, Vec<u32>>>,
+    },
+}
+
+/// What a transform worked out for a shard's rows beforehand.
+enum Found {
+    Nothing,
+    Window(Arc<Vec<f64>>),
+    Linked(Arc<HashMap<ShardKey, Vec<u32>>>, ShardKey),
+}
+
+impl Found {
+    /// The value `transform` gives the shard's row `physical`.
+    fn value(&self, transform: &Transform, physical: usize, clock: Option<&Clock>) -> Value {
+        match (self, transform) {
+            (Self::Window(values), Transform::Window { kind, .. }) => values
+                .get(physical)
+                .map_or(Value::Missing, |&value| window::value(value, *kind)),
+            (
+                Self::Linked(found, shard),
+                Transform::Linked {
+                    column, brought, ..
+                },
+            ) => {
+                let value = found
+                    .get(shard)
+                    .and_then(|rows| brought.columns[*column].get(*rows.get(physical)? as usize));
+                match (value, clock) {
+                    // Clock times brought in are read on this source's clock.
+                    (Some(value), Some(clock)) if brought.shown => clock.instant(value),
+                    (Some(value), _) => value.clone(),
+                    (None, _) => Value::Missing,
+                }
+            }
+            _ => Value::Missing,
+        }
+    }
 }
 
 /// A joined table, ready to look rows up: its keys read as the view's key
@@ -1060,7 +1183,9 @@ impl Transform {
                 Ok(FieldKind::Record) | Err(_) => FieldKind::Number,
                 Ok(kind) => kind,
             },
-            Self::Window { kind, .. } | Self::Lookup { kind, .. } => *kind,
+            Self::Window { kind, .. } | Self::Lookup { kind, .. } | Self::Linked { kind, .. } => {
+                *kind
+            }
         }
     }
 
@@ -1070,6 +1195,7 @@ impl Transform {
             | Self::Cast { target, .. }
             | Self::Calculate { target, .. }
             | Self::Window { target, .. }
+            | Self::Linked { target, .. }
             | Self::Lookup { target, .. } => *target,
         }
     }
@@ -1092,7 +1218,7 @@ impl Transform {
             }
             Self::Calculate { expression, .. } => expression.slots(needed),
             // Worked out already: it reads nothing more.
-            Self::Window { .. } => {}
+            Self::Window { .. } | Self::Linked { .. } => {}
             Self::Lookup { key, .. } => {
                 needed.insert(*key);
             }
@@ -1136,7 +1262,7 @@ impl Transform {
                 };
             }
             // Read by row position instead: see `Evaluation::for_each`.
-            Self::Window { .. } => {}
+            Self::Window { .. } | Self::Linked { .. } => {}
             Self::Lookup {
                 target,
                 key,
@@ -1273,8 +1399,8 @@ fn cast_value(to: &ColumnCast, value: &Value, clock: Option<&Clock>) -> Value {
 struct SourceContext {
     kinds: Vec<FieldKind>,
     clock: Option<Clock>,
-    /// For each transform, the window values worked out for this shard.
-    windows: Vec<Option<Arc<Vec<f64>>>>,
+    /// For each transform, what was worked out for this shard beforehand.
+    found: Vec<Found>,
 }
 
 struct Evaluation<'a> {
@@ -1304,12 +1430,17 @@ impl Evaluation<'_> {
         let zone = source.time_zone();
         let key = shard_key(source, shard);
         Ok(SourceContext {
-            windows: self
+            found: self
                 .transforms
                 .iter()
                 .map(|transform| match transform {
-                    Transform::Window { values, .. } => values.get(&key).cloned(),
-                    _ => None,
+                    Transform::Window { values, .. } => values
+                        .get(&key)
+                        .map_or(Found::Nothing, |values| Found::Window(Arc::clone(values))),
+                    Transform::Linked { found, .. } => {
+                        Found::Linked(Arc::clone(found), key.clone())
+                    }
+                    _ => Found::Nothing,
                 })
                 .collect(),
             kinds: self.kinds(columns)?,
@@ -1427,14 +1558,11 @@ impl Evaluation<'_> {
                     }
                     columnar::from_values(values.into_iter(), *kind)
                 }
-                Transform::Window { kind, .. } => {
-                    let values = context.windows[applied].as_deref();
+                Transform::Window { kind, .. } | Transform::Linked { kind, .. } => {
+                    let found = &context.found[applied];
                     columnar::from_values(
-                        rows.clone().map(|index| {
-                            values
-                                .and_then(|values| values.get(selection.offset(index)))
-                                .map_or(Value::Missing, |&value| window::value(value, *kind))
-                        }),
+                        rows.clone()
+                            .map(|index| found.value(transform, selection.offset(index), clock)),
                         *kind,
                     )
                 }
@@ -1573,11 +1701,11 @@ impl Evaluation<'_> {
                         row[slot] = binding.value(physical - start)?;
                     }
                     for (index, transform) in self.transforms.iter().enumerate() {
-                        if let Transform::Window { target, kind, .. } = transform {
-                            row[*target] = context.windows[index]
-                                .as_deref()
-                                .and_then(|values| values.get(physical))
-                                .map_or(Value::Missing, |&value| window::value(value, *kind));
+                        if let Transform::Window { target, .. } | Transform::Linked { target, .. } =
+                            transform
+                        {
+                            let clock = context.clock.as_ref();
+                            row[*target] = context.found[index].value(transform, physical, clock);
                         } else {
                             transform.apply(&mut row, context.clock.as_ref());
                         }
@@ -1601,6 +1729,8 @@ pub(super) struct EditedTable {
     width: usize,
     transforms: Vec<Transform>,
     fields: Vec<usize>,
+    /// How each link's rows matched, in the order of the steps.
+    links: Vec<LinkCounts>,
 }
 
 impl EditedTable {
@@ -1655,6 +1785,7 @@ impl EditedTable {
             width: plan.width,
             fields: plan.fields,
             transforms: Vec::new(),
+            links: Vec::new(),
         };
         let mut steps = plan.steps.into_iter();
         let initial: Vec<_> = borrow_filters(settings)
@@ -1912,6 +2043,58 @@ impl EditedTable {
                         scalars,
                     });
                 }
+                Step::Link {
+                    targets,
+                    inputs,
+                    link,
+                } => {
+                    let begin = Instant::now();
+                    let kinds: Vec<_> = inputs.iter().map(|&(_, kind)| kind).collect();
+                    let mut matcher = Matcher::new(workspace, &link, &kinds, Times::Instants)?;
+                    let mut evaluation =
+                        table.evaluation(inputs.iter().map(|&(slot, _)| slot).collect());
+                    evaluation.shown = matcher.shown();
+                    let mut found = HashMap::new();
+                    let mut values = Vec::new();
+                    for block in &blocks {
+                        let source = &revision.sources[block.source];
+                        let shard = &source.shards[block.shard];
+                        let mut rows = vec![UNMATCHED; shard.rows];
+                        evaluation.for_each(
+                            ShardRead {
+                                workspace,
+                                columns,
+                                source,
+                                shard,
+                                selection: &block.selection,
+                            },
+                            0..block.selection.len(shard),
+                            None,
+                            |physical, row| {
+                                values.clear();
+                                values.extend(inputs.iter().map(|&(slot, _)| row[slot].clone()));
+                                rows[physical] = matcher.find(&values)?;
+                                Ok(())
+                            },
+                        )?;
+                        found.insert(shard_key(source, shard), rows);
+                    }
+                    let (brought, counts) = matcher.finish()?;
+                    table.links.push(counts);
+                    let (brought, found) = (Arc::new(brought), Arc::new(found));
+                    for (column, (target, kind)) in targets.into_iter().enumerate() {
+                        table.transforms.push(Transform::Linked {
+                            target,
+                            kind,
+                            column,
+                            brought: Arc::clone(&brought),
+                            found: Arc::clone(&found),
+                        });
+                    }
+                    if profile {
+                        eprintln!("Table link: {:.3}s", begin.elapsed().as_secs_f64());
+                    }
+                }
                 Step::Match {
                     target,
                     column,
@@ -2147,6 +2330,11 @@ impl EditedTable {
             None
         };
         Ok((table, blocks, order, count))
+    }
+
+    /// How each link's rows matched.
+    pub(super) fn links(&self) -> &[LinkCounts] {
+        &self.links
     }
 
     pub fn values(

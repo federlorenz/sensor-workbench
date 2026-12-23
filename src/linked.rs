@@ -1,0 +1,1293 @@
+//! Links between datasets: columns brought into a view from another
+//! dataset, or from a view saved in it, by a rule over any columns the user
+//! chooses. A link's step keeps the rule, never a copy of the data: the
+//! other dataset is read, and every row matched again, whenever the table is
+//! prepared.
+//!
+//! A row is expected to match one row of the other dataset. Where one
+//! matches several, the link does not apply until it says what to do with
+//! them ([`Several`]), and it stops again if several newly appear.
+use crate::{
+    dataset::{FieldKind, Value},
+    project,
+    query::{display_view_value, view_columns, ViewIndex},
+    records::check_cancelled,
+    table_view::{ColumnEdit, ColumnKind, TableLayout, TableSettings, TimeBasis},
+};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
+
+/// The most rows a linked dataset or view may have: the columns a link reads
+/// are held in memory.
+pub const MAX_ROWS: usize = 5_000_000;
+const EXAMPLES: usize = 5;
+
+/// A link to another dataset, as a view's step keeps it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DatasetLink {
+    /// The other dataset's file: relative to this dataset's folder, with
+    /// `/` between folders, or absolute when they share none.
+    pub dataset: String,
+    /// The view saved in it whose table is linked; its whole table if none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    /// What a row of the other dataset must meet, all of them, to match.
+    pub pairs: Vec<LinkPair>,
+    /// The columns brought in.
+    pub columns: Vec<LinkColumn>,
+    #[serde(default)]
+    pub several: Several,
+}
+
+/// One condition of a link, between a column of the view and one of the
+/// other dataset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LinkPair {
+    /// The view's column.
+    pub column: String,
+    /// The other dataset's.
+    pub other: String,
+    #[serde(default)]
+    pub rule: LinkRule,
+    /// For rules other than equal, how far apart the two may be: in
+    /// milliseconds for datetimes and durations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkRule {
+    #[default]
+    Equal,
+    /// The other dataset's value is at or before the row's.
+    AtOrBefore,
+    /// The other dataset's value is at or after the row's.
+    AtOrAfter,
+    /// Of the rows that meet the other conditions, those nearest to the
+    /// row's value.
+    Nearest,
+}
+
+impl LinkRule {
+    pub const ALL: [Self; 4] = [
+        Self::Equal,
+        Self::AtOrBefore,
+        Self::AtOrAfter,
+        Self::Nearest,
+    ];
+
+    /// Said of the other dataset's column, before the view's.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Equal => "equals",
+            Self::AtOrBefore => "is at or before",
+            Self::AtOrAfter => "is at or after",
+            Self::Nearest => "is nearest to",
+        }
+    }
+}
+
+/// A column a link brings in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkColumn {
+    /// Its name in the other dataset.
+    pub column: String,
+    /// Its name in the view.
+    pub name: String,
+    /// The type of the values brought in.
+    pub kind: ColumnKind,
+    /// How several matches make one value, with [`Several::Summarise`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<LinkSummary>,
+}
+
+/// What a link does with a row that matches several.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Several {
+    /// Nothing: the link does not apply while any row does.
+    #[default]
+    Stop,
+    /// Take the match with the lowest value of one of its columns.
+    First { by: String },
+    /// Take the match with the highest.
+    Last { by: String },
+    /// Work each column out from all the matches.
+    Summarise,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkSummary {
+    /// How many matches have a value.
+    Count,
+    #[default]
+    Mean,
+    Median,
+    Min,
+    Max,
+    Sum,
+    /// The different values, in order, with commas between.
+    List,
+}
+
+impl LinkSummary {
+    pub const ALL: [Self; 7] = [
+        Self::Count,
+        Self::Mean,
+        Self::Median,
+        Self::Min,
+        Self::Max,
+        Self::Sum,
+        Self::List,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Count => "Count",
+            Self::Mean => "Mean",
+            Self::Median => "Median",
+            Self::Min => "Minimum",
+            Self::Max => "Maximum",
+            Self::Sum => "Sum",
+            Self::List => "List of values",
+        }
+    }
+
+    /// The summaries a column of `kind` can have.
+    pub fn for_kind(kind: FieldKind) -> impl Iterator<Item = Self> {
+        Self::ALL
+            .into_iter()
+            .filter(move |summary| brought_kind(kind, Some(*summary)).is_ok())
+    }
+}
+
+/// The type of the values a link brings from a column of `kind`.
+pub fn brought_kind(kind: FieldKind, summary: Option<LinkSummary>) -> Result<ColumnKind> {
+    let own = match kind {
+        FieldKind::Text => ColumnKind::Text,
+        FieldKind::Number | FieldKind::Record => ColumnKind::Number,
+        FieldKind::Boolean => ColumnKind::Boolean,
+        FieldKind::Duration => ColumnKind::Duration,
+        FieldKind::Timestamp => ColumnKind::Datetime,
+    };
+    Ok(match (summary, own) {
+        (None, _) => own,
+        (Some(LinkSummary::Count), _) => ColumnKind::Number,
+        (Some(LinkSummary::List), _) => ColumnKind::Text,
+        (Some(_), ColumnKind::Number | ColumnKind::Duration)
+        | (Some(LinkSummary::Min | LinkSummary::Max), ColumnKind::Datetime) => own,
+        (Some(summary), _) => bail!("{} needs a column of numbers or durations", summary.label()),
+    })
+}
+
+impl DatasetLink {
+    /// The other dataset's name, for people: its file's, without folder or
+    /// extension, and the view's.
+    pub fn source_name(&self) -> String {
+        let file = self.dataset.rsplit(['/', '\\']).next().unwrap_or_default();
+        let name = file.strip_suffix(".swb").unwrap_or(file);
+        match &self.view {
+            Some(view) => format!("{name} ({view})"),
+            None => name.to_owned(),
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        let what = match self.columns.as_slice() {
+            [column] => column.name.clone(),
+            columns => format!("{} columns", columns.len()),
+        };
+        let by: Vec<_> = self.pairs.iter().map(|pair| pair.column.as_str()).collect();
+        format!(
+            "Link {what} from {} by {}",
+            self.source_name(),
+            by.join(", ")
+        )
+    }
+
+    /// Check what can be without reading the other dataset.
+    pub(crate) fn check(&self) -> Result<()> {
+        ensure!(!self.dataset.trim().is_empty(), "Choose a dataset to link");
+        ensure!(!self.pairs.is_empty(), "Choose the columns to match");
+        for pair in &self.pairs {
+            ensure!(
+                !pair.column.is_empty() && !pair.other.is_empty(),
+                "Choose both columns of each pair to match"
+            );
+            if let Some(within) = pair.within {
+                ensure!(
+                    pair.rule != LinkRule::Equal,
+                    "Columns matched as equal have no distance"
+                );
+                ensure!(
+                    within.is_finite() && within >= 0.0,
+                    "Enter how far apart the values may be, zero or more"
+                );
+            }
+        }
+        ensure!(
+            self.pairs
+                .iter()
+                .filter(|pair| pair.rule == LinkRule::Nearest)
+                .count()
+                <= 1,
+            "Only one pair of columns can be matched as nearest"
+        );
+        ensure!(
+            !self.columns.is_empty(),
+            "Choose at least one column to bring in"
+        );
+        let mut names = BTreeSet::new();
+        for column in &self.columns {
+            ensure!(
+                names.insert(&column.name),
+                "Two columns brought in are named {:?}",
+                column.name
+            );
+            ensure!(
+                column.summary.is_some() == (self.several == Several::Summarise),
+                "Choose a summary for each column when several matches are summarised, and only \
+                 then"
+            );
+        }
+        if let Several::First { by } | Several::Last { by } = &self.several {
+            ensure!(
+                !by.is_empty(),
+                "Choose the column that decides which match to take"
+            );
+        }
+        Ok(())
+    }
+
+    /// The other dataset's columns the link reads.
+    fn fields(&self) -> Vec<String> {
+        let by = match &self.several {
+            Several::First { by } | Several::Last { by } => Some(by),
+            Several::Stop | Several::Summarise => None,
+        };
+        self.pairs
+            .iter()
+            .map(|pair| &pair.other)
+            .chain(self.columns.iter().map(|column| &column.column))
+            .chain(by)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+}
+
+// Where the other dataset is.
+
+/// How a link in the dataset of `workspace` names the dataset file `path`:
+/// from its own folder if it is saved near it, so that the two can move
+/// together.
+pub fn reference(workspace: &Path, path: &Path) -> Result<String> {
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("Could not find {}", path.display()))?;
+    ensure!(
+        project::is_project_path(&path),
+        "Choose a saved dataset, a .swb file"
+    );
+    Ok(folder_of(project::dataset_file(workspace).as_deref())
+        .and_then(|folder| relative(&folder, &path))
+        .unwrap_or_else(|| path.to_string_lossy().into_owned()))
+}
+
+/// The file a link in the dataset of `workspace` names.
+pub fn resolve(workspace: &Path, dataset: &str) -> Result<PathBuf> {
+    let named = Path::new(dataset);
+    let path = if named.is_absolute() {
+        named.to_owned()
+    } else {
+        folder_of(project::dataset_file(workspace).as_deref())
+            .with_context(|| {
+                format!(
+                    "Save this dataset first: the linked dataset {dataset} is found from its folder"
+                )
+            })?
+            .join(named)
+    };
+    ensure!(
+        path.is_file(),
+        "Could not find the linked dataset {}. Put it back there, or link it again from where it \
+         is now",
+        path.display()
+    );
+    Ok(path.canonicalize()?)
+}
+
+/// `dataset` as a dataset saved as `to` names it, when the one saved as
+/// `from`, or not saved yet, did; None if it stays as it is.
+pub(crate) fn moved(dataset: &str, from: Option<&Path>, to: &Path) -> Option<String> {
+    let named = Path::new(dataset);
+    let path = if named.is_absolute() {
+        named.to_owned()
+    } else {
+        folder_of(from)?.join(named)
+    };
+    // One that is not there now is left as it was written.
+    let path = path.canonicalize().ok()?;
+    let to = to.parent().filter(|folder| !folder.as_os_str().is_empty());
+    let folder = to.unwrap_or(Path::new(".")).canonicalize().ok()?;
+    let renamed = relative(&folder, &path).unwrap_or_else(|| path.to_string_lossy().into_owned());
+    (renamed != dataset).then_some(renamed)
+}
+
+fn folder_of(file: Option<&Path>) -> Option<PathBuf> {
+    file?.parent().map(Path::to_owned)
+}
+
+/// `path` from `folder`, if they share more than the root of a disk.
+fn relative(folder: &Path, path: &Path) -> Option<String> {
+    let from: Vec<_> = folder.components().collect();
+    let to: Vec<_> = path.components().collect();
+    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let named = |component: &&Component| matches!(component, Component::Normal(_));
+    if from != to[..to.len() - 1] && !from[..shared].iter().any(|part| named(&part)) {
+        return None;
+    }
+    let mut parts = vec!["..".to_owned(); from.len() - shared];
+    for part in &to[shared..] {
+        parts.push(part.as_os_str().to_str()?.to_owned());
+    }
+    Some(parts.join("/"))
+}
+
+// Noticing changes.
+
+/// A dataset file as it was when read, to tell when it has changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    path: PathBuf,
+    bytes: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Result<Self> {
+        let file = std::fs::metadata(path)
+            .with_context(|| format!("Could not read the linked dataset {}", path.display()))?;
+        Ok(Self {
+            path: path.to_owned(),
+            bytes: file.len(),
+            modified: file.modified().ok(),
+        })
+    }
+
+    pub fn is_current(&self) -> bool {
+        Self::of(&self.path).is_ok_and(|now| now == *self)
+    }
+}
+
+/// The linked datasets of a document as last seen, to notice when one is
+/// saved, replaced, moved away or put back.
+#[derive(Default)]
+pub struct Watch {
+    workspace: PathBuf,
+    seen: BTreeMap<String, Option<Stamp>>,
+}
+
+impl Watch {
+    /// Look at the files again. Returns whether any changed since the last
+    /// look; one linked since then has not.
+    pub fn changed(&mut self, document: &crate::model::Document) -> bool {
+        if self.workspace != document.workspace {
+            self.seen.clear();
+            self.workspace.clone_from(&document.workspace);
+        }
+        let now: BTreeMap<String, Option<Stamp>> = document
+            .linked_datasets()
+            .into_iter()
+            .map(|dataset| {
+                let stamp = resolve(&document.workspace, dataset).and_then(|path| Stamp::of(&path));
+                (dataset.to_owned(), stamp.ok())
+            })
+            .collect();
+        let changed = now
+            .iter()
+            .any(|(dataset, stamp)| self.seen.get(dataset).is_some_and(|seen| seen != stamp));
+        self.seen = now;
+        changed
+    }
+}
+
+thread_local! {
+    /// The datasets read by the work [`tracked`] on this thread, for each
+    /// level of it.
+    static READ: RefCell<Vec<Vec<Stamp>>> = const { RefCell::new(Vec::new()) };
+    /// The datasets and views being read, to stop links that lead back.
+    static READING: RefCell<Vec<(PathBuf, Option<String>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Do `work`, and say which linked datasets it read, itself or from what it
+/// reused.
+pub(crate) fn tracked<T>(work: impl FnOnce() -> Result<T>) -> Result<(T, Vec<Stamp>)> {
+    READ.with_borrow_mut(|levels| levels.push(Vec::new()));
+    let result = work();
+    let read = READ.with_borrow_mut(|levels| levels.pop().unwrap_or_default());
+    note(&read);
+    Ok((result?, read))
+}
+
+/// Count linked datasets as read by the work being tracked.
+pub(crate) fn note(stamps: &[Stamp]) {
+    READ.with_borrow_mut(|levels| {
+        if let Some(level) = levels.last_mut() {
+            for stamp in stamps {
+                if !level.contains(stamp) {
+                    level.push(stamp.clone());
+                }
+            }
+        }
+    });
+}
+
+// Reading the other dataset.
+
+/// How a link compares datetimes. Before an aggregation, both datasets' are
+/// instants, whatever clock each is shown on. After one, rows mix sources
+/// and have only the clock times shown, so those are compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Times {
+    Instants,
+    Shown(TimeBasis),
+}
+
+/// The columns a link reads from the other dataset.
+struct LinkedRows {
+    kinds: BTreeMap<String, (usize, FieldKind)>,
+    /// By column, then row.
+    values: Vec<Vec<Value>>,
+    rows: usize,
+    /// Whether datetimes are clock times rather than instants.
+    shown: bool,
+}
+
+struct Kept {
+    stamp: Stamp,
+    view: Option<String>,
+    fields: Vec<String>,
+    times: Times,
+    /// The datasets it links to in turn.
+    read: Vec<Stamp>,
+    rows: Arc<LinkedRows>,
+}
+
+/// The tables read last, most recent first, for a table and its plot to
+/// share.
+static RECENT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+const KEPT_TABLES: usize = 4;
+const KEPT_CELLS: usize = 8_000_000;
+
+/// Forget the tables kept, such as when another dataset opens.
+pub fn forget_cached() {
+    if let Ok(mut recent) = RECENT.lock() {
+        recent.clear();
+    }
+}
+
+fn load(workspace: &Path, link: &DatasetLink, times: Times) -> Result<Arc<LinkedRows>> {
+    let path = resolve(workspace, &link.dataset)?;
+    let stamp = Stamp::of(&path)?;
+    let fields = link.fields();
+    if let Ok(mut recent) = RECENT.lock() {
+        let found = recent.iter().position(|kept| {
+            kept.stamp == stamp
+                && kept.view == link.view
+                && kept.fields == fields
+                && kept.times == times
+                && kept.read.iter().all(Stamp::is_current)
+        });
+        if let Some(found) = found {
+            let kept = recent.remove(found);
+            note(std::slice::from_ref(&kept.stamp));
+            note(&kept.read);
+            let rows = Arc::clone(&kept.rows);
+            recent.insert(0, kept);
+            return Ok(rows);
+        }
+    }
+    let place = (path.clone(), link.view.clone());
+    ensure!(
+        !READING.with_borrow(|reading| reading.contains(&place)),
+        "The links lead back to {}, which cannot be worked out",
+        link.source_name()
+    );
+    READING.with_borrow_mut(|reading| reading.push(place));
+    let read = tracked(|| read(&path, link, &fields, times));
+    READING.with_borrow_mut(|reading| reading.pop());
+    let (rows, read) =
+        read.with_context(|| format!("Could not read the linked dataset {}", link.source_name()))?;
+    note(std::slice::from_ref(&stamp));
+    let rows = Arc::new(rows);
+    if rows.rows * fields.len() <= KEPT_CELLS {
+        if let Ok(mut recent) = RECENT.lock() {
+            recent.retain(|kept| kept.stamp.path != stamp.path || kept.stamp == stamp);
+            recent.insert(
+                0,
+                Kept {
+                    stamp,
+                    view: link.view.clone(),
+                    fields,
+                    times,
+                    read,
+                    rows: Arc::clone(&rows),
+                },
+            );
+            let mut cells = 0;
+            let keep = recent
+                .iter()
+                .take(KEPT_TABLES)
+                .take_while(|kept| {
+                    cells += kept.rows.rows * kept.fields.len();
+                    cells <= KEPT_CELLS
+                })
+                .count();
+            recent.truncate(keep.max(1));
+        }
+    }
+    Ok(rows)
+}
+
+/// The table of a dataset, or of a view saved in it.
+fn table_settings(document: &crate::model::Document, view: Option<&str>) -> Result<TableSettings> {
+    match view {
+        None => Ok(TableSettings {
+            layout: TableLayout::Full,
+            ..TableSettings::default()
+        }),
+        Some(name) => document
+            .table_view_named(name)
+            .with_context(|| format!("It has no saved table view named {name:?}"))?
+            .settings(),
+    }
+}
+
+fn read(path: &Path, link: &DatasetLink, fields: &[String], times: Times) -> Result<LinkedRows> {
+    let (document, revision, _workspace) = project::open(path)?;
+    let mut settings = table_settings(&document, link.view.as_deref())?;
+    if link.view.is_none() {
+        settings.time_basis = match times {
+            Times::Instants => TimeBasis::Utc,
+            Times::Shown(basis) => basis,
+        };
+    }
+    let available = view_columns(&revision, &settings).available;
+    for field in fields {
+        ensure!(available.contains(field), "It has no column {field:?}");
+    }
+    settings.fields = Some(fields.to_vec());
+    settings.sort = None;
+    let index = ViewIndex::new(&document.workspace, &revision, &settings)?;
+    ensure!(
+        index.row_count() <= MAX_ROWS,
+        "It has {} rows; up to {MAX_ROWS} can be linked. Save a view of it with fewer, such as \
+         filtered or aggregated, and link that",
+        index.row_count()
+    );
+    let shown = times != Times::Instants || settings.is_aggregated();
+    // Datetimes a view shows on each source's clock become instants, except
+    // the column that is always in UTC.
+    let on_clock: Vec<usize> = (0..fields.len())
+        .filter(|&column| {
+            !shown
+                && settings.time_basis == TimeBasis::SourceLocal
+                && index.field_kinds()[column] == FieldKind::Timestamp
+                && fields[column] != "timestamp_utc"
+        })
+        .collect();
+    let mut values = vec![Vec::with_capacity(index.row_count()); fields.len()];
+    index.for_each_batch(&document.workspace, &revision, |source, rows| {
+        let zone = source.map(crate::model::Source::time_zone);
+        for mut row in rows {
+            for &column in &on_clock {
+                if let (Some(zone), Value::Timestamp(wall)) = (zone, &row[column]) {
+                    row[column] = zone
+                        .exact_utc_from_wall(*wall)
+                        .map_or(Value::Missing, Value::Timestamp);
+                }
+            }
+            for (column, value) in values.iter_mut().zip(row) {
+                column.push(value);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(LinkedRows {
+        kinds: fields
+            .iter()
+            .zip(index.field_kinds())
+            .enumerate()
+            .map(|(column, (field, &kind))| (field.clone(), (column, kind)))
+            .collect(),
+        values,
+        rows: index.row_count(),
+        shown,
+    })
+}
+
+/// What a dataset offers to link to: its saved table views, and the columns
+/// of its table or of one of them.
+#[derive(Debug)]
+pub struct Linkable {
+    pub views: Vec<String>,
+    pub columns: Vec<(String, FieldKind)>,
+}
+
+pub fn linkable(path: &Path, view: Option<&str>) -> Result<Linkable> {
+    let (document, revision, _workspace) = project::open(path)?;
+    let settings = table_settings(&document, view)?;
+    let available = view_columns(&revision, &settings).available;
+    let kinds = crate::query::table_field_kinds(&revision, &settings, &available)?;
+    Ok(Linkable {
+        views: document
+            .saved_table_names()
+            .filter(|name| document.table_view_named(name).is_some())
+            .map(str::to_owned)
+            .collect(),
+        columns: available.into_iter().zip(kinds).collect(),
+    })
+}
+
+// Matching.
+
+/// How a link's rows matched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkCounts {
+    /// The other dataset, as [`DatasetLink::source_name`] names it, and how
+    /// many rows it has.
+    pub source: String,
+    pub other_rows: usize,
+    /// The view's rows at the link's step: with a match, with none, and
+    /// with several that nothing decides between.
+    pub rows: usize,
+    pub matched: usize,
+    pub unmatched: usize,
+    pub several: usize,
+    /// A few of the values, different ones, without a match and with
+    /// several.
+    pub unmatched_examples: Vec<String>,
+    pub several_examples: Vec<String>,
+}
+
+/// Why a link does not apply: some rows match several.
+#[derive(Debug)]
+pub struct SeveralMatches {
+    pub counts: LinkCounts,
+    /// The column that was to decide, but is the same or blank in several.
+    by: Option<String>,
+}
+
+impl fmt::Display for SeveralMatches {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let counts = &self.counts;
+        write!(
+            f,
+            "{} of {} rows match several rows of {}, such as {}. ",
+            counts.several,
+            counts.rows,
+            counts.source,
+            counts.several_examples.join("; ")
+        )?;
+        match &self.by {
+            Some(by) => write!(
+                f,
+                "{by} does not decide between them, as it is blank or the same. Choose another \
+                 column, or summarise the matches"
+            ),
+            None => write!(
+                f,
+                "Match by another column too, or choose what to do if several match"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SeveralMatches {}
+
+/// How two columns are compared.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compared {
+    /// Without the spaces around it.
+    Text,
+    /// By value; text is read as a number, so `07` matches 7.
+    Number,
+    Boolean,
+    Timestamp,
+    Duration,
+}
+
+impl Compared {
+    fn of(pair: &LinkPair, here: FieldKind, there: FieldKind) -> Result<Self> {
+        use FieldKind::*;
+        let compared = match (here, there) {
+            (Text, Text) => Self::Text,
+            (Text | Number | Record, Text | Number | Record) => Self::Number,
+            (Boolean, Boolean) => Self::Boolean,
+            (Timestamp, Timestamp) => Self::Timestamp,
+            (Duration, Duration) => Self::Duration,
+            _ => bail!(
+                "{:?} and the linked dataset's {:?} hold different types of values; cast one of \
+                 them first",
+                pair.column,
+                pair.other
+            ),
+        };
+        ensure!(
+            pair.rule == LinkRule::Equal || !matches!(compared, Self::Text | Self::Boolean),
+            "Match {:?} as equal: only numbers, durations and datetimes can be before, after or \
+             nearest",
+            pair.column
+        );
+        Ok(compared)
+    }
+
+    fn read(self, value: &Value) -> Option<Value> {
+        match (self, value) {
+            (_, Value::Missing) => None,
+            (Self::Text, Value::Text(text)) => {
+                let text = text.trim();
+                (!text.is_empty()).then(|| Value::Text(text.to_owned()))
+            }
+            (Self::Number, value) => {
+                let number = match value {
+                    Value::Number(number) => *number,
+                    Value::Record(number) => *number as f64,
+                    Value::Text(text) => text.trim().parse().ok()?,
+                    _ => return None,
+                };
+                // Zero and minus zero are the same number.
+                number.is_finite().then_some(Value::Number(number + 0.0))
+            }
+            (_, value) => Some(value.clone()),
+        }
+    }
+
+    fn number(self, value: &Value) -> Option<f64> {
+        amount(&self.read(value)?)
+    }
+}
+
+/// A number, or milliseconds, which a float holds exactly.
+fn amount(value: &Value) -> Option<f64> {
+    match *value {
+        Value::Number(number) => Some(number),
+        Value::Record(number) | Value::Timestamp(number) | Value::Duration(number) => {
+            Some(number as f64)
+        }
+        _ => None,
+    }
+}
+
+/// `amount`'s value again, as the type `kind`.
+fn from_amount(amount: f64, kind: ColumnKind) -> Value {
+    match kind {
+        ColumnKind::Duration => Value::Duration(amount.round() as i64),
+        ColumnKind::Datetime => Value::Timestamp(amount.round() as i64),
+        _ => Value::Number(amount),
+    }
+}
+
+/// A pair compared by order, with the other dataset's values, by row: NaN
+/// for a blank.
+struct Ordered {
+    input: usize,
+    compared: Compared,
+    rule: LinkRule,
+    within: f64,
+    values: Vec<f64>,
+}
+
+impl Ordered {
+    fn distance(&self, row: u32, at: f64) -> f64 {
+        (self.values[row as usize] - at).abs()
+    }
+
+    /// Whether a row meets the condition; for nearest, whether it may.
+    fn meets(&self, row: u32, at: f64) -> bool {
+        let value = self.values[row as usize];
+        self.distance(row, at) <= self.within
+            && match self.rule {
+                LinkRule::AtOrBefore => value <= at,
+                LinkRule::AtOrAfter => value >= at,
+                LinkRule::Equal | LinkRule::Nearest => true,
+            }
+    }
+
+    /// The candidates in `rows`, which are in the order of this pair's
+    /// values: a stretch of them, or two for values equally near on each
+    /// side.
+    fn stretch(&self, rows: &[u32], at: f64) -> [std::ops::Range<usize>; 2] {
+        let value = |row: &u32| self.values[*row as usize];
+        let before = rows.partition_point(|row| value(row) < at);
+        let none = 0..0;
+        match self.rule {
+            LinkRule::AtOrBefore => {
+                let end = rows.partition_point(|row| value(row) <= at);
+                let start = rows.partition_point(|row| at - value(row) > self.within);
+                [start..end.max(start), none]
+            }
+            LinkRule::AtOrAfter => {
+                let end = rows.partition_point(|row| value(row) - at <= self.within);
+                [before..end.max(before), none]
+            }
+            LinkRule::Equal | LinkRule::Nearest => {
+                let low = before.checked_sub(1).map(|index| value(&rows[index]));
+                let high = rows.get(before).map(value);
+                let below = low.map_or(f64::INFINITY, |low| at - low);
+                let above = high.map_or(f64::INFINITY, |high| high - at);
+                let nearest = below.min(above);
+                if nearest > self.within || nearest.is_infinite() {
+                    return [none.clone(), none];
+                }
+                let lower = low
+                    .filter(|_| below == nearest)
+                    .map_or(none.clone(), |low| {
+                        rows.partition_point(|row| value(row) < low)..before
+                    });
+                let upper = high.filter(|_| above == nearest).map_or(none, |high| {
+                    before..rows.partition_point(|row| value(row) <= high)
+                });
+                [lower, upper]
+            }
+        }
+    }
+}
+
+/// The values a link brings in, by column and then by match: the numbers
+/// [`Matcher::find`] gives.
+pub(crate) struct Brought {
+    pub(crate) columns: Vec<Vec<Value>>,
+    /// Whether datetimes are clock times rather than instants.
+    pub(crate) shown: bool,
+}
+
+/// No match, among the numbers [`Matcher::find`] gives.
+pub(crate) const UNMATCHED: u32 = u32::MAX;
+
+/// Matches rows with the other dataset's, one at a time.
+pub(crate) struct Matcher {
+    rows: Arc<LinkedRows>,
+    /// The pairs compared as equal: which of the inputs, and how.
+    equal: Vec<(usize, Compared)>,
+    /// The others. The first gives the order of each group's rows.
+    ordered: Vec<Ordered>,
+    /// The other dataset's rows by the values of the equal pairs.
+    groups: BTreeMap<Vec<Value>, Vec<u32>>,
+    decide: Decide,
+    /// For each column summarised: its place, its summary and result type.
+    summaries: Vec<(usize, LinkSummary, ColumnKind)>,
+    /// What was found for the last inputs, which often repeat.
+    last: Option<(Vec<Value>, Found)>,
+    /// With only equal pairs, the summary of each group.
+    known: BTreeMap<Vec<Value>, u32>,
+    brought: Brought,
+    counts: LinkCounts,
+    by: Option<String>,
+}
+
+enum Decide {
+    Stop,
+    /// The place of the deciding column, and whether the highest is taken.
+    By(usize, bool),
+    Summarise,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Found {
+    None,
+    One(u32),
+    Several,
+}
+
+impl Matcher {
+    /// `inputs` are the types of the view's columns, in the order of the
+    /// link's pairs.
+    pub(crate) fn new(
+        workspace: &Path,
+        link: &DatasetLink,
+        inputs: &[FieldKind],
+        times: Times,
+    ) -> Result<Self> {
+        link.check()?;
+        let rows = load(workspace, link, times)?;
+        let place = |name: &String| rows.kinds[name];
+        let mut equal = Vec::new();
+        let mut other = Vec::new();
+        let mut ordered = Vec::new();
+        for (input, (pair, &here)) in link.pairs.iter().zip(inputs).enumerate() {
+            let (column, there) = place(&pair.other);
+            let compared = Compared::of(pair, here, there)?;
+            if pair.rule == LinkRule::Equal {
+                equal.push((input, compared));
+                other.push(column);
+            } else {
+                ordered.push(Ordered {
+                    input,
+                    compared,
+                    rule: pair.rule,
+                    within: pair.within.unwrap_or(f64::INFINITY),
+                    values: rows.values[column]
+                        .iter()
+                        .map(|value| compared.number(value).unwrap_or(f64::NAN))
+                        .collect(),
+                });
+            }
+        }
+        // Nearest is worked out last, among the rows the others leave.
+        ordered.sort_by_key(|pair| pair.rule == LinkRule::Nearest);
+        let mut groups = BTreeMap::<Vec<Value>, Vec<u32>>::new();
+        for row in 0..rows.rows {
+            if row % 4096 == 0 {
+                check_cancelled()?;
+            }
+            // A row with a blank in a column matched by matches nothing.
+            if ordered.iter().any(|pair| pair.values[row].is_nan()) {
+                continue;
+            }
+            let key = equal
+                .iter()
+                .zip(&other)
+                .map(|((_, compared), &column)| compared.read(&rows.values[column][row]))
+                .collect::<Option<Vec<_>>>();
+            if let Some(key) = key {
+                groups.entry(key).or_default().push(row as u32);
+            }
+        }
+        if let Some(first) = ordered.first() {
+            for group in groups.values_mut() {
+                check_cancelled()?;
+                group.sort_by(|&a, &b| {
+                    first.values[a as usize].total_cmp(&first.values[b as usize])
+                });
+            }
+        }
+        let mut columns = Vec::new();
+        let mut summaries = Vec::new();
+        for column in &link.columns {
+            let (at, kind) = place(&column.column);
+            ensure!(
+                brought_kind(kind, column.summary)? == column.kind,
+                "The type of {:?} has changed in {} since it was linked; link it again",
+                column.column,
+                link.source_name()
+            );
+            if let Some(summary) = column.summary {
+                summaries.push((at, summary, column.kind));
+                columns.push(Vec::new());
+            } else {
+                columns.push(
+                    rows.values[at]
+                        .iter()
+                        .map(|value| match value {
+                            Value::Record(number) => Value::Number(*number as f64),
+                            value => value.clone(),
+                        })
+                        .collect(),
+                );
+            }
+        }
+        let (decide, by) = match &link.several {
+            Several::Stop => (Decide::Stop, None),
+            Several::First { by } => (Decide::By(place(by).0, false), Some(by.clone())),
+            Several::Last { by } => (Decide::By(place(by).0, true), Some(by.clone())),
+            Several::Summarise => (Decide::Summarise, None),
+        };
+        Ok(Self {
+            brought: Brought {
+                columns,
+                shown: rows.shown,
+            },
+            counts: LinkCounts {
+                source: link.source_name(),
+                other_rows: rows.rows,
+                ..LinkCounts::default()
+            },
+            rows,
+            equal,
+            ordered,
+            groups,
+            decide,
+            summaries,
+            last: None,
+            known: BTreeMap::new(),
+            by,
+        })
+    }
+
+    /// Whether the view's datetimes are to be given as shown, not as
+    /// instants.
+    pub(crate) fn shown(&self) -> bool {
+        self.brought.shown
+    }
+
+    /// The match of a row with these values in the columns matched by, or
+    /// [`UNMATCHED`].
+    pub(crate) fn find(&mut self, inputs: &[Value]) -> Result<u32> {
+        let found = match &self.last {
+            Some((last, found)) if last == inputs => *found,
+            _ => {
+                let found = self.look_up(inputs)?;
+                self.last = Some((inputs.to_vec(), found));
+                found
+            }
+        };
+        self.counts.rows += 1;
+        if self.counts.rows.is_multiple_of(1024) {
+            check_cancelled()?;
+        }
+        let (count, examples) = match found {
+            Found::One(at) => {
+                self.counts.matched += 1;
+                return Ok(at);
+            }
+            Found::None => (
+                &mut self.counts.unmatched,
+                &mut self.counts.unmatched_examples,
+            ),
+            Found::Several => (&mut self.counts.several, &mut self.counts.several_examples),
+        };
+        *count += 1;
+        if examples.len() < EXAMPLES {
+            let text = inputs
+                .iter()
+                .map(|value| match value {
+                    Value::Missing => "(blank)".to_owned(),
+                    value => display_view_value(value.clone()),
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !examples.contains(&text) {
+                examples.push(text);
+            }
+        }
+        Ok(UNMATCHED)
+    }
+
+    fn look_up(&mut self, inputs: &[Value]) -> Result<Found> {
+        let key = self
+            .equal
+            .iter()
+            .map(|(input, compared)| compared.read(&inputs[*input]))
+            .collect::<Option<Vec<_>>>();
+        let Some(key) = key else {
+            return Ok(Found::None);
+        };
+        if let Some(&at) = self.known.get(&key) {
+            return Ok(Found::One(at));
+        }
+        let Some(group) = self.groups.get(&key) else {
+            return Ok(Found::None);
+        };
+        let candidates = match self.candidates(group, inputs) {
+            None => return Ok(Found::None),
+            Some(candidates) => candidates,
+        };
+        match (&self.decide, candidates.as_ref()) {
+            (_, []) => Ok(Found::None),
+            (Decide::Summarise, rows) => {
+                let values = self
+                    .summaries
+                    .iter()
+                    .map(|&(column, summary, kind)| {
+                        let values = &self.rows.values[column];
+                        summarise(rows.iter().map(|&row| &values[row as usize]), summary, kind)
+                    })
+                    .collect::<Vec<_>>();
+                let at = u32::try_from(self.brought.columns[0].len())
+                    .ok()
+                    .filter(|&at| at != UNMATCHED)
+                    .context("Too many different matches to summarise")?;
+                for (column, value) in self.brought.columns.iter_mut().zip(values) {
+                    column.push(value);
+                }
+                if self.ordered.is_empty() {
+                    self.known.insert(key, at);
+                }
+                Ok(Found::One(at))
+            }
+            (_, [row]) => Ok(Found::One(*row)),
+            (Decide::Stop, _) => Ok(Found::Several),
+            (Decide::By(column, highest), rows) => {
+                let values = &self.rows.values[*column];
+                let mut best: Option<(u32, &Value)> = None;
+                let mut tied = false;
+                for &row in rows {
+                    let value = &values[row as usize];
+                    if matches!(value, Value::Missing) {
+                        continue;
+                    }
+                    let order = best.map(|(_, best)| {
+                        let order = value.cmp(best);
+                        if *highest {
+                            order.reverse()
+                        } else {
+                            order
+                        }
+                    });
+                    match order {
+                        None | Some(std::cmp::Ordering::Less) => {
+                            best = Some((row, value));
+                            tied = false;
+                        }
+                        Some(std::cmp::Ordering::Equal) => tied = true,
+                        Some(std::cmp::Ordering::Greater) => {}
+                    }
+                }
+                Ok(match best {
+                    Some((row, _)) if !tied => Found::One(row),
+                    _ => Found::Several,
+                })
+            }
+        }
+    }
+
+    /// The rows of `group` that meet the ordered pairs; None if the inputs
+    /// have a blank.
+    fn candidates<'a>(
+        &self,
+        group: &'a [u32],
+        inputs: &[Value],
+    ) -> Option<std::borrow::Cow<'a, [u32]>> {
+        let Some((first, others)) = self.ordered.split_first() else {
+            return Some(group.into());
+        };
+        let at = first.compared.number(&inputs[first.input])?;
+        let [low, high] = first.stretch(group, at);
+        if others.is_empty() && high.is_empty() {
+            return Some(group[low].into());
+        }
+        let mut rows = [&group[low], &group[high]].concat();
+        for pair in others {
+            let at = pair.compared.number(&inputs[pair.input])?;
+            rows.retain(|&row| pair.meets(row, at));
+            if pair.rule == LinkRule::Nearest {
+                let nearest = rows
+                    .iter()
+                    .map(|&row| pair.distance(row, at))
+                    .fold(f64::INFINITY, f64::min);
+                rows.retain(|&row| pair.distance(row, at) == nearest);
+            }
+        }
+        Some(rows.into())
+    }
+
+    /// The values found, once every row is matched; an error if any row had
+    /// several matches.
+    pub(crate) fn finish(self) -> Result<(Brought, LinkCounts)> {
+        if self.counts.several > 0 {
+            return Err(SeveralMatches {
+                counts: self.counts,
+                by: self.by,
+            }
+            .into());
+        }
+        Ok((self.brought, self.counts))
+    }
+}
+
+/// One value from all the matches'; blanks are left out.
+fn summarise<'a>(
+    values: impl Iterator<Item = &'a Value>,
+    summary: LinkSummary,
+    kind: ColumnKind,
+) -> Value {
+    let values = values.filter(|value| !matches!(value, Value::Missing));
+    match summary {
+        LinkSummary::Count => Value::Number(values.count() as f64),
+        LinkSummary::List => {
+            let different: BTreeSet<&Value> = values.collect();
+            if different.is_empty() {
+                return Value::Missing;
+            }
+            let texts: Vec<String> = different
+                .into_iter()
+                .map(|value| display_view_value(value.clone()))
+                .collect();
+            Value::Text(texts.join(", "))
+        }
+        _ => {
+            let mut numbers: Vec<f64> = values.filter_map(amount).collect();
+            if numbers.is_empty() {
+                return Value::Missing;
+            }
+            let count = numbers.len();
+            let sum = |numbers: &[f64]| numbers.iter().sum::<f64>();
+            from_amount(
+                match summary {
+                    LinkSummary::Mean => sum(&numbers) / count as f64,
+                    LinkSummary::Sum => sum(&numbers),
+                    LinkSummary::Min => numbers.iter().copied().fold(f64::INFINITY, f64::min),
+                    LinkSummary::Max => numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    _ => {
+                        numbers.sort_by(f64::total_cmp);
+                        let middle = count / 2;
+                        if count.is_multiple_of(2) {
+                            (numbers[middle - 1] + numbers[middle]) / 2.0
+                        } else {
+                            numbers[middle]
+                        }
+                    }
+                },
+                kind,
+            )
+        }
+    }
+}
+
+/// How `link` matches the table `settings` make, before its step is added.
+pub fn link_matches(
+    workspace: &Path,
+    revision: &crate::model::Revision,
+    settings: &TableSettings,
+    link: &DatasetLink,
+) -> Result<LinkCounts> {
+    let mut settings = settings.after(&crate::table_view::TableEdit::ColumnValues {
+        edit: ColumnEdit::Link {
+            link: Box::new(link.clone()),
+        },
+    })?;
+    settings.sort = None;
+    match ViewIndex::new(workspace, revision, &settings) {
+        Ok(index) => index
+            .links()
+            .last()
+            .cloned()
+            .context("The link was not worked out"),
+        Err(error) => match error.downcast::<SeveralMatches>() {
+            // An earlier link's problem is not this one's count.
+            Ok(several) if several.counts.source == link.source_name() => Ok(several.counts),
+            Ok(several) => Err(several.into()),
+            Err(error) => Err(error),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datasets_are_named_from_the_folder_when_they_share_one() {
+        let from = |folder: &str, path: &str| relative(Path::new(folder), Path::new(path));
+        assert_eq!(from("/work/trial", "/work/trial/b.swb").unwrap(), "b.swb");
+        assert_eq!(
+            from("/work/trial", "/work/odk/b.swb").unwrap(),
+            "../odk/b.swb"
+        );
+        assert_eq!(from("/work/trial", "/other/b.swb"), None);
+        assert_eq!(from("/", "/b.swb").unwrap(), "b.swb");
+    }
+}

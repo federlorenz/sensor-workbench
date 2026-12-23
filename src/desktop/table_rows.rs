@@ -54,6 +54,14 @@ pub(super) enum TableRows {
 }
 
 impl TableRows {
+    /// How the rows of its links to other datasets matched.
+    pub(super) fn links(&self) -> &[crate::linked::LinkCounts] {
+        match self {
+            Self::Imported(_) => &[],
+            Self::View(index) => index.links(),
+        }
+    }
+
     pub(super) fn row_count(&self) -> usize {
         match self {
             Self::Imported(index) => index.row_count(),

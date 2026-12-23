@@ -16,6 +16,7 @@ pub use dataset::Dataset;
 pub mod ingest;
 pub mod length;
 pub mod line_plot;
+pub mod linked;
 pub mod lookup;
 pub mod map_background;
 pub mod map_overlay;

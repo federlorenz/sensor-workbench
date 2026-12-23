@@ -1014,6 +1014,24 @@ demo's views or how plots are drawn, draw them again with
    100,000 rows and 10 MB, is kept in the step. **Check matches** counts the
    file's keys found among the view column's values at that step, and gives
    examples of keys on either side without a match.
+   **Link dataset** brings columns into the view from another dataset file,
+   or from the table of a view saved in it, matching rows by one or more
+   pairs of columns, all of which must hold. The other dataset's value can
+   equal the row's, be at or before it, at or after it, or be the nearest to
+   it among the rows that meet the other pairs (one such pair at most); all
+   but equal take numbers, durations or datetimes and an optional greatest
+   distance, inclusive. Text is trimmed and compared exactly, numbers and
+   text by value as numbers, and blanks match nothing. Before an aggregation
+   datetimes are compared as instants; if either table is aggregated, as
+   shown. A row that matches several stops the step, unless it takes the
+   first or last by a column (which stops too if the matches tie, equally
+   near ones included), or summarises each column over them. Rows with no
+   match get blanks, also in a count. The step keeps this rule and the
+   file's place, relative to the dataset's own folder where they share one;
+   saving elsewhere updates it. The other dataset is read as last saved, up
+   to 5,000,000 rows, whenever the table is prepared, and open views are
+   prepared again within a few seconds of its file changing. Links that lead
+   back to a view being read are refused.
    **Match readings** adds a column of readings from other sources at about
    the same time as each row, before an aggregation. **Nearest reading**
    takes the reading of the chosen column closest in time to the row's

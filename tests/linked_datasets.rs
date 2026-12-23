@@ -1,0 +1,666 @@
+//! Links to other datasets: columns brought into a view by a rule over any
+//! columns, read again from the other dataset each time.
+use sensor_workbench::{
+    dataset::{Condition, Value},
+    ingest::{
+        table_import::{self, ImportFile, Role},
+        ScanCancellation,
+    },
+    linked::{
+        link_matches, linkable, reference, DatasetLink, LinkColumn, LinkPair, LinkRule,
+        LinkSummary, Several, SeveralMatches, Watch,
+    },
+    model::{parse_metadata_time, Document, MetadataTime, Revision},
+    project::{self, ProjectWorkspace},
+    query::ViewIndex,
+    table_view::{
+        Aggregation, ColumnEdit, ColumnKind, OwnedFilter, Statistic, TableEdit, TableHistory,
+        TableLayout,
+    },
+};
+use std::path::{Path, PathBuf};
+
+const HOUSEHOLDS: &str = "\
+household,stove,round,members
+H1,lpg,1,4
+H2,wood,1,6
+H4,wood,1,3
+";
+
+/// H1 is visited twice, at 08:00 and 10:00; H3 is no household above.
+const VISITS: &str = "\
+timestamp,home,visit,weight,nurse
+2026-01-05 08:00:00,H1,1,60,Ada
+2026-01-05 10:00:00,H1,2,62,Ben
+2026-01-05 09:00:00,H2,1,70,Ada
+2026-01-06 09:00:00,H3,1,80,Ben
+";
+
+/// A dataset file of a CSV table, whose datetimes are in `zone`.
+fn dataset(path: &Path, csv: &str, zone: Option<chrono_tz::Tz>) -> PathBuf {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("table.csv");
+    std::fs::write(&file, csv).unwrap();
+    let file = ImportFile {
+        path: file,
+        sheet: None,
+    };
+    let (_, mut plan) = table_import::read(&file, None, &ScanCancellation::default()).unwrap();
+    for column in &mut plan.columns {
+        if column.role != Role::Timestamp {
+            column.role = Role::Measurement;
+        }
+    }
+    plan.unprefixed = true;
+    plan.time_zone = zone;
+    let cache = temp.path().join("cache");
+    let revision = table_import::import(&plan, &cache, &ScanCancellation::default()).unwrap();
+    let document = Document::new(cache.canonicalize().unwrap(), revision.id.clone());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    project::save(path, &document, &revision).unwrap();
+    path.to_owned()
+}
+
+struct Open {
+    document: Document,
+    revision: Revision,
+    _workspace: ProjectWorkspace,
+}
+
+fn open(path: &Path) -> Open {
+    let (document, revision, workspace) = project::open(path).unwrap();
+    Open {
+        document,
+        revision,
+        _workspace: workspace,
+    }
+}
+
+impl Open {
+    fn index(&self, history: &TableHistory) -> anyhow::Result<ViewIndex> {
+        ViewIndex::new(
+            &self.document.workspace,
+            &self.revision,
+            &history.settings()?,
+        )
+    }
+
+    fn rows(&self, history: &TableHistory) -> Vec<Vec<Value>> {
+        let index = self.index(history).unwrap();
+        index
+            .read(
+                &self.document.workspace,
+                &self.revision,
+                0..index.row_count(),
+            )
+            .unwrap()
+    }
+}
+
+fn pair(other: &str, rule: LinkRule, column: &str) -> LinkPair {
+    LinkPair {
+        column: column.into(),
+        other: other.into(),
+        rule,
+        within: None,
+    }
+}
+
+fn bring(column: &str, kind: ColumnKind) -> LinkColumn {
+    LinkColumn {
+        column: column.into(),
+        name: format!("their_{column}"),
+        kind,
+        summary: None,
+    }
+}
+
+fn link(dataset: &str, pairs: Vec<LinkPair>, columns: Vec<LinkColumn>) -> DatasetLink {
+    DatasetLink {
+        dataset: dataset.into(),
+        view: None,
+        pairs,
+        columns,
+        several: Several::Stop,
+    }
+}
+
+/// A view of the link's columns beside `shown`.
+fn linked(link: &DatasetLink, shown: &[&str]) -> TableHistory {
+    let mut history = TableHistory::new(TableLayout::Full);
+    history.push(step(link)).unwrap();
+    let brought = link.columns.iter().map(|column| column.name.clone());
+    history
+        .push(TableEdit::Columns {
+            fields: Some(
+                shown
+                    .iter()
+                    .map(|name| name.to_string())
+                    .chain(brought)
+                    .collect(),
+            ),
+        })
+        .unwrap();
+    history
+}
+
+fn step(link: &DatasetLink) -> TableEdit {
+    TableEdit::ColumnValues {
+        edit: ColumnEdit::Link {
+            link: Box::new(link.clone()),
+        },
+    }
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+fn number(value: f64) -> Value {
+    Value::Number(value)
+}
+
+fn clock_time(written: &str) -> Value {
+    match parse_metadata_time(written).unwrap() {
+        MetadataTime::Wall(time) | MetadataTime::Utc(time) => Value::Timestamp(time),
+    }
+}
+
+/// The households and visits, in one folder.
+fn trial(folder: &Path) -> (PathBuf, PathBuf) {
+    (
+        dataset(&folder.join("households.swb"), HOUSEHOLDS, None),
+        dataset(&folder.join("visits.swb"), VISITS, None),
+    )
+}
+
+#[test]
+fn one_match_per_row_links_and_the_rest_stay_blank() {
+    let temp = tempfile::tempdir().unwrap();
+    let (households, visits) = trial(temp.path());
+    let visits = open(&visits);
+    let named = reference(&visits.document.workspace, &households).unwrap();
+    assert_eq!(named, "households.swb");
+    let link = link(
+        &named,
+        vec![pair("household", LinkRule::Equal, "home")],
+        vec![
+            bring("stove", ColumnKind::Text),
+            bring("members", ColumnKind::Number),
+        ],
+    );
+    let history = linked(&link, &["home"]);
+    assert_eq!(
+        visits.rows(&history),
+        [
+            [text("H1"), text("lpg"), number(4.0)],
+            [text("H2"), text("wood"), number(6.0)],
+            [text("H1"), text("lpg"), number(4.0)],
+            [text("H3"), Value::Missing, Value::Missing],
+        ]
+    );
+    let index = visits.index(&history).unwrap();
+    let [counts] = index.links() else {
+        panic!("one link")
+    };
+    assert_eq!((counts.rows, counts.matched, counts.unmatched), (4, 3, 1));
+    assert_eq!(counts.unmatched_examples, ["H3"]);
+    assert_eq!(counts.source, "households");
+
+    // Later steps use the columns brought in, as any other.
+    let mut wood = history.clone();
+    wood.push(TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: "their_stove".into(),
+            condition: Condition::Eq(text("wood")),
+        },
+    })
+    .unwrap();
+    assert_eq!(visits.rows(&wood).len(), 1);
+
+    // The step keeps the rule, and reads back as it was.
+    let saved = serde_json::to_string(&step(&link)).unwrap();
+    assert!(!saved.contains("lpg"), "{saved}");
+    assert_eq!(
+        serde_json::from_str::<TableEdit>(&saved).unwrap(),
+        step(&link)
+    );
+}
+
+#[test]
+fn several_matches_stop_the_link_until_something_decides() {
+    let temp = tempfile::tempdir().unwrap();
+    let (households, _) = trial(temp.path());
+    let households = open(&households);
+    let mut rule = link(
+        "visits.swb",
+        vec![pair("home", LinkRule::Equal, "household")],
+        vec![bring("weight", ColumnKind::Number)],
+    );
+    let error = households
+        .index(&linked(&rule, &["household"]))
+        .err()
+        .unwrap();
+    assert!(error.is::<SeveralMatches>());
+    let message = format!("{error:#}");
+    assert!(
+        message.starts_with("1 of 3 rows match several rows of visits, such as H1. "),
+        "{message}"
+    );
+    // The check counts them rather than failing.
+    let settings = TableHistory::new(TableLayout::Full).settings().unwrap();
+    let workspace = &households.document.workspace;
+    let counts = link_matches(workspace, &households.revision, &settings, &rule).unwrap();
+    assert_eq!(
+        (counts.matched, counts.unmatched, counts.several),
+        (1, 1, 1)
+    );
+    assert_eq!(counts.several_examples, ["H1"]);
+
+    let weights = |rule: &DatasetLink| -> Vec<Value> {
+        households
+            .rows(&linked(rule, &["household"]))
+            .into_iter()
+            .map(|mut row| row.remove(1))
+            .collect()
+    };
+    // Another pair of columns: the visit of the round.
+    let mut both = rule.clone();
+    both.pairs.push(pair("visit", LinkRule::Equal, "round"));
+    assert_eq!(weights(&both), [number(60.0), number(70.0), Value::Missing]);
+
+    // The first or last by a column.
+    rule.several = Several::Last { by: "visit".into() };
+    assert_eq!(weights(&rule), [number(62.0), number(70.0), Value::Missing]);
+    rule.several = Several::First {
+        by: "timestamp".into(),
+    };
+    assert_eq!(weights(&rule), [number(60.0), number(70.0), Value::Missing]);
+
+    // Summaries, a different one for each column.
+    rule.several = Several::Summarise;
+    rule.columns = [
+        ("weight", ColumnKind::Number, LinkSummary::Mean),
+        ("nurse", ColumnKind::Text, LinkSummary::List),
+        ("timestamp", ColumnKind::Datetime, LinkSummary::Max),
+        ("visit", ColumnKind::Number, LinkSummary::Count),
+    ]
+    .into_iter()
+    .map(|(column, kind, summary)| LinkColumn {
+        summary: Some(summary),
+        ..bring(column, kind)
+    })
+    .collect();
+    let rows = households.rows(&linked(&rule, &["household"]));
+    assert_eq!(
+        rows[0],
+        [
+            text("H1"),
+            number(61.0),
+            text("Ada, Ben"),
+            clock_time("2026-01-05 10:00"),
+            number(2.0)
+        ]
+    );
+    assert!(rows[2][1..].iter().all(|value| *value == Value::Missing));
+}
+
+/// A column that is the same in several matches does not decide.
+#[test]
+fn a_tie_is_never_settled_silently() {
+    let temp = tempfile::tempdir().unwrap();
+    let (households, _) = trial(temp.path());
+    dataset(
+        &temp.path().join("stoves.swb"),
+        "home,bought,fuel\nH1,2020,gas\nH1,2020,coal\nH2,,wood\nH2,2019,gas\n",
+        None,
+    );
+    let households = open(&households);
+    let mut rule = link(
+        "stoves.swb",
+        vec![pair("home", LinkRule::Equal, "household")],
+        vec![bring("fuel", ColumnKind::Text)],
+    );
+    rule.several = Several::First {
+        by: "bought".into(),
+    };
+    let error = households.index(&linked(&rule, &[])).err().unwrap();
+    let message = format!("{error:#}");
+    assert!(message.contains("bought does not decide"), "{message}");
+    // Only H1 is tied: H2's blank is passed over.
+    assert!(message.starts_with("1 of 3 rows"), "{message}");
+}
+
+#[test]
+fn before_after_and_nearest_compare_instants_across_time_zones() {
+    let temp = tempfile::tempdir().unwrap();
+    // Readings on a UTC clock; visits written three hours ahead of it.
+    let readings = dataset(
+        &temp.path().join("readings.swb"),
+        "timestamp,home,pm\n\
+         2026-01-05 04:00:00,H1,1\n\
+         2026-01-05 05:30:00,H1,2\n\
+         2026-01-05 06:00:00,H1,3\n\
+         2026-01-05 06:50:00,H1,4\n",
+        None,
+    );
+    dataset(
+        &temp.path().join("visits.swb"),
+        VISITS,
+        Some(chrono_tz::Africa::Dar_es_Salaam),
+    );
+    let readings = open(&readings);
+    let visit = |rule: LinkRule, within: Option<f64>| -> Vec<Value> {
+        let mut time = pair("timestamp", rule, "timestamp");
+        time.within = within;
+        let mut link = link(
+            "visits.swb",
+            vec![pair("home", LinkRule::Equal, "home"), time],
+            vec![bring("visit", ColumnKind::Number)],
+        );
+        link.several = Several::Last {
+            by: "timestamp".into(),
+        };
+        readings
+            .rows(&linked(&link, &["pm"]))
+            .into_iter()
+            .map(|mut row| row.remove(1))
+            .collect()
+    };
+    let (one, two, none) = (number(1.0), number(2.0), Value::Missing);
+    // The visits are at 05:00 and 07:00 UTC.
+    let hour = 3_600_000.0;
+    assert_eq!(
+        visit(LinkRule::AtOrBefore, None),
+        [none.clone(), one.clone(), one.clone(), one.clone()]
+    );
+    assert_eq!(
+        visit(LinkRule::AtOrBefore, Some(hour)),
+        [none.clone(), one.clone(), one.clone(), none.clone()]
+    );
+    assert_eq!(
+        visit(LinkRule::AtOrAfter, Some(hour)),
+        [one.clone(), none.clone(), two.clone(), two.clone()]
+    );
+    // 06:00 is as far from both: the last by time is taken.
+    assert_eq!(
+        visit(LinkRule::Nearest, None),
+        [one.clone(), one.clone(), two.clone(), two.clone()]
+    );
+    assert_eq!(
+        visit(LinkRule::Nearest, Some(hour / 2.0)),
+        [none.clone(), one, none, two]
+    );
+}
+
+/// Datetimes brought in are the same moments, on the view's own clock.
+#[test]
+fn datetimes_brought_in_show_on_the_views_clock() {
+    let temp = tempfile::tempdir().unwrap();
+    let zone = Some(chrono_tz::Africa::Dar_es_Salaam);
+    let here = dataset(
+        &temp.path().join("here.swb"),
+        "timestamp,home\n2026-01-05 12:00:00,H2\n",
+        zone,
+    );
+    dataset(&temp.path().join("visits.swb"), VISITS, None);
+    let here = open(&here);
+    let rule = link(
+        "visits.swb",
+        vec![pair("home", LinkRule::Equal, "home")],
+        vec![bring("timestamp", ColumnKind::Datetime)],
+    );
+    // 09:00 UTC is 12:00 there.
+    assert_eq!(
+        here.rows(&linked(&rule, &["timestamp"])),
+        [[
+            clock_time("2026-01-05 12:00"),
+            clock_time("2026-01-05 12:00")
+        ]]
+    );
+}
+
+#[test]
+fn a_period_is_matched_by_its_start_and_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let readings = dataset(
+        &temp.path().join("readings.swb"),
+        "home,day\nH1,3\nH1,10\nH1,11\nH1,25\nH2,3\n",
+        None,
+    );
+    dataset(
+        &temp.path().join("phases.swb"),
+        "home,from,to,phase\nH1,1,10,baseline\nH1,11,20,trial\n",
+        None,
+    );
+    let readings = open(&readings);
+    let rule = link(
+        "phases.swb",
+        vec![
+            pair("home", LinkRule::Equal, "home"),
+            pair("from", LinkRule::AtOrBefore, "day"),
+            pair("to", LinkRule::AtOrAfter, "day"),
+        ],
+        vec![bring("phase", ColumnKind::Text)],
+    );
+    let phases: Vec<_> = readings
+        .rows(&linked(&rule, &["day"]))
+        .into_iter()
+        .map(|mut row| row.remove(1))
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            text("baseline"),
+            text("baseline"),
+            text("trial"),
+            Value::Missing,
+            Value::Missing
+        ]
+    );
+}
+
+fn by_household(value: &str) -> TableEdit {
+    TableEdit::Aggregate {
+        specification: Aggregation {
+            confidence: 95,
+            time_basis: Default::default(),
+            group_by: vec!["home".into()],
+            values: vec![value.into()],
+            statistics: vec![Statistic::Mean],
+            time: None,
+            calendar: None,
+            completeness: None,
+            events: None,
+            threshold: None,
+            empty_windows: false,
+        },
+    }
+}
+
+#[test]
+fn saved_views_link_and_links_apply_after_an_aggregation() {
+    let temp = tempfile::tempdir().unwrap();
+    let (households, visits) = trial(temp.path());
+    // Mean weight by household, saved as a view of the visits.
+    let mut means = TableHistory::new(TableLayout::Full);
+    means.push(by_household("weight")).unwrap();
+    let mut saved = open(&visits);
+    saved
+        .document
+        .add_saved_table("Mean weight", means.clone())
+        .unwrap();
+    project::save(&visits, &saved.document, &saved.revision).unwrap();
+    let offered = linkable(&visits, Some("Mean weight")).unwrap();
+    assert_eq!(offered.views, ["Mean weight"]);
+    let names: Vec<_> = offered.columns.iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["home", "weight_mean"]);
+
+    let survey = open(&households);
+    let mut rule = link(
+        "visits.swb",
+        vec![pair("home", LinkRule::Equal, "household")],
+        vec![bring("weight_mean", ColumnKind::Number)],
+    );
+    rule.view = Some("Mean weight".into());
+    assert_eq!(
+        survey.rows(&linked(&rule, &["household"])),
+        [
+            [text("H1"), number(61.0)],
+            [text("H2"), number(70.0)],
+            [text("H4"), Value::Missing],
+        ]
+    );
+
+    // The other way: households' stoves beside each mean.
+    let visits = open(&visits);
+    means
+        .push(step(&link(
+            "households.swb",
+            vec![pair("household", LinkRule::Equal, "home")],
+            vec![bring("stove", ColumnKind::Text)],
+        )))
+        .unwrap();
+    assert_eq!(
+        visits.rows(&means),
+        [
+            [text("H1"), number(61.0), text("lpg")],
+            [text("H2"), number(70.0), text("wood")],
+            [text("H3"), number(80.0), Value::Missing],
+        ]
+    );
+    assert_eq!(visits.index(&means).unwrap().links()[0].matched, 2);
+}
+
+/// The other dataset is read as last saved, also behind an aggregation that
+/// was kept, and a link stops when several matches newly appear.
+#[test]
+fn changes_in_the_other_dataset_are_followed() {
+    let temp = tempfile::tempdir().unwrap();
+    let (households, visits_path) = trial(temp.path());
+    let mut visits = open(&visits_path);
+    let rule = link(
+        "households.swb",
+        vec![pair("household", LinkRule::Equal, "home")],
+        vec![bring("members", ColumnKind::Number)],
+    );
+    let mut history = TableHistory::new(TableLayout::Full);
+    history.push(step(&rule)).unwrap();
+    history.push(by_household("their_members")).unwrap();
+    let view = visits.document.add_table(TableLayout::Full).unwrap();
+    *visits.document.table_history_mut(view).unwrap() = history.clone();
+    let mut watch = Watch::default();
+    assert!(!watch.changed(&visits.document));
+
+    let index = visits.index(&history).unwrap();
+    assert_eq!(visits.rows(&history)[0], [text("H1"), number(4.0)]);
+    assert!(index.is_current() && !watch.changed(&visits.document));
+
+    dataset(
+        &households,
+        &HOUSEHOLDS.replace("H1,lpg,1,4", "H1,lpg,1,14"),
+        None,
+    );
+    assert!(!index.is_current());
+    assert!(watch.changed(&visits.document) && !watch.changed(&visits.document));
+    assert_eq!(visits.rows(&history)[0], [text("H1"), number(14.0)]);
+
+    dataset(&households, &format!("{HOUSEHOLDS}H1,wood,2,5\n"), None);
+    let error = visits.index(&history).err().unwrap();
+    assert!(format!("{error:#}").contains("match several"), "{error:#}");
+
+    std::fs::remove_file(&households).unwrap();
+    assert!(watch.changed(&visits.document));
+    let error = visits.index(&history).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("Could not find the linked dataset"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn saving_elsewhere_keeps_the_link_and_the_folder_can_move() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("work");
+    let (_, visits_path) = trial(&folder);
+    let mut visits = open(&visits_path);
+    let rule = link(
+        "households.swb",
+        vec![pair("household", LinkRule::Equal, "home")],
+        vec![bring("stove", ColumnKind::Text)],
+    );
+    visits
+        .document
+        .add_saved_table("With stoves", linked(&rule, &["home"]))
+        .unwrap();
+    let results = folder.join("results");
+    std::fs::create_dir(&results).unwrap();
+    let copy = results.join("visits.swb");
+    project::save(&copy, &visits.document, &visits.revision).unwrap();
+    drop(visits);
+
+    let moved = temp.path().join("moved");
+    std::fs::rename(&folder, &moved).unwrap();
+    let visits = open(&moved.join("results/visits.swb"));
+    let history = visits.document.table_view_named("With stoves").unwrap();
+    let TableEdit::ColumnValues {
+        edit: ColumnEdit::Link { link },
+    } = &history.edits()[0]
+    else {
+        panic!("a link")
+    };
+    assert_eq!(link.dataset, "../households.swb");
+    assert_eq!(visits.rows(&history)[0], [text("H1"), text("lpg")]);
+}
+
+#[test]
+fn links_that_cannot_apply_say_why() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, visits) = trial(temp.path());
+    let mut saved = open(&visits);
+    let good = link(
+        "households.swb",
+        vec![pair("household", LinkRule::Equal, "home")],
+        vec![bring("stove", ColumnKind::Text)],
+    );
+    let why = |change: &dyn Fn(&mut DatasetLink)| {
+        let mut link = good.clone();
+        change(&mut link);
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.push(step(&link)).unwrap();
+        format!("{:#}", saved.index(&history).err().expect("no link"))
+    };
+    let check = |change: &dyn Fn(&mut DatasetLink), expected: &str| {
+        let why = why(change);
+        assert!(why.contains(expected), "{why}");
+    };
+    check(
+        &|link| link.pairs[0].column = "timestamp".into(),
+        "different types",
+    );
+    check(&|link| link.pairs[0].rule = LinkRule::Nearest, "as equal");
+    check(&|link| link.pairs[0].other = "nowhere".into(), "nowhere");
+    check(&|link| link.columns[0].name = "nurse".into(), "already has");
+    check(
+        &|link| link.columns[0].kind = ColumnKind::Number,
+        "has changed",
+    );
+    check(&|link| link.view = Some("Gone".into()), "\"Gone\"");
+    check(&|link| link.dataset = "gone.swb".into(), "gone.swb");
+
+    // A view that links to itself, by way of its own dataset file.
+    let mut round = good.clone();
+    round.dataset = "visits.swb".into();
+    round.view = Some("Round".into());
+    round.pairs[0].other = "home".into();
+    round.columns = vec![bring("nurse", ColumnKind::Text)];
+    let mut history = TableHistory::new(TableLayout::Full);
+    history.push(step(&round)).unwrap();
+    saved
+        .document
+        .add_saved_table("Round", history.clone())
+        .unwrap();
+    project::save(&visits, &saved.document, &saved.revision).unwrap();
+    let error = format!("{:#}", saved.index(&history).err().unwrap());
+    assert!(error.contains("lead back"), "{error}");
+}

@@ -18,6 +18,7 @@ The left sidebar's sections each change the table and record a step when you pre
 - **Cast column values**: change a column's type, such as text to numbers, datetimes, true/false or durations (an imported file's true/false, duration and datetime measurements are text until cast), numbers to true/false, or durations to numbers of hours.
 - **Values over time**: a running mean, a change between readings or a running total along each source's timeline. See **Values over time**.
 - **Join table**: columns from a CSV file matched on a key, such as each household's stove type. See **Joining and matching data**.
+- **Link dataset**: columns from another saved dataset, matched by any columns you choose. See **Joining and matching data**.
 - **Match readings**: another monitor's readings at about the same time as each row, such as an outdoor monitor's. See **Joining and matching data**.
 - **Aggregate**: summaries by group and time window, or by event. See **Aggregation**.
 - **Filters**: keep or remove rows.

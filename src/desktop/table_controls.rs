@@ -27,6 +27,7 @@ mod aggregate;
 mod assistant_form;
 mod column_edits;
 mod join_form;
+mod link_form;
 mod match_form;
 use column_edits::TableContext;
 
@@ -90,6 +91,7 @@ enum Section {
     CastValues,
     WindowValues,
     JoinTable,
+    LinkDataset,
     MatchReadings,
     Aggregate,
     Filters,
@@ -112,6 +114,7 @@ impl Section {
             StepSection::CalculateValues => Self::CalculateValues,
             StepSection::WindowValues => Self::WindowValues,
             StepSection::JoinTable => Self::JoinTable,
+            StepSection::LinkDataset => Self::LinkDataset,
             StepSection::MatchReadings => Self::MatchReadings,
             StepSection::Filters => Self::Filters,
             StepSection::Aggregate => Self::Aggregate,
@@ -123,7 +126,7 @@ impl Section {
     }
 
     /// The sections in order, each coloured by its group (see [`Self::group`]).
-    const TABS: [(Self, &'static str, SidebarTabColor); 15] = {
+    const TABS: [(Self, &'static str, SidebarTabColor); 16] = {
         use SidebarTabColor::*;
         [
             (Self::Columns, "Columns", Teal),
@@ -133,6 +136,7 @@ impl Section {
             (Self::CastValues, "Cast column values", Teal),
             (Self::WindowValues, "Values over time", Purple),
             (Self::JoinTable, "Join table", Purple),
+            (Self::LinkDataset, "Link dataset", Purple),
             (Self::MatchReadings, "Match readings", Purple),
             (Self::Aggregate, "Aggregate", Amber),
             (Self::Filters, "Filters", Amber),
@@ -152,7 +156,7 @@ impl Section {
             | Self::MapValues
             | Self::CalculateValues
             | Self::CastValues => "Columns",
-            Self::WindowValues | Self::JoinTable | Self::MatchReadings => {
+            Self::WindowValues | Self::JoinTable | Self::LinkDataset | Self::MatchReadings => {
                 "Over time and other tables"
             }
             Self::Aggregate | Self::Filters | Self::Sort => "Rows",
@@ -164,7 +168,7 @@ impl Section {
 
 /// The table sections' names, in order.
 #[cfg(test)]
-pub(super) fn section_labels() -> [&'static str; 15] {
+pub(super) fn section_labels() -> [&'static str; 16] {
     Section::TABS.map(|tab| tab.1)
 }
 
@@ -1359,6 +1363,11 @@ impl Desktop {
         let history = doc.table_history(view).unwrap_or(&empty);
         let blocked = self.redo_block(view);
         let mut expanded = self.table_controls.section;
+        // How the table's links matched, once it is prepared.
+        let links = self
+            .prepared_for_current_view()
+            .and_then(|prepared| prepared.result.as_ref().ok())
+            .map_or_else(Vec::new, |table| table.index.links().to_vec());
         let controls = &mut self.table_controls.drafts;
         let highlight_form = &mut self.table_controls.highlight;
         let info_form = &mut self.table_controls.info;
@@ -1385,6 +1394,7 @@ impl Desktop {
         let mut action = None;
         let mut steps_action = None;
         let mut column_edit = None;
+        let mut linked = None;
         let mut calculation = None;
         let mut aggregation = None;
         let mut load_categories = None;
@@ -1630,6 +1640,23 @@ impl Desktop {
                         keep_alive: self.project_workspace.clone(),
                     };
                     column_edit = controls.column_edits.join.show(ui, idle, &table);
+                }
+                Section::LinkDataset => {
+                    let table = TableContext {
+                        revision,
+                        settings,
+                        version: state.version,
+                        columns: &column_options.available,
+                        workspace: &doc.workspace,
+                        keep_alive: self.project_workspace.clone(),
+                    };
+                    let columns = state.window_columns.get_or_init(|| {
+                        typed_columns(revision, settings, &column_options.available)
+                    });
+                    linked = controls
+                        .column_edits
+                        .link
+                        .show(ui, idle, &table, columns, &links);
                 }
                 Section::WindowValues => {
                     let columns = state.window_columns.get_or_init(|| {
@@ -2127,6 +2154,21 @@ impl Desktop {
         if let Some((target, expression)) = calculation {
             self.start_calculation(ui.ctx(), target, expression);
             return;
+        }
+        // A link is worked out before it becomes a step: one that matches
+        // several rows does not apply.
+        match linked {
+            Some(Ok(edit)) => {
+                self.start_table_edit(ui.ctx(), "Linking dataset…", move |_, _| {
+                    Ok(TableEdit::ColumnValues { edit })
+                });
+                return;
+            }
+            Some(Err(error)) => {
+                self.show_error(error);
+                return;
+            }
+            None => {}
         }
         if let Some(edit) = column_edit {
             match edit {

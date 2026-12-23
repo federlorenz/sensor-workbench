@@ -2385,6 +2385,39 @@ impl Document {
         self.remove_table_tabs();
     }
 
+    /// The files of the datasets its open views and figures link to, as
+    /// their links name them.
+    pub(crate) fn linked_datasets(&self) -> BTreeSet<&str> {
+        let tables = self
+            .table_histories
+            .values()
+            .flat_map(|history| history.links());
+        let figures = self
+            .figure_histories
+            .values()
+            .flat_map(|history| history.links());
+        tables
+            .chain(figures)
+            .map(|link| link.dataset.as_str())
+            .collect()
+    }
+
+    /// Every link to another dataset in its views and figures, open and
+    /// saved, undone steps' included.
+    pub(crate) fn links_mut(&mut self) -> impl Iterator<Item = &mut crate::linked::DatasetLink> {
+        let tables = self
+            .table_histories
+            .values_mut()
+            .chain(self.saved_tables.values_mut())
+            .flat_map(|history| history.links_mut());
+        let figures = self
+            .figure_histories
+            .values_mut()
+            .chain(self.saved_figures.values_mut())
+            .flat_map(|history| history.links_mut());
+        tables.chain(figures)
+    }
+
     pub(crate) fn dataset_snapshot(&self) -> Self {
         let mut snapshot = self.clone();
         snapshot.remove_table_tabs();

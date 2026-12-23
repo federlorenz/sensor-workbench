@@ -268,6 +268,12 @@ impl Figures {
         }
     }
 
+    /// Forget every prepared part, as when a dataset they link to changes.
+    pub(super) fn forget_prepared(&mut self) {
+        self.cache.clear();
+        self.forget_drawing();
+    }
+
     fn forget_drawing(&mut self) {
         self.view = None;
         self.drawn = None;

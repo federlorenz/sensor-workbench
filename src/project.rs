@@ -185,7 +185,15 @@ pub fn save_keeping_files(
         "The document refers to another dataset revision"
     );
     let shards = shard_names(revision)?;
-    let payload = payload(document, revision)?;
+    // Links are named from the dataset's folder, which this save may change.
+    let mut relinked = document.clone();
+    let from = dataset_file(&document.workspace);
+    for link in relinked.links_mut() {
+        if let Some(moved) = crate::linked::moved(&link.dataset, from.as_deref(), path) {
+            link.dataset = moved;
+        }
+    }
+    let payload = payload(&relinked, revision)?;
     let source = backing::get(&document.workspace)?
         .filter(|backing| path.canonicalize().is_ok_and(|path| path == backing.path));
     let expected = source

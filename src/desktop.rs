@@ -1025,6 +1025,8 @@ struct Desktop {
     coverage: coverage_view::CoverageViews,
     /// Prepared plots shared by view tabs and combined figures.
     shared_plots: shared_plots::SharedPlots,
+    /// Notices when a linked dataset changes, and when it last looked.
+    linked: (crate::linked::Watch, Option<std::time::Instant>),
 }
 
 fn imported_row_count(revision: &Revision) -> usize {
@@ -1205,6 +1207,7 @@ impl Default for Desktop {
             figures: combined_view::Figures::default(),
             coverage: coverage_view::CoverageViews::default(),
             shared_plots: shared_plots::SharedPlots::default(),
+            linked: Default::default(),
         }
     }
 }
@@ -1376,6 +1379,7 @@ impl Desktop {
 
     fn close_dataset(&mut self) {
         crate::query::forget_cached_aggregations();
+        crate::linked::forget_cached();
         self.saved_form = None;
         // Figures and shared plots are of the closed data.
         self.figures = combined_view::Figures::default();
@@ -1779,6 +1783,26 @@ impl Desktop {
         }
     }
 
+    /// Prepare tables and plots again when a dataset they link to changed.
+    fn follow_linked_datasets(&mut self, ctx: &egui::Context) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+        let Some(doc) = &self.document else {
+            return;
+        };
+        let (watch, looked) = &mut self.linked;
+        if self.job.is_some() || looked.is_some_and(|looked| looked.elapsed() < EVERY) {
+            return;
+        }
+        *looked = Some(std::time::Instant::now());
+        if watch.changed(doc) {
+            self.background.clear();
+            self.shared_plots.lock().clear();
+            self.figures.forget_prepared();
+            self.table_session = self.table_session.wrapping_add(1);
+            ctx.request_repaint();
+        }
+    }
+
     /// Move other views' prepared tables and plots to the background, and
     /// drop this view's plot once it is out of date.
     fn keep_hidden_views_in_background(&mut self, display: ViewDisplay) {
@@ -2121,6 +2145,7 @@ impl eframe::App for Desktop {
         self.poll_scan_progress();
         self.poll();
         self.poll_local_models();
+        self.follow_linked_datasets(ctx);
         if self.job.is_none() {
             // A save that ended otherwise than saved leaves nothing to resume.
             self.saving_form = None;
