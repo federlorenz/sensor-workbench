@@ -682,10 +682,19 @@ mod sidebar_tests {
         assert!((width - (1200.0 - left - right)).abs() < 2.0, "{width}");
     }
 
+    /// Tests share the process's environment, so those that say where the
+    /// settings are take turns.
+    fn settings_turn() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn sidebar_widths_and_open_state_are_kept_for_next_time() -> anyhow::Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("settings.toml");
+        let _turn = settings_turn();
         std::env::set_var("SENSOR_WORKBENCH_SETTINGS", &path);
         let mut app = Desktop::default();
         assert_eq!(app.app_settings.sidebars.left_width, 260);
@@ -776,6 +785,7 @@ mod sidebar_tests {
     #[test]
     fn shortcuts_collapse_and_expand_the_sidebars() -> anyhow::Result<()> {
         let folder = tempfile::tempdir()?;
+        let _turn = settings_turn();
         std::env::set_var(
             "SENSOR_WORKBENCH_SETTINGS",
             folder.path().join("settings.toml"),
