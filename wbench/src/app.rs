@@ -80,8 +80,11 @@ struct Odk {
     remove_media: Option<RemoveFromDataset>,
     edit: Option<EditWindow>,
     add: Option<AddWindow>,
-    /// The revision whose media columns are the workbench's links.
-    links_for: Option<String>,
+    /// The dataset being changed in `edit` or `add`, by its workspace.
+    changing: Option<std::path::PathBuf>,
+    /// The dataset and revision whose media columns are the workbench's
+    /// links.
+    links_for: Option<(std::path::PathBuf, String)>,
     /// The open dataset's form, for the Form tab; none without a form.
     form: Option<FormView>,
 }
@@ -239,7 +242,10 @@ impl Odk {
     }
 
     fn update_links(&mut self, workbench: &mut Workbench<'_>) {
-        let revision = workbench.revision().map(|revision| revision.id.clone());
+        let revision = workbench
+            .document()
+            .zip(workbench.revision())
+            .map(|(document, revision)| (document.workspace.clone(), revision.id.clone()));
         if revision == self.links_for {
             return;
         }
@@ -287,7 +293,7 @@ impl Odk {
                 continue;
             };
             match &mut self.viewer {
-                Some(viewer) if viewer.shows(&link) => viewer.go_to(link),
+                Some(viewer) if viewer.shows(&link, &document.workspace) => viewer.go_to(link),
                 _ => {
                     self.viewer = Some(Viewer::new(
                         link,
@@ -510,6 +516,10 @@ impl Extension for Odk {
         }
     }
 
+    fn dataset_shown(&mut self, workbench: &mut Workbench<'_>) {
+        self.update_links(workbench);
+    }
+
     fn windows(&mut self, ctx: &egui::Context, workbench: &mut Workbench<'_>) {
         // A download finishes while the tab is hidden too.
         if let Some(window) = self.server.poll(ctx) {
@@ -523,6 +533,13 @@ impl Extension for Odk {
         self.update_links(workbench);
         self.open_links(workbench);
         self.row_actions(workbench);
+        if self.edit.is_none() && self.add.is_none() {
+            self.changing = None;
+        } else if self.changing.is_none() {
+            self.changing = workbench
+                .document()
+                .map(|document| document.workspace.clone());
+        }
         let mut shown = Shown::Open;
         if let Some(edit) = &mut self.edit {
             shown = edit.show(ctx);
@@ -537,18 +554,19 @@ impl Extension for Odk {
             }
         }
         if matches!(shown, Shown::Refresh) && self.refresh.is_none() && !workbench.busy() {
-            self.refresh = Refresh::start(workbench, &mut self.server);
+            // The dataset changed, which may no longer be the one shown.
+            let changed = self.changing.take();
+            if changed.is_some_and(|workspace| workbench.show_dataset(&workspace)) {
+                self.refresh = Refresh::start(workbench, &mut self.server);
+            }
         }
         if let Some(viewer) = &mut self.viewer {
-            let session = workbench
-                .document()
-                .and_then(Origin::of)
-                .and_then(|origin| match origin.source {
-                    Source::Server { url, .. } | Source::Entities { url, .. } => {
-                        self.server.session_for(&url)
-                    }
-                    Source::Files { .. } => None,
-                });
+            let session = match &viewer.origin().source {
+                Source::Server { url, .. } | Source::Entities { url, .. } => {
+                    self.server.session_for(url)
+                }
+                Source::Files { .. } => None,
+            };
             let (open, request) = viewer.show(ctx, session);
             if !open {
                 self.viewer = None;

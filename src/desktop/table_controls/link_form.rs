@@ -164,7 +164,8 @@ impl LinkForm {
     }
 
     /// The form, for a table whose columns and types are `columns`; `links`
-    /// says how the links it already has matched.
+    /// says how the links it already has matched, and `open` names the other
+    /// datasets open and their files.
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -172,6 +173,7 @@ impl LinkForm {
         table: &TableContext<'_>,
         columns: &[(String, FieldKind)],
         links: &[LinkCounts],
+        open: &[(String, PathBuf)],
     ) -> Option<Result<ColumnEdit>> {
         for link in links {
             ui.label(format!("Linked: {}", counted(link)));
@@ -204,6 +206,25 @@ impl LinkForm {
                 self.load();
             }
         });
+        if !open.is_empty() {
+            egui::ComboBox::from_id_salt("link_open")
+                .selected_text("Open datasets")
+                .show_ui(ui, |ui| {
+                    for (name, path) in open {
+                        if ui
+                            .selectable_label(false, name)
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            self.path = path.display().to_string();
+                            self.view.clear();
+                            self.load();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Link another dataset that is open, as it was last saved");
+        }
         let Some(mut task) = self.other.take() else {
             ui.weak(
                 "Brings in columns from another saved dataset, matching rows by the columns you \

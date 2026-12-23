@@ -29,7 +29,7 @@ The app has a small demo built in: particle monitors logging PM2.5 and temperatu
 
 [[demo: Help: PM2.5 by site]]
 
-> Opening the demo replaces the open dataset, after asking whether to save any changes. The demo itself never needs saving; **Dataset → Save dataset** keeps a copy if you want one. **Help → Open demo dataset** opens it without a particular view, and **Load view** lists all its views.
+> The demo opens beside any dataset you have open. It never needs saving; **Dataset → Save dataset** keeps a copy if you want one. **Help → Open demo dataset** opens it without a particular view, and **Load view** lists all its views.
 
 ## Steps, undo and history
 
@@ -52,3 +52,11 @@ The app works offline: readings, metadata and views stay in your files. The only
 ## More detail
 
 These pages cover the everyday work. The reference guide, `docs/reference.md` in the app's repository on GitHub, describes every option, file format and setting in full.
+
+## Several datasets at once
+
+Opening, scanning or importing makes a dataset beside those already open. While there are several, a row at the top lists them: click a name to switch, or **×** to close one. Each keeps its own tabs, forms and undo steps, and is saved to its own file. Opening a file that is open already just shows it.
+
+- **Scan folder** and **Import CSV or Excel…** ask whether the sources go into a new dataset or the one shown.
+- You can switch once a scan, save or other work in progress has finished.
+- To use one dataset's columns beside another's, see **Linking another dataset** under **Joining and matching data**.

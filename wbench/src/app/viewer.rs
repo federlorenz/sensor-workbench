@@ -98,8 +98,15 @@ impl Viewer {
     }
 
     /// Whether it shows a cell of this column of this view.
-    pub fn shows(&self, link: &CellLink) -> bool {
-        self.link.column == link.column && self.link.view == link.view
+    pub fn shows(&self, link: &CellLink, workspace: &std::path::Path) -> bool {
+        self.workspace == workspace
+            && self.link.column == link.column
+            && self.link.view == link.view
+    }
+
+    /// The dataset the files are of, which may no longer be the one shown.
+    pub fn origin(&self) -> &Origin {
+        &self.origin
     }
 
     /// Show another cell of the same column.

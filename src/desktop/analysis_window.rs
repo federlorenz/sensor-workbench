@@ -93,7 +93,7 @@ impl Desktop {
     /// Tools → Analysis assistant….
     pub(super) fn analysis_window(&mut self, ctx: &egui::Context) {
         self.collect_made_views();
-        if !self.analysis.open {
+        if !self.open.analysis.open {
             return;
         }
         self.collect_plan();
@@ -104,7 +104,7 @@ impl Desktop {
             .max_width(720.0)
             .vscroll(true)
             .show(ctx, |ui| self.analysis_contents(ui));
-        self.analysis.open &= open;
+        self.open.analysis.open &= open;
         self.analysis_prompt_window(ctx);
     }
 
@@ -149,7 +149,7 @@ impl Desktop {
         ui.add_space(6.0);
         ui.strong("Request");
         ui.add(
-            egui::TextEdit::multiline(&mut self.analysis.request)
+            egui::TextEdit::multiline(&mut self.open.analysis.request)
                 .id_salt("analysis_request")
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
@@ -157,7 +157,7 @@ impl Desktop {
                     "For example: an overview of what this dataset holds and how complete it is",
                 ),
         );
-        let has_request = !self.analysis.request.trim().is_empty();
+        let has_request = !self.open.analysis.request.trim().is_empty();
         let local = self.local_status();
         let connected = self.app_settings.assistant.connection.is_set();
         let model_name = self
@@ -173,14 +173,14 @@ impl Desktop {
         let mut show = false;
         ui.horizontal_wrapped(|ui| {
             use super::local_models_panel::LocalStatus;
-            match (&self.analysis.asking, &local) {
+            match (&self.open.analysis.asking, &local) {
                 (Some(asking), _) => {
                     ui.spinner();
                     ui.label(format!("Asking {}…", asking.model));
                     if ui.button("Cancel").clicked() {
                         asking.cancelled.store(true, Ordering::Relaxed);
-                        self.analysis.asking = None;
-                        self.analysis.asked =
+                        self.open.analysis.asking = None;
+                        self.open.analysis.asked =
                             Some(("Stopped waiting for the model's answer.".into(), false));
                     }
                 }
@@ -203,7 +203,7 @@ impl Desktop {
                 (None, _) if connected => {
                     start = ui
                         .add_enabled(
-                            has_request && self.analysis.making.is_none(),
+                            has_request && self.open.analysis.making.is_none(),
                             egui::Button::new("Ask"),
                         )
                         .on_hover_text(format!(
@@ -229,8 +229,8 @@ impl Desktop {
         });
         if copy || show {
             let doc = self.open.document.as_ref().unwrap();
-            match analysis::prompt(doc, &revision, &self.analysis.request) {
-                Ok(prompt) if show => self.analysis.shown_prompt = Some(prompt),
+            match analysis::prompt(doc, &revision, &self.open.analysis.request) {
+                Ok(prompt) if show => self.open.analysis.shown_prompt = Some(prompt),
                 Ok(prompt) => {
                     self.status = format!(
                         "Copied a prompt of {} characters. Paste it into an assistant, \
@@ -253,7 +253,7 @@ impl Desktop {
         if start {
             self.start_planning(ui.ctx(), &revision);
         }
-        if let Some((note, warning)) = &self.analysis.asked {
+        if let Some((note, warning)) = &self.open.analysis.asked {
             if *warning {
                 ui.colored_label(ui.visuals().warn_fg_color, note);
             } else {
@@ -263,14 +263,14 @@ impl Desktop {
         egui::CollapsingHeader::new("Reply")
             .id_salt("analysis_reply")
             .default_open(true)
-            .open(std::mem::take(&mut self.analysis.fold_reply).then_some(false))
+            .open(std::mem::take(&mut self.open.analysis.fold_reply).then_some(false))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("analysis_reply_scroll")
                     .max_height(160.0)
                     .show(ui, |ui| {
                         ui.add(
-                            egui::TextEdit::multiline(&mut self.analysis.reply)
+                            egui::TextEdit::multiline(&mut self.open.analysis.reply)
                                 .code_editor()
                                 .desired_rows(4)
                                 .desired_width(f32::INFINITY)
@@ -281,7 +281,8 @@ impl Desktop {
                     });
                 if ui
                     .add_enabled(
-                        !self.analysis.reply.trim().is_empty() && self.analysis.making.is_none(),
+                        !self.open.analysis.reply.trim().is_empty()
+                            && self.open.analysis.making.is_none(),
                         egui::Button::new("Read plan"),
                     )
                     .on_hover_text("Read the plan in the reply, replacing the one below")
@@ -290,7 +291,7 @@ impl Desktop {
                     self.read_plan();
                 }
             });
-        if let Some(problem) = &self.analysis.unread {
+        if let Some(problem) = &self.open.analysis.unread {
             ui.colored_label(ui.visuals().error_fg_color, problem);
             if ui
                 .button("Copy problems")
@@ -302,7 +303,7 @@ impl Desktop {
                 ui.ctx().copy_text(analysis::correction(problem));
             }
         }
-        if self.analysis.plan.is_some() {
+        if self.open.analysis.plan.is_some() {
             ui.separator();
             self.plan_editor(ui);
         }
@@ -310,13 +311,13 @@ impl Desktop {
 
     /// Read the reply's plan, replacing the one shown.
     fn read_plan(&mut self) {
-        match analysis::parse_plan(&self.analysis.reply) {
+        match analysis::parse_plan(&self.open.analysis.reply) {
             Ok(plan) => {
-                self.analysis.plan = Some(EditedPlan::new(plan));
-                self.analysis.unread = None;
+                self.open.analysis.plan = Some(EditedPlan::new(plan));
+                self.open.analysis.unread = None;
             }
             Err(error) => {
-                self.analysis.unread = Some(format!("{error:#}"));
+                self.open.analysis.unread = Some(format!("{error:#}"));
             }
         }
     }
@@ -326,7 +327,7 @@ impl Desktop {
             return;
         };
         let settings = &self.app_settings.assistant;
-        let parts = match analysis::prompt_parts(doc, revision, &self.analysis.request) {
+        let parts = match analysis::prompt_parts(doc, revision, &self.open.analysis.request) {
             Ok(parts) => parts,
             Err(error) => {
                 self.show_error(error);
@@ -356,8 +357,8 @@ impl Desktop {
             let _ = sender.send(result);
             ctx.request_repaint();
         });
-        self.analysis.asked = None;
-        self.analysis.asking = Some(Asking {
+        self.open.analysis.asked = None;
+        self.open.analysis.asking = Some(Asking {
             model,
             receiver,
             cancelled,
@@ -366,7 +367,7 @@ impl Desktop {
 
     /// Take a finished answer as the reply, and its plan.
     fn collect_plan(&mut self) {
-        let Some(asking) = &self.analysis.asking else {
+        let Some(asking) = &self.open.analysis.asking else {
             return;
         };
         let result = match asking.receiver.try_recv() {
@@ -376,11 +377,11 @@ impl Desktop {
                 Err(anyhow::anyhow!("Asking the model stopped"))
             }
         };
-        let asking = self.analysis.asking.take().unwrap();
+        let asking = self.open.analysis.asking.take().unwrap();
         match result {
-            Err(error) => self.analysis.asked = Some((format!("{error:#}"), true)),
+            Err(error) => self.open.analysis.asked = Some((format!("{error:#}"), true)),
             Ok((attempt, length)) => {
-                self.analysis.reply = attempt.text().to_owned();
+                self.open.analysis.reply = attempt.text().to_owned();
                 let rounds = attempt.rounds.len();
                 let mut note = format!(
                     "{} answered in {:.1} s{}",
@@ -401,9 +402,9 @@ impl Desktop {
                     note.push(' ');
                     note.push_str(warning);
                 }
-                self.analysis.asked = Some((note, warning.is_some()));
+                self.open.analysis.asked = Some((note, warning.is_some()));
                 self.read_plan();
-                self.analysis.fold_reply = self.analysis.plan.is_some();
+                self.open.analysis.fold_reply = self.open.analysis.plan.is_some();
             }
         }
     }
@@ -421,7 +422,7 @@ impl Desktop {
                     .collect()
             })
             .unwrap_or_default();
-        let Some(edited) = &mut self.analysis.plan else {
+        let Some(edited) = &mut self.open.analysis.plan else {
             return;
         };
         ui.strong("Plan");
@@ -460,11 +461,11 @@ impl Desktop {
         }
         let count = edited.ticked.iter().filter(|ticked| **ticked).count();
         let views = format!("{count} view{}", if count == 1 { "" } else { "s" });
-        let idle = self.job.is_none() && self.analysis.making.is_none();
+        let idle = self.job.is_none() && self.open.analysis.making.is_none();
         let connected = self.app_settings.assistant.connection.is_set();
         let mut open = false;
         let mut make = false;
-        if let Some(making) = &self.analysis.making {
+        if let Some(making) = &self.open.analysis.making {
             ui.horizontal_wrapped(|ui| {
                 ui.spinner();
                 ui.label(format!(
@@ -524,7 +525,7 @@ impl Desktop {
 
     /// Add the plan's notes to the end of the dataset's info text.
     fn add_notes_to_info(&mut self) {
-        let (Some(doc), Some(edited)) = (&mut self.open.document, &self.analysis.plan) else {
+        let (Some(doc), Some(edited)) = (&mut self.open.document, &self.open.analysis.plan) else {
             return;
         };
         let before = doc.info().to_owned();
@@ -547,6 +548,7 @@ impl Desktop {
     /// each view's request in its Assistant section.
     pub(super) fn open_plan(&mut self) -> Result<()> {
         let chosen = self
+            .open
             .analysis
             .plan
             .as_ref()
@@ -561,7 +563,7 @@ impl Desktop {
             }
         }
         // Views opened are unticked, so they are not opened twice.
-        if let Some(edited) = &mut self.analysis.plan {
+        if let Some(edited) = &mut self.open.analysis.plan {
             let mut opened = opened.iter();
             for ticked in edited.ticked.iter_mut().filter(|ticked| **ticked) {
                 if opened.next().is_some_and(Option::is_some) {
@@ -578,7 +580,7 @@ impl Desktop {
         let (Some(doc), Some(revision), Some(edited)) = (
             &self.open.document,
             self.open.revision.clone(),
-            &self.analysis.plan,
+            &self.open.analysis.plan,
         ) else {
             return;
         };
@@ -627,7 +629,7 @@ impl Desktop {
         });
         self.status = format!("Making {} views with {model}…", indices.len());
         self.error = false;
-        self.analysis.making = Some(Making {
+        self.open.analysis.making = Some(Making {
             model,
             receiver,
             cancelled,
@@ -643,7 +645,7 @@ impl Desktop {
     /// Open each view made since the last frame, and finish when all are.
     fn collect_made_views(&mut self) {
         loop {
-            let Some(making) = &mut self.analysis.making else {
+            let Some(making) = &mut self.open.analysis.making else {
                 return;
             };
             let same_dataset = self
@@ -654,7 +656,7 @@ impl Desktop {
             if !same_dataset {
                 // The dataset was closed or replaced: its views are not wanted.
                 making.cancelled.store(true, Ordering::Relaxed);
-                self.analysis.making = None;
+                self.open.analysis.making = None;
                 return;
             }
             let event = match making.receiver.try_recv() {
@@ -694,7 +696,7 @@ impl Desktop {
                         }
                         doc.select_view(shown);
                     }
-                    if let (Some(index), Some(edited)) = (index, &mut self.analysis.plan) {
+                    if let (Some(index), Some(edited)) = (index, &mut self.open.analysis.plan) {
                         if view.made {
                             if let Some(ticked) = edited.ticked.get_mut(index) {
                                 *ticked = false;
@@ -702,7 +704,7 @@ impl Desktop {
                         }
                     }
                     let complete = view.complete;
-                    let making = self.analysis.making.as_mut().unwrap();
+                    let making = self.open.analysis.making.as_mut().unwrap();
                     making
                         .report
                         .push(super::views_file::ImportedView::new(summary, complete));
@@ -714,7 +716,7 @@ impl Desktop {
                     );
                 }
                 MakeEvent::Finished(result) => {
-                    let making = self.analysis.making.take().unwrap();
+                    let making = self.open.analysis.making.take().unwrap();
                     let total = making.indices.len();
                     let made = making.opened;
                     let complete = making
@@ -747,7 +749,7 @@ impl Desktop {
     }
 
     fn analysis_prompt_window(&mut self, ctx: &egui::Context) {
-        let Some(prompt) = &self.analysis.shown_prompt else {
+        let Some(prompt) = &self.open.analysis.shown_prompt else {
             return;
         };
         let mut open = true;
@@ -768,7 +770,7 @@ impl Desktop {
                 });
             });
         if !open {
-            self.analysis.shown_prompt = None;
+            self.open.analysis.shown_prompt = None;
         }
     }
 }
@@ -855,8 +857,8 @@ mod tests {
     #[test]
     fn a_pasted_plan_is_read_edited_and_opened_as_views() -> Result<()> {
         let mut app = demo_app();
-        app.analysis.open = true;
-        app.analysis.request = "An overview of PM2.5".into();
+        app.open.analysis.open = true;
+        app.open.analysis.request = "An overview of PM2.5".into();
         frame(&mut app);
         let plan = Plan {
             explanation: "PM2.5 over the day, by site.".into(),
@@ -885,10 +887,10 @@ mod tests {
                 },
             ],
         };
-        app.analysis.reply = format!("```json\n{}\n```", serde_json::to_string(&plan)?);
+        app.open.analysis.reply = format!("```json\n{}\n```", serde_json::to_string(&plan)?);
         app.read_plan();
-        assert!(app.analysis.unread.is_none());
-        let edited = app.analysis.plan.as_mut().unwrap();
+        assert!(app.open.analysis.unread.is_none());
+        let edited = app.open.analysis.plan.as_mut().unwrap();
         assert_eq!(edited.plan, plan);
         edited.ticked[1] = false;
         edited.plan.views[0].name = "Hourly PM2.5 by site".into();
@@ -921,7 +923,7 @@ mod tests {
         assert!(app.views_report.is_some());
         // Opened views are unticked; the one left out stays as it was.
         assert_eq!(
-            app.analysis.plan.as_ref().unwrap().ticked,
+            app.open.analysis.plan.as_ref().unwrap().ticked,
             [false, false, false]
         );
 
@@ -934,15 +936,16 @@ mod tests {
         );
 
         // A reply without a plan is reported, and the plan kept.
-        app.analysis.reply = "I can't.".into();
+        app.open.analysis.reply = "I can't.".into();
         app.read_plan();
         assert!(app
+            .open
             .analysis
             .unread
             .as_deref()
             .unwrap()
             .starts_with("The reply has no JSON"));
-        assert!(app.analysis.plan.is_some());
+        assert!(app.open.analysis.plan.is_some());
         Ok(())
     }
 
@@ -1005,7 +1008,7 @@ mod tests {
             info: format!("About {name}."),
             request: "Hourly means by site.".into(),
         };
-        app.analysis.plan = Some(EditedPlan::new(Plan {
+        app.open.analysis.plan = Some(EditedPlan::new(Plan {
             views: vec![
                 planned("Hourly", None),
                 planned("Skipped", None),
@@ -1015,16 +1018,17 @@ mod tests {
             ],
             ..Plan::default()
         }));
-        app.analysis.plan.as_mut().unwrap().ticked[1] = false;
+        app.open.analysis.plan.as_mut().unwrap().ticked[1] = false;
         let shown = app.open.document.as_ref().unwrap().active_view();
         let before = app.open.document.as_ref().unwrap().views().len();
         let ctx = egui::Context::default();
         app.make_plan(&ctx);
-        assert!(app.analysis.making.is_some());
+        assert!(app.open.analysis.making.is_some());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while app.analysis.making.is_some() && std::time::Instant::now() < deadline {
+        while app.open.analysis.making.is_some() && std::time::Instant::now() < deadline {
             // While views are made, the view shown stays.
             if app
+                .open
                 .analysis
                 .making
                 .as_ref()
@@ -1035,7 +1039,7 @@ mod tests {
             app.collect_made_views();
             thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(app.analysis.making.is_none(), "{}", app.status);
+        assert!(app.open.analysis.making.is_none(), "{}", app.status);
         let doc = app.open.document.as_ref().unwrap();
         let views = doc.views();
         let opened: Vec<_> = views[before..]
@@ -1061,7 +1065,7 @@ mod tests {
             Some("Hourly means by site.")
         );
         assert_eq!(
-            app.analysis.plan.as_ref().unwrap().ticked,
+            app.open.analysis.plan.as_ref().unwrap().ticked,
             [false, false, false, true]
         );
         assert!(

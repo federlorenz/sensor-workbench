@@ -559,7 +559,7 @@ impl Desktop {
     pub(super) fn keep_plot_in_background(&mut self) {
         if let Some((view, prepared, kept, bytes)) = self.open.plot_display.take_for_background() {
             self.background.keep(
-                view,
+                (self.open.id, view),
                 Part::Plot,
                 prepared,
                 Kept::Plot(Box::new(kept)),
@@ -678,7 +678,10 @@ impl Desktop {
             table: table.settings.clone(),
             plot: Some(settings.clone()),
         };
-        if let Some(Kept::Plot(kept)) = self.background.take(view, Part::Plot, &prepared) {
+        if let Some(Kept::Plot(kept)) =
+            self.background
+                .take((self.open.id, view), Part::Plot, &prepared)
+        {
             self.open.plot_display.restore(prepared, *kept);
             self.open.plot_display.update_appearance(view, &settings);
             return Ok(());

@@ -665,14 +665,13 @@ enum SourcesSidebar {
 }
 
 /// What waits for an answer to “Save changes?”: something that would lose
-/// the open dataset's unsaved changes.
+/// the shown dataset's unsaved changes.
 #[derive(Clone, Copy)]
 enum Unsaved {
     Close,
-    Dialog(DatasetDialog),
+    /// Read its file, at `Desktop::open_path`, again.
+    Reload,
     Quit,
-    /// Open the built-in demo dataset (at `Desktop::demo_view`, if set).
-    OpenDemo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -762,6 +761,7 @@ mod coverage_view;
 mod dataset_dialogs;
 mod dataset_state;
 use dataset_state::DatasetState;
+mod datasets;
 mod exports;
 mod extension;
 pub use extension::{
@@ -867,8 +867,23 @@ impl Default for AppWords {
 }
 
 struct Desktop {
-    /// The dataset open in the window; empty when none is.
+    /// The dataset shown in the window; empty when none is open.
     open: DatasetState,
+    /// The other datasets open, in the order of their row, and the place of
+    /// the one shown in it.
+    others: Vec<DatasetState>,
+    place: usize,
+    /// Whether a scan or import adds to the dataset shown.
+    add_to_open: bool,
+    /// The dataset the app's extension was last told is shown.
+    told: Option<u64>,
+    /// What the dataset being made is made from, for its name until saved.
+    making_from: String,
+    /// The files chosen under Open dataset and Open view.
+    open_path: String,
+    open_view_path: String,
+    /// Whether the dataset being opened takes the place of the one shown.
+    opening_replaces: bool,
     /// The running app's words, and its menus, tabs and windows.
     words: AppWords,
     extension: Option<Box<dyn Extension>>,
@@ -931,8 +946,6 @@ struct Desktop {
     /// What became of each imported view, until closed.
     views_report: Option<Vec<views_file::ImportedView>>,
     views_path: String,
-    /// Tools → Analysis assistant….
-    analysis: analysis_window::AnalysisWindow,
     /// Columns an app shows as links, and the links clicked since it last
     /// looked.
     link_columns: BTreeSet<String>,
@@ -1053,6 +1066,14 @@ impl Default for Desktop {
     fn default() -> Self {
         Self {
             open: DatasetState::default(),
+            others: Vec::new(),
+            place: 0,
+            add_to_open: false,
+            told: None,
+            making_from: String::new(),
+            open_path: "sensor-dataset.swb".into(),
+            open_view_path: "sensor-view.json".into(),
+            opening_replaces: false,
             words: AppWords::default(),
             extension: None,
             sidebars_changed: false,
@@ -1101,7 +1122,6 @@ impl Default for Desktop {
             views_export: None,
             views_report: None,
             views_path: "sensor-views.json".into(),
-            analysis: Default::default(),
             preparing_table: false,
             table_session: 0,
             link_columns: BTreeSet::new(),
@@ -1212,16 +1232,8 @@ impl Desktop {
         self.activate_view();
     }
 
-    /// Whether the open dataset has changes a save would keep: none was
-    /// opened or saved, or it differs from that.
     pub(super) fn has_unsaved_changes(&self) -> bool {
-        let (Some(doc), Some(revision)) = (&self.open.document, &self.open.revision) else {
-            return false;
-        };
-        match (&self.open.saved_form, project::saved_form(doc, revision)) {
-            (Some(saved), Ok(current)) => *saved != current,
-            _ => true,
-        }
+        self.open.has_unsaved_changes()
     }
 
     /// Go on with what would lose unsaved changes, or ask first.
@@ -1236,43 +1248,45 @@ impl Desktop {
     fn proceed(&mut self, ctx: &egui::Context, action: Unsaved) {
         match action {
             Unsaved::Close => self.close_dataset(),
-            Unsaved::Dialog(dialog) => self.confirm_dataset_dialog(ctx, dialog),
-            Unsaved::Quit => {
-                self.quit_confirmed = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            Unsaved::OpenDemo => {
-                let folder = crate::demo::folder();
-                self.run(ctx, "Opening the demo dataset…", move || {
-                    let (doc, revision) = crate::demo::open(&folder)?;
-                    Ok(Finished::Opened(doc, Box::new(revision), None))
-                });
-            }
+            Unsaved::Reload => self.start_opening(ctx, true),
+            Unsaved::Quit => self.quit(ctx),
         }
     }
 
-    /// Whether the open dataset is the built-in demo.
+    /// Whether the dataset shown is the built-in demo.
     fn demo_is_open(&self) -> bool {
-        let cache = crate::demo::folder().join("cache");
-        self.open
-            .document
-            .as_ref()
-            .zip(cache.canonicalize().ok())
-            .is_some_and(|(doc, cache)| doc.workspace == cache)
+        self.demo_place() == Some(self.place)
+    }
+
+    /// The built-in demo's place among the open datasets.
+    fn demo_place(&self) -> Option<usize> {
+        let cache = crate::demo::folder().join("cache").canonicalize().ok()?;
+        self.datasets().position(|dataset| {
+            dataset
+                .document
+                .as_ref()
+                .is_some_and(|doc| doc.workspace == cache)
+        })
     }
 
     /// Open the demo dataset, at one of its saved views if `view` is given.
     /// If the demo is open, show the view: its tab if one is open, else a
     /// new one.
     fn open_demo(&mut self, ctx: &egui::Context, view: Option<String>) {
-        if self.demo_is_open() {
-            if let Some(view) = view {
+        if let Some(place) = self.demo_place() {
+            self.show_dataset(place);
+            if let Some(view) = view.filter(|_| self.demo_is_open()) {
                 self.show_demo_view(&view);
             }
             return;
         }
         self.demo_view = view;
-        self.unless_unsaved(ctx, Unsaved::OpenDemo);
+        let folder = crate::demo::folder();
+        self.opening_replaces = false;
+        self.run(ctx, "Opening the demo dataset…", move || {
+            let (doc, revision) = crate::demo::open(&folder)?;
+            Ok(Finished::Opened(doc, Box::new(revision), None))
+        });
     }
 
     fn show_demo_view(&mut self, view: &str) {
@@ -1308,18 +1322,6 @@ impl Desktop {
             }
             Err(error) => self.show_error(error),
         }
-    }
-
-    fn close_dataset(&mut self) {
-        crate::query::forget_cached_aggregations();
-        crate::linked::forget_cached();
-        // What is kept or being prepared was made from the closed data.
-        self.discard_table_display();
-        self.open = DatasetState::default();
-        self.scan_log = None;
-        self.operation_log.clear();
-        self.status = "Dataset closed.".into();
-        self.error = false;
     }
 
     fn visible_views(&self) -> Vec<(u64, String, ViewPane)> {
@@ -1389,6 +1391,7 @@ impl Desktop {
         self.loading_table_categories = false;
         self.query_job = None;
         self.scan_cancellation = None;
+        let replaces = std::mem::take(&mut self.opening_replaces);
         self.poll_scan_progress();
         if self.scan_progress.take().is_some() {
             if let Some(log) = &mut self.scan_log {
@@ -1442,6 +1445,9 @@ impl Desktop {
                 appended,
             }) => {
                 let (scan, appended) = (*scan, appended.map(|revision| *revision));
+                if !repaired && appended.is_none() && !scan.sources.is_empty() {
+                    self.add_dataset();
+                }
                 if matches!(self.dataset_dialog, Some(DatasetDialog::Import)) {
                     self.dataset_dialog = None;
                 }
@@ -1507,6 +1513,7 @@ impl Desktop {
                     };
                 } else if !scan.sources.is_empty() {
                     self.open.saved_form = None;
+                    self.open.made_from = std::mem::take(&mut self.making_from);
                     let doc = Document::new(workspace, scan.id.clone());
                     self.open.view_displays.clear();
                     self.open.plot_controls.clear();
@@ -1530,7 +1537,16 @@ impl Desktop {
                 self.open.tab = Tab::Sources;
             }
             Ok(Finished::Opened(doc, revision, workspace)) => {
+                if !replaces {
+                    self.add_dataset();
+                }
+                let from_file = workspace.is_some();
                 self.open_document(doc, *revision, workspace);
+                if from_file {
+                    self.open.project_path = self.open_path.trim().to_owned();
+                } else {
+                    self.open.document_path = self.open_view_path.trim().to_owned();
+                }
                 // As opened, after the tabs it opens with.
                 self.open.saved_form = self
                     .open
@@ -1549,6 +1565,8 @@ impl Desktop {
             }
             Ok(Finished::Merged(dataset)) => {
                 let (doc, revision, workspace) = dataset.into_parts();
+                self.add_dataset();
+                self.open.made_from = "Merged dataset".into();
                 self.open_document(doc, revision, workspace);
                 self.open.saved_form = None;
                 self.open.project_path = "merged-dataset.swb".into();
@@ -1750,7 +1768,7 @@ impl Desktop {
         self.hide_table_display();
         self.open.prepared_table = None;
         // The sources changed or the dataset closed, so nothing kept fits.
-        self.background.clear();
+        self.background.forget_dataset(self.open.id);
         self.shared_plots.lock().clear();
     }
 
@@ -2077,10 +2095,11 @@ impl eframe::App for Desktop {
         // Quitting asks first when the open dataset has unsaved changes.
         if ctx.input(|input| input.viewport().close_requested())
             && !self.quit_confirmed
-            && self.has_unsaved_changes()
+            && self.any_unsaved()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.unsaved_prompt = Some(Unsaved::Quit);
+            self.stay();
+            self.quit(ctx);
         }
         // Shared prepared plots take what the background cap leaves.
         self.shared_plots.lock().set_budget(
@@ -2109,6 +2128,13 @@ impl eframe::App for Desktop {
         }
         if let Some(request) = self.views_request.take() {
             self.run_views_request(request, parent);
+        }
+        self.dataset_row(ctx, modal_open);
+        if self.told != Some(self.open.id) {
+            self.told = Some(self.open.id);
+            self.with_extension(ctx, |extension, workbench| {
+                extension.dataset_shown(workbench)
+            });
         }
         egui::TopBottomPanel::top("top_sidebar").show(ctx, |ui| {
             ui.add_enabled_ui(self.job.is_none() && !modal_open, |ui| self.view_tabs(ui));
@@ -2491,7 +2517,7 @@ mod table_tests {
             app.status
         );
         assert!(!app.has_unsaved_changes());
-        // With changes to another dataset, it asks first.
+        // It opens beside another dataset, whose changes stay.
         app.close_dataset();
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("logs");
@@ -2511,7 +2537,15 @@ mod table_tests {
             revision,
         );
         app.open_demo(&ctx, None);
-        assert!(matches!(app.unsaved_prompt, Some(Unsaved::OpenDemo)) && app.job.is_none());
+        wait(&mut app);
+        assert!(app.unsaved_prompt.is_none() && app.demo_is_open());
+        assert_eq!(app.dataset_count(), 2);
+        // Opening it again shows the one open.
+        app.show_dataset(0);
+        assert!(!app.demo_is_open() && app.has_unsaved_changes());
+        app.open_demo(&ctx, None);
+        assert!(app.job.is_none() && app.demo_is_open());
+        assert_eq!(app.dataset_count(), 2);
         Ok(())
     }
 
@@ -2522,6 +2556,7 @@ mod table_tests {
         let mut app = Desktop {
             cache: temp.path().join("cache").display().to_string(),
             schemas: "demo/schemas.toml".into(),
+            add_to_open: true,
             ..Desktop::default()
         };
         let scan =

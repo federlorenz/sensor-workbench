@@ -5,9 +5,9 @@
 - **Dataset → Save dataset** writes one `.swb` file holding the imported readings, the metadata, your edits and your saved views and figures. It opens on any computer with **Dataset → Open dataset**, without the original logfiles or the cache.
 - **Save view as…** keeps a view's steps in the dataset, under a name; **Save tab** keeps it under its tab name. Save the dataset to keep them on disk.
 - **Dataset → Merge datasets…** joins saved datasets into one, such as two field campaigns. A metadata column's type applies to the whole result.
-- **Dataset → Close dataset** closes it.
+- **Dataset → Close dataset** closes the one shown.
 
-The app asks before closing a dataset, opening another or quitting with unsaved changes.
+The app asks before closing a dataset with unsaved changes. Quitting asks about each open dataset that has some.
 
 ## Exporting tables
 

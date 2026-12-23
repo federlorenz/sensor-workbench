@@ -44,9 +44,8 @@ the guides open from their **Open in the demo** buttons and draw their
 figures from. The demo is unpacked into a folder of its
 own under the system's temporary folder and scanned there, so it opens
 the same wherever the app runs; it never needs saving, and **Save
-dataset** keeps a copy. It replaces the open dataset, after asking
-whether to save changes; while it is open, a guide's button shows its
-view at once. The guides are Markdown files in `help/`, compiled into the
+dataset** keeps a copy. It opens beside the datasets open; while it is
+open, a guide's button shows its view at once. The guides are Markdown files in `help/`, compiled into the
 app; their figures in `help/figures/` are the demo's views as the app
 draws them, and a test checks that they still are. After changing the
 demo's views or how plots are drawn, draw them again with
@@ -90,8 +89,8 @@ demo's views or how plots are drawn, draw them again with
    Each new scan stores the median positive interval between distinct timestamps for
    each source, regardless of the length mode. A source with fewer than two distinct
    timestamps has no observed median gap.
-   With a dataset open, **Scan folder** adds sources to it and returns to
-   **Sources**. Each scan can use different folder levels and metadata tags.
+   With a dataset open, **Scan folder** asks whether the sources go into a
+   new dataset, beside it, or into it, and returns to **Sources**. Each scan can use different folder levels and metadata tags.
    A file already in the dataset is skipped and listed under **Needs
    attention**, wherever it is now and whatever it is called: each source
    keeps a hash of its file's contents, and a file with the same contents
@@ -1192,7 +1191,15 @@ demo's views or how plots are drawn, draw them again with
    view or **Load** to open one you saved.
    Use **Dataset → Close dataset** to release the open dataset and its views,
    with its figures' drawings and the shared prepared plots.
-   Closing it, opening or merging another, or quitting asks to **Save
+   Datasets opened, scanned, imported or merged open beside those open. While
+   there are several, a row above the view tabs switches between them and
+   closes them; each keeps its tabs, forms, histories and drawings, and
+   prepared tables and plots of all of them share the background memory. A
+   scan, save or other work must finish before switching. A file already
+   open is shown rather than opened again, and a dataset can't be saved over
+   the file of another open one. ODK's refresh and update read the dataset
+   again in its place.
+   Closing one, or quitting, which asks about each in turn, asks to **Save
    dataset…**, **Don’t save** or **Cancel** when it has changes a save keeps:
    one never saved (such as a new scan), or one changed since it was opened
    or saved, such as by added sources, source edits, saved views, figures
@@ -1427,7 +1434,7 @@ file and shows an import screen:
 
 **Import** stores the readings in the cache as Parquet, as a scan does,
 with each source's rows in time order, and opens **Sources** (or adds the
-sources to the open dataset, with the same duplicate, type and identifier
+sources to the dataset shown, if chosen, with the same duplicate, type and identifier
 rules as adding a scan). **Needs attention** lists rows left out (no
 readable timestamp, a local time the clock skipped, no identifier or
 sensor), measurement values left blank because they don't fit their type,
@@ -1959,9 +1966,10 @@ so each opens the others' datasets, views and steps.
 An `Extension` adds ways to make a dataset (`new_datasets`), the app's own
 menus (after Settings), tabs (first in
 the tab bar) and windows. Each hook gets a `Workbench`, through which it
-reads the open `document()` and `revision()`, checks whether the workbench
-is `busy()`, opens a dataset file (`open_dataset`, asking about unsaved
-changes first), opens the import screen with a CSV or Excel file read
+reads the `document()` and `revision()` of the dataset shown, checks whether
+the workbench is `busy()`, opens a dataset file (`open_dataset`, beside the
+others or again in its place), shows another open dataset (`show_dataset`;
+the `dataset_shown` hook says when one is), opens the import screen with a CSV or Excel file read
 (`import_file`), shows one of its tabs (`show_tab`), and reports in the
 status bar (`set_status`, `show_error`). The `desktop::extension` module
 has an example.

@@ -3,11 +3,18 @@
 //! files that need attention and the Scan report tab.
 use super::*;
 
+/// The last folder or file of a path, for a dataset's name until it is
+/// saved.
+pub(super) fn last_part(path: &str) -> String {
+    Path::new(path.trim())
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 impl Desktop {
     pub(super) fn scan_options(&mut self, ui: &mut egui::Ui, parent: &eframe::Frame) {
-        if self.open.document.is_some() {
-            ui.label("This scan adds sources to the open dataset.");
-        }
+        self.choose_destination(ui);
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.include_bundled_schemas, "Bundled monitor schemas")
                 .on_hover_text(format!(
@@ -73,7 +80,7 @@ impl Desktop {
         );
         ui.checkbox(&mut self.verify_scan_contents, "Verify source contents")
             .on_hover_text("Hash every source file, including files whose size and timestamps match the scan cache.");
-        if self.open.document.is_some() {
+        if self.adds_to_open() {
             ui.checkbox(
                 &mut self.import_again,
                 "Import files already in the dataset again",
@@ -152,6 +159,7 @@ impl Desktop {
         let median_gap_length = self.median_gap_length;
         let include_bundled = self.include_bundled_schemas;
         let use_custom = self.use_custom_schemas;
+        self.making_from = last_part(&self.root);
         self.run_scan(ctx, PathBuf::from(cache), None, move || {
             // The scan form starts at the demo, unpacked when first scanned.
             let demo = crate::demo::folder();
@@ -192,7 +200,7 @@ impl Desktop {
             .open
             .revision
             .as_ref()
-            .filter(|_| repair.is_none() && self.open.document.is_some() && !self.import_again)
+            .filter(|_| repair.is_none() && self.adds_to_open() && !self.import_again)
             .map(|revision| {
                 revision
                     .sources
@@ -280,7 +288,7 @@ impl Desktop {
             + 'static,
     ) {
         let import_again = self.import_again;
-        let active = if !repaired && self.open.document.is_some() {
+        let active = if !repaired && self.adds_to_open() {
             self.open.revision.clone().map(|revision| {
                 (
                     self.open.revision_cache.clone(),
