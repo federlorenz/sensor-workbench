@@ -12,6 +12,9 @@ impl Desktop {
         let response = egui::Modal::new(egui::Id::new("unsaved_changes")).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading("Save changes?");
+            if !self.others.is_empty() {
+                ui.strong(self.open.title());
+            }
             ui.label(if never_saved {
                 "The open dataset has not been saved to a file. Its sources, edits and \
                  saved views are lost unless you save it."
@@ -51,9 +54,15 @@ impl Desktop {
             }
             Some(Some(false)) => {
                 self.unsaved_prompt = None;
+                if matches!(action, Unsaved::Quit) {
+                    self.open.left_unsaved = true;
+                }
                 self.proceed(ctx, action);
             }
-            Some(None) => self.unsaved_prompt = None,
+            Some(None) => {
+                self.unsaved_prompt = None;
+                self.stay();
+            }
             None => {}
         }
     }
@@ -152,12 +161,12 @@ impl Desktop {
                         let (label, input, picker) = match dialog {
                             DatasetDialog::OpenDataset => (
                                 "Dataset file (.swb)",
-                                &mut self.open.project_path,
+                                &mut self.open_path,
                                 PathDialog::Open(&[project::EXTENSION]),
                             ),
                             DatasetDialog::Open => (
                                 "View JSON",
-                                &mut self.open.document_path,
+                                &mut self.open_view_path,
                                 PathDialog::Open(&["json"]),
                             ),
                             DatasetDialog::Save => (
@@ -187,9 +196,9 @@ impl Desktop {
                             self.include_bundled_schemas || self.use_custom_schemas
                         }
                         DatasetDialog::Merge => self.merge_paths.len() >= 2,
-                        DatasetDialog::Open => !self.open.document_path.trim().is_empty(),
+                        DatasetDialog::Open => !self.open_view_path.trim().is_empty(),
                         DatasetDialog::OpenDataset => {
-                            project::is_project_path(Path::new(self.open.project_path.trim()))
+                            project::is_project_path(Path::new(self.open_path.trim()))
                         }
                         DatasetDialog::SaveDataset | DatasetDialog::Import => unreachable!(),
                         DatasetDialog::Save => {
@@ -220,13 +229,7 @@ impl Desktop {
         let (confirm, cancel) = response.inner;
         if confirm {
             self.dataset_dialog = None;
-            match dialog {
-                // These replace the open dataset.
-                DatasetDialog::Merge | DatasetDialog::Open | DatasetDialog::OpenDataset => {
-                    self.unless_unsaved(ctx, Unsaved::Dialog(dialog));
-                }
-                _ => self.confirm_dataset_dialog(ctx, dialog),
-            }
+            self.confirm_dataset_dialog(ctx, dialog);
         } else if cancel || response.should_close() {
             self.dataset_dialog = None;
         }
@@ -243,18 +246,16 @@ impl Desktop {
                     });
                 }
                 DatasetDialog::Open => {
-                    let path = PathBuf::from(self.open.document_path.trim());
+                    let path = PathBuf::from(self.open_view_path.trim());
+                    self.opening_replaces = false;
                     self.run(ctx, "Opening view…", move || {
                         let (doc, revision, workspace) = project::open_document(&path)?;
                         Ok(Finished::Opened(doc, Box::new(revision), workspace))
                     });
                 }
                 DatasetDialog::OpenDataset => {
-                    let path = PathBuf::from(self.open.project_path.trim());
-                    self.run(ctx, "Opening dataset…", move || {
-                        let (doc, revision, workspace) = project::open(&path)?;
-                        Ok(Finished::Opened(doc, Box::new(revision), Some(workspace)))
-                    });
+                    let path = PathBuf::from(self.open_path.trim());
+                    self.open_dataset_file(ctx, &path, false);
                 }
                 DatasetDialog::SaveDataset | DatasetDialog::Import => unreachable!(),
                 DatasetDialog::Save => {
@@ -305,6 +306,14 @@ impl Desktop {
         }
         let doc = doc.clone();
         let revision = Arc::clone(revision);
+        if let Some(other) = self.other_dataset_of(&path) {
+            let error = format!(
+                "{} is open too, from that file. Close it first, or save under another name",
+                other.title()
+            );
+            self.show_error(anyhow::anyhow!(error));
+            return;
+        }
         self.saving_form = project::saved_form(&doc, &revision).ok();
         self.run(ctx, "Saving dataset…", move || {
             project::save(&path, &doc, &revision)?;

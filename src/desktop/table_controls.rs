@@ -870,7 +870,7 @@ impl Desktop {
         if let (Some(prepared), Ok(raw)) = (table.prepared, table.result) {
             let bytes = raw.memory_bytes();
             self.background.keep(
-                table.version.view,
+                (self.open.id, table.version.view),
                 super::background::Part::Table,
                 prepared,
                 super::background::Kept::Table(Box::new(raw)),
@@ -888,10 +888,11 @@ impl Desktop {
         let Some(prepared) = self.prepared_for(version) else {
             return false;
         };
-        let Some(super::background::Kept::Table(raw)) =
-            self.background
-                .take(version.view, super::background::Part::Table, &prepared)
-        else {
+        let Some(super::background::Kept::Table(raw)) = self.background.take(
+            (self.open.id, version.view),
+            super::background::Part::Table,
+            &prepared,
+        ) else {
             return false;
         };
         self.status = format!("{} matching records", raw.index.row_count());
@@ -969,7 +970,7 @@ impl Desktop {
         });
     }
 
-    fn start_table_edit(
+    pub(super) fn start_table_edit(
         &mut self,
         ctx: &egui::Context,
         status: &str,
@@ -1378,6 +1379,12 @@ impl Desktop {
         let history = doc.table_history(view).unwrap_or(&empty);
         let blocked = self.redo_block(view);
         let mut expanded = self.open.table_controls.section;
+        // What Link dataset offers: the other datasets open, if saved.
+        let other_datasets: Vec<_> = self
+            .others
+            .iter()
+            .filter_map(|dataset| Some((dataset.title(), dataset.file()?)))
+            .collect();
         // How the table's links matched, once it is prepared.
         let links = self
             .prepared_for_current_view()
@@ -1668,10 +1675,14 @@ impl Desktop {
                     let columns = state.window_columns.get_or_init(|| {
                         typed_columns(revision, settings, &column_options.available)
                     });
-                    linked = controls
-                        .column_edits
-                        .link
-                        .show(ui, idle, &table, columns, &links);
+                    linked = controls.column_edits.link.show(
+                        ui,
+                        idle,
+                        &table,
+                        columns,
+                        &links,
+                        &other_datasets,
+                    );
                 }
                 Section::WindowValues => {
                     let columns = state.window_columns.get_or_init(|| {

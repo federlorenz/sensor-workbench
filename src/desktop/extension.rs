@@ -35,7 +35,7 @@
 //! };
 //! desktop::launch_app(app).unwrap();
 //! ```
-use super::{DatasetDialog, Desktop, Tab, Unsaved};
+use super::{DatasetDialog, Desktop, Tab};
 use crate::{
     model::{Document, Revision},
     AppIdentity,
@@ -111,6 +111,9 @@ pub trait Extension {
     /// The left sidebar beside tab `tab`, under the workbench's toolbar,
     /// while the tab is shown.
     fn sidebar(&mut self, _tab: usize, _ui: &mut egui::Ui, _workbench: &mut Workbench<'_>) {}
+
+    /// Another dataset is shown, or none: before its tabs are drawn.
+    fn dataset_shown(&mut self, _workbench: &mut Workbench<'_>) {}
 
     /// Its own windows and dialogs, drawn after the workbench's.
     fn windows(&mut self, _ctx: &egui::Context, _workbench: &mut Workbench<'_>) {}
@@ -339,16 +342,30 @@ impl<'a> Workbench<'a> {
         self.desktop.has_unsaved_changes()
     }
 
-    /// Open the dataset file at `path`, after asking what to do with
-    /// unsaved changes in the open one, as **Dataset → Open dataset** does.
-    /// Nothing happens while the workbench is busy.
+    /// Open the dataset file at `path` beside the datasets open. If it is
+    /// open, read it again in its place and show it, after asking what to do
+    /// with unsaved changes in it. Nothing happens while the workbench is
+    /// busy.
     pub fn open_dataset(&mut self, path: &Path) {
         if self.busy() {
             return;
         }
-        self.desktop.open.project_path = path.display().to_string();
-        self.desktop
-            .unless_unsaved(self.ctx, Unsaved::Dialog(DatasetDialog::OpenDataset));
+        self.desktop.open_dataset_file(self.ctx, path, true);
+    }
+
+    /// Show the open dataset with this [`Document::workspace`]; several can
+    /// be open. Returns whether it is shown: not if it was closed, or while
+    /// the workbench is busy.
+    pub fn show_dataset(&mut self, workspace: &Path) -> bool {
+        let is_it = |dataset: &super::DatasetState| {
+            let document = dataset.document.as_ref();
+            document.is_some_and(|document| document.workspace == workspace)
+        };
+        let at = self.desktop.datasets().position(is_it);
+        if let Some(at) = at {
+            self.desktop.show_dataset(at);
+        }
+        is_it(&self.desktop.open)
     }
 
     /// Open the import screen with the CSV or Excel file at `path` read, as

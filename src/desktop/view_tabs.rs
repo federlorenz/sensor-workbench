@@ -149,7 +149,7 @@ impl Desktop {
                                                     self.open.figures.remove_view(id);
                                                     self.open.plot_controls.remove(&id);
                                                     self.open.plot_display.remove_view(id);
-                                                    self.background.forget_view(id);
+                                                    self.background.forget_view((self.open.id, id));
                                                     changed |= active;
                                                 }
                                                 Err(error) => close_error = Some(error),

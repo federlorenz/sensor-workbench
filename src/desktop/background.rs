@@ -27,6 +27,9 @@ pub(super) enum Part {
     Plot,
 }
 
+/// A view of an open dataset: the dataset's id, and the view's in it.
+pub(super) type View = (u64, u64);
+
 struct Entry<T> {
     prepared: Prepared,
     item: T,
@@ -38,7 +41,7 @@ struct Entry<T> {
 pub(super) struct KeptViews<T> {
     limit: usize,
     tick: u64,
-    entries: BTreeMap<(u64, Part), Entry<T>>,
+    entries: BTreeMap<(View, Part), Entry<T>>,
 }
 
 impl<T> KeptViews<T> {
@@ -76,7 +79,7 @@ impl<T> KeptViews<T> {
     /// whether it was kept: not when it would take more than half the cap.
     pub fn keep(
         &mut self,
-        view: u64,
+        view: View,
         part: Part,
         prepared: Prepared,
         item: T,
@@ -103,14 +106,19 @@ impl<T> KeptViews<T> {
     /// Take back a view's table or plot if it was prepared from these
     /// settings. Anything kept for other settings is out of date, and is
     /// dropped.
-    pub fn take(&mut self, view: u64, part: Part, prepared: &Prepared) -> Option<T> {
+    pub fn take(&mut self, view: View, part: Part, prepared: &Prepared) -> Option<T> {
         let entry = self.entries.remove(&(view, part))?;
         (entry.prepared == *prepared).then_some(entry.item)
     }
 
     /// Drop what is kept for a view, such as when it is deleted.
-    pub fn forget_view(&mut self, view: u64) {
+    pub fn forget_view(&mut self, view: View) {
         self.entries.retain(|(kept, _), _| *kept != view);
+    }
+
+    /// Drop what is kept for a dataset's views, as when it closes.
+    pub fn forget_dataset(&mut self, dataset: u64) {
+        self.entries.retain(|((kept, _), _), _| *kept != dataset);
     }
 
     pub fn clear(&mut self) {
@@ -180,38 +188,43 @@ mod tests {
     #[test]
     fn least_recently_kept_views_go_first() {
         let mut kept = KeptViews::new(100);
-        assert!(kept.keep(1, Part::Table, prepared("r"), "one", 40));
-        assert!(kept.keep(2, Part::Table, prepared("r"), "two", 40));
-        assert!(kept.keep(2, Part::Plot, prepared("r"), "two plot", 10));
+        assert!(kept.keep((0, 1), Part::Table, prepared("r"), "one", 40));
+        assert!(kept.keep((0, 2), Part::Table, prepared("r"), "two", 40));
+        assert!(kept.keep((0, 2), Part::Plot, prepared("r"), "two plot", 10));
         assert_eq!((kept.len(), kept.bytes()), (3, 90));
         // A fourth pushes out the oldest, view 1's table.
-        assert!(kept.keep(3, Part::Table, prepared("r"), "three", 30));
+        assert!(kept.keep((0, 3), Part::Table, prepared("r"), "three", 30));
         assert_eq!(kept.len(), 3);
-        assert_eq!(kept.take(1, Part::Table, &prepared("r")), None);
-        assert_eq!(kept.take(2, Part::Table, &prepared("r")), Some("two"));
+        assert_eq!(kept.take((0, 1), Part::Table, &prepared("r")), None);
+        assert_eq!(kept.take((0, 2), Part::Table, &prepared("r")), Some("two"));
         // Taking removes it.
-        assert_eq!(kept.take(2, Part::Table, &prepared("r")), None);
+        assert_eq!(kept.take((0, 2), Part::Table, &prepared("r")), None);
         assert_eq!(kept.bytes(), 40);
 
         // More than half the cap is not kept, and replaces nothing else.
-        assert!(!kept.keep(4, Part::Table, prepared("r"), "huge", 51));
+        assert!(!kept.keep((0, 4), Part::Table, prepared("r"), "huge", 51));
         assert_eq!(kept.len(), 2);
 
         // Kept data for other settings is dropped when asked for.
-        assert_eq!(kept.take(3, Part::Table, &prepared("newer")), None);
-        assert_eq!(kept.take(3, Part::Table, &prepared("r")), None);
+        assert_eq!(kept.take((0, 3), Part::Table, &prepared("newer")), None);
+        assert_eq!(kept.take((0, 3), Part::Table, &prepared("r")), None);
 
         // A smaller cap drops the oldest until the rest fit; none keeps
         // nothing.
-        kept.keep(5, Part::Table, prepared("r"), "five", 30);
-        kept.keep(6, Part::Table, prepared("r"), "six", 30);
+        kept.keep((0, 5), Part::Table, prepared("r"), "five", 30);
+        kept.keep((0, 6), Part::Table, prepared("r"), "six", 30);
         kept.set_limit(60);
         assert_eq!(kept.bytes(), 60);
-        assert_eq!(kept.take(2, Part::Plot, &prepared("r")), None);
-        kept.forget_view(6);
+        assert_eq!(kept.take((0, 2), Part::Plot, &prepared("r")), None);
+        kept.forget_view((0, 6));
+        // Another dataset's view of the same number is its own.
+        kept.keep((1, 5), Part::Table, prepared("r"), "other five", 30);
+        kept.forget_dataset(0);
+        assert_eq!(kept.take((0, 5), Part::Table, &prepared("r")), None);
+        assert_eq!(kept.bytes(), 30);
         kept.set_limit(0);
         assert_eq!(kept.len(), 0);
-        assert!(!kept.keep(7, Part::Plot, prepared("r"), "seven", 1));
+        assert!(!kept.keep((0, 7), Part::Plot, prepared("r"), "seven", 1));
     }
 
     #[test]

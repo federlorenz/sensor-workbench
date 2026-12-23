@@ -195,6 +195,7 @@ impl Desktop {
         let cache = PathBuf::from(self.cache.trim());
         form.started = true;
         form.message = None;
+        self.making_from = super::scan_dialogs::last_part(&self.import_form.path);
         self.run_scan_job(
             ctx,
             cache.clone(),
@@ -222,9 +223,7 @@ impl Desktop {
         let modal = egui::Modal::new(egui::Id::new("import_dialog")).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 40.0).clamp(320.0, 1100.0));
             ui.heading("Import CSV or Excel");
-            if self.open.document.is_some() {
-                ui.label("The import adds sources to the open dataset.");
-            }
+            self.choose_destination(ui);
             let width = (ui.available_width() - 330.0).clamp(120.0, 520.0);
             ui.add_enabled_ui(!busy, |ui| {
                 egui::Grid::new("import_file")
@@ -407,7 +406,7 @@ impl Desktop {
                             PathDialog::Save("toml"),
                         );
                     });
-                if self.open.document.is_some() {
+                if self.adds_to_open() {
                     ui.checkbox(
                         &mut self.import_again,
                         "Import files already in the dataset again",

@@ -97,7 +97,7 @@ impl Desktop {
                             ui.menu_button("New dataset", |ui| {
                                 for (index, way) in self.new_datasets().into_iter().enumerate() {
                                     let adds = if index < NEW_DATASETS.len() {
-                                        " Also adds to the open dataset."
+                                        " Can also add to the open dataset."
                                     } else {
                                         ""
                                     };
@@ -208,7 +208,7 @@ impl Desktop {
                                 )
                                 .clicked()
                             {
-                                self.analysis.open = true;
+                                self.open.analysis.open = true;
                                 ui.close_menu();
                             }
                             if ui

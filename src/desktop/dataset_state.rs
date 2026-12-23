@@ -5,6 +5,14 @@
 use super::*;
 
 pub(super) struct DatasetState {
+    /// Tells datasets apart while the app runs.
+    pub(super) id: u64,
+    /// What a dataset not saved yet was made from, such as its folder.
+    pub(super) made_from: String,
+    /// Whether quitting leaves its changes unsaved, as the person chose.
+    pub(super) left_unsaved: bool,
+    /// The Analysis assistant's window, about this dataset.
+    pub(super) analysis: analysis_window::AnalysisWindow,
     pub(super) attention: Option<AttentionForm>,
     pub(super) repaired_revision: Option<(PathBuf, Arc<Revision>)>,
     pub(super) latest_scan: Option<(PathBuf, Arc<Revision>)>,
@@ -52,7 +60,12 @@ pub(super) struct DatasetState {
 
 impl Default for DatasetState {
     fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            made_from: String::new(),
+            left_unsaved: false,
+            analysis: Default::default(),
             attention: None,
             repaired_revision: None,
             latest_scan: None,
