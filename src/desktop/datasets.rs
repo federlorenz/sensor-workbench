@@ -176,11 +176,14 @@ impl Desktop {
         let Some(dataset) = self.others.get(index) else {
             return;
         };
-        if dataset.has_unsaved_changes() {
+        let id = dataset.id;
+        if dataset.has_unsaved_changes()
+            || !self.changed_views(|dataset| dataset.id == id).is_empty()
+        {
             // Shown, to see what the question is about.
             self.show_dataset(at);
             if self.place == at {
-                self.unsaved_prompt = Some(Unsaved::Close);
+                self.unless_unsaved(ctx, Unsaved::Close);
             }
             return;
         }
@@ -206,6 +209,9 @@ impl Desktop {
 
     /// Quit, asking about each dataset with unsaved changes in turn.
     pub(super) fn quit(&mut self, ctx: &egui::Context) {
+        if self.ask_about_views_before(Unsaved::Quit) {
+            return;
+        }
         let asks = |dataset: &DatasetState| !dataset.left_unsaved && dataset.has_unsaved_changes();
         let at = if asks(&self.open) {
             Some(self.place)

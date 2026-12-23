@@ -11,6 +11,8 @@ pub(super) struct DatasetState {
     pub(super) made_from: String,
     /// Whether quitting leaves its changes unsaved, as the person chose.
     pub(super) left_unsaved: bool,
+    /// The open tabs that are views of the project, and their names there.
+    pub(super) project_views: BTreeMap<u64, String>,
     /// The Analysis assistant's window, about this dataset.
     pub(super) analysis: analysis_window::AnalysisWindow,
     pub(super) attention: Option<AttentionForm>,
@@ -65,6 +67,7 @@ impl Default for DatasetState {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             made_from: String::new(),
             left_unsaved: false,
+            project_views: BTreeMap::new(),
             analysis: Default::default(),
             attention: None,
             repaired_revision: None,

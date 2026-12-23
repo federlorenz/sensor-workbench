@@ -166,6 +166,13 @@ impl Section {
     }
 }
 
+impl Controls {
+    /// Open **Link dataset**, where a new view of a project starts.
+    pub(super) fn show_link_section(&mut self) {
+        self.section = Some(Section::LinkDataset);
+    }
+}
+
 /// The table sections' names, in order.
 #[cfg(test)]
 pub(super) fn section_labels() -> [&'static str; 16] {

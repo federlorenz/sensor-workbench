@@ -8,7 +8,10 @@
 //! nothing to save.
 use crate::{
     linked::{self, LinkPair, LinkRule, Several},
+    model::Revision,
     project,
+    steps::{self, Applied, Steps},
+    table_view::{links_in, StepContext, TableEdit, TableHistory, TableLayout},
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -68,6 +71,60 @@ pub enum ProjectStep {
     RemoveLink {
         name: String,
     },
+    /// Keep the view `name`, in place of the one it had if any.
+    SetView {
+        name: String,
+        view: ProjectView,
+    },
+    RenameView {
+        name: String,
+        to: String,
+    },
+    RemoveView {
+        name: String,
+    },
+}
+
+/// A table view, and its plot, that belongs to the project: it starts from
+/// one of the project's datasets and may link others in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectView {
+    /// The dataset whose rows it starts from.
+    pub dataset: String,
+    /// Which columns it starts with.
+    pub layout: TableLayout,
+    /// Its applied steps. Their links name the project's datasets
+    /// `project:name`, and other files from the project's folder.
+    pub steps: Vec<TableEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contexts: Vec<StepContext>,
+}
+
+/// Before the name of a project's dataset, in the links of its views.
+const OWN: &str = "project:";
+
+impl ProjectView {
+    /// What its links lead to: the project's datasets by name, and other
+    /// files.
+    pub fn linked(&self) -> BTreeSet<&str> {
+        self.steps
+            .iter()
+            .filter_map(TableEdit::link)
+            .map(|link| {
+                link.dataset
+                    .strip_prefix(OWN)
+                    .unwrap_or(link.dataset.as_str())
+            })
+            .collect()
+    }
+
+    fn links_to(&self, name: &str) -> bool {
+        self.steps
+            .iter()
+            .filter_map(TableEdit::link)
+            .any(|link| link.dataset.strip_prefix(OWN) == Some(name))
+    }
 }
 
 /// How two of a project's datasets match: a rule to use in their views,
@@ -141,6 +198,9 @@ impl ProjectStep {
             } => format!("Link {name}"),
             Self::SetLink { name, .. } => format!("Change the link {name}"),
             Self::RemoveLink { name } => format!("Remove the link {name}"),
+            Self::SetView { name, .. } => format!("Save the view {name}"),
+            Self::RenameView { name, to } => format!("Rename the view {name} to {to}"),
+            Self::RemoveView { name } => format!("Remove the view {name}"),
         }
     }
 }
@@ -160,6 +220,8 @@ pub struct Contents {
     pub datasets: Vec<ProjectDataset>,
     /// The links, by name, in the order made.
     pub links: Vec<(String, ProjectLink)>,
+    /// The views, likewise.
+    pub views: Vec<(String, ProjectView)>,
 }
 
 impl Contents {
@@ -179,6 +241,12 @@ impl Contents {
             }
             ProjectStep::RemoveDataset { name } => {
                 let at = self.position(name)?;
+                let mut views = self.views.iter();
+                if let Some((view, _)) =
+                    views.find(|(_, view)| view.dataset == *name || view.links_to(name))
+                {
+                    anyhow::bail!("The project's view {view:?} uses {name}. Remove the view first");
+                }
                 self.datasets.remove(at);
                 // A link needs both its datasets.
                 self.links
@@ -192,6 +260,16 @@ impl Contents {
                     for end in [&mut link.from, &mut link.to] {
                         if end == name {
                             end.clone_from(to);
+                        }
+                    }
+                }
+                for (_, view) in &mut self.views {
+                    if view.dataset == *name {
+                        view.dataset.clone_from(to);
+                    }
+                    for link in links_in(&mut view.steps) {
+                        if link.dataset.strip_prefix(OWN) == Some(name) {
+                            link.dataset = format!("{OWN}{to}");
                         }
                     }
                 }
@@ -233,6 +311,27 @@ impl Contents {
                 let at = self.link_position(name)?;
                 self.links.remove(at);
             }
+            ProjectStep::SetView { name, view } => {
+                ensure!(!name.trim().is_empty(), "Enter a name for the view");
+                self.position(&view.dataset)?;
+                match self.view_position(name) {
+                    Ok(at) => self.views[at].1 = view.clone(),
+                    Err(_) => self.views.push((name.clone(), view.clone())),
+                }
+            }
+            ProjectStep::RenameView { name, to } => {
+                let at = self.view_position(name)?;
+                ensure!(!to.trim().is_empty(), "Enter a name for the view");
+                ensure!(
+                    self.view_position(to).is_err(),
+                    "The project already has a view {to:?}"
+                );
+                self.views[at].0.clone_from(to);
+            }
+            ProjectStep::RemoveView { name } => {
+                let at = self.view_position(name)?;
+                self.views.remove(at);
+            }
         }
         Ok(())
     }
@@ -242,6 +341,13 @@ impl Contents {
             .iter()
             .position(|dataset| dataset.name == name)
             .with_context(|| format!("The project has no dataset {name:?}"))
+    }
+
+    fn view_position(&self, name: &str) -> Result<usize> {
+        self.views
+            .iter()
+            .position(|(view, _)| view == name)
+            .with_context(|| format!("The project has no view {name:?}"))
     }
 
     fn link_position(&self, name: &str) -> Result<usize> {
@@ -369,6 +475,68 @@ impl Project {
     /// The links, by name.
     pub fn links(&self) -> &[(String, ProjectLink)] {
         &self.contents.links
+    }
+
+    /// The views, by name.
+    pub fn views(&self) -> &[(String, ProjectView)] {
+        &self.contents.views
+    }
+
+    pub fn view(&self, name: &str) -> Option<&ProjectView> {
+        let mut views = self.views().iter();
+        views.find(|(view, _)| view == name).map(|(_, view)| view)
+    }
+
+    /// The applied steps of `history`, a view of the project's `dataset`
+    /// open with `workspace`, as a view of the project.
+    pub fn view_of(
+        &self,
+        dataset: &str,
+        workspace: &Path,
+        history: &TableHistory,
+    ) -> Result<ProjectView> {
+        let steps = Steps::from_history(history);
+        let mut view = ProjectView {
+            dataset: dataset.to_owned(),
+            layout: steps.layout,
+            steps: steps.steps,
+            contexts: steps.contexts,
+        };
+        for link in links_in(&mut view.steps) {
+            let path = linked::resolve(workspace, &link.dataset)?;
+            link.dataset = match self.dataset_of(&path) {
+                Some(dataset) => format!("{OWN}{}", dataset.name),
+                None => linked::from_folder(&self.folder, &path),
+            };
+        }
+        Ok(view)
+    }
+
+    /// The steps of a view applied to its dataset, open with `workspace`.
+    pub fn open_view(&self, view: &ProjectView, workspace: &Path, revision: &Revision) -> Applied {
+        let mut edits = view.steps.clone();
+        for link in links_in(&mut edits) {
+            let path = match link.dataset.strip_prefix(OWN) {
+                Some(name) => self.path_of(name),
+                None => Some(self.folder.join(&link.dataset)),
+            };
+            // One that is missing is named where it should be, for the view
+            // to say so.
+            if let Some(path) = path {
+                link.dataset = linked::reference(workspace, &path)
+                    .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+            }
+        }
+        steps::apply(
+            &Steps {
+                format: steps::FORMAT.into(),
+                version: steps::VERSION,
+                layout: view.layout,
+                steps: edits,
+                contexts: view.contexts.clone(),
+            },
+            revision,
+        )
     }
 
     /// Where the dataset called `name` is.
