@@ -68,6 +68,10 @@ impl Desktop {
     /// Undo or redo a step of the shown table view or combined figure, as
     /// its toolbar buttons do.
     fn step_shortcut(&mut self, redo: bool) {
+        if self.project_shown() {
+            self.step_project(redo);
+            return;
+        }
         let Some(doc) = &self.open.document else {
             return;
         };

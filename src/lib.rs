@@ -26,6 +26,7 @@ pub mod model;
 pub mod plot_style;
 pub mod plot_view;
 pub mod project;
+pub mod projects;
 pub mod query;
 pub mod records;
 pub mod render;

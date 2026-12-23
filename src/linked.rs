@@ -349,6 +349,12 @@ fn folder_of(file: Option<&Path>) -> Option<PathBuf> {
     file?.parent().map(Path::to_owned)
 }
 
+/// How a file kept with `folder` names `path`: from there, or absolute if
+/// they share none.
+pub(crate) fn from_folder(folder: &Path, path: &Path) -> String {
+    relative(folder, path).unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
 /// `path` from `folder`, if they share more than the root of a disk.
 fn relative(folder: &Path, path: &Path) -> Option<String> {
     let from: Vec<_> = folder.components().collect();

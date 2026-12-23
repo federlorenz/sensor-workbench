@@ -68,7 +68,7 @@ impl Desktop {
             .chain(after)
     }
 
-    fn dataset_of(&self, path: &Path) -> Option<usize> {
+    pub(super) fn dataset_of(&self, path: &Path) -> Option<usize> {
         let path = path.canonicalize().ok()?;
         // The one shown first, if a copy was opened too.
         if self.open.is_of(&path) {
@@ -184,13 +184,24 @@ impl Desktop {
             }
             return;
         }
+        self.drop_dataset(at);
+        self.status = "Dataset closed.".into();
+        self.error = false;
+    }
+
+    /// Close dataset `at` of the row, whatever its changes.
+    pub(super) fn drop_dataset(&mut self, at: usize) {
+        if at == self.place {
+            self.close_dataset();
+            return;
+        }
+        let dataset = self
+            .others
+            .remove(if at < self.place { at } else { at - 1 });
         self.background.forget_dataset(dataset.id);
-        self.others.remove(index);
         if at < self.place {
             self.place -= 1;
         }
-        self.status = "Dataset closed.".into();
-        self.error = false;
     }
 
     /// Quit, asking about each dataset with unsaved changes in turn.
@@ -222,8 +233,9 @@ impl Desktop {
         self.datasets().any(DatasetState::has_unsaved_changes)
     }
 
-    /// Forget which datasets quitting was to leave unsaved.
+    /// Forget which datasets quitting or closing was to leave unsaved.
     pub(super) fn stay(&mut self) {
+        self.cancel_project_change();
         self.open.left_unsaved = false;
         for dataset in &mut self.others {
             dataset.left_unsaved = false;
@@ -287,9 +299,11 @@ impl Desktop {
 
     /// The row of open datasets, while there are several.
     pub(super) fn dataset_row(&mut self, ctx: &egui::Context, modal_open: bool) {
-        if self.others.is_empty() {
+        if self.others.is_empty() && self.projects.project.is_none() {
             return;
         }
+        let project_shown = self.project_shown();
+        let mut show_project = false;
         let mut action = None;
         egui::TopBottomPanel::top("dataset_row").show(ctx, |ui| {
             ui.add_enabled_ui(self.can_switch() && !modal_open, |ui| {
@@ -298,12 +312,29 @@ impl Desktop {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.weak("Datasets");
+                            if let Some(project) = &self.projects.project {
+                                show_project = ui
+                                    .selectable_label(
+                                        project_shown,
+                                        format!("Project: {}", project.name()),
+                                    )
+                                    .on_hover_text(project.folder().display().to_string())
+                                    .clicked();
+                                ui.separator();
+                            } else {
+                                ui.weak("Datasets");
+                            }
                             for (index, dataset) in self.datasets().enumerate() {
+                                // None is open.
+                                if dataset.document.is_none() {
+                                    continue;
+                                }
                                 ui.push_id(dataset.id, |ui| {
-                                    let title = dataset.title();
-                                    let tab =
-                                        ui.selectable_label(index == self.place, title.as_str());
+                                    let title = self.dataset_title(dataset);
+                                    let tab = ui.selectable_label(
+                                        index == self.place && !project_shown,
+                                        title.as_str(),
+                                    );
                                     let tab = match dataset.file() {
                                         _ if !tab.hovered() => tab,
                                         Some(path) => tab.on_hover_text(path.display().to_string()),
@@ -325,8 +356,14 @@ impl Desktop {
                     });
             });
         });
+        if show_project {
+            self.projects.shown = true;
+        }
         match action {
-            Some(RowAction::Show(at)) => self.show_dataset(at),
+            Some(RowAction::Show(at)) => {
+                self.projects.shown = false;
+                self.show_dataset(at);
+            }
             // Closing asks for a save, so nothing else may run.
             Some(RowAction::Close(at)) => {
                 if self.preparing_table {

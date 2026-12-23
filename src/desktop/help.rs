@@ -23,6 +23,10 @@ pub(super) const PAGES: &[Page] = &[
         text: include_str!("../../help/getting-started.md"),
     },
     Page {
+        title: "Projects",
+        text: include_str!("../../help/projects.md"),
+    },
+    Page {
         title: "Scanning files",
         text: include_str!("../../help/scanning.md"),
     },

@@ -54,7 +54,7 @@ impl Desktop {
             }
             Some(Some(false)) => {
                 self.unsaved_prompt = None;
-                if matches!(action, Unsaved::Quit) {
+                if matches!(action, Unsaved::Quit | Unsaved::Project) {
                     self.open.left_unsaved = true;
                 }
                 self.proceed(ctx, action);
