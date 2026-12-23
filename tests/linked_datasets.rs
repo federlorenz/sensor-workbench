@@ -7,11 +7,12 @@ use sensor_workbench::{
         ScanCancellation,
     },
     linked::{
-        link_matches, linkable, reference, DatasetLink, LinkColumn, LinkPair, LinkRule,
-        LinkSummary, Several, SeveralMatches, Watch,
+        link_matches, linkable, reference, rule_matches, DatasetLink, LinkColumn, LinkPair,
+        LinkRule, LinkSummary, Several, SeveralMatches, Watch,
     },
     model::{parse_metadata_time, Document, MetadataTime, Revision},
     project::{self, ProjectWorkspace},
+    projects::{collect, Project, ProjectStep},
     query::ViewIndex,
     table_view::{
         Aggregation, ColumnEdit, ColumnKind, OwnedFilter, Statistic, TableEdit, TableHistory,
@@ -663,4 +664,108 @@ fn links_that_cannot_apply_say_why() {
     project::save(&visits, &saved.document, &saved.revision).unwrap();
     let error = format!("{:#}", saved.index(&history).err().unwrap());
     assert!(error.contains("lead back"), "{error}");
+}
+
+/// A project's datasets from elsewhere are copied into its folder, with the
+/// links between them going to the copies.
+#[test]
+fn a_collected_project_is_complete_in_its_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let away = temp.path().join("away");
+    let (households, visits) = trial(&away);
+    let folder = temp.path().join("project");
+    let mut project = Project::create(&folder).unwrap();
+    // One in the folder, which links to one that is not, and so does a
+    // dataset beside that one.
+    let inside = dataset(&folder.join("visits.swb"), VISITS, None);
+    let stray = dataset(&temp.path().join("stray.swb"), HOUSEHOLDS, None);
+    let with_link = |path: &Path, to: &[&Path]| {
+        let mut open = open(path);
+        for (index, to) in to.iter().enumerate() {
+            let rule = link(
+                &reference(&open.document.workspace, to).unwrap(),
+                vec![pair("household", LinkRule::Equal, "home")],
+                vec![bring("stove", ColumnKind::Text)],
+            );
+            open.document
+                .add_saved_table(&format!("Link {index}"), linked(&rule, &["home"]))
+                .unwrap();
+        }
+        project::save(path, &open.document, &open.revision).unwrap();
+    };
+    with_link(&inside, &[&households]);
+    with_link(&visits, &[&households, &stray]);
+    for path in [&inside, &households, &visits] {
+        let step = project.adding(path).unwrap();
+        project.push(step).unwrap();
+    }
+    let original = std::fs::read(&visits).unwrap();
+
+    let datasets: Vec<_> = project
+        .datasets()
+        .iter()
+        .map(|dataset| (dataset.name.clone(), project.path(dataset)))
+        .collect();
+    let collected = collect(project.folder(), &datasets).unwrap();
+    assert_eq!(
+        collected.files.iter().collect::<Vec<_>>(),
+        [
+            (&"households".into(), &"datasets/households.swb".into()),
+            (&"visits 2".into(), &"datasets/visits.swb".into()),
+        ]
+    );
+    assert_eq!(collected.relinked, [inside.canonicalize().unwrap()]);
+    let stray = stray.canonicalize().unwrap().display().to_string();
+    assert_eq!(collected.lacking.iter().collect::<Vec<_>>(), [&stray]);
+    assert_eq!(std::fs::read(&visits).unwrap(), original);
+    project
+        .push(ProjectStep::Collect {
+            files: collected.files,
+        })
+        .unwrap();
+
+    // Without the originals, and elsewhere.
+    std::fs::remove_dir_all(&away).unwrap();
+    let sent = temp.path().join("sent");
+    std::fs::rename(&folder, &sent).unwrap();
+    let project = Project::open(&sent).unwrap();
+    for (name, to) in [
+        ("visits", "datasets/households.swb"),
+        ("visits 2", "households.swb"),
+    ] {
+        let visits = open(&project.path_of(name).unwrap());
+        let history = visits.document.table_view_named("Link 0").unwrap();
+        let TableEdit::ColumnValues {
+            edit: ColumnEdit::Link { link },
+        } = &history.edits()[0]
+        else {
+            panic!("a link")
+        };
+        assert_eq!(link.dataset, to);
+        assert_eq!(visits.rows(&history)[0], [text("H1"), text("lpg")]);
+    }
+    // All is there already.
+    let datasets: Vec<_> = project
+        .datasets()
+        .iter()
+        .map(|dataset| (dataset.name.clone(), project.path(dataset)))
+        .collect();
+    assert!(collect(project.folder(), &datasets)
+        .unwrap()
+        .files
+        .is_empty());
+}
+
+#[test]
+fn a_rule_is_checked_between_two_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let (households, visits) = trial(temp.path());
+    let pairs = [pair("home", LinkRule::Equal, "household")];
+    let counts = |several: Several| {
+        let counts = rule_matches(&households, &visits, None, &pairs, &several).unwrap();
+        (counts.matched, counts.unmatched, counts.several)
+    };
+    assert_eq!(counts(Several::Stop), (1, 1, 1));
+    assert_eq!(counts(Several::Summarise), (2, 1, 0));
+    assert_eq!(counts(Several::Last { by: "visit".into() }), (2, 1, 0));
 }

@@ -1379,12 +1379,7 @@ impl Desktop {
         let history = doc.table_history(view).unwrap_or(&empty);
         let blocked = self.redo_block(view);
         let mut expanded = self.open.table_controls.section;
-        // What Link dataset offers: the other datasets open, if saved.
-        let other_datasets: Vec<_> = self
-            .others
-            .iter()
-            .filter_map(|dataset| Some((dataset.title(), dataset.file()?)))
-            .collect();
+        let link_offers = self.link_offers();
         // How the table's links matched, once it is prepared.
         let links = self
             .prepared_for_current_view()
@@ -1681,7 +1676,7 @@ impl Desktop {
                         &table,
                         columns,
                         &links,
-                        &other_datasets,
+                        &link_offers,
                     );
                 }
                 Section::WindowValues => {
@@ -2675,7 +2670,7 @@ fn typed_columns(
         })
 }
 
-fn column_picker<'a>(
+pub(super) fn column_picker<'a>(
     ui: &mut egui::Ui,
     id: &str,
     current: &mut String,

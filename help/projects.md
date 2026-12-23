@@ -18,6 +18,20 @@ A project is a folder with a file named `project.json`. The file says which data
 - **Remove** leaves a dataset out of the project. Its file stays, and it stays open.
 - **Missing** means its file is not where it was. **Find…** chooses where it is now.
 
+## Links between datasets
+
+A link says how two of the project's datasets match, once, for all their views to use.
+
+1. Press **Add link…** and choose the two datasets: the rows of one match the other.
+2. Choose the columns to match and what to do if a row matches several, as in **Linking another dataset** under **Joining and matching data**. For the second dataset you can choose a view saved in it, such as one with a row per household.
+3. Press **Check matches** to count the rows that match, and those that match nothing or several. Then press **Save link**.
+
+In a view of either dataset, open **Link dataset** and choose it under **Project's links**. The form is filled in, and you tick the columns to bring in. From the second dataset's side the pairs are turned around, and you choose again what to do if a row matches several.
+
+- **Check** counts the matches again, as the datasets were last saved.
+- A view keeps its own copy of the rule, so its dataset also works without the project. Changing or removing a project's link does not change views already made with it.
+- Removing a dataset from the project removes its links; **Undo** brings both back.
+
 ## History
 
 Every change to a project is a step, listed under **History**. **Undo** and **Redo**, or **Ctrl+Z** and **Ctrl+Shift+Z**, step through them, also after closing and opening the project. A new step takes the place of those undone.
@@ -26,6 +40,13 @@ Each step is written to `project.json` as you make it, so a project is always sa
 
 ## Sharing a project
 
-Send the whole folder. Datasets are found from the project's folder, so keep those outside it in the same place beside it.
+Press **Collect into folder** first if some datasets are kept elsewhere. It copies them into a `datasets` folder in the project's, and the project uses the copies from then on; the originals stay as they are. Views that link one of the datasets to another link to the copies. Then send the whole folder.
+
+- Save the datasets first: the copies are of the files as saved.
+- It tells you if a view links to a file that is not one of the project's datasets. Add that one to the project and collect again.
+- **Undo** goes back to the originals. The copies stay in the folder.
+- An ODK dataset's photos and recordings are in its file only with **ODK → Keep media in the dataset**.
+
+If you do not collect them, keep datasets outside the folder in the same place beside it.
 
 If `project.json` changes while you have the project open, such as in a folder shared with someone, WBench does not write over their change: it asks you to close the project and open it again.

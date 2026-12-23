@@ -190,6 +190,43 @@ pub fn brought_kind(kind: FieldKind, summary: Option<LinkSummary>) -> Result<Col
     })
 }
 
+/// Check a link's rule on its own: the pairs, and what decides between
+/// several matches.
+pub(crate) fn check_rule(pairs: &[LinkPair], several: &Several) -> Result<()> {
+    ensure!(!pairs.is_empty(), "Choose the columns to match");
+    for pair in pairs {
+        ensure!(
+            !pair.column.is_empty() && !pair.other.is_empty(),
+            "Choose both columns of each pair to match"
+        );
+        if let Some(within) = pair.within {
+            ensure!(
+                pair.rule != LinkRule::Equal,
+                "Columns matched as equal have no distance"
+            );
+            ensure!(
+                within.is_finite() && within >= 0.0,
+                "Enter how far apart the values may be, zero or more"
+            );
+        }
+    }
+    ensure!(
+        pairs
+            .iter()
+            .filter(|pair| pair.rule == LinkRule::Nearest)
+            .count()
+            <= 1,
+        "Only one pair of columns can be matched as nearest"
+    );
+    if let Several::First { by } | Several::Last { by } = several {
+        ensure!(
+            !by.is_empty(),
+            "Choose the column that decides which match to take"
+        );
+    }
+    Ok(())
+}
+
 impl DatasetLink {
     /// The other dataset's name, for people: its file's, without folder or
     /// extension, and the view's.
@@ -218,31 +255,7 @@ impl DatasetLink {
     /// Check what can be without reading the other dataset.
     pub(crate) fn check(&self) -> Result<()> {
         ensure!(!self.dataset.trim().is_empty(), "Choose a dataset to link");
-        ensure!(!self.pairs.is_empty(), "Choose the columns to match");
-        for pair in &self.pairs {
-            ensure!(
-                !pair.column.is_empty() && !pair.other.is_empty(),
-                "Choose both columns of each pair to match"
-            );
-            if let Some(within) = pair.within {
-                ensure!(
-                    pair.rule != LinkRule::Equal,
-                    "Columns matched as equal have no distance"
-                );
-                ensure!(
-                    within.is_finite() && within >= 0.0,
-                    "Enter how far apart the values may be, zero or more"
-                );
-            }
-        }
-        ensure!(
-            self.pairs
-                .iter()
-                .filter(|pair| pair.rule == LinkRule::Nearest)
-                .count()
-                <= 1,
-            "Only one pair of columns can be matched as nearest"
-        );
+        check_rule(&self.pairs, &self.several)?;
         ensure!(
             !self.columns.is_empty(),
             "Choose at least one column to bring in"
@@ -258,12 +271,6 @@ impl DatasetLink {
                 column.summary.is_some() == (self.several == Several::Summarise),
                 "Choose a summary for each column when several matches are summarised, and only \
                  then"
-            );
-        }
-        if let Several::First { by } | Several::Last { by } = &self.several {
-            ensure!(
-                !by.is_empty(),
-                "Choose the column that decides which match to take"
             );
         }
         Ok(())
@@ -1279,6 +1286,41 @@ pub fn link_matches(
             Err(error) => Err(error),
         },
     }
+}
+
+/// How the whole table of the dataset file `from` matches the one at `to`,
+/// or the table of a view saved in it, by a rule that is in no view yet.
+pub fn rule_matches(
+    from: &Path,
+    to: &Path,
+    view: Option<&str>,
+    pairs: &[LinkPair],
+    several: &Several,
+) -> Result<LinkCounts> {
+    check_rule(pairs, several)?;
+    // Matching needs a column to bring in: that of the first pair.
+    let column = &pairs[0].other;
+    let (_, kind) = linkable(to, view)?
+        .columns
+        .into_iter()
+        .find(|(name, _)| name == column)
+        .with_context(|| format!("The linked dataset has no column {column:?}"))?;
+    let summary = (*several == Several::Summarise).then_some(LinkSummary::Count);
+    let link = DatasetLink {
+        dataset: to.canonicalize()?.to_string_lossy().into_owned(),
+        view: view.map(str::to_owned),
+        pairs: pairs.to_vec(),
+        columns: vec![LinkColumn {
+            column: column.clone(),
+            name: "matched value".into(),
+            kind: brought_kind(kind, summary)?,
+            summary,
+        }],
+        several: several.clone(),
+    };
+    let (document, revision, _workspace) = project::open(from)?;
+    let settings = table_settings(&document, None)?;
+    link_matches(&document.workspace, &revision, &settings, &link)
 }
 
 #[cfg(test)]

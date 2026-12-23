@@ -728,6 +728,8 @@ enum Finished {
     Opened(Document, Box<Revision>, Option<project::ProjectWorkspace>),
     /// A project's datasets, each opened or why not.
     ProjectOpened(Vec<project_view::OpenedDataset>),
+    /// A project's datasets were copied into its folder.
+    ProjectCollected(crate::projects::Collected),
     Merged(Dataset),
     DatasetSaved(PathBuf),
     Proposed(String),
@@ -768,6 +770,8 @@ use dataset_state::DatasetState;
 mod datasets;
 mod exports;
 mod extension;
+mod link_rule;
+mod project_links;
 mod project_view;
 pub use extension::{
     App, CellLink, ColumnReader, Extension, NewDataset, RowAction, TableReader, Workbench,
@@ -1570,6 +1574,7 @@ impl Desktop {
                 self.open.tab = Tab::Sources;
             }
             Ok(Finished::ProjectOpened(datasets)) => self.finish_opening_project(datasets),
+            Ok(Finished::ProjectCollected(collected)) => self.finish_collecting(collected),
             Ok(Finished::Opened(doc, revision, workspace)) => {
                 self.projects.shown = false;
                 if !replaces {
@@ -2119,6 +2124,7 @@ impl eframe::App for Desktop {
             self.saving_form = None;
             self.after_save = None;
         }
+        self.reopen_project_datasets(ctx);
         if let Some(action) = self.resume.take() {
             self.proceed(ctx, action);
         }

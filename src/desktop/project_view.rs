@@ -18,6 +18,12 @@ pub(super) struct ProjectState {
     next: Option<Next>,
     /// A name being typed: the project's, or a dataset's.
     renaming: Option<(Option<String>, String)>,
+    links: project_links::ProjectLinks,
+    /// Whether the last step from the links was made, which closes the form.
+    link_saved: bool,
+    /// What was collected, to say once the copies are open in place of the
+    /// originals.
+    collected: Option<String>,
 }
 
 pub(super) struct ProjectDialog {
@@ -36,6 +42,8 @@ enum Next {
 /// What was clicked in the project's screen.
 enum Act {
     Step(ProjectStep),
+    LinkStep(ProjectStep),
+    Collect,
     Undo,
     Redo,
     Show(PathBuf),
@@ -239,6 +247,7 @@ impl Desktop {
             self.projects.project = None;
             self.projects.shown = false;
             self.projects.renaming = None;
+            self.projects.links = Default::default();
         }
         self.stay_open();
         let result = match self.projects.next.take() {
@@ -329,10 +338,99 @@ impl Desktop {
         self.projects.shown = true;
         let name = project_name(&self.projects);
         let datasets = if opened == 1 { "dataset" } else { "datasets" };
-        self.status = format!("Opened the project {name}, with {opened} {datasets}.");
+        self.status = self
+            .projects
+            .collected
+            .take()
+            .unwrap_or_else(|| format!("Opened the project {name}, with {opened} {datasets}."));
         self.error = !failed.is_empty();
         if self.error {
             self.status += &format!(" Could not open {}", failed.join("; "));
+        }
+    }
+
+    /// Copy the project's datasets into its folder, if none has unsaved
+    /// changes, which a copy would lack.
+    fn collect_project(&mut self, ctx: &egui::Context) {
+        let Some(project) = &self.projects.project else {
+            return;
+        };
+        let unsaved: Vec<_> = self
+            .datasets()
+            .filter(|dataset| {
+                dataset
+                    .file()
+                    .is_some_and(|file| project.dataset_of(&file).is_some())
+                    && dataset.has_unsaved_changes()
+            })
+            .map(|dataset| self.dataset_title(dataset))
+            .collect();
+        if !unsaved.is_empty() {
+            let error = format!("Save the changes to {} first", unsaved.join(", "));
+            self.show_error(anyhow::anyhow!(error));
+            return;
+        }
+        let folder = project.folder().to_owned();
+        let datasets: Vec<_> = project
+            .datasets()
+            .iter()
+            .map(|dataset| (dataset.name.clone(), project.path(dataset)))
+            .collect();
+        self.run(ctx, "Collecting the datasets…", move || {
+            projects::collect(&folder, &datasets).map(Finished::ProjectCollected)
+        });
+    }
+
+    pub(super) fn finish_collecting(&mut self, collected: projects::Collected) {
+        let Some(project) = &mut self.projects.project else {
+            return;
+        };
+        if collected.files.is_empty() {
+            self.status = "The project's datasets are all in its folder.".into();
+            return;
+        }
+        // The files open now that the copies replace, or that were saved
+        // again.
+        let replaced: Vec<PathBuf> = project
+            .datasets()
+            .iter()
+            .filter(|dataset| collected.files.contains_key(&dataset.name))
+            .filter_map(|dataset| project.path(dataset).canonicalize().ok())
+            .chain(collected.relinked)
+            .collect();
+        let count = collected.files.len();
+        let copied = if count == 1 { "dataset" } else { "datasets" };
+        let files = collected.files;
+        if let Err(error) = project.push(ProjectStep::Collect { files }) {
+            self.show_error(error.context("The datasets were copied, but not into the project"));
+            return;
+        }
+        for path in replaced {
+            if let Some(at) = self.dataset_of(&path) {
+                self.drop_dataset(at);
+            }
+        }
+        let mut said = format!("Copied {count} {copied} into the project's folder.");
+        if !collected.lacking.is_empty() {
+            let lacking: Vec<_> = collected.lacking.into_iter().collect();
+            said += &format!(
+                " Views also link to files the folder lacks: {}.",
+                lacking.join(", ")
+            );
+        }
+        self.status.clone_from(&said);
+        self.error = false;
+        self.projects.collected = Some(said);
+    }
+
+    /// Open the copies that were collected.
+    pub(super) fn reopen_project_datasets(&mut self, ctx: &egui::Context) {
+        if self.projects.collected.is_some() && self.job.is_none() {
+            self.open_project_datasets(ctx);
+            // None were to open.
+            if self.job.is_none() {
+                self.projects.collected = None;
+            }
         }
     }
 
@@ -368,6 +466,8 @@ impl Desktop {
         modal_open: bool,
     ) {
         let mut renaming = self.projects.renaming.take();
+        let mut links = std::mem::take(&mut self.projects.links);
+        let link_saved = std::mem::take(&mut self.projects.link_saved);
         let mut act = None;
         let Some(project) = &self.projects.project else {
             return;
@@ -389,11 +489,18 @@ impl Desktop {
                         .auto_shrink(false)
                         .show(ui, |ui| {
                             ui.set_max_width(ui.available_width().min(900.0));
-                            act = show_project(ui, project, &open, &mut renaming);
+                            act = show_project(
+                                ui,
+                                project,
+                                &open,
+                                &mut renaming,
+                                (&mut links, link_saved),
+                            );
                         });
                 });
             });
         self.projects.renaming = renaming;
+        self.projects.links = links;
         if let Some(act) = act {
             self.act_on_project(ctx, parent, act);
         }
@@ -428,6 +535,15 @@ impl Desktop {
                     self.projects.renaming = None;
                 }
                 result
+            }
+            Act::LinkStep(step) => {
+                let result = project.push(step);
+                self.projects.link_saved = result.is_ok();
+                result
+            }
+            Act::Collect => {
+                self.collect_project(ctx);
+                return;
             }
             Act::Undo => project.undo(),
             Act::Redo => project.redo(),
@@ -538,6 +654,7 @@ fn show_project(
     project: &Project,
     open: &[(String, PathBuf)],
     renaming: &mut Option<(Option<String>, String)>,
+    (links, link_saved): (&mut project_links::ProjectLinks, bool),
 ) -> Option<Act> {
     let mut act = None;
     ui.horizontal(|ui| {
@@ -609,9 +726,27 @@ fn show_project(
             }
         });
     ui.add_space(6.0);
-    if ui.button("Add dataset file…").clicked() {
-        act = Some(Act::AddFile);
-    }
+    let outside = project
+        .datasets()
+        .iter()
+        .filter(|dataset| project.is_outside(dataset))
+        .count();
+    ui.horizontal(|ui| {
+        if ui.button("Add dataset file…").clicked() {
+            act = Some(Act::AddFile);
+        }
+        if ui
+            .add_enabled(outside > 0, egui::Button::new("Collect into folder"))
+            .on_hover_text(
+                "Copy the datasets that are elsewhere into the project's folder, to send it \
+                 whole. The project then uses the copies; the originals stay as they are.",
+            )
+            .on_disabled_hover_text("The project's datasets are all in its folder.")
+            .clicked()
+        {
+            act = Some(Act::Collect);
+        }
+    });
     let others: Vec<_> = open
         .iter()
         .filter(|(_, path)| project.dataset_of(path).is_none())
@@ -627,6 +762,12 @@ fn show_project(
                 }
             });
         }
+    }
+
+    ui.add_space(12.0);
+    ui.separator();
+    if let Some(step) = links.show(ui, project, link_saved) {
+        act = Some(Act::LinkStep(step));
     }
 
     ui.add_space(12.0);
@@ -803,6 +944,71 @@ mod tests {
         app.projects.next = Some(Next::Open(temp.path().join("trial")));
         app.stay();
         assert!(app.projects.next.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn collecting_opens_the_copies_in_place_of_the_originals() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let (one, two) = (dataset(temp.path(), "one"), dataset(temp.path(), "two"));
+        let folder = temp.path().join("trial");
+        let mut project = Project::create(&folder)?;
+        for file in [&one, &two] {
+            let step = project.adding(file)?;
+            project.push(step)?;
+        }
+        let link = projects::ProjectLink {
+            from: "one".into(),
+            to: "two".into(),
+            view: None,
+            pairs: vec![crate::linked::LinkPair {
+                column: "identifier".into(),
+                other: "timestamp".into(),
+                rule: Default::default(),
+                within: None,
+            }],
+            several: Default::default(),
+        };
+        project.push(ProjectStep::SetLink {
+            name: "pair".into(),
+            was: None,
+            link,
+        })?;
+        let mut app = Desktop::default();
+        app.open_project(&ctx, &folder);
+        wait(&mut app);
+
+        // Both datasets offer the link, each from its side.
+        app.show_dataset(0);
+        let offers = app.link_offers();
+        assert_eq!(offers.open.len(), 1);
+        assert_eq!(
+            (offers.links[0].0.as_str(), &offers.links[0].1),
+            ("pair, to two", &two)
+        );
+        app.show_dataset(1);
+        let offers = app.link_offers();
+        assert_eq!(offers.links[0].0, "pair, to one");
+        assert_eq!(offers.links[0].2.pairs[0].column, "timestamp");
+
+        // Not with unsaved changes, which the copies would lack.
+        let saved = app.open.saved_form.replace(serde_json::Value::Null);
+        app.collect_project(&ctx);
+        assert!(app.error && app.job.is_none(), "{}", app.status);
+        app.open.saved_form = saved;
+        app.collect_project(&ctx);
+        wait(&mut app);
+        app.reopen_project_datasets(&ctx);
+        wait(&mut app);
+        assert_eq!(app.status, "Copied 2 datasets into the project's folder.");
+        assert_eq!(titles(&app), ["one", "two"]);
+        let inside = folder.canonicalize()?.join("datasets");
+        assert!(app
+            .datasets()
+            .all(|dataset| dataset.file().unwrap().starts_with(&inside)));
+        assert!(one.is_file() && two.is_file());
+        assert!(app.projects.collected.is_none());
         Ok(())
     }
 }
