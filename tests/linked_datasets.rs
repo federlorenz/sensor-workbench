@@ -12,6 +12,7 @@ use sensor_workbench::{
     },
     model::{parse_metadata_time, Document, MetadataTime, Revision},
     project::{self, ProjectWorkspace},
+    project_versions::{UsedDataset, Versions},
     projects::{collect, Project, ProjectStep},
     query::ViewIndex,
     table_view::{
@@ -875,4 +876,127 @@ fn a_project_keeps_every_kind_of_step() {
         let opened = read.open_view(view, &document.workspace, &revision);
         assert!(opened.is_complete(), "{name}: {}", opened.summary());
     }
+}
+
+/// Save a view in the dataset at `path` under `name`.
+fn save_in(path: &Path, name: &str, history: TableHistory) {
+    let mut base = open(path);
+    let id = base.document.add_named_table(name, history).unwrap();
+    base.document.save_view(id, name, true).unwrap();
+    project::save(path, &base.document, &base.revision).unwrap();
+}
+
+/// A project's view tells of a change to any dataset it reads, itself or
+/// through the saved views it links to, until it is checked.
+#[test]
+fn a_projects_view_tells_when_its_datasets_changed() {
+    let temp = tempfile::tempdir().unwrap();
+    let away = temp.path().join("away");
+    let (households, visits) = trial(&away);
+    // Households by way of a view that itself links a third dataset.
+    const VILLAGES: &str = "home,village\nH1,Kia\nH2,Kia\n";
+    let villages = dataset(&away.join("villages.swb"), VILLAGES, None);
+    let through = link(
+        "villages.swb",
+        vec![pair("home", LinkRule::Equal, "household")],
+        vec![bring("village", ColumnKind::Text)],
+    );
+    save_in(&households, "Placed", linked(&through, &["household"]));
+    let mut project = Project::create(&temp.path().join("project")).unwrap();
+    for path in [&visits, &households] {
+        let step = project.adding(path).unwrap();
+        project.push(step).unwrap();
+    }
+    let mut rule = link(
+        "households.swb",
+        vec![pair("household", LinkRule::Equal, "home")],
+        vec![bring("village", ColumnKind::Text)],
+    );
+    rule.view = Some("Placed".into());
+    let mut versions = Versions::default();
+    let mut view = {
+        let base = open(&visits);
+        let history = linked(&rule, &["home"]);
+        project
+            .view_of("visits", &base.document.workspace, &history)
+            .unwrap()
+    };
+    view.used = versions.used(&project, &view, None, &[]);
+    let used: Vec<_> = view.used.iter().map(|used| used.dataset.as_str()).collect();
+    assert_eq!(
+        used,
+        [
+            "project:visits",
+            "project:households",
+            "../away/villages.swb"
+        ]
+    );
+    let set = |project: &mut Project, view| {
+        let name = "Villages".to_owned();
+        project.push(ProjectStep::SetView { name, view }).unwrap();
+    };
+    set(&mut project, view);
+    let mut changes = |project: &Project| {
+        let view = project.view("Villages").unwrap();
+        versions.changes(project, view, None)
+    };
+    assert!(changes(&project).is_empty());
+
+    // The same data read again, or what the view does not read, is no
+    // change, nor is a new name or place.
+    dataset(&visits, VISITS, None);
+    assert!(changes(&project).is_empty(), "{:?}", changes(&project));
+    save_in(&households, "Other", TableHistory::new(TableLayout::Full));
+    assert!(changes(&project).is_empty(), "{:?}", changes(&project));
+    project
+        .push(ProjectStep::RenameDataset {
+            name: "households".into(),
+            to: "Homes".into(),
+        })
+        .unwrap();
+    assert!(changes(&project).is_empty(), "{:?}", changes(&project));
+
+    // More visits, other steps in the saved view, fewer villages.
+    dataset(
+        &visits,
+        &format!("{VISITS}2026-01-07 09:00:00,H2,2,71,Ada\n"),
+        None,
+    );
+    assert_eq!(changes(&project), ["visits has changed: 5 rows, was 4."]);
+    let mut placed = linked(&through, &["household"]);
+    placed
+        .push(TableEdit::AddFilter {
+            filter: OwnedFilter {
+                field: "household".into(),
+                condition: Condition::Eq(text("H1")),
+            },
+        })
+        .unwrap();
+    save_in(&households, "Placed", placed);
+    std::fs::remove_file(&villages).unwrap();
+    let said = changes(&project);
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert_eq!(said[1], "The view “Placed” saved in Homes has other steps.");
+    assert!(said[2].contains("villages.swb can't be read"), "{said:?}");
+
+    // Saving steps does not pass over the changes; checking it does, but
+    // for the one that can't be read.
+    let view = project.view("Villages").unwrap().clone();
+    assert_eq!(versions.used(&project, &view, None, &view.used), view.used);
+    let used: Vec<UsedDataset> = versions.checked(&project, &view, None);
+    assert_eq!(used[2], view.used[2]);
+    let name = "Villages".to_owned();
+    project.push(ProjectStep::CheckView { name, used }).unwrap();
+    let mut changes = |project: &Project| {
+        let view = project.view("Villages").unwrap();
+        versions.changes(project, view, None).len()
+    };
+    assert_eq!(changes(&project), 1);
+    dataset(&villages, VILLAGES, None);
+    assert_eq!(changes(&project), 0);
+    // It is a step like any other, kept in the file.
+    let mut project = Project::open(project.folder()).unwrap();
+    assert_eq!(changes(&project), 0);
+    project.undo().unwrap();
+    assert_eq!(changes(&project), 2);
 }

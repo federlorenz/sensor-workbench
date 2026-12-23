@@ -555,6 +555,7 @@ impl Desktop {
                             ui.separator();
                         }
                         if self.open.tab == Tab::Table {
+                            self.view_changes(ui);
                             self.view_info(ui);
                         }
                         match self.open.tab {

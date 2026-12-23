@@ -1,6 +1,9 @@
 //! Datasets that keep where they came from: their fieldwork views, and
 //! refreshing them with a newer download under the views made since.
-use sensor_workbench::{dataset::Value, ingest::ScanCancellation, project, query::ViewIndex};
+use sensor_workbench::{
+    dataset::Value, ingest::ScanCancellation, project, project_versions::Versions,
+    projects::Project, query::ViewIndex,
+};
 use std::path::{Path, PathBuf};
 use wbench::{
     dataset::{self, Origin, Source},
@@ -419,4 +422,37 @@ fn submissions_central_did_not_decrypt_are_counted() {
     save(&form, &export, &path);
     let (document, _, _workspace) = project::open(&path).unwrap();
     assert!(document.info().contains("came without answers"));
+}
+
+/// A project's view tells of new submissions, but not of a refresh that
+/// brought none.
+#[test]
+fn a_project_tells_of_a_refresh_that_brought_submissions() {
+    let (form, export) = inputs();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("survey.swb");
+    save(&form, &earlier(&export), &path);
+    let mut project = Project::create(&folder.path().join("trial")).unwrap();
+    project.push(project.adding(&path).unwrap()).unwrap();
+    let mut versions = Versions::default();
+    let mut view = {
+        let (document, _, _workspace) = project::open(&path).unwrap();
+        let history = document.saved_table("Submissions").unwrap();
+        project
+            .view_of("survey", &document.workspace, history)
+            .unwrap()
+    };
+    view.used = versions.used(&project, &view, None, &[]);
+    let refresh = |export: &Export| {
+        let (document, _, _workspace) = project::open(&path).unwrap();
+        let cancellation = ScanCancellation::default();
+        dataset::refresh(&document, &form, export, &path, &cancellation).unwrap();
+    };
+    refresh(&earlier(&export));
+    let said = versions.changes(&project, &view, None);
+    assert!(said.is_empty(), "{said:?}");
+    refresh(&export);
+    let said = versions.changes(&project, &view, None);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("survey has changed: "), "{said:?}");
 }

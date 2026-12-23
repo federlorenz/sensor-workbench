@@ -48,6 +48,17 @@ On the project's screen, **Open** shows a view again, opening its dataset if nee
 - A dataset that a view uses cannot be removed from the project until the view is.
 - Combined figures belong to a dataset, not to the project.
 
+### When a dataset changes
+
+The project remembers how each dataset was when you last checked a view that uses it. If one has changed since, such as after a newer export, a message says so above the view and beside it on the project's screen: **visits has changed: 5 rows, was 4.**
+
+The view already shows the new data. Look whether it is still right, then press **Mark as checked**.
+
+- It looks at every dataset the view reads, including those behind a saved view it links to. It also tells you if the steps of that saved view changed.
+- A dataset saved again with the same data is not a change, nor are new views, figures or notes in it.
+- Rows are counted over all of a dataset's sources, or all the tables of an ODK form.
+- **Save in project** keeps your steps but leaves the message until you mark the view as checked.
+
 ## History
 
 Every change to a project is a step, listed under **History**. **Undo** and **Redo**, or **Ctrl+Z** and **Ctrl+Shift+Z**, step through them, also after closing and opening the project. A new step takes the place of those undone.
