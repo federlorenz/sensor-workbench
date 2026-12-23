@@ -3,11 +3,12 @@
 //! links share it.
 use super::table_controls::column_picker;
 use crate::{
-    dataset::FieldKind,
+    dataset::{FieldKind, Value},
     linked::{LinkCounts, LinkPair, LinkRule, Linkable, Several},
     projects::ProjectLink,
+    query::display_view_value,
     records::ReadCancellation,
-    table_view::TimeUnit,
+    table_view::{heading, TimeUnit},
 };
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -42,6 +43,8 @@ pub(super) struct RuleForm {
     several: SeveralForm,
     /// The column that decides which match is first or last.
     by: String,
+    /// Whether each of the other dataset's rows may match only one row.
+    pub(super) once: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -197,6 +200,7 @@ impl RuleForm {
             pairs,
             several,
             by: by.to_owned(),
+            once: link.once,
         }
     }
 
@@ -358,6 +362,11 @@ impl RuleForm {
             let names = other.columns.iter().map(|(name, _)| name);
             column_picker(ui, "link_by", &mut self.by, names);
         }
+        ui.checkbox(&mut self.once, "Use each of its rows only once")
+            .on_hover_text(
+                "Don't link while two rows match the same row of the other dataset, such as two \
+                 monitors taking the same visit; tell me which",
+            );
     }
 
     pub(super) fn pairs(&self, columns: &[(String, FieldKind)]) -> Result<Vec<LinkPair>> {
@@ -425,25 +434,130 @@ fn is_time(kind: FieldKind) -> bool {
     matches!(kind, FieldKind::Timestamp | FieldKind::Duration)
 }
 
-/// `survey: 120 of 130 rows match`.
-pub(super) fn counted(counts: &LinkCounts) -> String {
-    let mut text = format!(
-        "{}: {} of {} rows match",
-        counts.source, counts.matched, counts.rows
-    );
+/// `survey: 120 of 130 rows match`, or `120 of 130 rows of monitors match`
+/// with the name of the dataset whose rows are matched, where there is one.
+pub(super) fn counted(counts: &LinkCounts, of: Option<&str>) -> String {
+    let mut text = match of {
+        Some(of) => format!("{} of {} rows of {of} match", counts.matched, counts.rows),
+        None => format!(
+            "{}: {} of {} rows match",
+            counts.source, counts.matched, counts.rows
+        ),
+    };
     if counts.unmatched > 0 {
         text += &format!(", {} without a match", counts.unmatched);
+    }
+    let rows = |count: usize| if count == 1 { "row" } else { "rows" };
+    let mut used = Vec::new();
+    if counts.shared > 0 {
+        used.push(format!("{} more than once", counts.shared));
+    }
+    if counts.unused > 0 {
+        used.push(format!("{} never", counts.unused));
+    }
+    if !used.is_empty() {
+        text += &format!(
+            ". Of the {} {} of {}, it uses {}",
+            counts.other_rows,
+            rows(counts.other_rows),
+            counts.source,
+            used.join(" and ")
+        );
     }
     text
 }
 
-pub(super) fn show_counts(ui: &mut egui::Ui, counts: &LinkCounts) {
-    ui.label(format!("{}.", counted(counts)));
+/// Some of the matches, side by side.
+fn show_pairs(ui: &mut egui::Ui, counts: &LinkCounts) {
+    let apart = counts.pairs.iter().any(|pair| pair.apart.is_some());
+    let title = if apart {
+        "Matched rows, furthest apart first"
+    } else {
+        "Matched rows"
+    };
+    egui::CollapsingHeader::new(title)
+        .id_salt("matched_pairs")
+        .show(ui, |ui| {
+            egui::ScrollArea::both()
+                .id_salt("matched_pairs")
+                .max_height(240.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    egui::Grid::new("matched_pairs")
+                        .striped(true)
+                        .spacing([14.0, 4.0])
+                        .show(ui, |ui| {
+                            for (here, _) in &counts.columns {
+                                ui.strong(heading(here));
+                            }
+                            for (_, there) in &counts.columns {
+                                ui.strong(format!("{}: {}", counts.source, heading(there)));
+                            }
+                            if apart {
+                                ui.strong("Apart");
+                            }
+                            ui.end_row();
+                            for pair in counts.pairs.iter() {
+                                for value in pair.here.iter().chain(&pair.there) {
+                                    ui.label(display_view_value(value.clone()));
+                                }
+                                if let Some(apart) = &pair.apart {
+                                    ui.label(apart_in_words(apart));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+}
+
+/// `0d 00:18:00 later`: where the other dataset's value is from the row's.
+fn apart_in_words(apart: &Value) -> String {
+    match *apart {
+        Value::Duration(0) => "same time".into(),
+        Value::Duration(time) => format!(
+            "{} {}",
+            display_view_value(Value::Duration(time.abs())),
+            if time > 0 { "later" } else { "earlier" }
+        ),
+        Value::Number(number) => format!("{number:+}"),
+        _ => String::new(),
+    }
+}
+
+pub(super) fn show_counts(ui: &mut egui::Ui, counts: &LinkCounts, of: Option<&str>) {
+    ui.label(format!("{}.", counted(counts, of)));
     if !counts.unmatched_examples.is_empty() {
         ui.weak(format!(
             "Without a match: {}",
             counts.unmatched_examples.join("; ")
         ));
+    }
+    if !counts.shared_examples.is_empty() {
+        ui.weak(format!(
+            "Used more than once: {}",
+            counts.shared_examples.join("; ")
+        ));
+    }
+    if !counts.unused_examples.is_empty() {
+        ui.weak(format!("Never used: {}", counts.unused_examples.join("; ")));
+    }
+    if counts.utc && counts.has_datetimes() {
+        ui.weak("Datetimes here are in UTC.");
+    }
+    if !counts.pairs.is_empty() {
+        show_pairs(ui, counts);
+    }
+    if counts.once && counts.shared > 0 {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!(
+                "The link does not apply while rows of {} are used more than once. Match by \
+                 another column too, or within a shorter distance.",
+                counts.source
+            ),
+        );
     }
     if counts.several > 0 {
         ui.colored_label(
@@ -485,6 +599,7 @@ mod tests {
                 pair("dose", LinkRule::AtOrAfter, Some(0.5)),
             ],
             several: Several::Last { by: "when".into() },
+            once: true,
         };
         let form = RuleForm::of(&link, &columns);
         assert!(form.is_ready());
@@ -493,7 +608,10 @@ mod tests {
             ("3", TimeUnit::Day)
         );
         assert_eq!(form.pairs(&columns).unwrap(), link.pairs);
-        assert_eq!((form.view(), form.several()), (link.view, link.several));
+        assert_eq!(
+            (form.view(), form.several(), form.once),
+            (link.view, link.several, link.once)
+        );
         assert!(!form.cleared().is_ready());
     }
 }

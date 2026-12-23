@@ -153,9 +153,14 @@ fn described(link: &ProjectLink) -> String {
         None => link.to.clone(),
     };
     format!(
-        "Rows of {} match {to} where {}{several}",
+        "Rows of {} match {to} where {}{several}{}",
         link.from,
-        link.rule()
+        link.rule(),
+        if link.once {
+            "; each used only once"
+        } else {
+            ""
+        }
     )
 }
 
@@ -165,20 +170,27 @@ fn start_check(project: &Project, link: ProjectLink) -> Check {
     };
     let rule = link.clone();
     Task::start(link, move || {
-        let mut counts =
-            linked::rule_matches(&from, &to, rule.view.as_deref(), &rule.pairs, &rule.several)?;
-        counts.source = format!("{} with {}", rule.from, rule.to);
+        let mut counts = linked::rule_matches(
+            &from,
+            &to,
+            rule.view.as_deref(),
+            &rule.pairs,
+            &rule.several,
+            rule.once,
+        )?;
+        counts.source.clone_from(&rule.to);
         Ok(counts)
     })
 }
 
 fn show_check(ui: &mut egui::Ui, check: &mut Check) {
+    let from = check.made_for.from.clone();
     match check.show(ui, "Checking…") {
         None => {}
         Some(Err(error)) => {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        Some(Ok(counts)) => show_counts(ui, counts),
+        Some(Ok(counts)) => show_counts(ui, counts, Some(&from)),
     }
 }
 
@@ -336,6 +348,7 @@ impl LinkEditor {
                     view: self.rule.view(),
                     pairs,
                     several: self.rule.several(),
+                    once: self.rule.once,
                 }));
             }
             (Some(Err(error)), _) | (_, Some(Err(error))) => {

@@ -66,7 +66,7 @@ impl LinkForm {
         offers: &LinkOffers,
     ) -> Option<Result<ColumnEdit>> {
         for link in links {
-            ui.label(format!("Linked: {}", counted(link)));
+            ui.label(format!("Linked: {}", counted(link, None)));
         }
         if !links.is_empty() {
             ui.separator();
@@ -236,7 +236,7 @@ impl LinkForm {
                 Some(Err(error)) => {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
-                Some(Ok(counts)) => show_counts(ui, counts),
+                Some(Ok(counts)) => show_counts(ui, counts, None),
             }
         }
         ui.weak(
@@ -359,6 +359,7 @@ impl LinkForm {
             pairs: self.rule.pairs(columns)?,
             columns: brought,
             several: self.rule.several(),
+            once: self.rule.once,
         })
     }
 
@@ -397,6 +398,7 @@ impl Task<(DatasetLink, TableVersion), LinkCounts> {
                     pairs: Vec::new(),
                     columns: Vec::new(),
                     several: Several::Stop,
+                    once: false,
                 },
                 version,
             ),

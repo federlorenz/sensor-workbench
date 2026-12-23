@@ -1093,6 +1093,7 @@ mod tests {
                 within: None,
             }],
             several: Default::default(),
+            once: false,
         };
         project.push(ProjectStep::SetLink {
             name: "pair".into(),
