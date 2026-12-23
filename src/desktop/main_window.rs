@@ -76,6 +76,13 @@ impl Desktop {
         }
         if button(
             ui,
+            "Open project…",
+            "Datasets kept and opened together, from a project's folder.",
+        ) {
+            self.show_project_dialog(false);
+        }
+        if button(
+            ui,
             "Open demo dataset",
             "A small built-in dataset of sensor readings, to look around with.",
         ) {
@@ -92,6 +99,7 @@ impl Desktop {
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.add_enabled_ui(!modal_open, |ui| {
+                    self.project_menu(ui, ctx);
                     ui.menu_button("Dataset", |ui| {
                         ui.add_enabled_ui(self.job.is_none(), |ui| {
                             ui.menu_button("New dataset", |ui| {

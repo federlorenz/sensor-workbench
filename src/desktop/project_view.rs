@@ -1,0 +1,808 @@
+//! The open project: its menu, its screen, and opening and closing its
+//! datasets with it. The screen is the first tab of the row of datasets, and
+//! takes the place of the shown dataset's views while it is chosen.
+use super::*;
+use crate::projects::{self, Project, ProjectStep};
+
+/// The field a name is typed in, which takes the cursor when it opens.
+const RENAME_FIELD: &str = "project_rename";
+
+/// The project part of the window.
+#[derive(Default)]
+pub(super) struct ProjectState {
+    pub(super) project: Option<Project>,
+    /// Whether its screen shows, rather than the dataset's views.
+    pub(super) shown: bool,
+    pub(super) dialog: Option<ProjectDialog>,
+    /// What to open once the project open now is closed.
+    next: Option<Next>,
+    /// A name being typed: the project's, or a dataset's.
+    renaming: Option<(Option<String>, String)>,
+}
+
+pub(super) struct ProjectDialog {
+    new: bool,
+    folder: String,
+    /// Whether a new project starts with the datasets open.
+    add_open: bool,
+}
+
+#[derive(Clone)]
+enum Next {
+    Open(PathBuf),
+    Create { folder: PathBuf, add_open: bool },
+}
+
+/// What was clicked in the project's screen.
+enum Act {
+    Step(ProjectStep),
+    Undo,
+    Redo,
+    Show(PathBuf),
+    Add(PathBuf),
+    AddFile,
+    Locate(String),
+    Rename(Option<String>, String),
+    StopRenaming,
+}
+
+impl Desktop {
+    /// What the row calls a dataset: its name in the project, if it is in
+    /// it.
+    pub(super) fn dataset_title(&self, dataset: &DatasetState) -> String {
+        self.projects
+            .project
+            .as_ref()
+            .and_then(|project| Some(project.dataset_of(&dataset.file()?)?.name.clone()))
+            .unwrap_or_else(|| dataset.title())
+    }
+
+    /// Whether the project's screen is what the window shows.
+    pub(super) fn project_shown(&self) -> bool {
+        self.projects.shown && self.projects.project.is_some()
+    }
+
+    pub(super) fn project_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.menu_button("Project", |ui| {
+            let idle = self.job.is_none();
+            for (new, label) in [(true, "New project…"), (false, "Open project…")] {
+                if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
+                    self.show_project_dialog(new);
+                    ui.close_menu();
+                }
+            }
+            let open = self.projects.project.is_some();
+            if ui
+                .add_enabled(open, egui::Button::new("Show project"))
+                .clicked()
+            {
+                self.projects.shown = true;
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(idle && open, egui::Button::new("Close project"))
+                .on_hover_text("Close it and its datasets")
+                .clicked()
+            {
+                self.projects.next = None;
+                self.close_project(ctx);
+                ui.close_menu();
+            }
+        });
+    }
+
+    pub(super) fn show_project_dialog(&mut self, new: bool) {
+        self.projects.dialog = Some(ProjectDialog {
+            new,
+            folder: String::new(),
+            add_open: true,
+        });
+    }
+
+    /// The question for a project's folder.
+    pub(super) fn project_popup(&mut self, ctx: &egui::Context, parent: &eframe::Frame) {
+        let Some(mut dialog) = self.projects.dialog.take() else {
+            return;
+        };
+        let project_open = self.projects.project.is_some();
+        let saved_open = self.datasets().any(|dataset| dataset.file().is_some());
+        let response = egui::Modal::new(egui::Id::new("project_dialog")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.heading(if dialog.new {
+                "New project"
+            } else {
+                "Open project"
+            });
+            ui.label("Project folder");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut dialog.folder).desired_width(460.0));
+                if ui.button("Browse…").clicked() {
+                    browse_path(
+                        parent,
+                        &mut dialog.folder,
+                        "Project folder",
+                        PathDialog::Folder,
+                    );
+                }
+            });
+            if dialog.new {
+                ui.weak(format!(
+                    "A folder for the project; a new one is made if it does not exist. WBench \
+                     keeps a {} file in it.",
+                    projects::FILE
+                ));
+                if saved_open && !project_open {
+                    ui.checkbox(&mut dialog.add_open, "Add the saved datasets open now");
+                }
+            } else {
+                ui.weak(format!(
+                    "The folder with the project's {} file.",
+                    projects::FILE
+                ));
+            }
+            if project_open {
+                ui.label("The project open now, and its datasets, close first.");
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let label = if dialog.new {
+                    "Create project"
+                } else {
+                    "Open project"
+                };
+                if ui
+                    .add_enabled(!dialog.folder.trim().is_empty(), egui::Button::new(label))
+                    .clicked()
+                {
+                    Some(true)
+                } else {
+                    ui.button("Cancel").clicked().then_some(false)
+                }
+            })
+            .inner
+        });
+        match response.inner {
+            Some(true) => {
+                let folder = PathBuf::from(dialog.folder.trim());
+                let next = if dialog.new {
+                    Next::Create {
+                        folder,
+                        add_open: dialog.add_open,
+                    }
+                } else {
+                    Next::Open(folder)
+                };
+                self.go_to_project(ctx, next);
+            }
+            Some(false) => {}
+            None if response.should_close() => {}
+            None => self.projects.dialog = Some(dialog),
+        }
+    }
+
+    /// Open or create a project, closing the one open first.
+    fn go_to_project(&mut self, ctx: &egui::Context, next: Next) {
+        // One that cannot open leaves the project open now as it is.
+        if let Next::Open(path) = &next {
+            if let Err(error) = Project::open(path) {
+                self.show_error(error);
+                return;
+            }
+        }
+        self.projects.next = Some(next);
+        self.close_project(ctx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_project(&mut self, ctx: &egui::Context, folder: &Path) {
+        self.go_to_project(ctx, Next::Open(folder.to_owned()));
+    }
+
+    /// Close the project and its datasets, asking about each with unsaved
+    /// changes in turn, then open what was to follow.
+    pub(super) fn close_project(&mut self, ctx: &egui::Context) {
+        if let Some(project) = &self.projects.project {
+            let members: Vec<u64> = self
+                .datasets()
+                .filter(|dataset| {
+                    dataset
+                        .file()
+                        .is_some_and(|file| project.dataset_of(&file).is_some())
+                })
+                .map(|dataset| dataset.id)
+                .collect();
+            if !self.can_switch() {
+                self.show_error(anyhow::anyhow!(
+                    "Wait for the work in progress to finish, or cancel it"
+                ));
+                return;
+            }
+            let asks = self.datasets().position(|dataset| {
+                members.contains(&dataset.id)
+                    && !dataset.left_unsaved
+                    && dataset.has_unsaved_changes()
+            });
+            if let Some(at) = asks {
+                self.show_dataset(at);
+                self.projects.shown = false;
+                self.unsaved_prompt = Some(Unsaved::Project);
+                return;
+            }
+            for id in members {
+                let at = self.datasets().position(|dataset| dataset.id == id);
+                if let Some(at) = at {
+                    self.drop_dataset(at);
+                }
+            }
+            self.status = format!("Closed the project {}.", project_name(&self.projects));
+            self.error = false;
+            self.projects.project = None;
+            self.projects.shown = false;
+            self.projects.renaming = None;
+        }
+        self.stay_open();
+        let result = match self.projects.next.take() {
+            None => return,
+            Some(Next::Open(path)) => Project::open(&path),
+            Some(Next::Create { folder, add_open }) => {
+                Project::create(&folder).and_then(|mut project| {
+                    let files: Vec<_> = self.datasets().filter_map(DatasetState::file).collect();
+                    for file in files.iter().filter(|_| add_open) {
+                        let step = project.adding(file)?;
+                        project.push(step)?;
+                    }
+                    Ok(project)
+                })
+            }
+        };
+        match result {
+            Ok(project) => {
+                self.status = format!("Opened the project {}.", project.name());
+                self.error = false;
+                self.projects.project = Some(project);
+                self.projects.shown = true;
+                self.open_project_datasets(ctx);
+            }
+            Err(error) => self.show_error(error),
+        }
+    }
+
+    /// Forget which datasets were to be left unsaved, once all are closed or
+    /// the closing was cancelled.
+    fn stay_open(&mut self) {
+        let next = self.projects.next.take();
+        self.stay();
+        self.projects.next = next;
+    }
+
+    /// Closing was cancelled: nothing follows it.
+    pub(super) fn cancel_project_change(&mut self) {
+        self.projects.next = None;
+    }
+
+    /// Open the project's datasets that are not open, in one go. Those that
+    /// can't be are named in the status bar, and the rest open.
+    fn open_project_datasets(&mut self, ctx: &egui::Context) {
+        let Some(project) = &self.projects.project else {
+            return;
+        };
+        let files: Vec<_> = project
+            .datasets()
+            .iter()
+            .map(|dataset| (dataset.name.clone(), project.path(dataset)))
+            .filter(|(_, path)| self.dataset_of(path).is_none())
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        self.run(ctx, "Opening the project’s datasets…", move || {
+            Ok(Finished::ProjectOpened(
+                files
+                    .into_iter()
+                    .map(|(name, path)| {
+                        let opened = if path.is_file() {
+                            project::open(&path)
+                        } else {
+                            Err(anyhow::anyhow!("its file is missing"))
+                        };
+                        (name, path, opened)
+                    })
+                    .collect(),
+            ))
+        });
+    }
+
+    pub(super) fn finish_opening_project(&mut self, datasets: Vec<OpenedDataset>) {
+        let mut opened = 0;
+        let mut failed = Vec::new();
+        for (name, path, dataset) in datasets {
+            match dataset {
+                Ok((document, revision, workspace)) => {
+                    self.add_dataset();
+                    let path = path.canonicalize().unwrap_or(path);
+                    self.open_from_file(document, revision, workspace, &path);
+                    opened += 1;
+                }
+                Err(error) => failed.push(format!("{name}: {error:#}")),
+            }
+        }
+        self.projects.shown = true;
+        let name = project_name(&self.projects);
+        let datasets = if opened == 1 { "dataset" } else { "datasets" };
+        self.status = format!("Opened the project {name}, with {opened} {datasets}.");
+        self.error = !failed.is_empty();
+        if self.error {
+            self.status += &format!(" Could not open {}", failed.join("; "));
+        }
+    }
+
+    /// Undo or redo a step of the project.
+    pub(super) fn step_project(&mut self, redo: bool) {
+        let Some(project) = &mut self.projects.project else {
+            return;
+        };
+        let result = match redo {
+            false if project.can_undo() => project.undo(),
+            true if project.can_redo() => project.redo(),
+            _ => return,
+        };
+        self.said(result);
+    }
+
+    /// Say how a change to the project went.
+    fn said(&mut self, result: Result<()>) {
+        match result {
+            Ok(()) => {
+                self.status = "Project saved.".into();
+                self.error = false;
+            }
+            Err(error) => self.show_error(error),
+        }
+    }
+
+    /// The project's screen.
+    pub(super) fn project_screen(
+        &mut self,
+        ctx: &egui::Context,
+        parent: &eframe::Frame,
+        modal_open: bool,
+    ) {
+        let mut renaming = self.projects.renaming.take();
+        let mut act = None;
+        let Some(project) = &self.projects.project else {
+            return;
+        };
+        let open: Vec<_> = self
+            .datasets()
+            .filter_map(|dataset| Some((dataset.title(), dataset.file()?)))
+            .collect();
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.style())
+                    .fill(ctx.style().visuals.extreme_bg_color)
+                    .inner_margin(CENTRAL_MARGIN),
+            )
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(self.job.is_none() && !modal_open, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("project")
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width().min(900.0));
+                            act = show_project(ui, project, &open, &mut renaming);
+                        });
+                });
+            });
+        self.projects.renaming = renaming;
+        if let Some(act) = act {
+            self.act_on_project(ctx, parent, act);
+        }
+    }
+
+    fn act_on_project(&mut self, ctx: &egui::Context, parent: &eframe::Frame, act: Act) {
+        let mut file = String::new();
+        if matches!(act, Act::AddFile | Act::Locate(_)) {
+            // The picker opens in the project's folder.
+            if let Some(project) = &self.projects.project {
+                file = project.folder().display().to_string();
+            }
+            let title = "Dataset file";
+            let picked = choose_path(
+                parent,
+                &file,
+                title,
+                PathDialog::Open(&[project::EXTENSION]),
+            );
+            match picked {
+                Some(path) => file = path.display().to_string(),
+                None => return,
+            }
+        }
+        let Some(project) = &mut self.projects.project else {
+            return;
+        };
+        let result = match act {
+            Act::Step(step) => {
+                let result = project.push(step);
+                if result.is_ok() {
+                    self.projects.renaming = None;
+                }
+                result
+            }
+            Act::Undo => project.undo(),
+            Act::Redo => project.redo(),
+            Act::Add(path) => project.adding(&path).and_then(|step| project.push(step)),
+            Act::AddFile => {
+                let path = PathBuf::from(file);
+                let result = project.adding(&path).and_then(|step| project.push(step));
+                if result.is_ok() {
+                    self.open_project_datasets(ctx);
+                    return;
+                }
+                result
+            }
+            Act::Locate(name) => project
+                .place(Path::new(&file))
+                .and_then(|file| project.push(ProjectStep::MoveDataset { name, file })),
+            Act::Show(path) => {
+                let was_open = self.dataset_of(&path).is_some();
+                self.open_dataset_file(ctx, &path, false);
+                if was_open {
+                    self.projects.shown = false;
+                }
+                return;
+            }
+            Act::Rename(which, name) => {
+                self.projects.renaming = Some((which, name));
+                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(RENAME_FIELD)));
+                return;
+            }
+            Act::StopRenaming => {
+                self.projects.renaming = None;
+                return;
+            }
+        };
+        self.said(result);
+    }
+}
+
+/// One of a project's datasets, with its name and path.
+pub(super) type OpenedDataset = (
+    String,
+    PathBuf,
+    Result<(Document, Revision, project::ProjectWorkspace)>,
+);
+
+fn project_name(projects: &ProjectState) -> String {
+    projects
+        .project
+        .as_ref()
+        .map(Project::name)
+        .unwrap_or_default()
+}
+
+/// A name with a button to change it, or its field while it is changed.
+fn name_field(
+    ui: &mut egui::Ui,
+    name: &str,
+    of: Option<&str>,
+    heading: bool,
+    renaming: &mut Option<(Option<String>, String)>,
+) -> Option<Act> {
+    let mut act = None;
+    match renaming {
+        Some((which, typed)) if which.as_deref() == of => {
+            let field = ui.add(
+                egui::TextEdit::singleline(typed)
+                    .id(egui::Id::new(RENAME_FIELD))
+                    .desired_width(180.0),
+            );
+            let entered =
+                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if ui.button("Rename").clicked() || entered {
+                let to = typed.trim().to_owned();
+                act = Some(if to == name {
+                    Act::StopRenaming
+                } else {
+                    Act::Step(match of {
+                        None => ProjectStep::Name { name: to },
+                        Some(name) => ProjectStep::RenameDataset {
+                            name: name.to_owned(),
+                            to,
+                        },
+                    })
+                });
+            }
+            if ui.button("Cancel").clicked()
+                || ui.input(|input| input.key_pressed(egui::Key::Escape))
+            {
+                act = Some(Act::StopRenaming);
+            }
+        }
+        _ => {
+            if heading {
+                ui.heading(name);
+            } else {
+                ui.strong(name);
+            }
+            if ui.small_button("Rename…").clicked() {
+                act = Some(Act::Rename(of.map(str::to_owned), name.to_owned()));
+            }
+        }
+    }
+    act
+}
+
+fn show_project(
+    ui: &mut egui::Ui,
+    project: &Project,
+    open: &[(String, PathBuf)],
+    renaming: &mut Option<(Option<String>, String)>,
+) -> Option<Act> {
+    let mut act = None;
+    ui.horizontal(|ui| {
+        act = name_field(ui, &project.name(), None, true, renaming);
+    });
+    ui.weak(project.folder().display().to_string());
+    ui.separator();
+
+    ui.strong("Datasets");
+    if project.datasets().is_empty() {
+        ui.weak("None yet. Add saved datasets, to open and use together.");
+    }
+    egui::Grid::new("project_datasets")
+        .num_columns(4)
+        .spacing([18.0, 8.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for dataset in project.datasets() {
+                let path = project.path(dataset);
+                let at = path.canonicalize().ok().filter(|path| path.is_file());
+                let is_open = at
+                    .as_ref()
+                    .is_some_and(|at| open.iter().any(|(_, path)| path == at));
+                ui.horizontal(|ui| {
+                    act = act.take().or(name_field(
+                        ui,
+                        &dataset.name,
+                        Some(&dataset.name),
+                        false,
+                        renaming,
+                    ));
+                });
+                ui.label(&dataset.file)
+                    .on_hover_text(path.display().to_string());
+                match (&at, is_open) {
+                    (None, _) => ui.colored_label(ui.visuals().error_fg_color, "Missing"),
+                    (_, true) => ui.label("Open"),
+                    (_, false) => ui.weak("Closed"),
+                };
+                ui.horizontal(|ui| {
+                    match at {
+                        Some(at) => {
+                            let label = if is_open { "Show" } else { "Open" };
+                            if ui.button(label).clicked() {
+                                act = Some(Act::Show(at));
+                            }
+                        }
+                        None => {
+                            if ui
+                                .button("Find…")
+                                .on_hover_text("Choose where its file is now")
+                                .clicked()
+                            {
+                                act = Some(Act::Locate(dataset.name.clone()));
+                            }
+                        }
+                    }
+                    if ui
+                        .button("Remove")
+                        .on_hover_text("Leave it out of the project. Its file stays.")
+                        .clicked()
+                    {
+                        act = Some(Act::Step(ProjectStep::RemoveDataset {
+                            name: dataset.name.clone(),
+                        }));
+                    }
+                });
+                ui.end_row();
+            }
+        });
+    ui.add_space(6.0);
+    if ui.button("Add dataset file…").clicked() {
+        act = Some(Act::AddFile);
+    }
+    let others: Vec<_> = open
+        .iter()
+        .filter(|(_, path)| project.dataset_of(path).is_none())
+        .collect();
+    if !others.is_empty() {
+        ui.add_space(6.0);
+        ui.label("Open, but not in the project:");
+        for (name, path) in others {
+            ui.horizontal(|ui| {
+                ui.label(name).on_hover_text(path.display().to_string());
+                if ui.button("Add").clicked() {
+                    act = Some(Act::Add(path.clone()));
+                }
+            });
+        }
+    }
+
+    ui.add_space(12.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.strong("History");
+        if ui
+            .add_enabled(project.can_undo(), egui::Button::new("Undo"))
+            .clicked()
+        {
+            act = Some(Act::Undo);
+        }
+        if ui
+            .add_enabled(project.can_redo(), egui::Button::new("Redo"))
+            .clicked()
+        {
+            act = Some(Act::Redo);
+        }
+    });
+    let (steps, applied) = project.steps();
+    for (index, step) in steps.iter().enumerate() {
+        let text = format!("{}. {}", index + 1, step.label());
+        if index < applied {
+            ui.label(text);
+        } else {
+            ui.weak(format!("{text} (undone)"));
+        }
+    }
+    ui.weak(format!(
+        "Each step is kept in the project's {} as you make it; there is nothing to save. The \
+         datasets are saved on their own.",
+        projects::FILE
+    ));
+    act
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait(app: &mut Desktop) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.job.is_some() && std::time::Instant::now() < deadline {
+            app.poll();
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.job.is_none(), "{}", app.status);
+    }
+
+    /// A dataset file of one reading.
+    fn dataset(temp: &Path, name: &str) -> PathBuf {
+        let logs = temp.join("logs").join(name);
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("p.csv"),
+            format!("timestamp,pm25\n2026-01-05T07:00:00Z,{}\n", name.len()),
+        )
+        .unwrap();
+        let cache = temp.join("cache").join(name);
+        let config = Config::load(Path::new("demo/schemas.toml")).unwrap();
+        let revision = ingest::scan(&logs, &cache, &config).unwrap();
+        let document = Document::new(cache.canonicalize().unwrap(), revision.id.clone());
+        let path = temp.join(format!("{name}.swb"));
+        project::save(&path, &document, &revision).unwrap();
+        path.canonicalize().unwrap()
+    }
+
+    fn titles(app: &Desktop) -> Vec<String> {
+        app.datasets()
+            .filter(|dataset| dataset.document.is_some())
+            .map(|dataset| app.dataset_title(dataset))
+            .collect()
+    }
+
+    #[test]
+    fn a_project_opens_and_closes_with_its_datasets() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let (sensors, survey, other) = (
+            dataset(temp.path(), "sensors"),
+            dataset(temp.path(), "survey"),
+            dataset(temp.path(), "other"),
+        );
+        let mut app = Desktop::default();
+        app.open_dataset_file(&ctx, &sensors, false);
+        wait(&mut app);
+
+        // A new project starts with the dataset open.
+        let folder = temp.path().join("trial");
+        app.go_to_project(
+            &ctx,
+            Next::Create {
+                folder: folder.clone(),
+                add_open: true,
+            },
+        );
+        assert!(app.project_shown() && app.job.is_none(), "{}", app.status);
+        let project = app.projects.project.as_mut().unwrap();
+        let step = project.adding(&survey)?;
+        project.push(step)?;
+        project.push(ProjectStep::RenameDataset {
+            name: "sensors".into(),
+            to: "Kitchens".into(),
+        })?;
+        assert_eq!(titles(&app), ["Kitchens"]);
+        app.open_project_datasets(&ctx);
+        wait(&mut app);
+        assert_eq!(titles(&app), ["Kitchens", "survey"]);
+        assert!(app.project_shown());
+
+        // Closing it leaves a dataset that is not its own.
+        app.open_dataset_file(&ctx, &other, false);
+        wait(&mut app);
+        assert!(!app.project_shown());
+        app.close_project(&ctx);
+        assert_eq!(titles(&app), ["other"]);
+        assert!(app.projects.project.is_none() && app.unsaved_prompt.is_none());
+
+        // It opens with all its datasets; one missing is named.
+        app.open_project(&ctx, &folder);
+        wait(&mut app);
+        assert_eq!(titles(&app), ["other", "Kitchens", "survey"]);
+        app.close_project(&ctx);
+        std::fs::rename(&survey, temp.path().join("away.swb"))?;
+        app.open_project(&ctx, &folder);
+        wait(&mut app);
+        assert_eq!(titles(&app), ["other", "Kitchens"]);
+        assert!(app.error && app.status.contains("survey"), "{}", app.status);
+
+        // A folder that is no project leaves this one open.
+        app.open_project(&ctx, temp.path());
+        assert!(app.error && app.projects.project.is_some());
+        app.step_project(false);
+        assert_eq!(titles(&app), ["other", "sensors"]);
+        Ok(())
+    }
+
+    #[test]
+    fn closing_a_project_asks_about_each_changed_dataset() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let files = [
+            dataset(temp.path(), "one"),
+            dataset(temp.path(), "two"),
+            dataset(temp.path(), "three"),
+        ];
+        let mut project = Project::create(&temp.path().join("trial"))?;
+        for file in &files[..2] {
+            let step = project.adding(file)?;
+            project.push(step)?;
+        }
+        let mut app = Desktop::default();
+        app.open_project(&ctx, &temp.path().join("trial"));
+        wait(&mut app);
+        app.open_dataset_file(&ctx, &files[2], false);
+        wait(&mut app);
+        // All three have changes.
+        for at in 0..3 {
+            app.show_dataset(at);
+            app.open.saved_form = Some(serde_json::Value::Null);
+        }
+        app.close_project(&ctx);
+        for name in ["one", "two"] {
+            assert!(matches!(app.unsaved_prompt.take(), Some(Unsaved::Project)));
+            assert_eq!(app.dataset_title(&app.open), name);
+            app.open.left_unsaved = true;
+            app.proceed(&ctx, Unsaved::Project);
+        }
+        assert!(app.unsaved_prompt.is_none() && app.projects.project.is_none());
+        assert_eq!(titles(&app), ["three"]);
+        assert!(app.has_unsaved_changes());
+
+        // Cancelling forgets what was to follow.
+        app.projects.next = Some(Next::Open(temp.path().join("trial")));
+        app.stay();
+        assert!(app.projects.next.is_none());
+        Ok(())
+    }
+}

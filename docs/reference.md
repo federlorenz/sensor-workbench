@@ -1199,6 +1199,14 @@ demo's views or how plots are drawn, draw them again with
    open is shown rather than opened again, and a dataset can't be saved over
    the file of another open one. ODK's refresh and update read the dataset
    again in its place.
+   **Project** keeps datasets to open and close together: a folder with a
+   `project.json` (format `wbench-project`), which lists the steps made
+   (`name`, `add_dataset`, `remove_dataset`, `rename_dataset`,
+   `move_dataset`) and how many are applied. Files are named from the
+   project's folder, or absolutely if they share none. Each step, undo and
+   redo is written at once, after checking that the file is as last read;
+   otherwise nothing is written. A new step replaces those undone. The Rust
+   API is `sensor_workbench::projects`.
    Closing one, or quitting, which asks about each in turn, asks to **Save
    dataset…**, **Don’t save** or **Cancel** when it has changes a save keeps:
    one never saved (such as a new scan), or one changed since it was opened

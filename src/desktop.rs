@@ -671,6 +671,8 @@ enum Unsaved {
     Close,
     /// Read its file, at `Desktop::open_path`, again.
     Reload,
+    /// Close the project with its datasets.
+    Project,
     Quit,
 }
 
@@ -724,6 +726,8 @@ enum Finished {
         Option<Box<ingest::table_import::ImportPlan>>,
     ),
     Opened(Document, Box<Revision>, Option<project::ProjectWorkspace>),
+    /// A project's datasets, each opened or why not.
+    ProjectOpened(Vec<project_view::OpenedDataset>),
     Merged(Dataset),
     DatasetSaved(PathBuf),
     Proposed(String),
@@ -764,6 +768,7 @@ use dataset_state::DatasetState;
 mod datasets;
 mod exports;
 mod extension;
+mod project_view;
 pub use extension::{
     App, CellLink, ColumnReader, Extension, NewDataset, RowAction, TableReader, Workbench,
 };
@@ -872,6 +877,8 @@ struct Desktop {
     /// The other datasets open, in the order of their row, and the place of
     /// the one shown in it.
     others: Vec<DatasetState>,
+    /// The open project, if any.
+    projects: project_view::ProjectState,
     place: usize,
     /// Whether a scan or import adds to the dataset shown.
     add_to_open: bool,
@@ -1067,6 +1074,7 @@ impl Default for Desktop {
         Self {
             open: DatasetState::default(),
             others: Vec::new(),
+            projects: Default::default(),
             place: 0,
             add_to_open: false,
             told: None,
@@ -1249,6 +1257,7 @@ impl Desktop {
         match action {
             Unsaved::Close => self.close_dataset(),
             Unsaved::Reload => self.start_opening(ctx, true),
+            Unsaved::Project => self.close_project(ctx),
             Unsaved::Quit => self.quit(ctx),
         }
     }
@@ -1287,6 +1296,29 @@ impl Desktop {
             let (doc, revision) = crate::demo::open(&folder)?;
             Ok(Finished::Opened(doc, Box::new(revision), None))
         });
+    }
+
+    /// Show a dataset read from the file `path`.
+    fn open_from_file(
+        &mut self,
+        document: Document,
+        revision: Revision,
+        workspace: project::ProjectWorkspace,
+        path: &Path,
+    ) {
+        self.open_document(document, revision, Some(workspace));
+        self.open.project_path = path.display().to_string();
+        self.note_saved_form();
+    }
+
+    /// Take the dataset as saved as it is, after the tabs it opens with.
+    fn note_saved_form(&mut self) {
+        self.open.saved_form = self
+            .open
+            .document
+            .as_ref()
+            .zip(self.open.revision.as_ref())
+            .and_then(|(doc, revision)| project::saved_form(doc, revision).ok());
     }
 
     fn show_demo_view(&mut self, view: &str) {
@@ -1444,6 +1476,7 @@ impl Desktop {
                 repaired,
                 appended,
             }) => {
+                self.projects.shown = false;
                 let (scan, appended) = (*scan, appended.map(|revision| *revision));
                 if !repaired && appended.is_none() && !scan.sources.is_empty() {
                     self.add_dataset();
@@ -1536,24 +1569,20 @@ impl Desktop {
                 }
                 self.open.tab = Tab::Sources;
             }
+            Ok(Finished::ProjectOpened(datasets)) => self.finish_opening_project(datasets),
             Ok(Finished::Opened(doc, revision, workspace)) => {
+                self.projects.shown = false;
                 if !replaces {
                     self.add_dataset();
                 }
-                let from_file = workspace.is_some();
-                self.open_document(doc, *revision, workspace);
-                if from_file {
-                    self.open.project_path = self.open_path.trim().to_owned();
+                if let Some(workspace) = workspace {
+                    let path = PathBuf::from(self.open_path.trim());
+                    self.open_from_file(doc, *revision, workspace, &path);
                 } else {
+                    self.open_document(doc, *revision, None);
                     self.open.document_path = self.open_view_path.trim().to_owned();
+                    self.note_saved_form();
                 }
-                // As opened, after the tabs it opens with.
-                self.open.saved_form = self
-                    .open
-                    .document
-                    .as_ref()
-                    .zip(self.open.revision.as_ref())
-                    .and_then(|(doc, revision)| project::saved_form(doc, revision).ok());
                 if self.demo_is_open() {
                     self.open.project_path = "demo-dataset.swb".into();
                     self.status =
@@ -1564,6 +1593,7 @@ impl Desktop {
                 }
             }
             Ok(Finished::Merged(dataset)) => {
+                self.projects.shown = false;
                 let (doc, revision, workspace) = dataset.into_parts();
                 self.add_dataset();
                 self.open.made_from = "Merged dataset".into();
@@ -2109,6 +2139,7 @@ impl eframe::App for Desktop {
         );
         let modal_open = self.dataset_dialog.is_some()
             || self.unsaved_prompt.is_some()
+            || self.projects.dialog.is_some()
             || self.show_about
             || self.open.attention.is_some()
             || self.show_dataset_tools
@@ -2136,22 +2167,19 @@ impl eframe::App for Desktop {
                 extension.dataset_shown(workbench)
             });
         }
-        egui::TopBottomPanel::top("top_sidebar").show(ctx, |ui| {
-            ui.add_enabled_ui(self.job.is_none() && !modal_open, |ui| self.view_tabs(ui));
-        });
+        let project_shown = self.project_shown();
+        if !project_shown {
+            egui::TopBottomPanel::top("top_sidebar").show(ctx, |ui| {
+                ui.add_enabled_ui(self.job.is_none() && !modal_open, |ui| self.view_tabs(ui));
+            });
+        }
         self.status_bar(ctx);
         self.activity_panel(ctx);
-        let display = self.table_display();
-        self.sidebars(ctx, modal_open, display);
-        // A hidden plot keeps its prepared series and bitmap, and one still
-        // being prepared finishes in the background, so switching back shows
-        // it at once. Once the table or plot settings change it is out of
-        // date, and is dropped.
-        self.keep_hidden_views_in_background(display);
-        if display != ViewDisplay::Table {
-            self.hide_table_display();
+        if project_shown {
+            self.project_screen(ctx, parent, modal_open);
+        } else {
+            self.dataset_screen(ctx, modal_open);
         }
-        self.central_view(ctx, modal_open, display);
         self.tool_dialogs(ctx, parent);
         self.views_dialogs(ctx, parent);
         self.analysis_window(ctx);
@@ -2160,6 +2188,7 @@ impl eframe::App for Desktop {
         self.source_table_modal(ctx);
         self.dataset_popup(ctx, parent);
         self.bundled_schemas_dialog(ctx, parent);
+        self.project_popup(ctx, parent);
         self.unsaved_popup(ctx, parent);
         self.show_attention_dialog(ctx);
         self.processor_dialog(ctx);
@@ -2173,8 +2202,24 @@ impl eframe::App for Desktop {
 }
 
 impl Desktop {
+    /// The shown dataset's sidebars, and its view or tab between them.
+    fn dataset_screen(&mut self, ctx: &egui::Context, modal_open: bool) {
+        let display = self.table_display();
+        self.sidebars(ctx, modal_open, display);
+        // A hidden plot keeps its prepared series and bitmap, and one still
+        // being prepared finishes in the background, so switching back shows
+        // it at once. Once the table or plot settings change it is out of
+        // date, and is dropped.
+        self.keep_hidden_views_in_background(display);
+        if display != ViewDisplay::Table {
+            self.hide_table_display();
+        }
+        self.central_view(ctx, modal_open, display);
+    }
+
     /// Help → Help…: open the help pages as a tab, beside the views.
     fn open_help(&mut self) {
+        self.projects.shown = false;
         self.help_open = true;
         self.open.tab = Tab::Help;
     }

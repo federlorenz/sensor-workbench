@@ -382,6 +382,7 @@ impl<'a> Workbench<'a> {
 
     /// Show the app's tab `tab`, one of [`Extension::tabs`].
     pub fn show_tab(&mut self, tab: usize) {
+        self.desktop.projects.shown = false;
         self.desktop.open.tab = Tab::Extension(tab);
     }
 

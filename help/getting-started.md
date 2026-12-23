@@ -59,4 +59,5 @@ Opening, scanning or importing makes a dataset beside those already open. While 
 
 - **Scan folder** and **Import CSV or Excel…** ask whether the sources go into a new dataset or the one shown.
 - You can switch once a scan, save or other work in progress has finished.
+- To open the same datasets together again, keep them in a project: see **Projects**.
 - To use one dataset's columns beside another's, see **Linking another dataset** under **Joining and matching data**.
