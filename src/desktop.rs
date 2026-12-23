@@ -2127,6 +2127,7 @@ impl eframe::App for Desktop {
         self.poll();
         self.poll_local_models();
         self.follow_linked_datasets(ctx);
+        self.follow_view_datasets(ctx);
         if self.job.is_none() {
             // A save that ended otherwise than saved leaves nothing to resume.
             self.saving_form = None;

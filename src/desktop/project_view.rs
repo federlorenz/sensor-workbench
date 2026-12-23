@@ -22,6 +22,11 @@ pub(super) struct ProjectState {
     pub(super) views_prompt: Option<project_views::ViewsPrompt>,
     /// The view to open once its dataset is.
     pub(super) opening_view: Option<String>,
+    pub(super) versions: crate::project_versions::Versions,
+    /// What changed in the datasets of each view, by its name, and when
+    /// that was last looked at.
+    pub(super) changes: BTreeMap<String, Vec<String>>,
+    pub(super) looked: Option<std::time::Instant>,
     /// Whether the last step from the links was made, which closes the form.
     link_saved: bool,
     /// What was collected, to say once the copies are open in place of the
@@ -481,6 +486,7 @@ impl Desktop {
 
     /// Say how a change to the project went.
     fn said(&mut self, result: Result<()>) {
+        self.projects.looked = None;
         self.forget_removed_views();
         match result {
             Ok(()) => {
@@ -526,7 +532,11 @@ impl Desktop {
                             act = show_project(
                                 ui,
                                 project,
-                                (&open, &views),
+                                &open,
+                                &ViewsNow {
+                                    states: &views,
+                                    changes: &self.projects.changes,
+                                },
                                 &mut renaming,
                                 (&mut links, link_saved),
                             );
@@ -610,7 +620,10 @@ impl Desktop {
                 result
             }
             Act::View(act) => {
-                let saving = matches!(act, project_views::ViewAct::Save(_));
+                let saving = matches!(
+                    act,
+                    project_views::ViewAct::Save(_) | project_views::ViewAct::Check(_)
+                );
                 let result = self.act_on_view(ctx, act);
                 if result.is_ok() && !saving {
                     return;
@@ -693,13 +706,18 @@ fn name_field(
     act
 }
 
+/// How the project's views stand, and what changed in their datasets, by
+/// name.
+struct ViewsNow<'a> {
+    states: &'a BTreeMap<String, project_views::ViewState>,
+    changes: &'a BTreeMap<String, Vec<String>>,
+}
+
 fn show_project(
     ui: &mut egui::Ui,
     project: &Project,
-    (open, views): (
-        &[(String, PathBuf)],
-        &BTreeMap<String, project_views::ViewState>,
-    ),
+    open: &[(String, PathBuf)],
+    views: &ViewsNow<'_>,
     renaming: &mut Option<(Named, String)>,
     (links, link_saved): (&mut project_links::ProjectLinks, bool),
 ) -> Option<Act> {
@@ -826,45 +844,51 @@ fn show_project(
              dataset and can link others in.",
         );
     }
-    egui::Grid::new("project_views")
-        .num_columns(4)
-        .spacing([18.0, 8.0])
-        .striped(true)
-        .show(ui, |ui| {
-            for (name, view) in project.views() {
-                use project_views::{ViewAct, ViewState};
-                let state = views.get(name).copied().unwrap_or(ViewState::Closed);
-                ui.horizontal(|ui| {
-                    let of = Named::View(name.clone());
-                    act = act.take().or(name_field(ui, name, of, false, renaming));
-                });
-                ui.label(project_views::described(view));
-                match state {
-                    ViewState::Closed => ui.weak("Closed"),
-                    ViewState::Open => ui.label("Open"),
-                    ViewState::Changed => {
-                        ui.colored_label(ui.visuals().warn_fg_color, "Unsaved steps")
-                    }
-                };
-                ui.horizontal(|ui| {
-                    let label = if state == ViewState::Closed {
-                        "Open"
-                    } else {
-                        "Show"
-                    };
-                    if ui.button(label).clicked() {
-                        act = Some(Act::View(ViewAct::Open(name.clone())));
-                    }
-                    if state == ViewState::Changed && ui.button("Save").clicked() {
+    for (name, view) in project.views() {
+        use project_views::{ViewAct, ViewState};
+        let state = views.states.get(name).copied();
+        let state = state.unwrap_or(ViewState::Closed);
+        let changed = views.changes.get(name);
+        ui.horizontal(|ui| {
+            let of = Named::View(name.clone());
+            act = act.take().or(name_field(ui, name, of, false, renaming));
+            let label = if state == ViewState::Closed {
+                "Open"
+            } else {
+                "Show"
+            };
+            if ui.small_button(label).clicked() {
+                act = Some(Act::View(ViewAct::Open(name.clone())));
+            }
+            if ui.small_button("Remove").clicked() {
+                act = Some(Act::Step(ProjectStep::RemoveView { name: name.clone() }));
+            }
+            match state {
+                ViewState::Closed => {
+                    ui.weak("Closed");
+                }
+                ViewState::Open => {
+                    ui.label("Open");
+                }
+                ViewState::Changed => {
+                    ui.colored_label(ui.visuals().warn_fg_color, "Unsaved steps");
+                    if ui.small_button("Save").clicked() {
                         act = Some(Act::View(ViewAct::Save(name.clone())));
                     }
-                    if ui.button("Remove").clicked() {
-                        act = Some(Act::Step(ProjectStep::RemoveView { name: name.clone() }));
-                    }
-                });
-                ui.end_row();
+                }
             }
         });
+        ui.label(project_views::described(view));
+        if let Some(changed) = changed {
+            ui.horizontal_wrapped(|ui| {
+                project_views::changes_label(ui, changed);
+                if project_views::check_button(ui) {
+                    act = Some(Act::View(ViewAct::Check(name.clone())));
+                }
+            });
+        }
+        ui.add_space(6.0);
+    }
     ui.add_space(6.0);
     if let Some(new) = project_views::new_view(ui, project) {
         act = Some(Act::View(new));

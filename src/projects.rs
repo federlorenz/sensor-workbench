@@ -10,6 +10,7 @@ use crate::{
     linked::{self, LinkPair, LinkRule, Several},
     model::Revision,
     project,
+    project_versions::UsedDataset,
     steps::{self, Applied, Steps},
     table_view::{links_in, StepContext, TableEdit, TableHistory, TableLayout},
 };
@@ -83,6 +84,11 @@ pub enum ProjectStep {
     RemoveView {
         name: String,
     },
+    /// The view was looked at with its datasets as they are now.
+    CheckView {
+        name: String,
+        used: Vec<UsedDataset>,
+    },
 }
 
 /// A table view, and its plot, that belongs to the project: it starts from
@@ -99,12 +105,24 @@ pub struct ProjectView {
     pub steps: Vec<TableEdit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contexts: Vec<StepContext>,
+    /// The datasets it reads, as they were when it was last checked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used: Vec<UsedDataset>,
 }
 
 /// Before the name of a project's dataset, in the links of its views.
-const OWN: &str = "project:";
+pub(crate) const OWN: &str = "project:";
 
 impl ProjectView {
+    /// Whether `other` makes the same view, whatever its datasets were when
+    /// each was checked.
+    pub fn same_steps(&self, other: &Self) -> bool {
+        self.dataset == other.dataset
+            && self.layout == other.layout
+            && self.steps == other.steps
+            && self.contexts == other.contexts
+    }
+
     /// What its links lead to: the project's datasets by name, and other
     /// files.
     pub fn linked(&self) -> BTreeSet<&str> {
@@ -201,6 +219,7 @@ impl ProjectStep {
             Self::SetView { name, .. } => format!("Save the view {name}"),
             Self::RenameView { name, to } => format!("Rename the view {name} to {to}"),
             Self::RemoveView { name } => format!("Remove the view {name}"),
+            Self::CheckView { name, .. } => format!("Check the view {name}"),
         }
     }
 }
@@ -272,6 +291,11 @@ impl Contents {
                             link.dataset = format!("{OWN}{to}");
                         }
                     }
+                    for used in &mut view.used {
+                        if used.dataset.strip_prefix(OWN) == Some(name) {
+                            used.dataset = format!("{OWN}{to}");
+                        }
+                    }
                 }
             }
             ProjectStep::MoveDataset { name, file } => {
@@ -331,6 +355,10 @@ impl Contents {
             ProjectStep::RemoveView { name } => {
                 let at = self.view_position(name)?;
                 self.views.remove(at);
+            }
+            ProjectStep::CheckView { name, used } => {
+                let at = self.view_position(name)?;
+                self.views[at].1.used.clone_from(used);
             }
         }
         Ok(())
@@ -501,13 +529,11 @@ impl Project {
             layout: steps.layout,
             steps: steps.steps,
             contexts: steps.contexts,
+            used: Vec::new(),
         };
         for link in links_in(&mut view.steps) {
             let path = linked::resolve(workspace, &link.dataset)?;
-            link.dataset = match self.dataset_of(&path) {
-                Some(dataset) => format!("{OWN}{}", dataset.name),
-                None => linked::from_folder(&self.folder, &path),
-            };
+            link.dataset = self.reference(&path);
         }
         Ok(view)
     }
@@ -516,10 +542,7 @@ impl Project {
     pub fn open_view(&self, view: &ProjectView, workspace: &Path, revision: &Revision) -> Applied {
         let mut edits = view.steps.clone();
         for link in links_in(&mut edits) {
-            let path = match link.dataset.strip_prefix(OWN) {
-                Some(name) => self.path_of(name),
-                None => Some(self.folder.join(&link.dataset)),
-            };
+            let path = self.linked_path(&link.dataset);
             // One that is missing is named where it should be, for the view
             // to say so.
             if let Some(path) = path {
@@ -537,6 +560,25 @@ impl Project {
             },
             revision,
         )
+    }
+
+    /// What the project's views call the dataset at `path`.
+    pub(crate) fn reference(&self, path: &Path) -> String {
+        match self.dataset_of(path) {
+            Some(dataset) => format!("{OWN}{}", dataset.name),
+            None => match path.canonicalize() {
+                Ok(path) => linked::from_folder(&self.folder, &path),
+                Err(_) => linked::from_folder(&self.folder, path),
+            },
+        }
+    }
+
+    /// Where a dataset is that one of the project's views links to.
+    pub(crate) fn linked_path(&self, dataset: &str) -> Option<PathBuf> {
+        match dataset.strip_prefix(OWN) {
+            Some(name) => self.path_of(name),
+            None => Some(self.folder.join(dataset)),
+        }
     }
 
     /// Where the dataset called `name` is.

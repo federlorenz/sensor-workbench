@@ -7,6 +7,7 @@
 //! as they do not claim to be kept; these ask if they have changes.
 use super::*;
 use crate::{
+    project_versions::UsedDataset,
     projects::{Project, ProjectStep, ProjectView},
     table_view::{TableHistory, TableLayout},
     view_bundle::unique_name,
@@ -39,6 +40,7 @@ pub(super) enum ViewAct {
     New(String),
     Open(String),
     Save(String),
+    Check(String),
 }
 
 /// How a view of the project stands, for its screen.
@@ -94,7 +96,9 @@ impl Desktop {
             .filter(|(dataset, open)| {
                 // One whose steps cannot be read has something to lose too.
                 let now = self.view_now(dataset, open.view).ok();
-                now.is_none() || now.as_ref() != project.view(&open.name)
+                let kept = project.view(&open.name);
+                !now.zip(kept)
+                    .is_some_and(|(now, kept)| now.same_steps(kept))
             })
             .map(|(_, open)| open)
             .collect()
@@ -211,16 +215,111 @@ impl Desktop {
 
     fn save_open_view(&mut self, open: &OpenView) -> Result<()> {
         let dataset = self.datasets().find(|dataset| dataset.id == open.dataset);
-        let view = self.view_now(dataset.context("Its dataset is closed")?, open.view)?;
-        let project = self.projects.project.as_mut();
-        let project = project.context("No project is open")?;
-        if project.view(&open.name) == Some(&view) {
+        let mut view = self.view_now(dataset.context("Its dataset is closed")?, open.view)?;
+        let project = self.projects.project.as_ref();
+        let kept = project.and_then(|project| project.view(&open.name));
+        if kept.is_some_and(|kept| kept.same_steps(&view)) {
             return Ok(());
         }
-        project.push(ProjectStep::SetView {
+        let kept = kept.map(|kept| kept.used.clone()).unwrap_or_default();
+        view.used = self.used_by(&view, &kept);
+        self.push_view_step(ProjectStep::SetView {
             name: open.name.clone(),
             view,
         })
+    }
+
+    fn push_view_step(&mut self, step: ProjectStep) -> Result<()> {
+        let project = self.projects.project.as_mut();
+        project.context("No project is open")?.push(step)?;
+        self.projects.looked = None;
+        Ok(())
+    }
+
+    /// The datasets `view` uses, those in `kept` as they were.
+    fn used_by(&mut self, view: &ProjectView, kept: &[UsedDataset]) -> Vec<UsedDataset> {
+        let Some(project) = &self.projects.project else {
+            return Vec::new();
+        };
+        let open = revision_of(project, &self.open, &self.others, &view.dataset);
+        let versions = &mut self.projects.versions;
+        versions.used(project, view, open, kept)
+    }
+
+    /// Look now and then whether the datasets of the project's views have
+    /// changed since each view was last checked.
+    pub(super) fn follow_view_datasets(&mut self, ctx: &egui::Context) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+        let state = &mut self.projects;
+        let views = state.project.as_ref().map_or(0, |p| p.views().len());
+        if views == 0 {
+            state.changes.clear();
+            return;
+        }
+        ctx.request_repaint_after(EVERY);
+        // Work in progress may be saving one of them.
+        if self.job.is_some() || state.looked.is_some_and(|looked| looked.elapsed() < EVERY) {
+            return;
+        }
+        self.look_for_changes();
+    }
+
+    fn look_for_changes(&mut self) {
+        let state = &mut self.projects;
+        state.looked = Some(std::time::Instant::now());
+        let Some(project) = &state.project else {
+            return;
+        };
+        let mut changes = BTreeMap::new();
+        for (name, view) in project.views() {
+            let open = revision_of(project, &self.open, &self.others, &view.dataset);
+            let changed = state.versions.changes(project, view, open);
+            if !changed.is_empty() {
+                changes.insert(name.clone(), changed);
+            }
+        }
+        state.changes = changes;
+    }
+
+    /// Above a tab of the project's: what changed in its datasets.
+    pub(super) fn view_changes(&mut self, ui: &mut egui::Ui) {
+        let Some(document) = &self.open.document else {
+            return;
+        };
+        let Some(name) = self.open.project_views.get(&document.active_view()) else {
+            return;
+        };
+        let Some(changes) = self.projects.changes.get(name) else {
+            return;
+        };
+        let name = name.clone();
+        let checked = ui
+            .horizontal_wrapped(|ui| {
+                changes_label(ui, changes);
+                check_button(ui)
+            })
+            .inner;
+        ui.separator();
+        if checked {
+            if let Err(error) = self.check_view(&name) {
+                self.show_error(error);
+            }
+        }
+    }
+
+    /// Take the datasets of a view as they are now for checked.
+    fn check_view(&mut self, name: &str) -> Result<()> {
+        let project = self.projects.project.as_ref();
+        let project = project.context("No project is open")?;
+        let view = project.view(name).context("The project has no such view")?;
+        let open = revision_of(project, &self.open, &self.others, &view.dataset);
+        let used = self.projects.versions.checked(project, view, open);
+        self.push_view_step(ProjectStep::CheckView {
+            name: name.to_owned(),
+            used,
+        })?;
+        self.look_for_changes();
+        Ok(())
     }
 
     /// Keep view `id` of the dataset shown in the project, under its name
@@ -294,20 +393,24 @@ impl Desktop {
 
     pub(super) fn act_on_view(&mut self, ctx: &egui::Context, act: ViewAct) -> Result<()> {
         match act {
+            ViewAct::Check(name) => self.check_view(&name),
             ViewAct::New(dataset) => {
-                let project = self.projects.project.as_mut();
+                let project = self.projects.project.as_ref();
                 let project = project.context("No project is open")?;
                 let name = unique_name(&format!("View of {dataset}"), |name| {
                     project.view(name).is_some()
                 });
-                project.push(ProjectStep::SetView {
+                let mut view = ProjectView {
+                    dataset,
+                    layout: TableLayout::Full,
+                    steps: Vec::new(),
+                    contexts: Vec::new(),
+                    used: Vec::new(),
+                };
+                view.used = self.used_by(&view, &[]);
+                self.push_view_step(ProjectStep::SetView {
                     name: name.clone(),
-                    view: ProjectView {
-                        dataset,
-                        layout: TableLayout::Full,
-                        steps: Vec::new(),
-                        contexts: Vec::new(),
-                    },
+                    view,
                 })?;
                 self.open_project_view(ctx, &name)
             }
@@ -407,6 +510,31 @@ impl Desktop {
             }
         }
     }
+}
+
+/// The open data of the project's dataset called `name`, if it is open.
+fn revision_of<'a>(
+    project: &Project,
+    shown: &'a DatasetState,
+    others: &'a [DatasetState],
+    name: &str,
+) -> Option<&'a Revision> {
+    let path = project.path_of(name)?.canonicalize().ok()?;
+    std::iter::once(shown)
+        .chain(others)
+        .find(|dataset| dataset.file().as_ref() == Some(&path))?
+        .revision
+        .as_deref()
+}
+
+pub(super) fn changes_label(ui: &mut egui::Ui, changes: &[String]) {
+    ui.colored_label(ui.visuals().warn_fg_color, changes.join(" "));
+}
+
+pub(super) fn check_button(ui: &mut egui::Ui) -> bool {
+    ui.button("Mark as checked")
+        .on_hover_text("The view is right with the datasets as they are now")
+        .clicked()
 }
 
 fn plots(history: &TableHistory) -> bool {
@@ -546,6 +674,46 @@ mod tests {
         // Undone, its tab is an ordinary one.
         app.step_project(false);
         assert!(!app.open.project_views.contains_key(&other));
+        Ok(())
+    }
+
+    /// Editing the dataset is a change to look at in the project's view,
+    /// not an unsaved step of it.
+    #[test]
+    fn a_changed_dataset_is_told_of_until_checked() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let mut app = project(temp.path());
+        app.act_on_view(&ctx, ViewAct::New("readings".into()))?;
+        let name = "View of readings";
+        app.look_for_changes();
+        assert!(app.projects.changes.is_empty());
+
+        let kept = app.open.revision.clone().unwrap();
+        let mut edited = (*kept).clone();
+        edited.id = "0".repeat(64);
+        for source in &mut edited.sources {
+            source.tags.insert("room".into(), "kitchen".into());
+        }
+        app.open.revision = Some(Arc::new(edited));
+        app.look_for_changes();
+        assert_eq!(
+            app.projects.changes[name],
+            ["readings has changed, with 2 rows as before."]
+        );
+        assert_eq!(state(&app, name), Some(ViewState::Open));
+        // Steps saved since leave it to be looked at.
+        let id = app.open.document.as_ref().unwrap().active_view();
+        sort(&mut app, id, true);
+        app.act_on_view(&ctx, ViewAct::Save(name.into()))?;
+        app.look_for_changes();
+        assert!(app.projects.changes.contains_key(name));
+
+        app.act_on_view(&ctx, ViewAct::Check(name.into()))?;
+        assert!(app.projects.changes.is_empty());
+        app.open.revision = Some(kept);
+        app.look_for_changes();
+        assert!(app.projects.changes.contains_key(name));
         Ok(())
     }
 

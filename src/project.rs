@@ -446,7 +446,32 @@ pub fn remove_files(path: &Path, app: &str) -> Result<()> {
 /// Opens the catalog and keeps the archive available for on-demand shard reads.
 pub fn open(path: &Path) -> Result<(Document, Revision, ProjectWorkspace)> {
     let path = path.canonicalize().context("Could not locate dataset")?;
-    let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let (db, payload, mut document, revision) = read(&path)?;
+    for name in shard_names(&revision)? {
+        backing::shard_header(&db, name)?;
+    }
+    let directory = tempfile::Builder::new()
+        .prefix("sensor-workbench-")
+        .tempdir()?;
+    fs::create_dir(directory.path().join("parquet"))?;
+    let workspace = ProjectWorkspace::portable(directory, path, db, fingerprint(&payload))?;
+    document.workspace = workspace.path().to_owned();
+    catalog(&document.workspace)?.execute(
+        "INSERT INTO revisions (id, payload) VALUES (?1, ?2)",
+        params![revision.id, serde_json::to_string(&revision)?],
+    )?;
+    Ok((document, revision, workspace))
+}
+
+/// What the dataset file at `path` says of its views and sources, without
+/// opening its data.
+pub(crate) fn contents(path: &Path) -> Result<(Document, Revision)> {
+    let (_db, _payload, document, revision) = read(path)?;
+    Ok((document, revision))
+}
+
+fn read(path: &Path) -> Result<(Connection, (String, String), Document, Revision)> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("Could not open dataset {}", path.display()))?;
     db.pragma_update(None, "trusted_schema", false)?;
     let application: u32 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
@@ -472,20 +497,7 @@ pub fn open(path: &Path) -> Result<(Document, Revision, ProjectWorkspace)> {
             && revision.id.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "Invalid dataset revision"
     );
-    for name in shard_names(&revision)? {
-        backing::shard_header(&db, name)?;
-    }
-    let directory = tempfile::Builder::new()
-        .prefix("sensor-workbench-")
-        .tempdir()?;
-    fs::create_dir(directory.path().join("parquet"))?;
-    let workspace = ProjectWorkspace::portable(directory, path, db, fingerprint(&payload))?;
-    document.workspace = workspace.path().to_owned();
-    catalog(&document.workspace)?.execute(
-        "INSERT INTO revisions (id, payload) VALUES (?1, ?2)",
-        params![revision.id, serde_json::to_string(&revision)?],
-    )?;
-    Ok((document, revision, workspace))
+    Ok((db, payload, document, revision))
 }
 
 pub fn open_document(path: &Path) -> Result<(Document, Revision, Option<ProjectWorkspace>)> {

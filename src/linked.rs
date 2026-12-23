@@ -389,7 +389,7 @@ pub struct Stamp {
 }
 
 impl Stamp {
-    fn of(path: &Path) -> Result<Self> {
+    pub(crate) fn of(path: &Path) -> Result<Self> {
         let file = std::fs::metadata(path)
             .with_context(|| format!("Could not read the linked dataset {}", path.display()))?;
         Ok(Self {

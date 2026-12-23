@@ -1902,6 +1902,9 @@ pub fn import(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
+    // The same file read again from another folder makes the same sources.
+    let mut named = plan.clone();
+    named.file.path = PathBuf::from(&file_name);
     let tag_names: Vec<String> = plan
         .tags
         .iter()
@@ -1922,7 +1925,7 @@ pub fn import(
             "table_import",
             IMPORT_VERSION,
             &hash,
-            plan,
+            &named,
             &group.identifier,
             &group.sensor,
         ))?;
