@@ -119,9 +119,10 @@ impl Desktop {
                             let enabled = self.job.is_none()
                                 && match dialog {
                                     DatasetDialog::Save => {
-                                        self.document.is_some() && self.project_workspace.is_none()
+                                        self.open.document.is_some()
+                                            && self.open.project_workspace.is_none()
                                     }
-                                    DatasetDialog::SaveDataset => self.document.is_some(),
+                                    DatasetDialog::SaveDataset => self.open.document.is_some(),
                                     _ => true,
                                 };
                             let shortcut = match dialog {
@@ -141,8 +142,8 @@ impl Desktop {
                         }
                         ui.separator();
                         let metadata_enabled = self.job.is_none()
-                            && self.document.is_some()
-                            && self.revision.is_some();
+                            && self.open.document.is_some()
+                            && self.open.revision.is_some();
                         for (label, request) in [
                             ("Export metadata columns…", MetadataRequest::Export),
                             ("Import metadata columns…", MetadataRequest::Import),
@@ -181,7 +182,7 @@ impl Desktop {
                         ui.separator();
                         if ui
                             .add_enabled(
-                                self.job.is_none() && self.revision.is_some(),
+                                self.job.is_none() && self.open.revision.is_some(),
                                 egui::Button::new("Close dataset"),
                             )
                             .clicked()
@@ -198,7 +199,7 @@ impl Desktop {
                             }
                             if ui
                                 .add_enabled(
-                                    self.document.is_some(),
+                                    self.open.document.is_some(),
                                     egui::Button::new("Analysis assistant…"),
                                 )
                                 .on_hover_text(
@@ -212,7 +213,7 @@ impl Desktop {
                             }
                             if ui
                                 .add_enabled(
-                                    self.tab == Tab::Table,
+                                    self.open.tab == Tab::Table,
                                     egui::Button::new("Export table…"),
                                 )
                                 .clicked()
@@ -367,25 +368,25 @@ impl Desktop {
             |ui, open| {
                 if !open {
                     // Collapsed: a button for each section, to open it.
-                    return match self.tab {
+                    return match self.open.tab {
                         Tab::Table => self.table_rail(ui),
                         Tab::Combined => self.figure_rail(ui, false),
                         _ => false,
                     };
                 }
                 ui.add_enabled_ui(!modal_open, |ui| self.view_toolbar(ui));
-                if self.tab == Tab::Sources {
+                if self.open.tab == Tab::Sources {
                     ui.add_enabled_ui(!modal_open, |ui| self.sources_sidebar(ui));
-                } else if self.tab == Tab::Table {
+                } else if self.open.tab == Tab::Table {
                     ui.add_enabled_ui(
                         !modal_open && (self.job.is_none() || self.loading_table_categories),
                         |ui| self.table_sidebar(ui),
                     );
-                } else if self.tab == Tab::Combined {
+                } else if self.open.tab == Tab::Combined {
                     ui.add_enabled_ui(!modal_open, |ui| self.figure_sidebar(ui, false));
-                } else if self.tab == Tab::Coverage {
+                } else if self.open.tab == Tab::Coverage {
                     ui.add_enabled_ui(!modal_open, |ui| self.coverage_sidebar(ui));
-                } else if let Tab::Extension(index) = self.tab {
+                } else if let Tab::Extension(index) = self.open.tab {
                     ui.add_enabled_ui(!modal_open, |ui| {
                         self.with_extension(ctx, |extension, workbench| {
                             extension.sidebar(index, ui, workbench)
@@ -397,7 +398,7 @@ impl Desktop {
         );
         // Only a view's plot settings and a figure's look go there: other
         // tabs leave the room to their contents.
-        let has_right = match self.tab {
+        let has_right = match self.open.tab {
             Tab::Table => matches!(display, ViewDisplay::Plot | ViewDisplay::Table),
             Tab::Combined => true,
             _ => false,
@@ -410,7 +411,7 @@ impl Desktop {
                 f32::from(layout.right_width),
                 modal_open,
                 |ui, open| {
-                    let figure = self.tab == Tab::Combined;
+                    let figure = self.open.tab == Tab::Combined;
                     if !open {
                         return if figure {
                             self.figure_rail(ui, true)
@@ -495,22 +496,22 @@ impl Desktop {
             .show(ctx, |ui| {
                 // A tab of the app's whose index is gone closes.
                 let extension_tabs = self.extension_tabs();
-                if let Tab::Extension(index) = self.tab {
+                if let Tab::Extension(index) = self.open.tab {
                     if index >= extension_tabs.len() {
-                        self.tab = Tab::Empty;
+                        self.open.tab = Tab::Empty;
                     }
                 }
                 ui.add_enabled_ui(
                     (self.job.is_none()
-                        || matches!(self.tab, Tab::Table | Tab::Help | Tab::Extension(_)))
+                        || matches!(self.open.tab, Tab::Table | Tab::Help | Tab::Extension(_)))
                         && !modal_open
                         && self.dataset_dialog.is_none()
                         && !self.show_about,
                     |ui| {
-                        if self.tab == Tab::Empty
-                            || (self.document.is_none()
+                        if self.open.tab == Tab::Empty
+                            || (self.open.document.is_none()
                                 && !matches!(
-                                    self.tab,
+                                    self.open.tab,
                                     Tab::Sources | Tab::ScanReport | Tab::Help | Tab::Extension(_)
                                 ))
                         {
@@ -518,37 +519,37 @@ impl Desktop {
                             ui.add_space(top);
                             ui.vertical_centered(|ui| {
                                 ui.heading(crate::app().name);
-                                ui.weak(if self.document.is_some() {
+                                ui.weak(if self.open.document.is_some() {
                                     "Use the New icon in the left sidebar to open a view."
                                 } else {
                                     self.words.welcome
                                 });
-                                if self.document.is_none() && self.tab == Tab::Empty {
+                                if self.open.document.is_none() && self.open.tab == Tab::Empty {
                                     self.welcome(ui, ctx);
                                 }
                             });
                             return;
                         }
-                        if self.tab == Tab::Table && display == ViewDisplay::Nothing {
+                        if self.open.tab == Tab::Table && display == ViewDisplay::Nothing {
                             return;
                         }
-                        let title = match self.tab {
+                        let title = match self.open.tab {
                             Tab::Sources => "Sources",
                             Tab::ScanReport => "Scan report",
                             Tab::Help => "Help",
                             Tab::Info => "Dataset info",
                             Tab::Extension(index) => extension_tabs[index].as_str(),
-                            _ => self.view_name.as_str(),
+                            _ => self.open.view_name.as_str(),
                         }
                         .to_owned();
                         if !title.is_empty() {
                             ui.heading(title);
                             ui.separator();
                         }
-                        if self.tab == Tab::Table {
+                        if self.open.tab == Tab::Table {
                             self.view_info(ui);
                         }
-                        match self.tab {
+                        match self.open.tab {
                             Tab::Empty => {}
                             Tab::Table => match display {
                                 ViewDisplay::Nothing => {}
@@ -658,17 +659,17 @@ mod sidebar_tests {
             Tab::Help,
             Tab::Empty,
         ] {
-            app.tab = tab;
+            app.open.tab = tab;
             let width = central_width(&mut app, ViewDisplay::Nothing);
             assert!((width - (1200.0 - left)).abs() < 2.0, "{width}");
         }
-        app.tab = Tab::Table;
+        app.open.tab = Tab::Table;
         for display in [ViewDisplay::Table, ViewDisplay::Plot] {
             let width = central_width(&mut app, display);
             assert!((width - (1200.0 - left - right)).abs() < 2.0, "{width}");
         }
         assert!((central_width(&mut app, ViewDisplay::Nothing) - (1200.0 - left)).abs() < 2.0);
-        app.tab = Tab::Combined;
+        app.open.tab = Tab::Combined;
         let width = central_width(&mut app, ViewDisplay::Nothing);
         assert!((width - (1200.0 - left - right)).abs() < 2.0, "{width}");
     }

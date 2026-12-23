@@ -276,18 +276,18 @@ impl<'a> Workbench<'a> {
 
     /// The open dataset's document (its views and info), if one is open.
     pub fn document(&self) -> Option<&Document> {
-        self.desktop.document.as_ref()
+        self.desktop.open.document.as_ref()
     }
 
     /// The open dataset's sources and readings, if one is open.
     pub fn revision(&self) -> Option<&Revision> {
-        self.desktop.revision.as_deref()
+        self.desktop.open.revision.as_deref()
     }
 
     /// The file the open dataset was opened from or last saved to; none
     /// when no dataset is open or it was never saved.
     pub fn dataset_path(&self) -> Option<std::path::PathBuf> {
-        crate::project::dataset_file(&self.desktop.document.as_ref()?.workspace)
+        crate::project::dataset_file(&self.desktop.open.document.as_ref()?.workspace)
     }
 
     /// Show the cells of these columns that hold a value as links, in any
@@ -346,7 +346,7 @@ impl<'a> Workbench<'a> {
         if self.busy() {
             return;
         }
-        self.desktop.project_path = path.display().to_string();
+        self.desktop.open.project_path = path.display().to_string();
         self.desktop
             .unless_unsaved(self.ctx, Unsaved::Dialog(DatasetDialog::OpenDataset));
     }
@@ -365,7 +365,7 @@ impl<'a> Workbench<'a> {
 
     /// Show the app's tab `tab`, one of [`Extension::tabs`].
     pub fn show_tab(&mut self, tab: usize) {
-        self.desktop.tab = Tab::Extension(tab);
+        self.desktop.open.tab = Tab::Extension(tab);
     }
 
     /// Say `text` in the status bar.
@@ -491,7 +491,7 @@ mod tests {
         *tabs.borrow_mut() = 1;
         calls.borrow_mut().clear();
         frame(&mut app, &ctx);
-        assert!(app.tab == Tab::Empty);
+        assert!(app.open.tab == Tab::Empty);
         assert!(!calls.borrow().iter().any(|call| call.starts_with("tab")));
     }
 

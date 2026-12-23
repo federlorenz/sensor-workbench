@@ -246,6 +246,7 @@ impl StylePresets {
 mod tests {
     use super::super::{combined_view::FigureAction, table_controls::Action, Desktop};
     use super::*;
+    use crate::desktop::DatasetState;
     use crate::{combined::FigureEdit, plot_view::PlotEdit, table_view::TableEdit};
 
     /// Presets are kept in their file, and applying one is one step that
@@ -276,12 +277,16 @@ mod tests {
 
         let figure = document.load_view("Help: Figure grid")?;
         let mut app = Desktop {
-            document: Some(document),
-            revision: Some(std::sync::Arc::new(revision)),
+            open: DatasetState {
+                document: Some(document),
+                revision: Some(std::sync::Arc::new(revision)),
+                ..Default::default()
+            },
             ..Desktop::default()
         };
         let steps = |app: &Desktop| {
-            app.document
+            app.open
+                .document
                 .as_ref()
                 .unwrap()
                 .table_history(plot)
@@ -299,7 +304,8 @@ mod tests {
             }),
         )?;
         let settings = |app: &Desktop| {
-            app.document
+            app.open
+                .document
                 .as_ref()
                 .unwrap()
                 .table_history(plot)
@@ -317,7 +323,8 @@ mod tests {
 
         // A figure takes the look too, keeping its size when asked to.
         let figure_settings = |app: &Desktop| {
-            app.document
+            app.open
+                .document
                 .as_ref()
                 .unwrap()
                 .figure_history(figure)

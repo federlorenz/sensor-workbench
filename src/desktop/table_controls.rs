@@ -693,7 +693,10 @@ impl Desktop {
             StepsAction::Export => {
                 let picked = filter(rfd::FileDialog::new())
                     .set_title("Export steps")
-                    .set_file_name(format!("{}-steps.json", self.view_name.replace(' ', "-")))
+                    .set_file_name(format!(
+                        "{}-steps.json",
+                        self.open.view_name.replace(' ', "-")
+                    ))
                     .save_file();
                 let Some(mut path) = picked else {
                     return;
@@ -721,6 +724,7 @@ impl Desktop {
     /// Write the view's applied steps to `path`.
     pub(super) fn export_steps(&mut self, view: u64, path: &std::path::Path) -> Result<()> {
         let history = self
+            .open
             .document
             .as_ref()
             .and_then(|doc| doc.table_history(view))
@@ -751,12 +755,16 @@ impl Desktop {
             return self.import_views(path);
         }
         let steps = crate::steps::Steps::from_json(&text)?;
-        let revision = self.revision.clone().context("Open a dataset first")?;
+        let revision = self.open.revision.clone().context("Open a dataset first")?;
         let applied = crate::steps::apply(&steps, &revision);
         if applied.applied == 0 && !applied.is_complete() {
             anyhow::bail!("{} No view was created.", applied.summary());
         }
-        let doc = self.document.as_mut().context("Open a dataset first")?;
+        let doc = self
+            .open
+            .document
+            .as_mut()
+            .context("Open a dataset first")?;
         let view = doc.add_table(steps.layout)?;
         *doc.table_history_mut(view)? = applied.history.clone();
         self.activate_view();
@@ -767,7 +775,7 @@ impl Desktop {
         );
         self.status = format!(
             "Imported {file} as {}. {}",
-            self.view_name,
+            self.open.view_name,
             applied.summary()
         );
         self.error = !applied.is_complete() || !applied.plot_issues.is_empty();
@@ -780,7 +788,8 @@ impl Desktop {
         field: String,
         result: Result<Vec<Value>>,
     ) {
-        if self.table_version() != Some(version) || self.table_controls.drafts.filter_field != field
+        if self.table_version() != Some(version)
+            || self.open.table_controls.drafts.filter_field != field
         {
             if self.status == "Loading categories…" {
                 self.status.clear();
@@ -798,28 +807,29 @@ impl Desktop {
             .as_ref()
             .is_err_and(|error| !error.is::<records::ReadCancelled>());
         if result.is_err() {
-            self.table_controls.drafts.filter_field.clear();
-            self.table_controls.drafts.filter_kind = None;
-            self.table_controls.drafts.filter_draft = FilterDraft::default();
+            self.open.table_controls.drafts.filter_field.clear();
+            self.open.table_controls.drafts.filter_kind = None;
+            self.open.table_controls.drafts.filter_draft = FilterDraft::default();
         }
-        self.table_controls.drafts.categories = result.ok();
+        self.open.table_controls.drafts.categories = result.ok();
     }
 
     fn table_version(&self) -> Option<TableVersion> {
         Some(TableVersion {
-            view: self.document.as_ref()?.active_view(),
+            view: self.open.document.as_ref()?.active_view(),
             generation: self.table_session,
         })
     }
 
     pub(super) fn active_table_state(&mut self) -> Option<Arc<TableState>> {
         let version = self.table_version()?;
-        if let Some(state) = &self.table_state {
+        if let Some(state) = &self.open.table_state {
             if state.version == version {
                 return Some(Arc::clone(state));
             }
         }
         let settings = self
+            .open
             .document
             .as_ref()?
             .table_history(version.view)
@@ -835,7 +845,7 @@ impl Desktop {
             window_columns: OnceLock::new(),
             field_kinds: OnceLock::new(),
         });
-        self.table_state = Some(Arc::clone(&state));
+        self.open.table_state = Some(Arc::clone(&state));
         Some(state)
     }
 
@@ -845,7 +855,7 @@ impl Desktop {
             .active_table_state()
             .filter(|state| state.version == version)?;
         Some(super::background::Prepared {
-            revision: self.revision.as_ref()?.id.clone(),
+            revision: self.open.revision.as_ref()?.id.clone(),
             table: state.settings.clone(),
             plot: None,
         })
@@ -854,7 +864,7 @@ impl Desktop {
     /// Keep the prepared table in the background for its view, if it is
     /// ready.
     pub(super) fn keep_table_in_background(&mut self) {
-        let Some(table) = self.prepared_table.take() else {
+        let Some(table) = self.open.prepared_table.take() else {
             return;
         };
         if let (Some(prepared), Ok(raw)) = (table.prepared, table.result) {
@@ -886,7 +896,7 @@ impl Desktop {
         };
         self.status = format!("{} matching records", raw.index.row_count());
         self.error = false;
-        self.prepared_table = Some(PreparedTable {
+        self.open.prepared_table = Some(PreparedTable {
             version,
             prepared: Some(prepared),
             result: Ok(*raw),
@@ -896,7 +906,8 @@ impl Desktop {
 
     pub(super) fn prepared_for_current_view(&self) -> Option<&PreparedTable> {
         let version = self.table_version()?;
-        self.prepared_table
+        self.open
+            .prepared_table
             .as_ref()
             .filter(|prepared| prepared.version == version)
     }
@@ -908,9 +919,9 @@ impl Desktop {
         let Some(state) = self.active_table_state() else {
             return;
         };
-        if let (Some(doc), Some(revision)) = (&self.document, self.revision.clone()) {
+        if let (Some(doc), Some(revision)) = (&self.open.document, self.open.revision.clone()) {
             let workspace = doc.workspace.clone();
-            let keep_workspace = self.project_workspace.clone();
+            let keep_workspace = self.open.project_workspace.clone();
             self.preparing_table = true;
             self.run_query(ctx, "Preparing table…", move || {
                 let _keep_workspace = keep_workspace;
@@ -936,7 +947,7 @@ impl Desktop {
                 .as_ref()
                 .is_err_and(|error| error.is::<records::ReadCancelled>());
         let prepared = self.prepared_for(version);
-        self.prepared_table = Some(PreparedTable {
+        self.open.prepared_table = Some(PreparedTable {
             version,
             prepared,
             result: result
@@ -970,14 +981,14 @@ impl Desktop {
         let Some(state) = self.active_table_state() else {
             return;
         };
-        let (Some(doc), Some(revision)) = (&self.document, self.revision.clone()) else {
+        let (Some(doc), Some(revision)) = (&self.open.document, self.open.revision.clone()) else {
             return;
         };
         let version = state.version;
         let mut history = doc.table_history(version.view).cloned().unwrap_or_default();
-        let drafts = serde_json::to_value(&self.table_controls.drafts);
+        let drafts = serde_json::to_value(&self.open.table_controls.drafts);
         let workspace = doc.workspace.clone();
-        let keep_workspace = self.project_workspace.clone();
+        let keep_workspace = self.open.project_workspace.clone();
         // Placed as the other steps are: replacing the next undone step
         // unless Insert step is ticked.
         let placement = self.placement();
@@ -1036,10 +1047,10 @@ impl Desktop {
     }
 
     pub(super) fn view_toolbar(&mut self, ui: &mut egui::Ui) {
-        let doc = self.document.as_ref();
+        let doc = self.open.document.as_ref();
         let active = doc.map(|doc| doc.active_view());
         let history = doc
-            .filter(|_| self.tab == Tab::Table)
+            .filter(|_| self.open.tab == Tab::Table)
             .and_then(|doc| doc.table_history(doc.active_view()));
         let blocked = active
             .filter(|_| history.is_some())
@@ -1054,11 +1065,11 @@ impl Desktop {
             ui.spacing_mut().item_spacing.x = 4.0;
             if toolbar_icon(
                 ui,
-                idle && (doc.is_some() || self.revision.is_some()),
+                idle && (doc.is_some() || self.open.revision.is_some()),
                 egui::include_image!("../../assets/toolbar/new.png"),
                 "New view",
             ) {
-                self.table_controls.dialog = Some(ViewDialog::New);
+                self.open.table_controls.dialog = Some(ViewDialog::New);
             }
             if toolbar_icon(
                 ui,
@@ -1066,29 +1077,31 @@ impl Desktop {
                 egui::include_image!("../../assets/toolbar/load.png"),
                 "Load view",
             ) {
-                self.table_controls.dialog = Some(ViewDialog::Load { selected: None });
+                self.open.table_controls.dialog = Some(ViewDialog::Load { selected: None });
             }
             if toolbar_icon(
                 ui,
                 idle && doc.is_some()
-                    && matches!(self.tab, Tab::Table | Tab::Coverage | Tab::Combined),
+                    && matches!(self.open.tab, Tab::Table | Tab::Coverage | Tab::Combined),
                 egui::include_image!("../../assets/toolbar/save.png"),
                 "Save view as…",
             ) {
-                self.table_controls.dialog = active.map(|view| ViewDialog::Save {
+                self.open.table_controls.dialog = active.map(|view| ViewDialog::Save {
                     view,
-                    name: self.view_name.clone(),
+                    name: self.open.view_name.clone(),
                 });
             }
             if toolbar_icon(
                 ui,
-                idle && doc.is_some() && self.revision.is_some() && self.tab == Tab::Table,
+                idle && doc.is_some()
+                    && self.open.revision.is_some()
+                    && self.open.tab == Tab::Table,
                 egui::include_image!("../../assets/phosphor/file-csv.png"),
                 "Export table as CSV or Parquet…",
             ) {
                 self.export_table_requested = true;
             }
-            if self.tab == Tab::Combined {
+            if self.open.tab == Tab::Combined {
                 let figure = active.and_then(|view| doc?.figure_history(view));
                 if toolbar_icon(
                     ui,
@@ -1139,7 +1152,7 @@ impl Desktop {
     }
 
     pub(super) fn view_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.table_controls.dialog.take() else {
+        let Some(mut dialog) = self.open.table_controls.dialog.take() else {
             return;
         };
         let mut activate = false;
@@ -1166,9 +1179,9 @@ impl Desktop {
                     ("Combined figure…", NewView::Pane(ViewPane::Combined)),
                 ] {
                     let enabled = if entry == NewView::Sources {
-                        self.revision.is_some()
+                        self.open.revision.is_some()
                     } else {
-                        self.document.is_some()
+                        self.open.document.is_some()
                     };
                     let button = ui.add_enabled(enabled, egui::Button::new(label));
                     let button = if entry == NewView::Info {
@@ -1187,14 +1200,16 @@ impl Desktop {
                                 return true;
                             }
                             NewView::Sources => {
-                                self.sources_open = true;
-                                self.tab = Tab::Sources;
+                                self.open.sources_open = true;
+                                self.open.tab = Tab::Sources;
                                 return true;
                             }
                             NewView::Table(layout) => {
-                                self.document.as_mut().unwrap().add_table(layout)
+                                self.open.document.as_mut().unwrap().add_table(layout)
                             }
-                            NewView::Pane(pane) => self.document.as_mut().unwrap().add_view(pane),
+                            NewView::Pane(pane) => {
+                                self.open.document.as_mut().unwrap().add_view(pane)
+                            }
                         };
                         match result {
                             Ok(_) => activate = true,
@@ -1205,7 +1220,7 @@ impl Desktop {
                 }
                 return ui.button("Cancel").clicked();
             }
-            let Some(doc) = &mut self.document else {
+            let Some(doc) = &mut self.open.document else {
                 return true;
             };
             let result = match &mut dialog {
@@ -1303,9 +1318,9 @@ impl Desktop {
             }
         });
         if !modal.inner && !modal.should_close() {
-            self.table_controls.dialog = Some(dialog);
+            self.open.table_controls.dialog = Some(dialog);
         } else if let Some(next) = next_dialog {
-            self.table_controls.dialog = Some(next);
+            self.open.table_controls.dialog = Some(next);
             ctx.request_repaint();
         }
         if activate {
@@ -1318,7 +1333,7 @@ impl Desktop {
     pub(super) fn table_rail(&mut self, ui: &mut egui::Ui) -> bool {
         let chosen = super::section_rail(ui, &Section::TABS, |_| false);
         if chosen.is_some() {
-            self.table_controls.section = chosen;
+            self.open.table_controls.section = chosen;
         }
         chosen.is_some()
     }
@@ -1328,12 +1343,12 @@ impl Desktop {
         let Some(state) = self.active_table_state() else {
             return;
         };
-        let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
+        let (Some(doc), Some(revision)) = (&self.open.document, &self.open.revision) else {
             return;
         };
         let view = state.version.view;
-        let refresh_drafts = self.table_controls.version != Some(state.version);
-        self.table_controls.select_view(state.version, doc);
+        let refresh_drafts = self.open.table_controls.version != Some(state.version);
+        self.open.table_controls.select_view(state.version, doc);
         if view == 0 {
             if revision.has_local_time() {
                 ui.label("Table time: Source local time");
@@ -1346,7 +1361,7 @@ impl Desktop {
             .columns
             .get_or_init(|| view_columns(revision, settings));
         let fields = &column_options.available;
-        let drafts = &mut self.table_controls.drafts;
+        let drafts = &mut self.open.table_controls.drafts;
         if refresh_drafts || drafts.column_order.is_empty() {
             drafts.refresh_columns(column_options);
             if !column_options.selected.contains(&drafts.filter_field) {
@@ -1362,18 +1377,18 @@ impl Desktop {
         let empty = TableHistory::default();
         let history = doc.table_history(view).unwrap_or(&empty);
         let blocked = self.redo_block(view);
-        let mut expanded = self.table_controls.section;
+        let mut expanded = self.open.table_controls.section;
         // How the table's links matched, once it is prepared.
         let links = self
             .prepared_for_current_view()
             .and_then(|prepared| prepared.result.as_ref().ok())
             .map_or_else(Vec::new, |table| table.index.links().to_vec());
-        let controls = &mut self.table_controls.drafts;
-        let highlight_form = &mut self.table_controls.highlight;
-        let info_form = &mut self.table_controls.info;
+        let controls = &mut self.open.table_controls.drafts;
+        let highlight_form = &mut self.open.table_controls.highlight;
+        let info_form = &mut self.open.table_controls.info;
         info_form.follow(view, history.info());
-        let assistant_form = &mut self.table_controls.assistant;
-        if let Some(request) = self.planned_requests.remove(&view) {
+        let assistant_form = &mut self.open.table_controls.assistant;
+        if let Some(request) = self.open.planned_requests.remove(&view) {
             assistant_form.set_request(request);
             expanded = Some(Section::Assistant);
         }
@@ -1610,7 +1625,7 @@ impl Desktop {
                         version: state.version,
                         columns: &column_options.selected,
                         workspace: &doc.workspace,
-                        keep_alive: self.project_workspace.clone(),
+                        keep_alive: self.open.project_workspace.clone(),
                     };
                     calculation = controls.column_edits.calculate(ui, idle, &table);
                 }
@@ -1637,7 +1652,7 @@ impl Desktop {
                         version: state.version,
                         columns: &column_options.available,
                         workspace: &doc.workspace,
-                        keep_alive: self.project_workspace.clone(),
+                        keep_alive: self.open.project_workspace.clone(),
                     };
                     column_edit = controls.column_edits.join.show(ui, idle, &table);
                 }
@@ -1648,7 +1663,7 @@ impl Desktop {
                         version: state.version,
                         columns: &column_options.available,
                         workspace: &doc.workspace,
-                        keep_alive: self.project_workspace.clone(),
+                        keep_alive: self.open.project_workspace.clone(),
                     };
                     let columns = state.window_columns.get_or_init(|| {
                         typed_columns(revision, settings, &column_options.available)
@@ -2117,13 +2132,13 @@ impl Desktop {
                 }
             },
         );
-        self.table_controls.section = expanded;
+        self.open.table_controls.section = expanded;
         if let Some(field) =
             load_categories.filter(|_| action.is_none() && ui.is_enabled() && self.job.is_none())
         {
             let workspace = doc.workspace.clone();
-            let revision = self.revision.as_ref().unwrap().clone();
-            let keep_alive = self.project_workspace.clone();
+            let revision = self.open.revision.as_ref().unwrap().clone();
+            let keep_alive = self.open.project_workspace.clone();
             let index = self
                 .prepared_for_current_view()
                 .and_then(|prepared| prepared.result.as_ref().ok())
@@ -2206,7 +2221,7 @@ impl Desktop {
                 }
                 // Going back opens the section of the step gone to; the
                 // Assistant section stays open instead.
-                self.table_controls.section = Some(Section::Assistant);
+                self.open.table_controls.section = Some(Section::Assistant);
                 return;
             }
         }
@@ -2220,8 +2235,9 @@ impl Desktop {
     /// Add steps proposed by an assistant after the view's current step,
     /// checked again against the view as it is now.
     pub(super) fn apply_proposal(&mut self, view: u64, steps: Vec<TableEdit>) -> Result<()> {
-        let revision = self.revision.clone().context("Open a dataset first")?;
+        let revision = self.open.revision.clone().context("Open a dataset first")?;
         let history = self
+            .open
             .document
             .as_ref()
             .and_then(|doc| doc.table_history(view))
@@ -2233,17 +2249,20 @@ impl Desktop {
         };
         let count = steps.len();
         let mut controls = super::plot_controls::Controls::new(next.plot_settings());
-        controls.keep_selection(self.plot_controls.get(&view));
-        self.plot_controls.insert(view, controls);
+        controls.keep_selection(self.open.plot_controls.get(&view));
+        self.open.plot_controls.insert(view, controls);
         self.plot_generation = self.plot_generation.wrapping_add(1);
-        self.table_controls.assistant.applied(view, &next, count);
+        self.open
+            .table_controls
+            .assistant
+            .applied(view, &next, count);
         self.install_table_history(view, next, DraftsUpdate::Keep)?;
         // Steps that set up a plot show it.
         let plotted = steps
             .iter()
             .any(|step| matches!(step, TableEdit::Plot { .. }));
         if plotted && self.selectable_display_view() == Some(view) {
-            self.view_displays.insert(view, ViewDisplay::Plot);
+            self.open.view_displays.insert(view, ViewDisplay::Plot);
             self.hide_table_display();
         }
         self.error = !checked.plot_issues.is_empty();
@@ -2261,9 +2280,9 @@ impl Desktop {
     /// Whether the view's next step to redo no longer fits, and why.
     pub(super) fn redo_block(&self, view: u64) -> RedoBlock {
         use std::hash::{Hash, Hasher};
-        let doc = self.document.as_ref()?;
+        let doc = self.open.document.as_ref()?;
         let history = doc.table_history(view)?;
-        let revision = self.revision.as_ref()?;
+        let revision = self.open.revision.as_ref()?;
         history.edits().get(history.cursor())?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (view, &revision.id, serde_json::to_string(history).ok()?).hash(&mut hasher);
@@ -2285,9 +2304,9 @@ impl Desktop {
     /// jump to a step, remove one, or remove the steps after the current one.
     /// Redone steps are checked first and stop at one that no longer fits.
     fn apply_history_action(&mut self, view: u64, action: Action) -> Result<()> {
-        let doc = self.document.as_ref().unwrap();
+        let doc = self.open.document.as_ref().unwrap();
         let mut history = doc.table_history(view).cloned().unwrap_or_default();
-        let revision = self.revision.as_ref().unwrap();
+        let revision = self.open.revision.as_ref().unwrap();
         let start = history.cursor();
         // Steps whose effect may change: their sidebar sections are restored
         // and, for table steps, the table prepared again.
@@ -2362,11 +2381,11 @@ impl Desktop {
         if !plot_edits.is_empty() {
             let settings = history.plot_settings();
             if plot_edits.iter().all(appearance_only) {
-                self.plot_display.update_appearance(view, &settings);
+                self.open.plot_display.update_appearance(view, &settings);
             } else {
                 self.plot_generation = self.plot_generation.wrapping_add(1);
             }
-            if let Some(controls) = self.plot_controls.get_mut(&view) {
+            if let Some(controls) = self.open.plot_controls.get_mut(&view) {
                 for edit in &plot_edits {
                     controls.restore(edit, settings.clone());
                 }
@@ -2390,7 +2409,12 @@ impl Desktop {
         if table_changed {
             self.install_table_history(view, history, DraftsUpdate::Keep)?;
         } else {
-            *self.document.as_mut().unwrap().table_history_mut(view)? = history;
+            *self
+                .open
+                .document
+                .as_mut()
+                .unwrap()
+                .table_history_mut(view)? = history;
         }
         if navigating {
             self.show_history_position(view);
@@ -2407,7 +2431,7 @@ impl Desktop {
         if !matches!(action, Action::Edit(_)) {
             return self.apply_history_action(view, action);
         }
-        let doc = self.document.as_ref().unwrap();
+        let doc = self.open.document.as_ref().unwrap();
         let mut history = doc.table_history(view).cloned().unwrap_or_default();
         let placement = self.placement();
         let placed =
@@ -2426,31 +2450,42 @@ impl Desktop {
             history.apply_step(edit.clone(), placement)?;
         } else {
             let version = self.table_version().unwrap();
-            self.table_controls.select_view(version, doc);
+            self.open.table_controls.select_view(version, doc);
             let draft = self
+                .open
                 .table_controls
                 .drafts
                 .snapshot(StepSection::of(&edit))?;
             history.apply_step_with_draft(edit.clone(), draft, placement)?;
-            validate_view(self.revision.as_ref().unwrap(), &history.settings()?)?;
+            validate_view(self.open.revision.as_ref().unwrap(), &history.settings()?)?;
         }
         history.set_view(history.cursor() - 1, shown);
         if let Some(edit) = plot {
             let settings = history.plot_settings();
             if appearance_only(&edit) {
-                self.plot_display.update_appearance(view, &settings);
+                self.open.plot_display.update_appearance(view, &settings);
             } else {
                 self.plot_generation = self.plot_generation.wrapping_add(1);
             }
-            if let Some(controls) = self.plot_controls.get_mut(&view) {
+            if let Some(controls) = self.open.plot_controls.get_mut(&view) {
                 controls.restore(&edit, settings);
             }
-            *self.document.as_mut().unwrap().table_history_mut(view)? = history;
+            *self
+                .open
+                .document
+                .as_mut()
+                .unwrap()
+                .table_history_mut(view)? = history;
             self.status = placed.unwrap_or_else(|| "Plot settings updated.".into());
         } else if !edit.changes_table() {
             // The grid reads the highlights, and the view its info text, from
             // the history; the table's rows stay as they are.
-            *self.document.as_mut().unwrap().table_history_mut(view)? = history;
+            *self
+                .open
+                .document
+                .as_mut()
+                .unwrap()
+                .table_history_mut(view)? = history;
             self.status = placed.unwrap_or_else(|| {
                 if edit.is_highlight() {
                     "Highlights updated."
@@ -2480,13 +2515,19 @@ impl Desktop {
         drafts: DraftsUpdate,
     ) -> Result<()> {
         let version = self.table_version().unwrap();
-        self.table_controls
-            .select_view(version, self.document.as_ref().unwrap());
+        self.open
+            .table_controls
+            .select_view(version, self.open.document.as_ref().unwrap());
         match drafts {
             DraftsUpdate::Keep => {}
-            DraftsUpdate::ResetAfter(edit) => self.table_controls.drafts.reset_after(&edit),
+            DraftsUpdate::ResetAfter(edit) => self.open.table_controls.drafts.reset_after(&edit),
         }
-        *self.document.as_mut().unwrap().table_history_mut(view)? = history;
+        *self
+            .open
+            .document
+            .as_mut()
+            .unwrap()
+            .table_history_mut(view)? = history;
         self.table_session = self.table_session.wrapping_add(1);
         Ok(())
     }
@@ -2506,6 +2547,7 @@ impl Desktop {
     /// is the settings in effect.
     pub(super) fn show_history_position(&mut self, view: u64) {
         let Some(history) = self
+            .open
             .document
             .as_ref()
             .and_then(|doc| doc.table_history(view))
@@ -2525,32 +2567,33 @@ impl Desktop {
         let step = history.edits()[index].clone();
         let context = history.context(index).expect("a step at the position");
         if let Some(version) = self.table_version().filter(|version| version.view == view) {
-            self.table_controls
-                .select_view(version, self.document.as_ref().unwrap());
-            self.table_controls.drafts = Drafts::from_history(&history);
+            self.open
+                .table_controls
+                .select_view(version, self.open.document.as_ref().unwrap());
+            self.open.table_controls.drafts = Drafts::from_history(&history);
         }
         let mut controls = super::plot_controls::Controls::new(history.plot_settings());
-        controls.keep_selection(self.plot_controls.get(&view));
+        controls.keep_selection(self.open.plot_controls.get(&view));
         match &step {
             TableEdit::Plot { edit } => {
                 if before {
                     controls.show_step(edit);
                 }
-                self.plot_section = Some(super::plot_controls::Section::of(edit));
+                self.open.plot_section = Some(super::plot_controls::Section::of(edit));
             }
             _ => {
                 if let Some(section) = Section::of(context.section) {
-                    self.table_controls.section = Some(section);
+                    self.open.table_controls.section = Some(section);
                 }
             }
         }
-        self.plot_controls.insert(view, controls);
+        self.open.plot_controls.insert(view, controls);
         if self.selectable_display_view() == Some(view) {
             let display = match context.view {
                 StepView::Table => ViewDisplay::Table,
                 StepView::Plot => ViewDisplay::Plot,
             };
-            self.view_displays.insert(view, display);
+            self.open.view_displays.insert(view, display);
             if display != ViewDisplay::Table {
                 self.hide_table_display();
             }
@@ -2737,6 +2780,7 @@ fn condition_label(field: &str, condition: &Condition) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::DatasetState;
     use crate::{
         model::{Document, ViewPane},
         table_view::TableLayout,
@@ -2757,7 +2801,7 @@ mod tests {
         doc.table_history_mut(view)?.push(sort.clone())?;
         let mut desktop = Desktop::default();
         desktop.start_document(doc, revision);
-        desktop.document.as_mut().unwrap().select_view(view);
+        desktop.open.document.as_mut().unwrap().select_view(view);
         desktop.activate_view();
         let plot = TableEdit::Plot {
             edit: PlotEdit::General {
@@ -2777,6 +2821,7 @@ mod tests {
         };
         desktop.apply_proposal(view, vec![filter.clone(), plot.clone()])?;
         let history = desktop
+            .open
             .document
             .as_ref()
             .unwrap()
@@ -2790,17 +2835,22 @@ mod tests {
         assert!(!desktop.error);
         // A plot step shows the plot, and the plot's controls start again
         // from its settings.
-        assert_eq!(desktop.view_displays.get(&view), Some(&ViewDisplay::Plot));
-        assert!(desktop.plot_controls.contains_key(&view));
+        assert_eq!(
+            desktop.open.view_displays.get(&view),
+            Some(&ViewDisplay::Plot)
+        );
+        assert!(desktop.open.plot_controls.contains_key(&view));
 
         // Undoing them goes back to the step before.
         let applied = desktop
+            .open
             .table_controls
             .assistant
             .applied_before(view, history);
         assert_eq!(applied, Some(1));
         desktop.apply_table_action(view, Action::JumpTo(1))?;
         let history = desktop
+            .open
             .document
             .as_ref()
             .unwrap()
@@ -2809,6 +2859,7 @@ mod tests {
         assert_eq!(history.cursor(), 1);
         assert_eq!(
             desktop
+                .open
                 .table_controls
                 .assistant
                 .applied_before(view, history),
@@ -2836,6 +2887,7 @@ mod tests {
             "{error}"
         );
         let history = desktop
+            .open
             .document
             .as_ref()
             .unwrap()
@@ -2851,7 +2903,10 @@ mod tests {
         let legacy = doc.add_view(ViewPane::Table)?;
         let full = doc.add_table(TableLayout::Full)?;
         let mut desktop = Desktop {
-            document: Some(doc),
+            open: DatasetState {
+                document: Some(doc),
+                ..Default::default()
+            },
             ..Desktop::default()
         };
         let before = desktop.active_table_state().unwrap();
@@ -2862,6 +2917,7 @@ mod tests {
             descending: true,
         };
         desktop
+            .open
             .document
             .as_mut()
             .unwrap()
@@ -2874,7 +2930,7 @@ mod tests {
         assert_eq!(after.settings.sort, Some(sort));
         assert!(!Arc::ptr_eq(&before, &after));
 
-        desktop.document.as_mut().unwrap().select_view(legacy);
+        desktop.open.document.as_mut().unwrap().select_view(legacy);
         let other = desktop.active_table_state().unwrap();
         assert_eq!(other.settings.layout, TableLayout::Legacy);
         assert!(other.settings.sort.is_none());
@@ -2896,6 +2952,7 @@ mod tests {
         desktop.start_document(doc, revision);
         let info = |desktop: &Desktop| {
             desktop
+                .open
                 .document
                 .as_ref()
                 .unwrap()
@@ -2914,7 +2971,7 @@ mod tests {
             });
         };
         frame(&mut desktop);
-        assert_eq!(desktop.table_controls.info.text, "");
+        assert_eq!(desktop.open.table_controls.info.text, "");
         let session = desktop.table_session;
 
         desktop.apply_table_action(
@@ -2930,6 +2987,7 @@ mod tests {
         );
         assert_eq!(info(&desktop), "Readings from the demo logs.");
         let history = desktop
+            .open
             .document
             .as_ref()
             .unwrap()
@@ -2939,19 +2997,19 @@ mod tests {
         // The section's text follows the view's info text, also on undo.
         frame(&mut desktop);
         assert_eq!(
-            desktop.table_controls.info.text,
+            desktop.open.table_controls.info.text,
             "Readings from the demo logs."
         );
-        desktop.table_controls.info.text.push_str(" Draft");
+        desktop.open.table_controls.info.text.push_str(" Draft");
         frame(&mut desktop);
         assert_eq!(
-            desktop.table_controls.info.text,
+            desktop.open.table_controls.info.text,
             "Readings from the demo logs. Draft"
         );
         desktop.apply_table_action(view, Action::Undo)?;
         assert_eq!(info(&desktop), "");
         frame(&mut desktop);
-        assert_eq!(desktop.table_controls.info.text, "");
+        assert_eq!(desktop.open.table_controls.info.text, "");
         Ok(())
     }
 
@@ -2970,6 +3028,7 @@ mod tests {
         desktop.start_document(doc, revision.clone());
         let history = |desktop: &Desktop| {
             desktop
+                .open
                 .document
                 .as_ref()
                 .unwrap()
@@ -3141,10 +3200,10 @@ mod tests {
             Ok(())
         };
 
-        desktop.table_controls.drafts = serde_json::from_value(serde_json::json!({
+        desktop.open.table_controls.drafts = serde_json::from_value(serde_json::json!({
             "column_edits": {"calculation_name": "derived", "expression": " 42 "}
         }))?;
-        let draft = serde_json::to_value(&desktop.table_controls.drafts)?;
+        let draft = serde_json::to_value(&desktop.open.table_controls.drafts)?;
         desktop.start_calculation(&ctx, "derived".into(), "missing_column + 1".into());
         deliver(&mut desktop, false)?;
         assert!(desktop.error);
@@ -3155,6 +3214,7 @@ mod tests {
         assert_eq!(desktop.status, "Operation cancelled.");
         assert!(desktop.table_version() == Some(version));
         assert!(desktop
+            .open
             .document
             .as_ref()
             .unwrap()
@@ -3163,7 +3223,10 @@ mod tests {
             .edits()
             .is_empty());
 
-        assert_eq!(serde_json::to_value(&desktop.table_controls.drafts)?, draft);
+        assert_eq!(
+            serde_json::to_value(&desktop.open.table_controls.drafts)?,
+            draft
+        );
         desktop.start_calculation(&ctx, "derived".into(), "42".into());
         deliver(&mut desktop, false)?;
         // A new view shows its table, so the calculated table is shown.
@@ -3171,12 +3234,13 @@ mod tests {
         assert!(desktop.prepared_for_current_view().is_some());
         let state = desktop.active_table_state().unwrap();
         assert!(
-            view_columns(desktop.revision.as_ref().unwrap(), &state.settings)
+            view_columns(desktop.open.revision.as_ref().unwrap(), &state.settings)
                 .selected
                 .iter()
                 .any(|field| field == "derived")
         );
         let history = desktop
+            .open
             .document
             .as_ref()
             .unwrap()
@@ -3184,11 +3248,14 @@ mod tests {
             .unwrap();
         assert_eq!(history.edits().len(), 1);
         assert_eq!(
-            serde_json::to_value(&desktop.table_controls.drafts)?,
+            serde_json::to_value(&desktop.open.table_controls.drafts)?,
             serde_json::to_value(Drafts::default())?
         );
         desktop.apply_table_action(view, Action::Undo)?;
-        assert_eq!(serde_json::to_value(&desktop.table_controls.drafts)?, draft);
+        assert_eq!(
+            serde_json::to_value(&desktop.open.table_controls.drafts)?,
+            draft
+        );
 
         Ok(())
     }
@@ -3220,7 +3287,7 @@ mod tests {
         desktop.cycle_view_display(simplified);
         assert_eq!(desktop.table_display(), ViewDisplay::Plot);
         assert!(token.requested());
-        assert!(desktop.job.is_none() && desktop.prepared_table.is_none());
+        assert!(desktop.job.is_none() && desktop.open.prepared_table.is_none());
         desktop.prepare_table(&ctx);
         assert!(desktop.job.is_none());
         // The switch toggles between the two.
@@ -3230,17 +3297,27 @@ mod tests {
         assert_eq!(desktop.table_display(), ViewDisplay::Plot);
 
         // Each view keeps its own display; a newly loaded one shows its table.
-        desktop.document.as_mut().unwrap().select_view(full);
+        desktop.open.document.as_mut().unwrap().select_view(full);
         desktop.activate_view();
         assert_eq!(desktop.table_display(), ViewDisplay::Table);
-        let reopened = desktop.document.as_mut().unwrap().load_view("Detailed")?;
+        let reopened = desktop
+            .open
+            .document
+            .as_mut()
+            .unwrap()
+            .load_view("Detailed")?;
         desktop.activate_view();
         assert_eq!(desktop.selectable_display_view(), Some(reopened));
         assert_eq!(desktop.table_display(), ViewDisplay::Table);
-        desktop.document.as_mut().unwrap().select_view(simplified);
+        desktop
+            .open
+            .document
+            .as_mut()
+            .unwrap()
+            .select_view(simplified);
         desktop.activate_view();
         assert_eq!(desktop.table_display(), ViewDisplay::Plot);
-        desktop.document.as_mut().unwrap().select_view(0);
+        desktop.open.document.as_mut().unwrap().select_view(0);
         desktop.activate_view();
         assert_eq!(desktop.selectable_display_view(), None);
         assert_eq!(desktop.table_display(), ViewDisplay::Table);
@@ -3288,7 +3365,7 @@ mod tests {
             "{}",
             desktop.status
         );
-        let revision = desktop.revision.as_ref().unwrap();
+        let revision = desktop.open.revision.as_ref().unwrap();
         let calculated_sources = revision
             .sources
             .iter()
@@ -3340,7 +3417,7 @@ mod tests {
         assert!(desktop.status.starts_with("Exported 2 steps"));
 
         desktop.import_steps(&path)?;
-        let doc = desktop.document.as_ref().unwrap();
+        let doc = desktop.open.document.as_ref().unwrap();
         let imported = doc.active_view();
         assert_ne!(imported, view);
         let (original, copy) = (
@@ -3354,9 +3431,9 @@ mod tests {
 
         // A file that is not a steps file creates nothing.
         std::fs::write(&path, "{}")?;
-        let views = desktop.document.as_ref().unwrap().views().len();
+        let views = desktop.open.document.as_ref().unwrap().views().len();
         assert!(desktop.import_steps(&path).is_err());
-        assert_eq!(desktop.document.as_ref().unwrap().views().len(), views);
+        assert_eq!(desktop.open.document.as_ref().unwrap().views().len(), views);
         Ok(())
     }
 
@@ -3378,7 +3455,7 @@ mod tests {
         let state = desktop.active_table_state().unwrap();
         let index = ViewIndex::new(
             &workspace,
-            desktop.revision.as_ref().unwrap(),
+            desktop.open.revision.as_ref().unwrap(),
             &state.settings,
         )?;
         desktop.finish_table(version, Ok(index));
@@ -3427,6 +3504,7 @@ mod tests {
         let pm = "particle-monitor_PM2.5";
         let history = |desktop: &Desktop| {
             desktop
+                .open
                 .document
                 .as_ref()
                 .unwrap()
@@ -3520,10 +3598,10 @@ mod tests {
         desktop.apply_table_action(view, Action::JumpTo(0))?;
         assert_eq!(history(&desktop).cursor(), 0);
         assert_eq!(desktop.status, "Moved to before step 1.");
-        assert!(desktop.plot_section == Some(crate::desktop::plot_controls::Section::General));
+        assert!(desktop.open.plot_section == Some(crate::desktop::plot_controls::Section::General));
         desktop.apply_table_action(view, Action::JumpTo(1))?;
         assert_eq!(desktop.status, "Redid 1 step. Now before step 2.");
-        assert!(desktop.table_controls.section == Some(Section::Aggregate));
+        assert!(desktop.open.table_controls.section == Some(Section::Aggregate));
         // The aggregation's saved inputs fill its section, to change it.
         assert!(history(&desktop).restoring_draft_before_edit());
         // End applies every step, stopping at the one that no longer fits.
@@ -3531,7 +3609,7 @@ mod tests {
         assert_eq!(history(&desktop).cursor(), 2);
         assert!(desktop.error);
         assert!(desktop.status.starts_with("Redid 1 step. Step 3 (Sort"));
-        assert!(desktop.table_controls.section == Some(Section::Sort));
+        assert!(desktop.open.table_controls.section == Some(Section::Sort));
         desktop.apply_table_action(view, Action::JumpTo(1))?;
         assert_eq!(desktop.status, "Moved to before step 2.");
         assert!(!desktop.error);
@@ -3541,6 +3619,7 @@ mod tests {
         // Removing the aggregation makes the sort fit again: the history
         // after it is kept, and the sort is ready to redo.
         let mut removing = desktop
+            .open
             .document
             .as_ref()
             .unwrap()
@@ -3549,7 +3628,7 @@ mod tests {
             .clone();
         removing.remove_step(1)?;
         assert!(
-            crate::steps::next_step(&removing, desktop.revision.as_ref().unwrap())
+            crate::steps::next_step(&removing, desktop.open.revision.as_ref().unwrap())
                 .unwrap()
                 .is_ok()
         );
@@ -3591,19 +3670,19 @@ mod tests {
         let mut desktop = Desktop::default();
         desktop.start_document(doc, revision);
         let drafts =
-            |desktop: &Desktop| serde_json::to_value(&desktop.table_controls.drafts).unwrap();
+            |desktop: &Desktop| serde_json::to_value(&desktop.open.table_controls.drafts).unwrap();
 
         // With the plot shown, sort while another section holds unsent input.
         desktop.cycle_view_display(view);
         assert_eq!(desktop.table_display(), ViewDisplay::Plot);
         // The sidebar shows the view's forms, as drawing it does.
-        desktop.table_controls.select_view(
+        desktop.open.table_controls.select_view(
             desktop.table_version().unwrap(),
-            desktop.document.as_ref().unwrap(),
+            desktop.open.document.as_ref().unwrap(),
         );
-        desktop.table_controls.drafts.filter_field = "room".into();
-        desktop.table_controls.drafts.sort_field = "timestamp".into();
-        desktop.table_controls.drafts.descending = true;
+        desktop.open.table_controls.drafts.filter_field = "room".into();
+        desktop.open.table_controls.drafts.sort_field = "timestamp".into();
+        desktop.open.table_controls.drafts.descending = true;
         desktop.apply_table_action(
             view,
             Action::Edit(TableEdit::Sort {
@@ -3617,6 +3696,7 @@ mod tests {
         assert_eq!(drafts(&desktop)["sort_field"], "");
         assert_eq!(drafts(&desktop)["filter_field"], "room");
         let history = desktop
+            .open
             .document
             .as_ref()
             .unwrap()
@@ -3627,10 +3707,10 @@ mod tests {
         // Going back reopens Sort with its inputs and shows the plot again;
         // the filter section is at its default.
         desktop.cycle_view_display(view);
-        desktop.table_controls.section = Some(Section::Columns);
+        desktop.open.table_controls.section = Some(Section::Columns);
         desktop.apply_table_action(view, Action::Undo)?;
         assert_eq!(desktop.table_display(), ViewDisplay::Plot);
-        assert!(desktop.table_controls.section == Some(Section::Sort));
+        assert!(desktop.open.table_controls.section == Some(Section::Sort));
         assert_eq!(drafts(&desktop)["sort_field"], "timestamp");
         assert_eq!(drafts(&desktop)["descending"], true);
         assert_eq!(drafts(&desktop)["filter_field"], "");
@@ -3658,7 +3738,7 @@ mod tests {
         desktop.start_document(doc, revision);
         assert_eq!(desktop.table_display(), ViewDisplay::Table);
         let select = |desktop: &mut Desktop, view| {
-            desktop.document.as_mut().unwrap().select_view(view);
+            desktop.open.document.as_mut().unwrap().select_view(view);
             desktop.keep_hidden_views_in_background(ViewDisplay::Table);
         };
         let prepare = |desktop: &mut Desktop| -> Result<()> {
@@ -3666,7 +3746,7 @@ mod tests {
             let state = desktop.active_table_state().unwrap();
             let index = ViewIndex::new(
                 &workspace,
-                desktop.revision.as_ref().unwrap(),
+                desktop.open.revision.as_ref().unwrap(),
                 &state.settings,
             )?;
             desktop.finish_table(version, Ok(index));
@@ -3688,7 +3768,7 @@ mod tests {
         // Leaving the view keeps its table in the background, and going back
         // shows it without preparing it again.
         select(&mut desktop, second);
-        assert!(desktop.prepared_table.is_none());
+        assert!(desktop.open.prepared_table.is_none());
         assert_eq!(desktop.background.len(), 1);
         let kept = desktop.background.bytes();
         assert!(kept > 960 * 8, "{kept}");
@@ -3735,9 +3815,9 @@ mod tests {
         doc.select_view(view);
         let mut desktop = Desktop::default();
         desktop.start_document(doc, revision);
-        desktop.table_controls.select_view(
+        desktop.open.table_controls.select_view(
             desktop.table_version().unwrap(),
-            desktop.document.as_ref().unwrap(),
+            desktop.open.document.as_ref().unwrap(),
         );
 
         let field = "particle-monitor_PM2.5";
@@ -3762,13 +3842,13 @@ mod tests {
             serde_json::to_value(aggregate::AggregateControls::from_specification(&spec))?;
         aggregate["amount"] = serde_json::json!(7);
         aggregate["minimum_percent"] = serde_json::json!(85);
-        desktop.table_controls.drafts = serde_json::from_value(serde_json::json!({
+        desktop.open.table_controls.drafts = serde_json::from_value(serde_json::json!({
             "aggregate": aggregate,
             "column_edits": {"calculation_name": "draft column", "expression": " 42 "},
             "sort_field": field,
             "descending": true
         }))?;
-        let before = serde_json::to_value(&desktop.table_controls.drafts)?;
+        let before = serde_json::to_value(&desktop.open.table_controls.drafts)?;
         let ctx = egui::Context::default();
         let applied = spec.clone();
         desktop.start_table_edit(&ctx, "Aggregating table…", move |_, _| {
@@ -3790,7 +3870,7 @@ mod tests {
             .unwrap()
             .settings
             .is_aggregated());
-        let after = serde_json::to_value(&desktop.table_controls.drafts)?;
+        let after = serde_json::to_value(&desktop.open.table_controls.drafts)?;
         assert_eq!(after["column_edits"], before["column_edits"]);
         assert_eq!(
             after["aggregate"],
@@ -3809,14 +3889,14 @@ mod tests {
             .settings
             .is_aggregated());
         assert_eq!(
-            serde_json::to_value(&desktop.table_controls.drafts)?,
+            serde_json::to_value(&desktop.open.table_controls.drafts)?,
             just_aggregate
         );
-        assert!(desktop.table_controls.section == Some(Section::Aggregate));
-        let doc = desktop.document.as_mut().unwrap();
+        assert!(desktop.open.table_controls.section == Some(Section::Aggregate));
+        let doc = desktop.open.document.as_mut().unwrap();
         doc.save_table(view, "Hourly", false)?;
         let path = temp.path().join("hourly.swb");
-        project::save(&path, doc, desktop.revision.as_ref().unwrap())?;
+        project::save(&path, doc, desktop.open.revision.as_ref().unwrap())?;
         let (mut saved_doc, _, _workspace) = project::open(&path)?;
         let loaded = saved_doc.load_table("Hourly")?;
         assert_eq!(
@@ -3828,14 +3908,14 @@ mod tests {
 
         // Switch away and back before redoing the edit.
         for tab in [other, view] {
-            desktop.document.as_mut().unwrap().select_view(tab);
-            desktop.table_controls.select_view(
+            desktop.open.document.as_mut().unwrap().select_view(tab);
+            desktop.open.table_controls.select_view(
                 desktop.table_version().unwrap(),
-                desktop.document.as_ref().unwrap(),
+                desktop.open.document.as_ref().unwrap(),
             );
         }
         assert_eq!(
-            serde_json::to_value(&desktop.table_controls.drafts)?,
+            serde_json::to_value(&desktop.open.table_controls.drafts)?,
             just_aggregate
         );
         // Redoing to the end shows the section as right after Apply.
@@ -3846,7 +3926,7 @@ mod tests {
             .settings
             .is_aggregated());
         assert_eq!(
-            serde_json::to_value(&desktop.table_controls.drafts)?,
+            serde_json::to_value(&desktop.open.table_controls.drafts)?,
             defaults
         );
 
@@ -3860,11 +3940,12 @@ mod tests {
                 }),
             }),
         )?;
-        let drafts = serde_json::to_value(&desktop.table_controls.drafts)?;
+        let drafts = serde_json::to_value(&desktop.open.table_controls.drafts)?;
         assert_eq!(drafts["sort_field"], "");
         assert_eq!(drafts["descending"], false);
         assert_eq!(drafts["aggregate"], before["aggregate"]);
         let history = desktop
+            .open
             .document
             .as_ref()
             .unwrap()
@@ -3875,10 +3956,10 @@ mod tests {
         assert!(matches!(history.edits()[0], TableEdit::Sort { .. }));
         desktop.apply_table_action(view, Action::Undo)?;
         assert_eq!(
-            serde_json::to_value(&desktop.table_controls.drafts)?,
+            serde_json::to_value(&desktop.open.table_controls.drafts)?,
             defaults
         );
-        assert!(desktop.table_controls.section == Some(Section::Sort));
+        assert!(desktop.open.table_controls.section == Some(Section::Sort));
 
         // An aggregation, applied in the background, replaces an undone step
         // the same way, or is inserted with Insert step.
@@ -3902,6 +3983,7 @@ mod tests {
         };
         let steps = |desktop: &Desktop| {
             let history = desktop
+                .open
                 .document
                 .as_ref()
                 .unwrap()
@@ -3950,6 +4032,7 @@ mod tests {
         )?;
         assert_eq!(desktop.status, "Inserted as step 1.");
         let history = desktop
+            .open
             .document
             .as_ref()
             .unwrap()
@@ -3971,7 +4054,10 @@ mod tests {
     #[test]
     fn superseded_preparation_and_categories_do_not_replace_current_state() {
         let mut desktop = Desktop {
-            document: Some(Document::new(Default::default(), "test".into())),
+            open: DatasetState {
+                document: Some(Document::new(Default::default(), "test".into())),
+                ..Default::default()
+            },
             ..Desktop::default()
         };
         let old = desktop.table_version().unwrap();
@@ -3980,16 +4066,19 @@ mod tests {
 
         desktop.status = "Preparing table…".into();
         desktop.finish_table(old, Err(anyhow::anyhow!("old preparation failed")));
-        assert!(desktop.prepared_table.is_none());
+        assert!(desktop.open.prepared_table.is_none());
         assert!(!desktop.error);
         assert!(desktop.status.is_empty());
 
-        desktop.table_controls.drafts.filter_field = "sensor".into();
+        desktop.open.table_controls.drafts.filter_field = "sensor".into();
         let categories = vec![Value::Text("UPAS".into())];
         desktop.finish_table_categories(old, "sensor".into(), Ok(categories.clone()));
         desktop.finish_table_categories(current, "identifier".into(), Ok(categories.clone()));
-        assert!(desktop.table_controls.drafts.categories.is_none());
+        assert!(desktop.open.table_controls.drafts.categories.is_none());
         desktop.finish_table_categories(current, "sensor".into(), Ok(categories.clone()));
-        assert_eq!(desktop.table_controls.drafts.categories, Some(categories));
+        assert_eq!(
+            desktop.open.table_controls.drafts.categories,
+            Some(categories)
+        );
     }
 }

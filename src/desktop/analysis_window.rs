@@ -109,7 +109,8 @@ impl Desktop {
     }
 
     fn analysis_contents(&mut self, ui: &mut egui::Ui) {
-        let (true, Some(revision)) = (self.document.is_some(), self.revision.clone()) else {
+        let (true, Some(revision)) = (self.open.document.is_some(), self.open.revision.clone())
+        else {
             ui.weak("Open a dataset to ask about it.");
             return;
         };
@@ -129,7 +130,7 @@ impl Desktop {
                 self.open_info();
             }
         });
-        let info = self.document.as_ref().map_or("", |doc| doc.info());
+        let info = self.open.document.as_ref().map_or("", |doc| doc.info());
         if info.is_empty() {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
@@ -227,7 +228,7 @@ impl Desktop {
                 .clicked();
         });
         if copy || show {
-            let doc = self.document.as_ref().unwrap();
+            let doc = self.open.document.as_ref().unwrap();
             match analysis::prompt(doc, &revision, &self.analysis.request) {
                 Ok(prompt) if show => self.analysis.shown_prompt = Some(prompt),
                 Ok(prompt) => {
@@ -321,7 +322,7 @@ impl Desktop {
     }
 
     fn start_planning(&mut self, ctx: &egui::Context, revision: &Revision) {
-        let Some(doc) = &self.document else {
+        let Some(doc) = &self.open.document else {
             return;
         };
         let settings = &self.app_settings.assistant;
@@ -410,6 +411,7 @@ impl Desktop {
     /// The plan, to edit, and the buttons that use it.
     fn plan_editor(&mut self, ui: &mut egui::Ui) {
         let names: Vec<String> = self
+            .open
             .document
             .as_ref()
             .map(|doc| {
@@ -522,7 +524,7 @@ impl Desktop {
 
     /// Add the plan's notes to the end of the dataset's info text.
     fn add_notes_to_info(&mut self) {
-        let (Some(doc), Some(edited)) = (&mut self.document, &self.analysis.plan) else {
+        let (Some(doc), Some(edited)) = (&mut self.open.document, &self.analysis.plan) else {
             return;
         };
         let before = doc.info().to_owned();
@@ -534,8 +536,8 @@ impl Desktop {
         };
         doc.set_info(&info);
         // An Info tab showing the text as it was follows it.
-        if self.info_open && self.info_text.trim() == before {
-            doc.info().clone_into(&mut self.info_text);
+        if self.open.info_open && self.open.info_text.trim() == before {
+            doc.info().clone_into(&mut self.open.info_text);
         }
         self.status = "Added the plan's notes to the dataset's info.".into();
         self.error = false;
@@ -553,7 +555,8 @@ impl Desktop {
         let opened = self.open_views(&chosen.to_views(), "the plan")?;
         for (view, id) in chosen.views.iter().zip(&opened) {
             if let Some(id) = id {
-                self.planned_requests
+                self.open
+                    .planned_requests
                     .insert(*id, view.request.trim().to_owned());
             }
         }
@@ -572,9 +575,11 @@ impl Desktop {
     /// Make the ticked views of the plan in the background, asking the
     /// model for each one's steps in turn.
     pub(super) fn make_plan(&mut self, ctx: &egui::Context) {
-        let (Some(doc), Some(revision), Some(edited)) =
-            (&self.document, self.revision.clone(), &self.analysis.plan)
-        else {
+        let (Some(doc), Some(revision), Some(edited)) = (
+            &self.open.document,
+            self.open.revision.clone(),
+            &self.analysis.plan,
+        ) else {
             return;
         };
         let plan = edited.chosen();
@@ -642,6 +647,7 @@ impl Desktop {
                 return;
             };
             let same_dataset = self
+                .open
                 .revision
                 .as_ref()
                 .is_some_and(|revision| Arc::ptr_eq(revision, &making.revision));
@@ -663,7 +669,7 @@ impl Desktop {
                     let index = making.indices.get(making.done).copied();
                     making.done += 1;
                     let mut summary = view.summary.clone();
-                    let doc = self.document.as_mut().expect("the dataset is open");
+                    let doc = self.open.document.as_mut().expect("the dataset is open");
                     if view.made {
                         // Views open behind the one shown, which stays.
                         let shown = doc.active_view();
@@ -681,7 +687,7 @@ impl Desktop {
                                     summary.push_str(&format!(" Opened as “{name}”."));
                                 }
                                 if !view.complete {
-                                    self.planned_requests.insert(id, view.request.clone());
+                                    self.open.planned_requests.insert(id, view.request.clone());
                                 }
                             }
                             Err(error) => summary = format!("{}: {error:#}", view.name),
@@ -717,7 +723,7 @@ impl Desktop {
                         .filter(|line| line.is_complete())
                         .count();
                     if let Some(first) = making.first {
-                        if let Some(doc) = &mut self.document {
+                        if let Some(doc) = &mut self.open.document {
                             doc.select_view(first);
                         }
                         self.activate_view();
@@ -888,9 +894,9 @@ mod tests {
         edited.plan.views[0].name = "Hourly PM2.5 by site".into();
         frame(&mut app);
 
-        let before = app.document.as_ref().unwrap().views().len();
+        let before = app.open.document.as_ref().unwrap().views().len();
         app.open_plan()?;
-        let doc = app.document.as_ref().unwrap();
+        let doc = app.open.document.as_ref().unwrap();
         let views = doc.views();
         let opened: Vec<_> = views[before..]
             .iter()
@@ -909,7 +915,7 @@ mod tests {
             doc.saved_table(demo::HOURLY_VIEW).unwrap().edits()[..]
         );
         assert_eq!(
-            app.planned_requests.get(&first).map(String::as_str),
+            app.open.planned_requests.get(&first).map(String::as_str),
             Some("Aggregate particle-monitor_PM2.5 by site in 1-hour windows.")
         );
         assert!(app.views_report.is_some());
@@ -920,10 +926,10 @@ mod tests {
         );
 
         // The notes go to the end of the dataset's info.
-        app.document.as_mut().unwrap().set_info("Demo logs.");
+        app.open.document.as_mut().unwrap().set_info("Demo logs.");
         app.add_notes_to_info();
         assert_eq!(
-            app.document.as_ref().unwrap().info(),
+            app.open.document.as_ref().unwrap().info(),
             "Demo logs.\n\nTwo sites are too few to compare statistically."
         );
 
@@ -1010,8 +1016,8 @@ mod tests {
             ..Plan::default()
         }));
         app.analysis.plan.as_mut().unwrap().ticked[1] = false;
-        let shown = app.document.as_ref().unwrap().active_view();
-        let before = app.document.as_ref().unwrap().views().len();
+        let shown = app.open.document.as_ref().unwrap().active_view();
+        let before = app.open.document.as_ref().unwrap().views().len();
         let ctx = egui::Context::default();
         app.make_plan(&ctx);
         assert!(app.analysis.making.is_some());
@@ -1024,13 +1030,13 @@ mod tests {
                 .as_ref()
                 .is_some_and(|making| making.opened == 1)
             {
-                assert_eq!(app.document.as_ref().unwrap().active_view(), shown);
+                assert_eq!(app.open.document.as_ref().unwrap().active_view(), shown);
             }
             app.collect_made_views();
             thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(app.analysis.making.is_none(), "{}", app.status);
-        let doc = app.document.as_ref().unwrap();
+        let doc = app.open.document.as_ref().unwrap();
         let views = doc.views();
         let opened: Vec<_> = views[before..]
             .iter()
@@ -1049,9 +1055,9 @@ mod tests {
         // The first view made is shown once all are.
         assert_eq!(doc.active_view(), hourly);
         // A view not made in full has its request waiting.
-        assert!(!app.planned_requests.contains_key(&hourly));
+        assert!(!app.open.planned_requests.contains_key(&hourly));
         assert_eq!(
-            app.planned_requests.get(&again).map(String::as_str),
+            app.open.planned_requests.get(&again).map(String::as_str),
             Some("Hourly means by site.")
         );
         assert_eq!(

@@ -58,7 +58,7 @@ impl Desktop {
     /// The dataset's table views: open ones, then saved ones not open under
     /// the same name.
     pub(super) fn export_choices(&self) -> Vec<ExportChoice> {
-        let Some(doc) = &self.document else {
+        let Some(doc) = &self.open.document else {
             return Vec::new();
         };
         let mut choices: Vec<ExportChoice> = doc
@@ -86,7 +86,11 @@ impl Desktop {
 
     /// Write the ticked views, with their applied steps, to `path`.
     pub(super) fn export_views(&mut self, path: &Path, choices: &[ExportChoice]) -> Result<()> {
-        let doc = self.document.as_ref().context("Open a dataset first")?;
+        let doc = self
+            .open
+            .document
+            .as_ref()
+            .context("Open a dataset first")?;
         let views = Views::new(
             choices
                 .iter()
@@ -131,8 +135,12 @@ impl Desktop {
     /// dataset, show the first, and report on each; `from` says where they
     /// came from. Returns each view's new ID, if it could be made.
     pub(super) fn open_views(&mut self, views: &Views, from: &str) -> Result<Vec<Option<u64>>> {
-        let revision = self.revision.clone().context("Open a dataset first")?;
-        let doc = self.document.as_mut().context("Open a dataset first")?;
+        let revision = self.open.revision.clone().context("Open a dataset first")?;
+        let doc = self
+            .open
+            .document
+            .as_mut()
+            .context("Open a dataset first")?;
         let applied = view_bundle::apply(views, &revision, |name| doc.table_view_named(name));
         let mut ids = Vec::new();
         let mut report = Vec::new();
@@ -292,7 +300,7 @@ mod tests {
     fn views_are_exported_and_imported_as_new_views_with_a_report() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut app = demo_app();
-        let open = app.document.as_ref().unwrap().active_view();
+        let open = app.open.document.as_ref().unwrap().active_view();
         let mut choices = app.export_choices();
         // The open view comes first, and its saved copy is not offered again.
         assert_eq!(choices[0].name, demo::HOURLY_VIEW);
@@ -344,10 +352,10 @@ mod tests {
             contexts: Vec::new(),
         });
         std::fs::write(&path, views.to_json()?)?;
-        let before = app.document.as_ref().unwrap().views().len();
+        let before = app.open.document.as_ref().unwrap().views().len();
         // History → Import steps… takes a views file too.
         app.import_steps(&path)?;
-        let doc = app.document.as_ref().unwrap();
+        let doc = app.open.document.as_ref().unwrap();
         let opened: Vec<_> = doc.views()[before..]
             .iter()
             .map(|(_, name, _)| name.clone())
@@ -361,7 +369,7 @@ mod tests {
             ]
         );
         // The first new view is shown.
-        assert_eq!(app.view_name, format!("{} (2)", demo::HOURLY_VIEW));
+        assert_eq!(app.open.view_name, format!("{} (2)", demo::HOURLY_VIEW));
         let noted = doc.views()[before + 2].0;
         let history = doc.table_history(noted).unwrap();
         assert_eq!(history.info(), "Mean PM2.5 by site.");

@@ -8,7 +8,7 @@ impl Desktop {
         let Some(action) = self.unsaved_prompt else {
             return;
         };
-        let never_saved = self.saved_form.is_none();
+        let never_saved = self.open.saved_form.is_none();
         let response = egui::Modal::new(egui::Id::new("unsaved_changes")).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading("Save changes?");
@@ -152,17 +152,17 @@ impl Desktop {
                         let (label, input, picker) = match dialog {
                             DatasetDialog::OpenDataset => (
                                 "Dataset file (.swb)",
-                                &mut self.project_path,
+                                &mut self.open.project_path,
                                 PathDialog::Open(&[project::EXTENSION]),
                             ),
                             DatasetDialog::Open => (
                                 "View JSON",
-                                &mut self.document_path,
+                                &mut self.open.document_path,
                                 PathDialog::Open(&["json"]),
                             ),
                             DatasetDialog::Save => (
                                 "View JSON",
-                                &mut self.document_path,
+                                &mut self.open.document_path,
                                 PathDialog::Save("json"),
                             ),
                             DatasetDialog::Scan
@@ -187,15 +187,17 @@ impl Desktop {
                             self.include_bundled_schemas || self.use_custom_schemas
                         }
                         DatasetDialog::Merge => self.merge_paths.len() >= 2,
-                        DatasetDialog::Open => !self.document_path.trim().is_empty(),
+                        DatasetDialog::Open => !self.open.document_path.trim().is_empty(),
                         DatasetDialog::OpenDataset => {
-                            project::is_project_path(Path::new(self.project_path.trim()))
+                            project::is_project_path(Path::new(self.open.project_path.trim()))
                         }
                         DatasetDialog::SaveDataset | DatasetDialog::Import => unreachable!(),
                         DatasetDialog::Save => {
-                            self.document.is_some()
-                                && !self.document_path.trim().is_empty()
-                                && !project::is_project_path(Path::new(self.document_path.trim()))
+                            self.open.document.is_some()
+                                && !self.open.document_path.trim().is_empty()
+                                && !project::is_project_path(Path::new(
+                                    self.open.document_path.trim(),
+                                ))
                         }
                     };
                     (
@@ -241,14 +243,14 @@ impl Desktop {
                     });
                 }
                 DatasetDialog::Open => {
-                    let path = PathBuf::from(self.document_path.trim());
+                    let path = PathBuf::from(self.open.document_path.trim());
                     self.run(ctx, "Opening view…", move || {
                         let (doc, revision, workspace) = project::open_document(&path)?;
                         Ok(Finished::Opened(doc, Box::new(revision), workspace))
                     });
                 }
                 DatasetDialog::OpenDataset => {
-                    let path = PathBuf::from(self.project_path.trim());
+                    let path = PathBuf::from(self.open.project_path.trim());
                     self.run(ctx, "Opening dataset…", move || {
                         let (doc, revision, workspace) = project::open(&path)?;
                         Ok(Finished::Opened(doc, Box::new(revision), Some(workspace)))
@@ -256,12 +258,13 @@ impl Desktop {
                 }
                 DatasetDialog::SaveDataset | DatasetDialog::Import => unreachable!(),
                 DatasetDialog::Save => {
-                    if let Some(doc) = self.document.clone() {
+                    if let Some(doc) = self.open.document.clone() {
                         self.saving_form = self
+                            .open
                             .revision
                             .as_ref()
                             .and_then(|revision| project::saved_form(&doc, revision).ok());
-                        let path = PathBuf::from(self.document_path.trim());
+                        let path = PathBuf::from(self.open.document_path.trim());
                         self.run(ctx, "Saving view…", move || {
                             doc.save(&path)?;
                             Ok(Finished::Saved)
@@ -273,12 +276,14 @@ impl Desktop {
     }
 
     pub(super) fn save_dataset(&mut self, ctx: &egui::Context, parent: &eframe::Frame) {
-        let (Some(doc), Some(revision)) = (self.document.as_ref(), self.revision.as_ref()) else {
+        let (Some(doc), Some(revision)) =
+            (self.open.document.as_ref(), self.open.revision.as_ref())
+        else {
             return;
         };
         let Some(mut path) = choose_path(
             parent,
-            &self.project_path,
+            &self.open.project_path,
             "Save dataset",
             PathDialog::Save(project::EXTENSION),
         ) else {
@@ -313,8 +318,8 @@ impl Desktop {
     pub(super) fn evaluation_inputs(
         &self,
     ) -> Option<(PathBuf, Arc<Revision>, Option<Config>, Option<String>)> {
-        let revision = self.revision.clone()?;
-        let workspace = self.document.as_ref()?.workspace.clone();
+        let revision = self.open.revision.clone()?;
+        let workspace = self.open.document.as_ref()?.workspace.clone();
         let custom = self.use_custom_schemas && !self.schemas.trim().is_empty();
         let schemas = (custom || self.include_bundled_schemas)
             .then(|| {
@@ -374,7 +379,7 @@ impl Desktop {
         evaluation: crate::calculated::Evaluation,
         unread: Option<String>,
     ) {
-        let Some(revision) = self.revision.clone() else {
+        let Some(revision) = self.open.revision.clone() else {
             return;
         };
         if revision.id != revision_id {
@@ -425,7 +430,7 @@ impl Desktop {
         ctx: &egui::Context,
         parent: &eframe::Frame,
     ) {
-        if let (Some(doc), Some(revision)) = (&self.document, &self.revision) {
+        if let (Some(doc), Some(revision)) = (&self.open.document, &self.open.revision) {
             if upas::available(revision) {
                 let mut action = None;
                 ui.collapsing("UPAS filter summary", |ui| {

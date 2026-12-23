@@ -488,14 +488,14 @@ impl Desktop {
     pub(super) fn add_column_sidebar(&mut self, ui: &mut egui::Ui) {
         ui.label("Column name");
         if ui
-            .text_edit_singleline(&mut self.source_table.column_name)
+            .text_edit_singleline(&mut self.open.source_table.column_name)
             .changed()
         {
-            self.source_table.column_error = None;
+            self.open.source_table.column_error = None;
         }
         use crate::model::Kind;
         ui.label("Datatype");
-        let kind = &mut self.source_table.column_kind;
+        let kind = &mut self.open.source_table.column_kind;
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(kind, None, "Text");
             ui.selectable_value(kind, Some(Kind::Number), "Number");
@@ -507,9 +507,10 @@ impl Desktop {
                  12:00:12. Without an offset, a value is in its source's time zone.",
             );
         }
-        let can_add = !self.source_table.column_name.trim().is_empty()
-            && self.document.is_some()
+        let can_add = !self.open.source_table.column_name.trim().is_empty()
+            && self.open.document.is_some()
             && self
+                .open
                 .revision
                 .as_ref()
                 .is_some_and(|revision| !revision.sources.is_empty());
@@ -517,26 +518,26 @@ impl Desktop {
             .add_enabled(can_add, egui::Button::new("Add column"))
             .clicked()
         {
-            let name = self.source_table.column_name.trim().to_owned();
-            let edit = match self.source_table.column_kind.clone() {
+            let name = self.open.source_table.column_name.trim().to_owned();
+            let edit = match self.open.source_table.column_kind.clone() {
                 Some(kind) => SourceEdit::AddTypedTag { name: &name, kind },
                 None => SourceEdit::AddTag { name: &name },
             };
             match self.apply_source_edit(edit) {
                 Ok(()) => {
-                    self.source_table.column_name.clear();
-                    self.source_table.column_error = None;
+                    self.open.source_table.column_name.clear();
+                    self.open.source_table.column_error = None;
                 }
-                Err(error) => self.source_table.column_error = Some(format!("{error:#}")),
+                Err(error) => self.open.source_table.column_error = Some(format!("{error:#}")),
             }
         }
-        if let Some(error) = &self.source_table.column_error {
+        if let Some(error) = &self.open.source_table.column_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
     }
 
     pub(super) fn sources(&mut self, ui: &mut egui::Ui) {
-        let Some(revision) = self.revision.clone() else {
+        let Some(revision) = self.open.revision.clone() else {
             return;
         };
         if revision.sources.is_empty() {
@@ -567,9 +568,9 @@ impl Desktop {
             .flat_map(|source| source.tag_info.iter())
             .map(|(name, info)| (name.as_str(), info.as_str()))
             .collect();
-        let show_checkboxes = self.sources_sidebar == Some(SourcesSidebar::DeleteSources);
+        let show_checkboxes = self.open.sources_sidebar == Some(SourcesSidebar::DeleteSources);
         let localize_time = self.localize_source_time;
-        let state = &mut self.source_table;
+        let state = &mut self.open.source_table;
         let mut visible: Vec<_> = revision
             .sources
             .iter()
@@ -813,10 +814,12 @@ impl Desktop {
 
     pub(in crate::desktop) fn apply_source_edit(&mut self, edit: SourceEdit<'_>) -> Result<()> {
         let doc = self
+            .open
             .document
             .as_mut()
             .context("Open a dataset before editing sources")?;
         let revision = self
+            .open
             .revision
             .as_ref()
             .context("No source revision is open")?;
@@ -824,8 +827,8 @@ impl Desktop {
         doc.revision.clone_from(&updated.id);
         self.discard_table_display();
         self.table_session = self.table_session.wrapping_add(1);
-        self.source_table.reconcile(&updated);
-        self.revision = Some(Arc::new(updated));
+        self.open.source_table.reconcile(&updated);
+        self.open.revision = Some(Arc::new(updated));
         self.status = "Sources updated. Save dataset to keep the changes.".into();
         self.error = false;
         Ok(())
@@ -834,7 +837,7 @@ impl Desktop {
 
 impl Desktop {
     pub(super) fn source_table_modal(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.source_table.dialog.take() else {
+        let Some(mut dialog) = self.open.source_table.dialog.take() else {
             return;
         };
         let mut close = false;
@@ -845,28 +848,30 @@ impl Desktop {
                     ui.heading(menu.field.name());
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Sort ascending").clicked() {
-                            self.source_table.sort =
+                            self.open.source_table.sort =
                                 Some((menu.field.clone(), Direction::Ascending));
                             close = true;
                         }
                         if ui.button("Sort descending").clicked() {
-                            self.source_table.sort =
+                            self.open.source_table.sort =
                                 Some((menu.field.clone(), Direction::Descending));
                             close = true;
                         }
                         if self
+                            .open
                             .source_table
                             .sort
                             .as_ref()
                             .is_some_and(|(field, _)| field == &menu.field)
                             && ui.button("Clear sort").clicked()
                         {
-                            self.source_table.sort = None;
+                            self.open.source_table.sort = None;
                         }
                     });
                     ui.separator();
-                    self.source_table
-                        .filter_controls(ui, menu, self.revision.as_deref());
+                    self.open
+                        .source_table
+                        .filter_controls(ui, menu, self.open.revision.as_deref());
                     if let Field::Tag(name, _) = &menu.field {
                         ui.separator();
                         if let Some(ColumnEdit::Rename(replacement)) = &mut menu.edit {
@@ -874,16 +879,16 @@ impl Desktop {
                             if ui.button("Apply name").clicked() {
                                 let result = self
                                     .apply_source_edit(SourceEdit::RenameTag { name, replacement });
-                                self.source_table.error =
+                                self.open.source_table.error =
                                     result.err().map(|error| format!("{error:#}"));
-                                close = self.source_table.error.is_none();
+                                close = self.open.source_table.error.is_none();
                             }
                         } else if let Some(ColumnEdit::SetVisible(value)) = &mut menu.edit {
-                            let revision = self.revision.clone();
+                            let revision = self.open.revision.clone();
                             let sources: Vec<_> = revision
                                 .iter()
                                 .flat_map(|revision| &revision.sources)
-                                .filter(|source| self.source_table.shown(source))
+                                .filter(|source| self.open.source_table.shown(source))
                                 .map(|source| source.key.as_str())
                                 .collect();
                             ui.label(format!("Matching sources: {}", sources.len()));
@@ -903,9 +908,9 @@ impl Desktop {
                                     name,
                                     value,
                                 });
-                                self.source_table.error =
+                                self.open.source_table.error =
                                     result.err().map(|error| format!("{error:#}"));
-                                close = self.source_table.error.is_none();
+                                close = self.open.source_table.error.is_none();
                             }
                         } else {
                             ui.horizontal(|ui| {
@@ -913,8 +918,8 @@ impl Desktop {
                                     menu.edit = Some(ColumnEdit::Rename(name.clone()));
                                 }
                                 if ui.button("Remove column…").clicked() {
-                                    self.source_table.error = None;
-                                    self.source_table.dialog =
+                                    self.open.source_table.error = None;
+                                    self.open.source_table.dialog =
                                         Some(Dialog::RemoveTag(name.clone()));
                                     close = true;
                                 }
@@ -938,9 +943,9 @@ impl Desktop {
                             let sources: Vec<_> = keys.iter().map(String::as_str).collect();
                             let result = self
                                 .apply_source_edit(SourceEdit::DeleteSources { sources: &sources });
-                            self.source_table.error =
+                            self.open.source_table.error =
                                 result.err().map(|error| format!("{error:#}"));
-                            close = self.source_table.error.is_none();
+                            close = self.open.source_table.error.is_none();
                         }
                         if ui.button("Cancel").clicked() {
                             close = true;
@@ -953,9 +958,9 @@ impl Desktop {
                     ui.horizontal(|ui| {
                         if ui.button("Remove column").clicked() {
                             let result = self.apply_source_edit(SourceEdit::RemoveTag { name });
-                            self.source_table.error =
+                            self.open.source_table.error =
                                 result.err().map(|error| format!("{error:#}"));
-                            close = self.source_table.error.is_none();
+                            close = self.open.source_table.error.is_none();
                         }
                         if ui.button("Cancel").clicked() {
                             close = true;
@@ -963,14 +968,14 @@ impl Desktop {
                     });
                 }
             }
-            if let Some(error) = &self.source_table.error {
+            if let Some(error) = &self.open.source_table.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
         });
         if !close && !response.should_close() {
-            self.source_table.dialog = Some(dialog);
+            self.open.source_table.dialog = Some(dialog);
         } else {
-            self.source_table.error = None;
+            self.open.source_table.error = None;
         }
     }
 }

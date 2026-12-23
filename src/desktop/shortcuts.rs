@@ -57,7 +57,7 @@ impl Desktop {
         if undo || redo {
             self.step_shortcut(redo);
         }
-        if save && self.document.is_some() {
+        if save && self.open.document.is_some() {
             self.dataset_dialog = Some(DatasetDialog::SaveDataset);
         }
         if open {
@@ -68,11 +68,11 @@ impl Desktop {
     /// Undo or redo a step of the shown table view or combined figure, as
     /// its toolbar buttons do.
     fn step_shortcut(&mut self, redo: bool) {
-        let Some(doc) = &self.document else {
+        let Some(doc) = &self.open.document else {
             return;
         };
         let view = doc.active_view();
-        let result = match self.tab {
+        let result = match self.open.tab {
             Tab::Table => {
                 let Some(history) = doc.table_history(view) else {
                     return;
@@ -148,13 +148,16 @@ mod tests {
         let steps = document.table_history(view).unwrap().edits().len();
         assert!(steps > 1);
         let mut app = Desktop {
-            document: Some(document),
-            revision: Some(Arc::new(revision)),
-            tab: Tab::Table,
+            open: DatasetState {
+                document: Some(document),
+                revision: Some(Arc::new(revision)),
+                tab: Tab::Table,
+                ..Default::default()
+            },
             ..Desktop::default()
         };
         let cursor = |app: &Desktop| {
-            let doc = app.document.as_ref().unwrap();
+            let doc = app.open.document.as_ref().unwrap();
             doc.table_history(doc.active_view()).unwrap().cursor()
         };
         assert_eq!(cursor(&app), steps);
@@ -189,7 +192,7 @@ mod tests {
         assert_eq!(app.dataset_dialog, Some(DatasetDialog::OpenDataset));
         // Without a dataset there is nothing to save.
         app.dataset_dialog = None;
-        app.document = None;
+        app.open.document = None;
         press(&mut app, &[(command, Key::S)], false);
         assert_eq!(app.dataset_dialog, None);
         Ok(())

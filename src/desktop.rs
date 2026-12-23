@@ -760,6 +760,8 @@ mod bundled_schemas;
 mod combined_view;
 mod coverage_view;
 mod dataset_dialogs;
+mod dataset_state;
+use dataset_state::DatasetState;
 mod exports;
 mod extension;
 pub use extension::{
@@ -865,6 +867,8 @@ impl Default for AppWords {
 }
 
 struct Desktop {
+    /// The dataset open in the window; empty when none is.
+    open: DatasetState,
     /// The running app's words, and its menus, tabs and windows.
     words: AppWords,
     extension: Option<Box<dyn Extension>>,
@@ -875,14 +879,8 @@ struct Desktop {
     /// Set by a running scan that asks which processors to use.
     processor_choice: Arc<Mutex<Option<ProcessorChoice>>>,
     scan_log: Option<ScanLog>,
-    attention: Option<AttentionForm>,
-    repaired_revision: Option<(PathBuf, Arc<Revision>)>,
-    latest_scan: Option<(PathBuf, Arc<Revision>)>,
     root: String,
     dataset_dialog: Option<DatasetDialog>,
-    /// The open dataset as last opened or saved, to tell whether it has
-    /// unsaved changes; none for one never saved, such as a new scan.
-    saved_form: Option<serde_json::Value>,
     /// What waits for the answer to “Save changes?”, and what waits for the
     /// save it chose.
     unsaved_prompt: Option<Unsaved>,
@@ -911,15 +909,9 @@ struct Desktop {
     /// The help pages are open as a tab, at `help_page`.
     help_open: bool,
     help_page: usize,
-    /// The dataset's info text is open as a tab, as typed in it.
-    info_open: bool,
-    info_text: String,
     import_form: import_form::ImportForm,
     /// The demo view to show once the demo dataset has opened.
     demo_view: Option<String>,
-    document_path: String,
-    project_path: String,
-    project_workspace: Option<Arc<project::ProjectWorkspace>>,
     table_path: String,
     tags: String,
     folder_tag_levels: String,
@@ -941,15 +933,6 @@ struct Desktop {
     views_path: String,
     /// Tools → Analysis assistant….
     analysis: analysis_window::AnalysisWindow,
-    /// Requests from an analysis plan, by view, for the view's Assistant
-    /// section to take when it is next shown.
-    planned_requests: BTreeMap<u64, String>,
-    revision: Option<Arc<Revision>>,
-    summary_cache: Option<sources_summary::SummaryCache>,
-    revision_cache: PathBuf,
-    document: Option<Document>,
-    view_name: String,
-    table: Option<RawTable>,
     /// Columns an app shows as links, and the links clicked since it last
     /// looked.
     link_columns: BTreeSet<String>,
@@ -962,24 +945,15 @@ struct Desktop {
     column_notes: Option<(String, std::collections::BTreeMap<String, String>)>,
     /// The table drawn last, for an app with row actions.
     shown_table: Option<extension::TableReader>,
-    prepared_table: Option<table_controls::PreparedTable>,
     preparing_table: bool,
-    view_displays: BTreeMap<u64, ViewDisplay>,
-    hidden_views: BTreeSet<u64>,
-    table_controls: table_controls::Controls,
     table_session: u64,
-    table_state: Option<Arc<table_controls::TableState>>,
     loading_table_categories: bool,
-    tab: Tab,
     status: String,
     error: bool,
     job: Option<Receiver<Result<Finished>>>,
     operation_started: Option<(String, std::time::Instant)>,
     operation_log: VecDeque<String>,
     query_job: Option<Arc<records::ReadCancellation>>,
-    plot_section: Option<plot_controls::Section>,
-    plot_controls: BTreeMap<u64, plot_controls::Controls>,
-    plot_display: plot_display::PlotDisplay,
     plot_generation: u64,
     /// Tables and plots of views not on screen, kept to show them at once.
     background: background::KeptViews<background::Kept>,
@@ -1002,31 +976,18 @@ struct Desktop {
     /// Whether a change applied after undoing is inserted before the next
     /// undone step, rather than replacing it. Shared by both History sections.
     insert_steps: bool,
-    /// The tab being renamed, its name as typed, and whether its text field
-    /// still needs focus.
-    renaming: Option<(u64, String, bool)>,
     /// Where a change being applied in the background went, for the status
     /// bar once it finishes.
     placed: Option<String>,
     show_activity: bool,
-    sources_open: bool,
-    source_table: source_table::SourcesTable,
-    sources_sidebar: Option<SourcesSidebar>,
     show_dataset_tools: bool,
     show_table_export: bool,
     /// The scan form's list of bundled schemas is open.
     show_bundled_schemas: bool,
     /// The toolbar's export button was clicked: ask where, then export.
     export_table_requested: bool,
-    /// Combined figure tabs: their sections, drawing and the Combine plots
-    /// window.
-    figures: combined_view::Figures,
-    /// Coverages View tabs' settings being edited and coverage worked out.
-    coverage: coverage_view::CoverageViews,
     /// Prepared plots shared by view tabs and combined figures.
     shared_plots: shared_plots::SharedPlots,
-    /// Notices when a linked dataset changes, and when it last looked.
-    linked: (crate::linked::Watch, Option<std::time::Instant>),
 }
 
 fn imported_row_count(revision: &Revision) -> usize {
@@ -1091,6 +1052,7 @@ impl ScanLog {
 impl Default for Desktop {
     fn default() -> Self {
         Self {
+            open: DatasetState::default(),
             words: AppWords::default(),
             extension: None,
             sidebars_changed: false,
@@ -1098,12 +1060,8 @@ impl Default for Desktop {
             scan_cancellation: None,
             processor_choice: Arc::default(),
             scan_log: None,
-            attention: None,
-            repaired_revision: None,
-            latest_scan: None,
             root: "demo/logs".into(),
             dataset_dialog: None,
-            saved_form: None,
             unsaved_prompt: None,
             after_save: None,
             saving_form: None,
@@ -1125,13 +1083,8 @@ impl Default for Desktop {
             import_again: false,
             help_open: false,
             help_page: 0,
-            info_open: false,
-            info_text: String::new(),
             import_form: Default::default(),
             demo_view: None,
-            document_path: "sensor-view.json".into(),
-            project_path: "sensor-dataset.swb".into(),
-            project_workspace: None,
             table_path: "sensor-table.csv".into(),
             tags: "site, room".into(),
             folder_tag_levels: String::new(),
@@ -1149,20 +1102,8 @@ impl Default for Desktop {
             views_report: None,
             views_path: "sensor-views.json".into(),
             analysis: Default::default(),
-            planned_requests: BTreeMap::new(),
-            revision: None,
-            summary_cache: None,
-            revision_cache: PathBuf::new(),
-            document: None,
-            view_name: String::new(),
-            table: None,
-            prepared_table: None,
             preparing_table: false,
-            view_displays: BTreeMap::new(),
-            hidden_views: BTreeSet::new(),
-            table_controls: table_controls::Controls::default(),
             table_session: 0,
-            table_state: None,
             link_columns: BTreeSet::new(),
             cell_links: Vec::new(),
             row_actions: Vec::new(),
@@ -1170,16 +1111,12 @@ impl Default for Desktop {
             column_notes: None,
             shown_table: None,
             loading_table_categories: false,
-            tab: Tab::Empty,
             status: "Make a dataset, or open a saved one.".into(),
             error: false,
             job: None,
             operation_started: None,
             operation_log: VecDeque::new(),
             query_job: None,
-            plot_section: None,
-            plot_controls: BTreeMap::new(),
-            plot_display: plot_display::PlotDisplay::default(),
             plot_generation: 0,
             background: background::KeptViews::new(
                 app_settings::AppSettings::default().background_limit(),
@@ -1194,20 +1131,13 @@ impl Default for Desktop {
             assistant_key: String::new(),
             redo_check: Default::default(),
             insert_steps: false,
-            renaming: None,
             placed: None,
             show_activity: false,
-            sources_open: false,
-            source_table: source_table::SourcesTable::default(),
-            sources_sidebar: Some(SourcesSidebar::Summary),
             show_dataset_tools: false,
             show_table_export: false,
             show_bundled_schemas: false,
             export_table_requested: false,
-            figures: combined_view::Figures::default(),
-            coverage: coverage_view::CoverageViews::default(),
             shared_plots: shared_plots::SharedPlots::default(),
-            linked: Default::default(),
         }
     }
 }
@@ -1248,45 +1178,47 @@ impl Desktop {
 
     fn start_document(&mut self, doc: Document, revision: Revision) {
         if self
+            .open
             .revision
             .as_ref()
             .is_none_or(|open| open.id != revision.id)
         {
             crate::query::forget_cached_aggregations();
         }
-        self.latest_scan = None;
-        self.plot_section = None;
+        self.open.latest_scan = None;
+        self.open.plot_section = None;
         self.discard_table_display();
-        self.table_state = None;
-        self.table_controls = table_controls::Controls::default();
-        self.sources_sidebar = Some(SourcesSidebar::Summary);
-        self.source_table = source_table::SourcesTable::default();
-        if self.project_workspace.is_some() && self.revision_cache != doc.workspace {
-            self.project_workspace = None;
+        self.open.table_state = None;
+        self.open.table_controls = table_controls::Controls::default();
+        self.open.sources_sidebar = Some(SourcesSidebar::Summary);
+        self.open.source_table = source_table::SourcesTable::default();
+        if self.open.project_workspace.is_some() && self.open.revision_cache != doc.workspace {
+            self.open.project_workspace = None;
         }
-        self.sources_open = true;
+        self.open.sources_open = true;
         if self
+            .open
             .document
             .as_ref()
             .is_none_or(|open| open.workspace != doc.workspace)
         {
             self.close_info();
         }
-        self.revision_cache = doc.workspace.clone();
-        self.document = Some(doc);
+        self.open.revision_cache = doc.workspace.clone();
+        self.open.document = Some(doc);
         self.status = format!("{} imported records", imported_row_count(&revision));
         self.table_session = self.table_session.wrapping_add(1);
-        self.revision = Some(Arc::new(revision));
+        self.open.revision = Some(Arc::new(revision));
         self.activate_view();
     }
 
     /// Whether the open dataset has changes a save would keep: none was
     /// opened or saved, or it differs from that.
     pub(super) fn has_unsaved_changes(&self) -> bool {
-        let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
+        let (Some(doc), Some(revision)) = (&self.open.document, &self.open.revision) else {
             return false;
         };
-        match (&self.saved_form, project::saved_form(doc, revision)) {
+        match (&self.open.saved_form, project::saved_form(doc, revision)) {
             (Some(saved), Ok(current)) => *saved != current,
             _ => true,
         }
@@ -1322,7 +1254,8 @@ impl Desktop {
     /// Whether the open dataset is the built-in demo.
     fn demo_is_open(&self) -> bool {
         let cache = crate::demo::folder().join("cache");
-        self.document
+        self.open
+            .document
             .as_ref()
             .zip(cache.canonicalize().ok())
             .is_some_and(|(doc, cache)| doc.workspace == cache)
@@ -1343,7 +1276,7 @@ impl Desktop {
     }
 
     fn show_demo_view(&mut self, view: &str) {
-        let Some(doc) = self.document.as_mut() else {
+        let Some(doc) = self.open.document.as_mut() else {
             return;
         };
         let open = doc
@@ -1353,7 +1286,7 @@ impl Desktop {
             .map(|(id, _, _)| id);
         let shown = match open {
             Some(id) => {
-                self.hidden_views.remove(&id);
+                self.open.hidden_views.remove(&id);
                 doc.select_view(id);
                 Ok(())
             }
@@ -1363,7 +1296,7 @@ impl Desktop {
                     .table_history(id)
                     .is_some_and(|history| !history.plot_settings().general.y.is_empty());
                 if plotted {
-                    self.view_displays.insert(id, ViewDisplay::Plot);
+                    self.open.view_displays.insert(id, ViewDisplay::Plot);
                 }
             }),
         };
@@ -1380,63 +1313,37 @@ impl Desktop {
     fn close_dataset(&mut self) {
         crate::query::forget_cached_aggregations();
         crate::linked::forget_cached();
-        self.saved_form = None;
-        // Figures and shared plots are of the closed data.
-        self.figures = combined_view::Figures::default();
-        self.coverage.clear();
-        self.shared_plots.lock().clear();
-        self.plot_section = None;
+        // What is kept or being prepared was made from the closed data.
         self.discard_table_display();
-        self.table_state = None;
-        self.table_controls = table_controls::Controls::default();
-        self.view_displays.clear();
-        self.plot_controls.clear();
-        self.plot_display = plot_display::PlotDisplay::default();
-        self.hidden_views.clear();
-        self.document = None;
-        self.revision = None;
-        self.summary_cache = None;
-        self.repaired_revision = None;
-        self.latest_scan = None;
-        self.project_workspace = None;
-        self.revision_cache.clear();
-        self.project_path = "sensor-dataset.swb".into();
-        self.document_path = "sensor-view.json".into();
-        self.attention = None;
+        self.open = DatasetState::default();
         self.scan_log = None;
         self.operation_log.clear();
-        self.source_table = source_table::SourcesTable::default();
-        self.sources_open = false;
-        self.close_info();
-        self.sources_sidebar = Some(SourcesSidebar::Summary);
-        self.view_name.clear();
-        self.tab = Tab::Empty;
         self.status = "Dataset closed.".into();
         self.error = false;
     }
 
     fn visible_views(&self) -> Vec<(u64, String, ViewPane)> {
-        self.document.as_ref().map_or_else(Vec::new, |doc| {
+        self.open.document.as_ref().map_or_else(Vec::new, |doc| {
             doc.views()
                 .into_iter()
-                .filter(|(id, _, _)| !self.hidden_views.contains(id))
+                .filter(|(id, _, _)| !self.open.hidden_views.contains(id))
                 .collect()
         })
     }
 
     fn activate_view(&mut self) {
         let views = self.visible_views();
-        let Some(doc) = &mut self.document else {
+        let Some(doc) = &mut self.open.document else {
             return;
         };
         let current = views
             .iter()
             .find(|view| view.0 == doc.active_view())
             .or_else(|| views.first());
-        self.tab = match current {
+        self.open.tab = match current {
             Some((id, name, pane)) => {
                 doc.select_view(*id);
-                self.view_name.clone_from(name);
+                self.open.view_name.clone_from(name);
                 match pane {
                     ViewPane::Table => Tab::Table,
                     ViewPane::Figure => Tab::Figure,
@@ -1445,10 +1352,10 @@ impl Desktop {
                 }
             }
             None => {
-                self.view_name.clear();
-                if self.sources_open {
+                self.open.view_name.clear();
+                if self.open.sources_open {
                     Tab::Sources
-                } else if self.info_open {
+                } else if self.open.info_open {
                     Tab::Info
                 } else {
                     Tab::Empty
@@ -1538,28 +1445,29 @@ impl Desktop {
                 if matches!(self.dataset_dialog, Some(DatasetDialog::Import)) {
                     self.dataset_dialog = None;
                 }
-                self.attention = None;
-                self.sources_open = true;
-                if repaired && self.document.is_some() {
+                self.open.attention = None;
+                self.open.sources_open = true;
+                if repaired && self.open.document.is_some() {
                     self.status = if scan.sources.is_empty() {
                         "Import settings updated. No files passed validation in the repaired scan."
                     } else {
                         "Import settings updated. The repaired scan is ready to open."
                     }
                     .into();
-                    self.repaired_revision = Some((workspace, Arc::new(scan)));
-                    self.tab = Tab::ScanReport;
+                    self.open.repaired_revision = Some((workspace, Arc::new(scan)));
+                    self.open.tab = Tab::ScanReport;
                     return;
                 }
-                self.repaired_revision = None;
+                self.open.repaired_revision = None;
                 if let Some(revision) = appended {
                     let mut doc = self
+                        .open
                         .document
                         .take()
                         .expect("append requires an open dataset");
                     doc.revision.clone_from(&revision.id);
                     let (before, earlier_issues) =
-                        self.revision.as_ref().map_or((0, 0), |current| {
+                        self.open.revision.as_ref().map_or((0, 0), |current| {
                             (current.sources.len(), current.issues.len())
                         });
                     // The scan report shows the sources added, and what the
@@ -1589,7 +1497,7 @@ impl Desktop {
                     );
                     let added = revision.sources.len().saturating_sub(before);
                     self.start_document(doc, revision);
-                    self.latest_scan = Some((workspace, Arc::new(scan)));
+                    self.open.latest_scan = Some((workspace, Arc::new(scan)));
                     self.status = match skipped {
                         0 => format!("Added {added} sources. Save dataset to keep the changes."),
                         _ => format!(
@@ -1598,39 +1506,40 @@ impl Desktop {
                         ),
                     };
                 } else if !scan.sources.is_empty() {
-                    self.saved_form = None;
+                    self.open.saved_form = None;
                     let doc = Document::new(workspace, scan.id.clone());
-                    self.view_displays.clear();
-                    self.plot_controls.clear();
-                    self.plot_display = plot_display::PlotDisplay::default();
-                    self.hidden_views.clear();
+                    self.open.view_displays.clear();
+                    self.open.plot_controls.clear();
+                    self.open.plot_display = plot_display::PlotDisplay::default();
+                    self.open.hidden_views.clear();
                     self.start_document(doc, scan);
-                } else if self.document.is_some() {
-                    self.latest_scan = Some((workspace, Arc::new(scan)));
+                } else if self.open.document.is_some() {
+                    self.open.latest_scan = Some((workspace, Arc::new(scan)));
                     self.status =
                         "No files passed schema validation. No sources were added.".into();
                     self.error = true;
                 } else {
                     self.status = "No files passed schema validation.".into();
-                    self.project_workspace = None;
-                    self.revision_cache = workspace;
-                    self.revision = Some(Arc::new(scan));
-                    self.document = None;
-                    self.table = None;
+                    self.open.project_workspace = None;
+                    self.open.revision_cache = workspace;
+                    self.open.revision = Some(Arc::new(scan));
+                    self.open.document = None;
+                    self.open.table = None;
                     self.error = true;
                 }
-                self.tab = Tab::Sources;
+                self.open.tab = Tab::Sources;
             }
             Ok(Finished::Opened(doc, revision, workspace)) => {
                 self.open_document(doc, *revision, workspace);
                 // As opened, after the tabs it opens with.
-                self.saved_form = self
+                self.open.saved_form = self
+                    .open
                     .document
                     .as_ref()
-                    .zip(self.revision.as_ref())
+                    .zip(self.open.revision.as_ref())
                     .and_then(|(doc, revision)| project::saved_form(doc, revision).ok());
                 if self.demo_is_open() {
-                    self.project_path = "demo-dataset.swb".into();
+                    self.open.project_path = "demo-dataset.swb".into();
                     self.status =
                         "Opened the demo dataset. Load view lists its saved views.".into();
                     if let Some(view) = self.demo_view.take() {
@@ -1641,29 +1550,30 @@ impl Desktop {
             Ok(Finished::Merged(dataset)) => {
                 let (doc, revision, workspace) = dataset.into_parts();
                 self.open_document(doc, revision, workspace);
-                self.saved_form = None;
-                self.project_path = "merged-dataset.swb".into();
+                self.open.saved_form = None;
+                self.open.project_path = "merged-dataset.swb".into();
                 self.status = format!(
                     "Merged {} sources. Save dataset to keep the result.",
-                    self.revision
+                    self.open
+                        .revision
                         .as_ref()
                         .map_or(0, |revision| revision.sources.len())
                 );
             }
             Ok(Finished::Inspected(rows)) => {
-                if let Some(attention) = &mut self.attention {
+                if let Some(attention) = &mut self.open.attention {
                     attention.preview = Some(rows);
                 }
                 self.status = "Source preview ready.".into();
             }
             Ok(Finished::ImportDraft(toml)) => {
-                if let Some(attention) = &mut self.attention {
+                if let Some(attention) = &mut self.open.attention {
                     attention.draft_toml = Some(toml);
                 }
                 self.status = "Schema draft ready.".into();
             }
             Ok(Finished::SchemasChecked(checks)) => {
-                if let Some(attention) = &mut self.attention {
+                if let Some(attention) = &mut self.open.attention {
                     attention.checks = checks;
                 }
                 self.status = "Schema checks complete.".into();
@@ -1684,21 +1594,21 @@ impl Desktop {
                 self.finish_table_categories(version, field, result);
             }
             Ok(Finished::Saved) => {
-                self.saved_form = self.saving_form.take();
+                self.open.saved_form = self.saving_form.take();
                 self.status = "Saved.".into();
             }
             Ok(Finished::Exported(path)) => {
                 self.status = format!("Exported the table to {}.", path.display());
             }
             Ok(Finished::DatasetSaved(path)) => {
-                self.saved_form = self.saving_form.take();
+                self.open.saved_form = self.saving_form.take();
                 self.resume = self.after_save.take();
-                self.project_path = path.to_string_lossy().into_owned();
+                self.open.project_path = path.to_string_lossy().into_owned();
                 self.status = format!("Dataset saved to {}.", path.display());
             }
             Ok(Finished::UpasLoaded(updates)) => {
                 let count = updates.len();
-                if let Some(doc) = &mut self.document {
+                if let Some(doc) = &mut self.open.document {
                     if let Err(error) = doc.set_upas_filters(updates) {
                         self.show_error(error);
                         return;
@@ -1736,27 +1646,28 @@ impl Desktop {
         revision: Revision,
         workspace: Option<project::ProjectWorkspace>,
     ) {
-        self.attention = None;
-        self.repaired_revision = None;
-        self.view_displays.clear();
-        self.plot_controls.clear();
-        self.plot_display = plot_display::PlotDisplay::default();
-        self.hidden_views.clear();
+        self.open.attention = None;
+        self.open.repaired_revision = None;
+        self.open.view_displays.clear();
+        self.open.plot_controls.clear();
+        self.open.plot_display = plot_display::PlotDisplay::default();
+        self.open.hidden_views.clear();
         if workspace.is_some() {
             // Keep the document's view history intact. Only Sources opens
             // initially, and explicitly loaded views get fresh tab IDs.
-            self.hidden_views
+            self.open
+                .hidden_views
                 .extend(doc.views().into_iter().map(|(id, _, _)| id));
         }
         self.start_document(doc, revision);
-        self.project_workspace = workspace.map(Arc::new);
+        self.open.project_workspace = workspace.map(Arc::new);
     }
 
     fn selectable_display_view(&self) -> Option<u64> {
-        if self.tab != Tab::Table {
+        if self.open.tab != Tab::Table {
             return None;
         }
-        let doc = self.document.as_ref()?;
+        let doc = self.open.document.as_ref()?;
         let view = doc.active_view();
         matches!(
             doc.table_history(view)?.layout(),
@@ -1766,18 +1677,22 @@ impl Desktop {
     }
 
     fn table_display(&self) -> ViewDisplay {
-        if self.tab != Tab::Table {
+        if self.open.tab != Tab::Table {
             return ViewDisplay::Nothing;
         }
         self.selectable_display_view()
             .map_or(ViewDisplay::Table, |view| {
-                self.view_displays.get(&view).copied().unwrap_or_default()
+                self.open
+                    .view_displays
+                    .get(&view)
+                    .copied()
+                    .unwrap_or_default()
             })
     }
 
     fn cycle_view_display(&mut self, view: u64) {
         let next = self.table_display().next();
-        self.view_displays.insert(view, next);
+        self.open.view_displays.insert(view, next);
         if next != ViewDisplay::Table {
             self.hide_table_display();
         }
@@ -1786,10 +1701,10 @@ impl Desktop {
     /// Prepare tables and plots again when a dataset they link to changed.
     fn follow_linked_datasets(&mut self, ctx: &egui::Context) {
         const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
-        let Some(doc) = &self.document else {
+        let Some(doc) = &self.open.document else {
             return;
         };
-        let (watch, looked) = &mut self.linked;
+        let (watch, looked) = &mut self.open.linked;
         if self.job.is_some() || looked.is_some_and(|looked| looked.elapsed() < EVERY) {
             return;
         }
@@ -1797,7 +1712,7 @@ impl Desktop {
         if watch.changed(doc) {
             self.background.clear();
             self.shared_plots.lock().clear();
-            self.figures.forget_prepared();
+            self.open.figures.forget_prepared();
             self.table_session = self.table_session.wrapping_add(1);
             ctx.request_repaint();
         }
@@ -1806,19 +1721,22 @@ impl Desktop {
     /// Move other views' prepared tables and plots to the background, and
     /// drop this view's plot once it is out of date.
     fn keep_hidden_views_in_background(&mut self, display: ViewDisplay) {
-        let active_view = self.document.as_ref().map(|doc| doc.active_view());
+        let active_view = self.open.document.as_ref().map(|doc| doc.active_view());
         if display != ViewDisplay::Plot
             && self
+                .open
                 .plot_display
                 .is_stale(self.table_session, self.plot_generation)
         {
-            if self.plot_display.view() != active_view {
+            if self.open.plot_display.view() != active_view {
                 self.keep_plot_in_background();
             }
-            self.plot_display
+            self.open
+                .plot_display
                 .forget_stale(self.table_session, self.plot_generation);
         }
         if self
+            .open
             .prepared_table
             .as_ref()
             .is_some_and(|prepared| Some(prepared.version.view) != active_view)
@@ -1830,7 +1748,7 @@ impl Desktop {
     /// Forget the prepared table, as when the dataset changes.
     fn discard_table_display(&mut self) {
         self.hide_table_display();
-        self.prepared_table = None;
+        self.open.prepared_table = None;
         // The sources changed or the dataset closed, so nothing kept fits.
         self.background.clear();
         self.shared_plots.lock().clear();
@@ -1842,7 +1760,7 @@ impl Desktop {
     fn hide_table_display(&mut self) {
         // Dropping the raw grid cancels its in-flight viewport read and
         // releases its cache. It is quick to open again.
-        self.table = None;
+        self.open.table = None;
         if std::mem::take(&mut self.preparing_table) {
             if let Some(token) = self.query_job.take() {
                 token.cancel();
@@ -1857,6 +1775,7 @@ impl Desktop {
         let ready = self.prepared_for_current_view().is_some();
         let configured = ready
             || self
+                .open
                 .revision
                 .as_ref()
                 .is_some_and(|revision| revision.has_local_time())
@@ -1864,7 +1783,7 @@ impl Desktop {
                 .active_table_state()
                 .is_some_and(|state| state.settings != Default::default());
         if configured {
-            self.table = None;
+            self.open.table = None;
         }
         let ready = ready || (configured && self.restore_table_from_background());
         if configured && !ready {
@@ -1879,15 +1798,16 @@ impl Desktop {
         {
             ui.colored_label(ui.visuals().error_fg_color, error);
             if ui.button("Retry").clicked() {
-                self.prepared_table = None;
+                self.open.prepared_table = None;
             }
             return;
         }
-        let (Some(doc), Some(revision)) = (&self.document, &self.revision) else {
+        let (Some(doc), Some(revision)) = (&self.open.document, &self.open.revision) else {
             return;
         };
         let (table, session) = if configured {
             let Some(previous) = self
+                .open
                 .prepared_table
                 .as_mut()
                 .filter(|prepared| prepared.version.view == doc.active_view())
@@ -1899,10 +1819,10 @@ impl Desktop {
             }
             (previous.result.as_mut().ok(), previous.version.generation)
         } else {
-            if self.table.is_none() {
-                self.table = records::TableIndex::new(revision).ok().map(RawTable::new);
+            if self.open.table.is_none() {
+                self.open.table = records::TableIndex::new(revision).ok().map(RawTable::new);
             }
-            (self.table.as_mut(), self.table_session)
+            (self.open.table.as_mut(), self.table_session)
         };
         let Some(table) = table else {
             return;
@@ -1954,7 +1874,7 @@ impl Desktop {
                     0,
                     doc.workspace.clone(),
                     Arc::clone(revision),
-                    self.project_workspace.clone(),
+                    self.open.project_workspace.clone(),
                 ),
             );
             if let Some((row, column, action)) = clicked.action {
@@ -1975,7 +1895,7 @@ impl Desktop {
                 .cloned()
                 .unwrap_or_default();
             let view = if configured {
-                self.view_name.clone()
+                self.open.view_name.clone()
             } else {
                 String::new()
             };
@@ -1989,7 +1909,7 @@ impl Desktop {
                     column,
                     doc.workspace.clone(),
                     Arc::clone(revision),
-                    self.project_workspace.clone(),
+                    self.open.project_workspace.clone(),
                 ),
             ));
         }
@@ -2001,7 +1921,7 @@ impl Desktop {
                 ReadTarget {
                     workspace: &doc.workspace,
                     revision,
-                    project_workspace: &self.project_workspace,
+                    project_workspace: &self.open.project_workspace,
                 },
                 ctx,
             );
@@ -2011,7 +1931,7 @@ impl Desktop {
     fn sources_sidebar(&mut self, ui: &mut egui::Ui) {
         use SidebarTabColor::*;
         use SourcesSidebar::*;
-        let mut expanded = self.sources_sidebar;
+        let mut expanded = self.open.sources_sidebar;
         sidebar_sections(
             ui,
             "sources_sections",
@@ -2023,13 +1943,13 @@ impl Desktop {
                 (MapColumnValues, "Map column values", Amber),
             ],
             |ui, section| match section {
-                DeleteSources => self.source_table.delete_sidebar(ui),
+                DeleteSources => self.open.source_table.delete_sidebar(ui),
                 AddColumn => self.add_column_sidebar(ui),
                 MapColumnValues => self.map_column_sidebar(ui),
                 Summary => self.sources_summary(ui),
             },
         );
-        self.sources_sidebar = expanded;
+        self.open.sources_sidebar = expanded;
     }
 }
 
@@ -2171,14 +2091,14 @@ impl eframe::App for Desktop {
         let modal_open = self.dataset_dialog.is_some()
             || self.unsaved_prompt.is_some()
             || self.show_about
-            || self.attention.is_some()
+            || self.open.attention.is_some()
             || self.show_dataset_tools
             || self.show_table_export
             || self.views_export.is_some()
             || self.views_report.is_some()
-            || self.table_controls.dialog.is_some()
-            || self.figures.dialog.is_some()
-            || self.source_table.modal_open();
+            || self.open.table_controls.dialog.is_some()
+            || self.open.figures.dialog.is_some()
+            || self.open.source_table.modal_open();
         self.keyboard_shortcuts(ctx, modal_open);
         self.menu_bar(ctx, modal_open);
         match self.metadata_request.take() {
@@ -2230,22 +2150,22 @@ impl Desktop {
     /// Help → Help…: open the help pages as a tab, beside the views.
     fn open_help(&mut self) {
         self.help_open = true;
-        self.tab = Tab::Help;
+        self.open.tab = Tab::Help;
     }
 
     /// Close the Help tab. Returns whether a view should be shown in its
     /// place.
     fn close_help(&mut self) -> bool {
         self.help_open = false;
-        if self.tab != Tab::Help {
+        if self.open.tab != Tab::Help {
             return false;
         }
-        if self.document.is_some() {
+        if self.open.document.is_some() {
             return true;
         }
-        self.tab = if self.sources_open {
+        self.open.tab = if self.open.sources_open {
             Tab::Sources
-        } else if self.revision.is_some() || self.repaired_revision.is_some() {
+        } else if self.open.revision.is_some() || self.open.repaired_revision.is_some() {
             Tab::ScanReport
         } else {
             Tab::Empty
@@ -2330,19 +2250,22 @@ mod table_tests {
             }),
         })?;
         let mut app = Desktop {
-            document: Some(doc),
+            open: DatasetState {
+                document: Some(doc),
+                ..Default::default()
+            },
             ..Desktop::default()
         };
         app.activate_view();
-        app.view_displays.insert(view, ViewDisplay::Plot);
+        app.open.view_displays.insert(view, ViewDisplay::Plot);
 
         // Double-click starts renaming; Escape keeps the old name.
         app.apply_tab_action(TabAction::StartRename(view, "Simplified Table 1".into()));
-        assert!(matches!(app.renaming, Some((id, _, true)) if id == view));
+        assert!(matches!(app.open.renaming, Some((id, _, true)) if id == view));
         app.apply_tab_action(TabAction::CancelRename);
-        assert!(app.renaming.is_none());
+        assert!(app.open.renaming.is_none());
         app.apply_tab_action(TabAction::Rename(view, "Daily means".into()));
-        assert_eq!(app.view_name, "Daily means");
+        assert_eq!(app.open.view_name, "Daily means");
         assert_eq!(app.status, "Renamed the view “Daily means”.");
         // A name already open is refused.
         app.apply_tab_action(TabAction::Rename(view, "Main view".into()));
@@ -2350,10 +2273,10 @@ mod table_tests {
 
         // Duplicating opens and selects the copy, showing what the original did.
         assert!(app.apply_tab_action(TabAction::Duplicate(view)));
-        let doc = app.document.as_ref().unwrap();
+        let doc = app.open.document.as_ref().unwrap();
         let copy = doc.active_view();
         assert_ne!(copy, view);
-        assert_eq!(app.view_displays.get(&copy), Some(&ViewDisplay::Plot));
+        assert_eq!(app.open.view_displays.get(&copy), Some(&ViewDisplay::Plot));
         assert_eq!(doc.table_history(copy).unwrap().edits().len(), 1);
         assert_eq!(
             app.status,
@@ -2368,7 +2291,7 @@ mod table_tests {
             app.status,
             "Replaced the saved view “Daily means” in this dataset."
         );
-        let doc = app.document.as_ref().unwrap();
+        let doc = app.open.document.as_ref().unwrap();
         assert!(doc.saved_view_names().any(|name| name == "Daily means"));
         Ok(())
     }
@@ -2386,14 +2309,14 @@ mod table_tests {
         assert_eq!(Path::new(&app.schemas), demo.join("schemas.toml"));
         assert!(!app.schema_folder);
         for path in [
-            &app.project_path,
-            &app.document_path,
+            &app.open.project_path,
+            &app.open.document_path,
             &app.table_path,
             &app.proposal_path,
         ] {
             assert!(Path::new(path).is_absolute(), "{path}");
         }
-        assert!(app.project_path.ends_with("sensor-dataset.swb"));
+        assert!(app.open.project_path.ends_with("sensor-dataset.swb"));
     }
 
     #[test]
@@ -2434,7 +2357,7 @@ mod table_tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| app.plot_sidebar(ui));
         });
-        assert!(app.plot_controls.contains_key(&view));
+        assert!(app.open.plot_controls.contains_key(&view));
         assert_eq!(app.table_display(), ViewDisplay::Table);
     }
 
@@ -2442,10 +2365,10 @@ mod table_tests {
     fn help_opens_as_a_tab_that_stays_open_beside_the_views() {
         let mut app = Desktop::default();
         app.open_help();
-        assert!(app.help_open && app.tab == Tab::Help);
+        assert!(app.help_open && app.open.tab == Tab::Help);
         // Without a dataset, closing it goes back to the start.
         assert!(!app.close_help());
-        assert!(!app.help_open && app.tab == Tab::Empty);
+        assert!(!app.help_open && app.open.tab == Tab::Empty);
 
         // A demo button leaves the tab open behind the view it opens.
         use crate::demo;
@@ -2459,18 +2382,18 @@ mod table_tests {
             thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(app.demo_is_open(), "{}", app.status);
-        assert!(app.help_open && app.tab == Tab::Table && app.help_page == 3);
+        assert!(app.help_open && app.open.tab == Tab::Table && app.help_page == 3);
         app.open_help();
         assert_eq!(app.help_page, 3);
         // With a dataset, closing it shows the active view again.
         assert!(app.close_help());
         app.activate_view();
-        assert!(app.tab == Tab::Table && app.view_name == demo::HOURLY_VIEW);
+        assert!(app.open.tab == Tab::Table && app.open.view_name == demo::HOURLY_VIEW);
         // Closing it from another tab leaves that tab.
         app.open_help();
-        app.tab = Tab::Sources;
+        app.open.tab = Tab::Sources;
         assert!(!app.close_help());
-        assert!(app.tab == Tab::Sources);
+        assert!(app.open.tab == Tab::Sources);
     }
 
     #[test]
@@ -2479,7 +2402,7 @@ mod table_tests {
         let ctx = egui::Context::default();
         let mut app = Desktop::default();
         app.open_info();
-        assert!(!app.info_open, "Info needs an open dataset");
+        assert!(!app.open.info_open, "Info needs an open dataset");
         app.open_demo(&ctx, Some(demo::TABLE_VIEW.into()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while app.job.is_some() && std::time::Instant::now() < deadline {
@@ -2490,39 +2413,42 @@ mod table_tests {
         assert!(!app.has_unsaved_changes());
 
         app.open_info();
-        assert!(app.info_open && app.tab == Tab::Info && app.info_text.is_empty());
+        assert!(app.open.info_open && app.open.tab == Tab::Info && app.open.info_text.is_empty());
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| app.info_tab(ui));
         });
         // Typed text is only a draft until saved.
-        app.info_text = "  Demo logs from two sites.\nPM2.5 in µg/m³.\n\n".into();
-        assert_eq!(app.document.as_ref().unwrap().info(), "");
+        app.open.info_text = "  Demo logs from two sites.\nPM2.5 in µg/m³.\n\n".into();
+        assert_eq!(app.open.document.as_ref().unwrap().info(), "");
         app.save_info();
-        let doc = app.document.as_ref().unwrap();
+        let doc = app.open.document.as_ref().unwrap();
         assert_eq!(doc.info(), "Demo logs from two sites.\nPM2.5 in µg/m³.");
-        assert_eq!(app.info_text, doc.info());
+        assert_eq!(app.open.info_text, doc.info());
         assert_eq!(app.status, "Dataset info saved.");
         // The info is part of what a dataset save keeps.
         assert!(app.has_unsaved_changes());
-        let form = project::saved_form(doc, app.revision.as_ref().unwrap())?;
+        let form = project::saved_form(doc, app.open.revision.as_ref().unwrap())?;
         assert_eq!(form[0]["info"], doc.info());
 
         // Closing the tab drops a draft; opening it again starts from the
         // saved text.
-        app.info_text.push_str(" Draft");
+        app.open.info_text.push_str(" Draft");
         assert!(app.close_info());
         app.activate_view();
-        assert!(app.tab == Tab::Table && !app.info_open);
+        assert!(app.open.tab == Tab::Table && !app.open.info_open);
         app.open_info();
-        assert_eq!(app.info_text, "Demo logs from two sites.\nPM2.5 in µg/m³.");
+        assert_eq!(
+            app.open.info_text,
+            "Demo logs from two sites.\nPM2.5 in µg/m³."
+        );
         // Saving an empty text clears it.
-        app.info_text.clear();
+        app.open.info_text.clear();
         app.save_info();
-        assert_eq!(app.document.as_ref().unwrap().info(), "");
+        assert_eq!(app.open.document.as_ref().unwrap().info(), "");
         assert_eq!(app.status, "Dataset info cleared.");
         // Closing the dataset closes the tab.
         app.close_dataset();
-        assert!(!app.info_open && app.tab == Tab::Empty);
+        assert!(!app.open.info_open && app.open.tab == Tab::Empty);
         Ok(())
     }
 
@@ -2542,23 +2468,23 @@ mod table_tests {
         app.open_demo(&ctx, Some(demo::HOURLY_VIEW.into()));
         wait(&mut app);
         assert!(app.demo_is_open(), "{}", app.status);
-        assert_eq!(app.revision.as_ref().unwrap().sources.len(), 4);
-        assert!(app.tab == Tab::Table && app.view_name == demo::HOURLY_VIEW);
+        assert_eq!(app.open.revision.as_ref().unwrap().sources.len(), 4);
+        assert!(app.open.tab == Tab::Table && app.open.view_name == demo::HOURLY_VIEW);
         assert!(app.table_display() == ViewDisplay::Plot);
-        assert_eq!(app.project_path, "demo-dataset.swb");
+        assert_eq!(app.open.project_path, "demo-dataset.swb");
         // Another view opens beside it, at once; one already open is shown.
         let tabs = app.visible_views().len();
         app.open_demo(&ctx, Some(demo::LINE_VIEW.into()));
-        assert!(app.job.is_none() && app.view_name == demo::LINE_VIEW);
+        assert!(app.job.is_none() && app.open.view_name == demo::LINE_VIEW);
         app.open_demo(&ctx, Some(demo::HOURLY_VIEW.into()));
-        assert!(app.job.is_none() && app.view_name == demo::HOURLY_VIEW);
+        assert!(app.job.is_none() && app.open.view_name == demo::HOURLY_VIEW);
         assert_eq!(app.visible_views().len(), tabs + 1);
         // A view without a plot shows its table.
         app.open_demo(&ctx, Some(demo::TABLE_VIEW.into()));
         assert!(app.table_display() == ViewDisplay::Table);
         // A combined figure opens as a figure tab.
         app.open_demo(&ctx, Some(demo::GRID_FIGURE.into()));
-        let doc = app.document.as_ref().unwrap();
+        let doc = app.open.document.as_ref().unwrap();
         assert!(
             doc.figure_history(doc.active_view()).is_some(),
             "{}",
@@ -2622,16 +2548,16 @@ mod table_tests {
 
         scan(&mut app, "first", "site, room", Some("particles.csv"))?;
         assert!(!app.error, "{}", app.status);
-        let doc = app.document.as_mut().unwrap();
+        let doc = app.open.document.as_mut().unwrap();
         doc.add_view(ViewPane::Table)?;
         let views = doc.views();
         // The same file again: skipped unless asked to import it again.
         scan(&mut app, "second", "building, floor", Some("particles.csv"))?;
-        assert_eq!(imported_row_count(app.revision.as_ref().unwrap()), 1);
-        assert!(app.revision.as_ref().unwrap().issues[0]
+        assert_eq!(imported_row_count(app.open.revision.as_ref().unwrap()), 1);
+        assert!(app.open.revision.as_ref().unwrap().issues[0]
             .detail
             .contains("Already in the dataset"));
-        let report = &app.latest_scan.as_ref().unwrap().1;
+        let report = &app.open.latest_scan.as_ref().unwrap().1;
         assert!(report.sources.is_empty());
         assert!(report.issues[0].detail.contains("Already in the dataset"));
         assert!(
@@ -2642,17 +2568,17 @@ mod table_tests {
         app.import_again = true;
         scan(&mut app, "second", "building, floor", Some("particles.csv"))?;
         assert!(!app.error, "{}", app.status);
-        assert!(app.tab == Tab::Sources && app.sources_open);
-        assert_eq!(app.document.as_ref().unwrap().views(), views);
-        assert!(app.table.is_none());
-        assert_eq!(imported_row_count(app.revision.as_ref().unwrap()), 2);
-        let current = Arc::clone(app.revision.as_ref().unwrap());
+        assert!(app.open.tab == Tab::Sources && app.open.sources_open);
+        assert_eq!(app.open.document.as_ref().unwrap().views(), views);
+        assert!(app.open.table.is_none());
+        assert_eq!(imported_row_count(app.open.revision.as_ref().unwrap()), 2);
+        let current = Arc::clone(app.open.revision.as_ref().unwrap());
         assert_eq!(current.sources[0].tags["site"], "site-a");
         assert_eq!(current.sources[1].tags["building"], "site-a");
         scan(&mut app, "empty", "building, floor", None)?;
-        assert!(Arc::ptr_eq(app.revision.as_ref().unwrap(), &current));
-        assert!(app.table.is_none());
-        assert_eq!(imported_row_count(app.revision.as_ref().unwrap()), 2);
+        assert!(Arc::ptr_eq(app.open.revision.as_ref().unwrap(), &current));
+        assert!(app.open.table.is_none());
+        assert_eq!(imported_row_count(app.open.revision.as_ref().unwrap()), 2);
         Ok(())
     }
 
@@ -2679,32 +2605,34 @@ mod table_tests {
         let extracted = workspace.path().to_owned();
         let mut app = Desktop::default();
         app.open_document(document, revision, Some(workspace));
-        assert!(app.tab == Tab::Sources && app.sources_open);
+        assert!(app.open.tab == Tab::Sources && app.open.sources_open);
         assert!(app.visible_views().is_empty());
-        assert!(app.view_name.is_empty());
-        assert!(app.table.is_none());
+        assert!(app.open.view_name.is_empty());
+        assert!(app.open.table.is_none());
         for (name, expected) in [
             ("Measurements", Tab::Table),
             ("Saved coverage", Tab::Coverage),
         ] {
-            let id = app.document.as_mut().unwrap().load_view(name)?;
+            let id = app.open.document.as_mut().unwrap().load_view(name)?;
             app.activate_view();
-            assert!(app.tab == expected);
+            assert!(app.open.tab == expected);
             assert_eq!(app.visible_views().len(), 1);
-            assert_eq!(app.view_name, name);
-            app.document.as_mut().unwrap().close_view(id)?;
+            assert_eq!(app.open.view_name, name);
+            app.open.document.as_mut().unwrap().close_view(id)?;
             app.activate_view();
-            assert!(app.tab == Tab::Sources && app.visible_views().is_empty());
+            assert!(app.open.tab == Tab::Sources && app.visible_views().is_empty());
         }
-        let index = records::TableIndex::new(app.revision.as_ref().unwrap())?;
-        app.table = Some(RawTable::new(index));
-        let cancellation = Arc::clone(&app.table.as_ref().unwrap().cancellation);
+        let index = records::TableIndex::new(app.open.revision.as_ref().unwrap())?;
+        app.open.table = Some(RawTable::new(index));
+        let cancellation = Arc::clone(&app.open.table.as_ref().unwrap().cancellation);
 
         app.close_dataset();
 
         assert!(cancellation.requested());
-        assert!(app.document.is_none() && app.revision.is_none() && app.table.is_none());
-        assert!(app.tab == Tab::Empty && !app.sources_open);
+        assert!(
+            app.open.document.is_none() && app.open.revision.is_none() && app.open.table.is_none()
+        );
+        assert!(app.open.tab == Tab::Empty && !app.open.sources_open);
         assert!(!extracted.exists());
         assert!(cache.is_dir() && path.is_file());
         Ok(())
