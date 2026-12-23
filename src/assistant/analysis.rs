@@ -8,8 +8,8 @@
 //! chat assistant and its reply pasted back, and a plan is only opened as
 //! views when the user asks.
 use super::{
-    columns_section, connection::Attempt, dataset_section, mentioned_columns, reply_format,
-    PromptParts,
+    columns_section, connection::Attempt, dataset_section, links::AssistantLinks,
+    mentioned_columns, reply_format, PromptParts,
 };
 use crate::{
     model::{Document, Revision},
@@ -278,7 +278,12 @@ fn example() -> Result<String> {
 
 /// Instructions, the plan's format and what views can do, ready to give
 /// to an assistant with the dataset's context and the user's request.
-pub fn prompt_parts(doc: &Document, revision: &Revision, request: &str) -> Result<PromptParts> {
+pub fn prompt_parts(
+    doc: &Document,
+    revision: &Revision,
+    request: &str,
+    links: &AssistantLinks,
+) -> Result<PromptParts> {
     let format = serde_json::to_string(&plan_format())?;
     let fixed = format!(
         "You plan analyses in WBench, an app for sensor logfiles \
@@ -311,20 +316,30 @@ pub fn prompt_parts(doc: &Document, revision: &Revision, request: &str) -> Resul
     );
     Ok(PromptParts {
         fixed,
-        view: context(doc, revision, request)?,
+        view: context(doc, revision, request, links)?,
     })
 }
 
 /// The whole prompt, as copied for a chat assistant.
-pub fn prompt(doc: &Document, revision: &Revision, request: &str) -> Result<String> {
-    let parts = prompt_parts(doc, revision, request)?;
+pub fn prompt(
+    doc: &Document,
+    revision: &Revision,
+    request: &str,
+    links: &AssistantLinks,
+) -> Result<String> {
+    let parts = prompt_parts(doc, revision, request, links)?;
     Ok(parts.fixed + &parts.view)
 }
 
 /// What the dataset holds, for an assistant: its sources, the user's
 /// description of it, the columns of each layout, its views and the
 /// request.
-pub fn context(doc: &Document, revision: &Revision, request: &str) -> Result<String> {
+pub fn context(
+    doc: &Document,
+    revision: &Revision,
+    request: &str,
+    links: &AssistantLinks,
+) -> Result<String> {
     let mut text = String::new();
     dataset_section(&mut text, revision);
     if revision.has_local_time() {
@@ -366,6 +381,15 @@ pub fn context(doc: &Document, revision: &Revision, request: &str) -> Result<Str
         ));
         let mentioned = mentioned_columns(&fields, &TableHistory::default(), &asked);
         columns_section(&mut text, revision, &settings, &fields, &kinds, &mentioned);
+    }
+    if !links.is_empty() {
+        text.push_str(
+            &links.section(|names| mentioned_columns(names, &TableHistory::default(), &asked)),
+        );
+        text.push_str(
+            "\nTo use one, a view's request names the link and the columns to bring in, before \
+             what to do with them.\n",
+        );
     }
     text.push_str("\n# Views of the dataset\n\n");
     let views = dataset_views(doc);
@@ -584,6 +608,7 @@ pub fn make_views(
     plan: &Plan,
     dataset_view: impl Fn(&str) -> Option<TableHistory>,
     style: super::PromptStyle,
+    links: &AssistantLinks,
     cancelled: &dyn Fn() -> bool,
     mut made: impl FnMut(MadeView),
 ) -> Result<()> {
@@ -629,7 +654,7 @@ pub fn make_views(
         }
         let request = view.request.trim();
         let asked = super::connection::ask_for_steps(
-            connection, key, revision, &history, request, style, cancelled,
+            connection, key, revision, &history, request, style, links, cancelled,
         );
         let seconds = asked.as_ref().map_or(0.0, |attempt| attempt.seconds());
         let (history, summary, complete) = match asked {
@@ -809,10 +834,20 @@ mod tests {
     fn the_context_describes_the_dataset_its_columns_and_views() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let (mut doc, revision) = crate::demo::open(temp.path())?;
-        let text = context(&doc, &revision, "Give me an overview")?;
+        let text = context(
+            &doc,
+            &revision,
+            "Give me an overview",
+            &AssistantLinks::default(),
+        )?;
         assert!(text.contains("The user has not described the dataset."));
         doc.set_info("Loggers in two sites.\nOne room was empty in March.");
-        let text = context(&doc, &revision, "Give me an overview")?;
+        let text = context(
+            &doc,
+            &revision,
+            "Give me an overview",
+            &AssistantLinks::default(),
+        )?;
         for expected in [
             "# Dataset\n",
             "# About the dataset\n\nLoggers in two sites.\nOne room was empty in March.\n",
@@ -837,7 +872,12 @@ mod tests {
         )));
         let views = dataset_views(&doc);
         assert_eq!(views.len(), crate::demo::views()?.len());
-        let parts = prompt_parts(&doc, &revision, "Give me an overview")?;
+        let parts = prompt_parts(
+            &doc,
+            &revision,
+            "Give me an overview",
+            &AssistantLinks::default(),
+        )?;
         assert!(parts.fixed.contains("# Plan format (JSON Schema)"));
         assert!(!parts.fixed.contains("Loggers in two sites"));
         assert_eq!(parts.view, text);

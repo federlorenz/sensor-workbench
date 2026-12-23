@@ -29,6 +29,14 @@ When every step fits, **Apply** adds them after the view's current step, and sho
 
 When a step does not fit, or the reply cannot be read, **Copy problems** copies the reasons as a message asking the assistant to correct its steps. Paste it into the assistant, then paste its new reply.
 
+## Using other datasets of a project
+
+When the view's dataset is in an open project, the assistant can bring in columns from the datasets it is linked to: *mean weight by stove*, with the weights in one dataset and the stoves in another.
+
+- It uses only the links made on the project's screen, as they are. It does not make links or choose which columns to match. If two datasets have no link, make one first, under **Links**.
+- Under each such step, the app says what happens to a row that matches several. If the link leaves that open, the assistant may propose an answer, such as the latest or the mean. Applying the step is agreeing to it, so read it first.
+- After applying, **Link dataset** in the left sidebar says how many rows matched.
+
 ## Connecting a model
 
 **Settings → Assistant…** chooses the model:
@@ -73,6 +81,7 @@ The prompt describes the view, not your readings:
 - The number of sources, their schemas, the number of readings and their time range.
 - The table's columns, with their types and units, and the values of metadata columns such as site. Above 60 columns, only those your request or the view's steps mention are described, and the rest are listed by name.
 - The view's current steps.
+- In a project, the names of its links from this dataset, the columns they match, and the names and types of the other datasets' columns.
 - Instructions, the format of the steps with a description of each, a short guide to how steps work, examples and the help on calculated columns.
 
 No readings are included. Column names and metadata values can still say something about a study, so think about where you send them: a local model keeps them on your computer.
@@ -87,4 +96,8 @@ No readings are included. Column names and metadata values can still say somethi
 4. **Make views** makes each ticked view in turn: its info text, then the steps the model proposes for its request, checked and corrected as in the Assistant section, keeping the steps that fit. Each view opens behind the one you are looking at as soon as it is made, and when all are made the first is shown, with a list of what became of each. **Cancel** stops after the view being made. A view not made in full keeps its request in its **Assistant** section, to ask again or change.
 5. **Open views** instead opens each ticked view with only its info text, its request waiting in its **Assistant** section: a way to make the steps one view at a time, or with a chat assistant.
 
-A planned view can start from another view, taking its steps first: one of the dataset's views, such as one with columns joined from a file, or an earlier view of the plan, with the steps it was made with. Making views asks the model once for each view, so on a model on this computer without a graphics card it can take several minutes a view. The plan's prompt describes the dataset's info text, its sources and time range, the columns of the Full and Simplified Views, and its open and saved table views with their steps and info, never its readings.
+A planned view can start from another view, taking its steps first: one of the dataset's views, such as one with columns joined from a file, or an earlier view of the plan, with the steps it was made with. Making views asks the model once for each view, so on a model on this computer without a graphics card it can take several minutes a view.
+
+In a project, planned views can use its links too. Their steps are applied without showing them to you first, so where a link does not say what to do with a row that matches several, the assistant leaves that to you: the view shows a message instead of its table if there are such rows. Undo its steps, and link again under **Link dataset** with your choice. For views of the first dataset of a link, you can avoid that by choosing in the project's link before planning.
+
+The plan's prompt describes the dataset's info text, its sources and time range, the columns of the Full and Simplified Views, and its open and saved table views with their steps and info, and the links it can use in a project, never its readings.

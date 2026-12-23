@@ -20,6 +20,7 @@ use crate::{
     },
 };
 use anyhow::{bail, Context, Result};
+use links::AssistantLinks;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod analysis;
 pub mod connection;
 pub mod eval;
+pub mod links;
 pub mod plan_eval;
 
 /// What an assistant replies with: the steps to add to the view, in order,
@@ -121,6 +123,14 @@ pub fn prompt(revision: &Revision, history: &TableHistory, request: &str) -> Res
     prompt_in_style(revision, history, request, PromptStyle::default())
 }
 
+/// The reply format in `style`, with the step that uses the project's
+/// `links` if there are any.
+pub fn reply_format_with(style: PromptStyle, links: &AssistantLinks) -> serde_json::Value {
+    let mut format = reply_format();
+    links.add_to_format(&mut format);
+    in_style(format, style)
+}
+
 /// How much of the reply format a prompt explains, to compare what helps
 /// assistants.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,7 +170,10 @@ const STYLING_SECTIONS: [&str; 5] = ["style", "look", "legend", "visual", "canva
 
 /// The reply format as a prompt in `style` gives it.
 pub fn reply_format_in_style(style: PromptStyle) -> serde_json::Value {
-    let mut format = reply_format();
+    in_style(reply_format(), style)
+}
+
+fn in_style(mut format: serde_json::Value, style: PromptStyle) -> serde_json::Value {
     match style {
         PromptStyle::Full => {}
         PromptStyle::Bare => strip_descriptions(&mut format),
@@ -267,7 +280,24 @@ pub fn prompt_in_style(
     request: &str,
     style: PromptStyle,
 ) -> Result<String> {
-    let parts = prompt_parts(revision, history, request, style)?;
+    prompt_with(
+        revision,
+        history,
+        request,
+        style,
+        &AssistantLinks::default(),
+    )
+}
+
+/// [`prompt_in_style`], with the project's `links` to use.
+pub fn prompt_with(
+    revision: &Revision,
+    history: &TableHistory,
+    request: &str,
+    style: PromptStyle,
+    links: &AssistantLinks,
+) -> Result<String> {
+    let parts = prompt_parts(revision, history, request, style, links)?;
     Ok(parts.fixed + &parts.view)
 }
 
@@ -285,8 +315,9 @@ pub fn prompt_parts(
     history: &TableHistory,
     request: &str,
     style: PromptStyle,
+    links: &AssistantLinks,
 ) -> Result<PromptParts> {
-    let format = serde_json::to_string(&reply_format_in_style(style))?;
+    let format = serde_json::to_string(&reply_format_with(style, links))?;
     let guide = match style {
         PromptStyle::Bare => String::new(),
         _ => format!("# How steps work\n\n{GUIDE}\n"),
@@ -320,7 +351,7 @@ pub fn prompt_parts(
     );
     Ok(PromptParts {
         fixed,
-        view: context(revision, history, request)?,
+        view: context(revision, history, request, links)?,
     })
 }
 
@@ -415,11 +446,17 @@ fn examples() -> Result<String> {
 /// What the view holds, for an assistant: the dataset's sources and
 /// metadata, the table's columns with their types and units, the steps so
 /// far and the request.
-pub fn context(revision: &Revision, history: &TableHistory, request: &str) -> Result<String> {
+pub fn context(
+    revision: &Revision,
+    history: &TableHistory,
+    request: &str,
+    links: &AssistantLinks,
+) -> Result<String> {
     let settings = history.settings()?;
     let mut text = String::new();
     dataset_section(&mut text, revision);
     table_section(&mut text, revision, history, &settings, request)?;
+    text.push_str(&links.section(|names| mentioned_columns(names, history, request)));
     text.push_str("\n# Request\n\n");
     text.push_str(request.trim());
     text.push('\n');
@@ -488,12 +525,16 @@ fn table_section(
         text.push_str("None.\n");
     }
     for (index, step) in applied.iter().enumerate() {
-        text.push_str(&format!(
-            "{}. {}: {}\n",
-            index + 1,
-            step.label(),
-            serde_json::to_string(step)?
-        ));
+        let written = match step.link() {
+            // Its file is of no use to an assistant, which asks for links
+            // in another way.
+            Some(link) => {
+                let names: Vec<_> = link.columns.iter().map(|column| &column.name).collect();
+                format!("adds {}", serde_json::to_string(&names)?)
+            }
+            None => serde_json::to_string(step)?,
+        };
+        text.push_str(&format!("{}. {}: {written}\n", index + 1, step.label()));
     }
     Ok(())
 }
@@ -591,6 +632,12 @@ pub(crate) fn mentioned_columns(
 /// assistants often add. Every step that cannot be read is reported, with
 /// its position, so that a model can correct them.
 pub fn parse_reply(text: &str) -> Result<Reply> {
+    parse_reply_with(text, &AssistantLinks::default())
+}
+
+/// [`parse_reply`], for a view that could use `links`: a step that uses one
+/// becomes an ordinary link step.
+pub fn parse_reply_with(text: &str, links: &AssistantLinks) -> Result<Reply> {
     let start = text
         .find(['{', '['])
         .context("The reply has no JSON: expected {\"steps\": [...]}")?;
@@ -620,9 +667,17 @@ pub fn parse_reply(text: &str) -> Result<Reply> {
     let mut parsed = Vec::new();
     let mut problems = Vec::new();
     for (index, step) in steps.iter().enumerate() {
-        match serde_json::from_value::<TableEdit>(step.clone()) {
+        let read = links.step(step).unwrap_or_else(|| {
+            let step = serde_json::from_value::<TableEdit>(step.clone())?;
+            // A reply does not name a file of the user's to read.
+            if step.link().is_some() {
+                bail!("other datasets are linked with a use_link step");
+            }
+            Ok(step)
+        });
+        match read {
             Ok(step) => parsed.push(step),
-            Err(error) => problems.push(format!("Step {}: {error}", index + 1)),
+            Err(error) => problems.push(format!("Step {}: {error:#}", index + 1)),
         }
     }
     if !problems.is_empty() {

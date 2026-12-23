@@ -5,12 +5,15 @@ use crate::{
     assistant::{
         self,
         connection::{ask_for_steps, correction, Attempt, Connection},
+        links::{several_in_words, AssistantLinks},
         Checked, PromptStyle, Reply, StepStatus,
     },
     model::Revision,
+    projects::ProjectLink,
     table_view::{TableEdit, TableHistory},
 };
 use eframe::egui;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
@@ -42,6 +45,15 @@ pub(super) struct ModelAccess<'a> {
     pub style: PromptStyle,
     /// Whether a local model the app serves is ready.
     pub local: &'a super::super::local_models_panel::LocalStatus,
+}
+
+/// The view's workspace, and the project's links that it could use.
+type Offered<'a> = (&'a Path, &'a [(String, PathBuf, ProjectLink)]);
+
+/// Those links as an assistant can use them. The user sees its steps before
+/// applying them, so it may propose what to do with several matches.
+fn links_in((workspace, offers): Offered<'_>) -> AssistantLinks {
+    AssistantLinks::read(workspace, offers, true)
 }
 
 struct Asking {
@@ -107,6 +119,7 @@ impl AssistantForm {
         history: &TableHistory,
         revision: &Arc<Revision>,
         access: &ModelAccess,
+        offered: Offered<'_>,
     ) {
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -115,10 +128,12 @@ impl AssistantForm {
             (access.connection.clone(), access.key.clone(), access.style);
         let (revision, history, request) =
             (Arc::clone(revision), history.clone(), self.request.clone());
+        let (workspace, offers) = (offered.0.to_owned(), offered.1.to_vec());
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = (|| {
-                let prompt = assistant::prompt_in_style(&revision, &history, &request, style)?;
+                let links = links_in((&workspace, &offers));
+                let prompt = assistant::prompt_with(&revision, &history, &request, style, &links)?;
                 let attempt = ask_for_steps(
                     &connection,
                     key.as_deref(),
@@ -126,6 +141,7 @@ impl AssistantForm {
                     &history,
                     &request,
                     style,
+                    &links,
                     &|| stop.load(Ordering::Relaxed),
                 )?;
                 Ok((attempt, prompt.len()))
@@ -165,8 +181,14 @@ impl AssistantForm {
             )),
             Ok((attempt, prompt_length)) => {
                 self.reply = attempt.text().to_owned();
-                self.parsed =
-                    Some(assistant::parse_reply(&self.reply).map_err(|error| format!("{error:#}")));
+                let unread = attempt
+                    .rounds
+                    .last()
+                    .and_then(|round| round.problems.clone());
+                self.parsed = Some(match &attempt.reply {
+                    Some((reply, _)) => Ok(reply.clone()),
+                    None => Err(unread.unwrap_or_default()),
+                });
                 self.checked = None;
                 let rounds = attempt.rounds.len();
                 let mut note = format!(
@@ -194,6 +216,7 @@ impl AssistantForm {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -201,6 +224,7 @@ impl AssistantForm {
         history: &TableHistory,
         revision: &Arc<Revision>,
         access: Option<ModelAccess>,
+        offered: Offered<'_>,
         idle: bool,
     ) -> Option<Outcome> {
         use super::super::local_models_panel::LocalStatus;
@@ -277,7 +301,13 @@ impl AssistantForm {
                 .clicked()
             {
                 outcome = Some(
-                    match assistant::prompt_in_style(revision, history, &self.request, style) {
+                    match assistant::prompt_with(
+                        revision,
+                        history,
+                        &self.request,
+                        style,
+                        &links_in(offered),
+                    ) {
                         Ok(prompt) => {
                             let message = format!(
                                 "Copied a prompt of {} characters. Paste it into an assistant, \
@@ -296,12 +326,18 @@ impl AssistantForm {
                 .on_hover_text("Show what is sent: the prompt, with this view's context")
                 .clicked()
             {
-                self.shown_prompt =
-                    assistant::prompt_in_style(revision, history, &self.request, style).ok();
+                self.shown_prompt = assistant::prompt_with(
+                    revision,
+                    history,
+                    &self.request,
+                    style,
+                    &links_in(offered),
+                )
+                .ok();
             }
         });
         if let (true, Some(access)) = (start, &access) {
-            self.start_asking(ui.ctx(), view, history, revision, access);
+            self.start_asking(ui.ctx(), view, history, revision, access, offered);
         }
         if access.is_none() {
             ui.weak("Settings → Assistant… connects a model to ask from here.");
@@ -340,8 +376,10 @@ impl AssistantForm {
                 )
                 .clicked()
         {
-            self.parsed =
-                Some(assistant::parse_reply(&self.reply).map_err(|error| format!("{error:#}")));
+            self.parsed = Some(
+                assistant::parse_reply_with(&self.reply, &links_in(offered))
+                    .map_err(|error| format!("{error:#}")),
+            );
             self.checked = None;
         }
         match &self.parsed {
@@ -378,6 +416,9 @@ impl AssistantForm {
                         }
                         StepStatus::NotChecked => ui.weak(format!("– {text}")),
                     };
+                    if let Some(several) = reply.steps.get(index).and_then(several_in_words) {
+                        ui.weak(several);
+                    }
                 }
                 if let Some(problems) = checked.problems() {
                     ui.colored_label(ui.visuals().error_fg_color, &problems);
@@ -432,7 +473,8 @@ impl AssistantForm {
             .show(ctx, |ui| {
                 ui.weak(format!(
                     "{} characters, about {} tokens. The view's columns, metadata values and \
-                     steps are sent, never its readings.",
+                     steps are sent, with the columns of datasets its project links, never \
+                     readings.",
                     prompt.chars().count(),
                     prompt.len() / 4
                 ));

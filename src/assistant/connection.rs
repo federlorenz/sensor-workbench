@@ -3,7 +3,8 @@
 //! others), or Anthropic's API. A reply whose steps cannot be read or do not
 //! fit is sent back with the problems, for the model to correct.
 use super::{
-    check, parse_reply, prompt_parts, reply_format_in_style, steps_for, Checked, PromptStyle, Reply,
+    check, links::AssistantLinks, parse_reply_with, prompt_parts, reply_format_with, steps_for,
+    Checked, PromptStyle, Reply,
 };
 use crate::{model::Revision, table_view::TableHistory};
 use anyhow::{bail, ensure, Context, Result};
@@ -342,7 +343,9 @@ impl<T> Attempt<T> {
 
 /// Ask the model for steps for `request` in the view, sending back replies
 /// that cannot be read or do not fit, up to the connection's number of
-/// corrections. `cancelled` is checked between rounds.
+/// corrections. The steps may use the project's `links`. `cancelled` is
+/// checked between rounds.
+#[allow(clippy::too_many_arguments)]
 pub fn ask_for_steps(
     connection: &Connection,
     key: Option<&str>,
@@ -350,10 +353,11 @@ pub fn ask_for_steps(
     history: &TableHistory,
     request: &str,
     style: PromptStyle,
+    links: &AssistantLinks,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Attempt> {
-    let parts = prompt_parts(revision, history, request, style)?;
-    let format = reply_format_in_style(style);
+    let parts = prompt_parts(revision, history, request, style, links)?;
+    let format = reply_format_with(style, links);
     let messages = vec![
         Message {
             role: Role::System,
@@ -369,7 +373,7 @@ pub fn ask_for_steps(
         key,
         messages,
         &format,
-        |text| match parse_reply(text) {
+        |text| match parse_reply_with(text, links) {
             Err(error) => (Some(format!("{error:#}")), None),
             Ok(reply) => {
                 let checked = check(history, revision, &steps_for(history, &reply));
