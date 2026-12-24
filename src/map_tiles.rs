@@ -173,7 +173,7 @@ pub fn fetch(
     let plan = plan(area, width, source)?;
     let agent = ureq::Agent::config_builder()
         .user_agent(format!(
-            "SWBench/{} (+https://github.com/federlorenz/sensor-workbench)",
+            "SWBench/{} (+https://github.com/federlorenz/swbench)",
             env!("CARGO_PKG_VERSION")
         ))
         .timeout_global(Some(Duration::from_secs(30)))

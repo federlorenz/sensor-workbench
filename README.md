@@ -8,7 +8,7 @@ Point it at a folder of logfiles from your loggers, or sign in to your ODK serve
 
 ![SWBench showing hourly mean PM2.5 at two sites](docs/screenshot.png)
 
-[![CI](https://github.com/federlorenz/sensor-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/federlorenz/sensor-workbench/actions/workflows/ci.yml)
+[![CI](https://github.com/federlorenz/swbench/actions/workflows/ci.yml/badge.svg)](https://github.com/federlorenz/swbench/actions/workflows/ci.yml)
 
 ## Features
 
@@ -45,7 +45,7 @@ Point it at a folder of logfiles from your loggers, or sign in to your ODK serve
 
 ## Download
 
-Installers for Windows, macOS and Linux are on the [Releases page](https://github.com/federlorenz/sensor-workbench/releases/latest).
+Installers for Windows, macOS and Linux are on the [Releases page](https://github.com/federlorenz/swbench/releases/latest).
 
 | System | File | Notes |
 |---|---|---|
@@ -106,8 +106,8 @@ For other loggers, write a schema: a short TOML file naming the timestamp column
 You need [Rust](https://rustup.rs) (stable, 1.88 or newer) and a C compiler. On Linux, you also need a desktop with X11 or Wayland and OpenGL, and ALSA's development files for sound: `libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora.
 
 ```bash
-git clone https://github.com/federlorenz/sensor-workbench
-cd sensor-workbench
+git clone https://github.com/federlorenz/swbench
+cd swbench
 cargo run --release --locked
 ```
 

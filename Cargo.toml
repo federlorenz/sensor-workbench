@@ -13,7 +13,7 @@ rust-version = "1.88"
 description = "Tables, plots and figures from folders of sensor logfiles"
 authors = ["federlorenz"]
 license = "MIT"
-repository = "https://github.com/federlorenz/sensor-workbench"
+repository = "https://github.com/federlorenz/swbench"
 
 # The library's `desktop` module is the app's windows, for this app and for
 # others built on the library. Without the feature the library builds

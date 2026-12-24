@@ -6,7 +6,7 @@ rust-version = "1.88"
 description = "Sensor logs and ODK forms, in tables, plots and figures"
 authors = ["federlorenz"]
 license = "MIT"
-repository = "https://github.com/federlorenz/sensor-workbench"
+repository = "https://github.com/federlorenz/swbench"
 
 [[bin]]
 name = "swbench"
