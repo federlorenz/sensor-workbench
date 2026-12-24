@@ -1024,8 +1024,15 @@ demo's views or how plots are drawn, draw them again with
    datetimes are compared as instants; if either table is aggregated, as
    shown. A row that matches several stops the step, unless it takes the
    first or last by a column (which stops too if the matches tie, equally
-   near ones included), or summarises each column over them. With `once`,
-   two rows that match the same row of the other dataset stop it too. Rows with no
+   near ones included), the smallest of a formula, or summarises each column over them. With `once`,
+   two rows that match the same row of the other dataset stop it too. A
+   formula, `condition`, may take the place of the pairs or stand beside
+   them. It is an expression as for calculated columns, without whole-column
+   statistics, whose columns are `this.name` and `other.name`, or
+   `this.col('name')`; nearest is then of the rows it leaves. Its parts that
+   read one row are worked out once per row, with dates on that row's source
+   clock, and `==` between a part of each at its top level is looked up. The
+   rest is tried on each remaining pair, up to 500,000,000. Rows with no
    match get blanks, also in a count. The step keeps this rule and the
    file's place, relative to the dataset's own folder where they share one;
    saving elsewhere updates it. The other dataset is read as last saved, up

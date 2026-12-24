@@ -164,6 +164,9 @@ impl AssistantLinks {
                         pair.column
                     )
                 })
+                .chain(link.rule.condition.as_ref().map(|condition| {
+                    format!("this formula is true, `this` being this table's row: `{condition}`")
+                }))
                 .collect();
             text.push_str(&format!(
                 "\nLink \"{}\": a row of {} matches where {}. {}\n",
@@ -180,6 +183,8 @@ impl AssistantLinks {
                         format!("Of several matches, the one with the lowest `{by}` is taken."),
                     Several::Last { by } =>
                         format!("Of several matches, the one with the highest `{by}` is taken."),
+                    Several::Smallest { of } =>
+                        format!("Of several matches, the one with the smallest `{of}` is taken."),
                     Several::Stop if self.proposes_several =>
                         "What to do with a row that matches several is open: if some can, give \
                          \"several\", which the user will be asked to agree to; without it the \
@@ -278,6 +283,13 @@ impl AssistantLinks {
                 if let Several::First { by } | Several::Last { by } = &several {
                     kind_of(by)?;
                 }
+                if let Several::Smallest { of } = &several {
+                    let names = crate::query::link_formula::names(of)?;
+                    names
+                        .other
+                        .iter()
+                        .try_for_each(|name| kind_of(name).map(|_| ()))?;
+                }
                 several
             }
             (said, None) => said.clone(),
@@ -313,12 +325,8 @@ impl AssistantLinks {
         Ok(TableEdit::ColumnValues {
             edit: ColumnEdit::Link {
                 link: Box::new(DatasetLink {
-                    dataset: link.dataset.clone(),
-                    view: link.rule.view.clone(),
-                    pairs: link.rule.pairs.clone(),
-                    columns,
                     several,
-                    once: link.rule.once,
+                    ..link.rule.with_columns(link.dataset.clone(), columns)
                 }),
             },
         })
@@ -341,6 +349,9 @@ pub fn several_in_words(step: &TableEdit) -> Option<String> {
         }
         Several::Last { by } => {
             format!("Of several matches, it takes the one with the highest {by}.")
+        }
+        Several::Smallest { of } => {
+            format!("Of several matches, it takes the one with the smallest {of}.")
         }
         Several::Summarise => {
             let columns: Vec<_> = link

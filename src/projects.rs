@@ -7,7 +7,7 @@
 //! and kept in the file. A step is written as it is made, so there is
 //! nothing to save.
 use crate::{
-    linked::{self, LinkPair, LinkRule, Several},
+    linked::{self, DatasetLink, LinkColumn, LinkPair, LinkRule, Several},
     model::Revision,
     project,
     project_versions::UsedDataset,
@@ -157,7 +157,12 @@ pub struct ProjectLink {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
     /// Each pair's `column` is one of `from`, and `other` one of `to`.
+    #[serde(default)]
     pub pairs: Vec<LinkPair>,
+    /// A formula to match by as well, in which `this` is a row of `from`
+    /// and `other` one of `to`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
     #[serde(default)]
     pub several: Several,
     /// Whether each row of `to` may match only one row of `from`.
@@ -187,7 +192,25 @@ impl ProjectLink {
                     within: pair.within,
                 })
                 .collect(),
+            condition: self
+                .condition
+                .as_deref()
+                .map(crate::query::link_formula::swapped),
             several: Several::Stop,
+            once: self.once,
+        }
+    }
+
+    /// The link of a view that uses this rule to bring `columns` in from the
+    /// file `dataset`.
+    pub fn with_columns(&self, dataset: String, columns: Vec<LinkColumn>) -> DatasetLink {
+        DatasetLink {
+            dataset,
+            view: self.view.clone(),
+            pairs: self.pairs.clone(),
+            condition: self.condition.clone(),
+            columns,
+            several: self.several.clone(),
             once: self.once,
         }
     }
@@ -198,6 +221,7 @@ impl ProjectLink {
             .pairs
             .iter()
             .map(|pair| format!("{} {} {}", pair.other, pair.rule.label(), pair.column))
+            .chain(self.condition.clone())
             .collect();
         pairs.join(" and ")
     }
@@ -318,7 +342,7 @@ impl Contents {
                 ensure!(!name.trim().is_empty(), "Enter a name for the link");
                 self.position(&link.from)?;
                 self.position(&link.to)?;
-                linked::check_rule(&link.pairs, &link.several)?;
+                linked::check_rule(&link.pairs, link.condition.as_deref(), &link.several)?;
                 let at = was
                     .as_deref()
                     .map(|was| self.link_position(was))
@@ -994,6 +1018,7 @@ mod tests {
                 rule: LinkRule::AtOrBefore,
                 within: Some(5.0),
             }],
+            condition: None,
             several: Several::Last { by: "since".into() },
             once: false,
         }

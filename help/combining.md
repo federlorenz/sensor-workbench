@@ -43,7 +43,25 @@ The other dataset's value can **equal** the row's, be **at or before** it, **at 
 
 Columns can be tidied first with **Calculate column values**: `date(Datetime)` for the day, or `number(extract(hhid, '[0-9]+'))` for IDs written differently. For the other dataset, save a view with such a column and choose it under **Its table**.
 
-Text matches exactly, apart from spaces around it; a number matches text that reads as the same number (`07` and `7`). A blank matches nothing. Datetimes match as moments in time, whatever time zone each dataset shows. After an aggregation, on either side, they match as the tables show them.
+### Matching by a formula
+
+**Add formula** adds a rule that pairs of columns cannot say. It is written as in **Calculate column values**, with `this.` before a column of the row being matched and `other.` before one of the linked dataset. The **Insert this.…** and **Insert other.…** menus write them for you; a name with spaces or signs is written `other.col('visit time')`.
+
+- Another way of writing IDs: `number(extract(this.hhid, '[0-9]+')) == number(extract(other.hhid, '[0-9]+'))`
+- The same day, or a few hours apart: `date(this.start) == date(other.visit) | abs(this.start - other.visit) < hours(3)`
+- A visit up to 30 minutes after the monitor started, or before it: `other.visit <= this.start + minutes(30)`
+
+`&` is and, `|` is or, `~` is not; put brackets round an "or" that stands beside an "and". The pairs above it must hold as well. A row for which the formula is blank does not match.
+
+- Dates and hours are read on each dataset's own clock, so two sites' local days match. Datetimes themselves are compared as moments in time.
+- Text in a formula matches exactly, with its spaces and capitals: use `trim` and `lower` where they vary.
+- In a large dataset, match something as equal too, such as the household, by a pair of columns or by `==` with one dataset on each side. The formula is then tried only within each household. Without that, WBench stops after 500 million pairs of rows and says so.
+
+A formula is true or false for two rows, so it cannot say "nearest". For that, use a pair that **is nearest to**, which picks among the rows the formula leaves, or **Take the smallest of** below.
+
+### How values compare
+
+Text in a pair matches exactly, apart from spaces around it; a number matches text that reads as the same number (`07` and `7`). A blank matches nothing. Datetimes match as moments in time, whatever time zone each dataset shows. After an aggregation, on either side, they match as the tables show them.
 
 ### When a row matches several
 
@@ -51,6 +69,7 @@ A link expects one match for each row, and never picks one silently. Under **If 
 
 - **Don't link; tell me**: the link does not apply, and says which rows have several. Often the answer is another column to match by.
 - **Take the first by** or **Take the last by** a column you choose, such as the visit's date. If that column is blank or the same in the matches, the link stops rather than guess.
+- **Take the smallest of** a formula over the two rows, such as `abs(this.start - other.visit)` for the nearest in time, or `-other.score` for the highest score. If it is blank or the same for the best matches, the link stops. **Matched rows** then shows its value, largest first.
 - **Summarise them**: each column becomes a count, mean, median, minimum, maximum, sum or list of the matches' values.
 
 Rows without a match stay, with blanks. The section shows how many there are.

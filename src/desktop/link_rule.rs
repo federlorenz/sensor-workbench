@@ -1,12 +1,12 @@
 //! The form for how two datasets match: the columns compared, and what to
 //! do when a row matches several. A view's **Link dataset** and a project's
 //! links share it.
-use super::table_controls::column_picker;
+use super::table_controls::{column_picker, column_reference};
 use crate::{
     dataset::{FieldKind, Value},
     linked::{LinkCounts, LinkPair, LinkRule, Linkable, Several},
     projects::ProjectLink,
-    query::display_view_value,
+    query::{display_view_value, link_formula::LinkFormula},
     records::ReadCancellation,
     table_view::{heading, TimeUnit},
 };
@@ -40,11 +40,25 @@ pub(super) struct RuleForm {
     /// The view saved in the other dataset; empty for its whole table.
     pub(super) view: String,
     pairs: Vec<PairForm>,
+    /// The formula to match by too, once asked for.
+    condition: Option<FormulaForm>,
     several: SeveralForm,
     /// The column that decides which match is first or last.
     by: String,
+    /// The formula whose smallest value decides.
+    smallest: FormulaForm,
     /// Whether each of the other dataset's rows may match only one row.
     pub(super) once: bool,
+}
+
+/// A formula over a row of each side, as typed.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct FormulaForm {
+    text: String,
+    /// Where the cursor was, to insert columns at.
+    #[serde(skip)]
+    cursor: Option<usize>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -77,17 +91,25 @@ enum SeveralForm {
     Stop,
     First,
     Last,
+    Smallest,
     Summarise,
 }
 
 impl SeveralForm {
-    const ALL: [Self; 4] = [Self::Stop, Self::First, Self::Last, Self::Summarise];
+    const ALL: [Self; 5] = [
+        Self::Stop,
+        Self::First,
+        Self::Last,
+        Self::Smallest,
+        Self::Summarise,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Stop => "Don't link; tell me",
             Self::First => "Take the first by",
             Self::Last => "Take the last by",
+            Self::Smallest => "Take the smallest of",
             Self::Summarise => "Summarise them",
         }
     }
@@ -193,13 +215,20 @@ impl RuleForm {
             Several::Stop => (SeveralForm::Stop, ""),
             Several::First { by } => (SeveralForm::First, by.as_str()),
             Several::Last { by } => (SeveralForm::Last, by.as_str()),
+            Several::Smallest { .. } => (SeveralForm::Smallest, ""),
             Several::Summarise => (SeveralForm::Summarise, ""),
+        };
+        let smallest = match &link.several {
+            Several::Smallest { of } => FormulaForm::of(of),
+            _ => FormulaForm::default(),
         };
         Self {
             view: link.view.clone().unwrap_or_default(),
             pairs,
+            condition: link.condition.as_deref().map(FormulaForm::of),
             several,
             by: by.to_owned(),
+            smallest,
             once: link.once,
         }
     }
@@ -222,7 +251,12 @@ impl RuleForm {
 
     /// Whether every choice is made.
     pub(super) fn is_ready(&self) -> bool {
-        !self.pairs.is_empty()
+        (!self.pairs.is_empty() || self.condition.is_some())
+            && self
+                .condition
+                .as_ref()
+                .is_none_or(|formula| !formula.is_empty())
+            && (self.several != SeveralForm::Smallest || !self.smallest.is_empty())
             && self
                 .pairs
                 .iter()
@@ -269,14 +303,14 @@ impl RuleForm {
                 pair.column.clear();
             }
         }
-        if self.pairs.is_empty() {
+        if self.pairs.is_empty() && self.condition.is_none() {
             self.pairs.push(PairForm::default());
         }
 
         ui.separator();
         ui.strong("Match rows where");
         let mut removed = None;
-        let several_pairs = self.pairs.len() > 1;
+        let removable = self.pairs.len() > 1 || self.condition.is_some();
         for (index, pair) in self.pairs.iter_mut().enumerate() {
             let body = |ui: &mut egui::Ui| {
                 if index > 0 {
@@ -327,7 +361,7 @@ impl RuleForm {
                         }
                     });
                 }
-                if several_pairs && ui.small_button("Remove").clicked() {
+                if removable && ui.small_button("Remove").clicked() {
                     removed = Some(index);
                 }
             };
@@ -342,9 +376,48 @@ impl RuleForm {
         if let Some(index) = removed {
             self.pairs.remove(index);
         }
-        if ui.button("Add columns to match").clicked() {
-            self.pairs.push(PairForm::default());
+        let mut without = false;
+        if let Some(formula) = &mut self.condition {
+            if !self.pairs.is_empty() {
+                ui.weak("and");
+            }
+            ui.label("this formula is true");
+            ui.weak(format!(
+                "Write this. for {}, and other. for {}.",
+                sides.here, sides.there
+            ));
+            ui.push_id("link_condition", |ui| {
+                formula.show(
+                    ui,
+                    "date(this.start) == date(other.visit)",
+                    (columns, &other.columns),
+                    |formula, this, other| LinkFormula::condition(formula, this, other).map(|_| ()),
+                );
+                without = ui.small_button("Remove").clicked();
+            });
         }
+        if without {
+            self.condition = None;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Add columns to match").clicked() {
+                self.pairs.push(PairForm::default());
+            }
+            if self.condition.is_none()
+                && ui
+                    .button("Add formula")
+                    .on_hover_text(
+                        "Match by a formula over the two rows, for rules that pairs of columns \
+                         cannot say",
+                    )
+                    .clicked()
+            {
+                self.condition = Some(FormulaForm::default());
+                // An untouched pair would only be in the way.
+                self.pairs
+                    .retain(|pair| !(pair.other.is_empty() && pair.column.is_empty()));
+            }
+        });
 
         ui.separator();
         ui.strong("If a row matches several");
@@ -361,6 +434,16 @@ impl RuleForm {
             }
             let names = other.columns.iter().map(|(name, _)| name);
             column_picker(ui, "link_by", &mut self.by, names);
+        }
+        if self.several == SeveralForm::Smallest {
+            ui.push_id("link_smallest", |ui| {
+                self.smallest.show(
+                    ui,
+                    "abs(this.start - other.visit)",
+                    (columns, &other.columns),
+                    |formula, this, other| LinkFormula::measure(formula, this, other).map(|_| ()),
+                );
+            });
         }
         ui.checkbox(&mut self.once, "Use each of its rows only once")
             .on_hover_text(
@@ -398,6 +481,11 @@ impl RuleForm {
             .collect()
     }
 
+    pub(super) fn condition(&self) -> Option<String> {
+        let formula = self.condition.as_ref()?;
+        Some(formula.text.trim().to_owned())
+    }
+
     pub(super) fn several(&self) -> Several {
         match self.several {
             SeveralForm::Stop => Several::Stop,
@@ -407,7 +495,95 @@ impl RuleForm {
             SeveralForm::Last => Several::Last {
                 by: self.by.clone(),
             },
+            SeveralForm::Smallest => Several::Smallest {
+                of: self.smallest.text.trim().to_owned(),
+            },
             SeveralForm::Summarise => Several::Summarise,
+        }
+    }
+}
+
+type Columns<'a> = &'a [(String, FieldKind)];
+
+impl FormulaForm {
+    fn of(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            cursor: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+
+    /// The formula, what is wrong with it if anything, and menus of the two
+    /// sides' columns to insert.
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        hint: &str,
+        (here, there): (Columns<'_>, Columns<'_>),
+        check: impl Fn(
+            &str,
+            &dyn Fn(&str) -> Result<FieldKind>,
+            &dyn Fn(&str) -> Result<FieldKind>,
+        ) -> Result<()>,
+    ) {
+        let width = ui.available_width().min(560.0);
+        let editor = egui::TextEdit::multiline(&mut self.text)
+            .desired_rows(3)
+            .desired_width(width)
+            .code_editor()
+            .hint_text(hint)
+            .show(ui);
+        if let Some(range) = editor.cursor_range {
+            self.cursor = Some(range.primary.ccursor.index);
+        }
+        if !self.is_empty() {
+            let kind = |columns: Columns<'_>, of: &str, name: &str| {
+                kind_of(columns, name).with_context(|| format!("{of} has no column {name:?}"))
+            };
+            let checked = check(
+                self.text.trim(),
+                &|name| kind(here, "The table matched", name),
+                &|name| kind(there, "The linked dataset", name),
+            );
+            match checked {
+                Ok(()) => ui.weak("✔ Valid"),
+                Err(error) => ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}")),
+            };
+        }
+        let mut inserted = None;
+        ui.horizontal_wrapped(|ui| {
+            for (side, columns, about) in [
+                ("this", here, "A column of the row being matched"),
+                ("other", there, "A column of the linked dataset"),
+            ] {
+                egui::ComboBox::from_id_salt(side)
+                    .selected_text(format!("Insert {side}.…"))
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        let search = super::column_search(ui, side);
+                        for (name, _) in columns {
+                            if super::column_matches(&search, name, heading(name))
+                                && ui.selectable_label(false, heading(name)).clicked()
+                            {
+                                inserted = Some(format!("{side}.{}", column_reference(name)));
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(about);
+            }
+        });
+        if let Some(name) = inserted {
+            let chars = self.text.chars().count();
+            let at = self.cursor.unwrap_or(chars).min(chars);
+            let byte = self.text.char_indices().nth(at);
+            self.text
+                .insert_str(byte.map_or(self.text.len(), |(byte, _)| byte), &name);
+            self.cursor = Some(at + name.chars().count());
         }
     }
 }
@@ -470,7 +646,9 @@ pub(super) fn counted(counts: &LinkCounts, of: Option<&str>) -> String {
 /// Some of the matches, side by side.
 fn show_pairs(ui: &mut egui::Ui, counts: &LinkCounts) {
     let apart = counts.pairs.iter().any(|pair| pair.apart.is_some());
-    let title = if apart {
+    let title = if counts.measure.is_some() {
+        "Matched rows, largest difference first"
+    } else if apart {
         "Matched rows, furthest apart first"
     } else {
         "Matched rows"
@@ -488,14 +666,14 @@ fn show_pairs(ui: &mut egui::Ui, counts: &LinkCounts) {
                         .striped(true)
                         .spacing([14.0, 4.0])
                         .show(ui, |ui| {
-                            for (here, _) in &counts.columns {
+                            for here in &counts.here {
                                 ui.strong(heading(here));
                             }
-                            for (_, there) in &counts.columns {
+                            for there in &counts.there {
                                 ui.strong(format!("{}: {}", counts.source, heading(there)));
                             }
                             if apart {
-                                ui.strong("Apart");
+                                ui.strong(counts.measure.as_deref().unwrap_or("Apart"));
                             }
                             ui.end_row();
                             for pair in counts.pairs.iter() {
@@ -503,7 +681,11 @@ fn show_pairs(ui: &mut egui::Ui, counts: &LinkCounts) {
                                     ui.label(display_view_value(value.clone()));
                                 }
                                 if let Some(apart) = &pair.apart {
-                                    ui.label(apart_in_words(apart));
+                                    ui.label(if counts.measure.is_some() {
+                                        display_view_value(apart.clone())
+                                    } else {
+                                        apart_in_words(apart)
+                                    });
                                 }
                                 ui.end_row();
                             }
@@ -598,6 +780,7 @@ mod tests {
                 pair("time", LinkRule::Nearest, Some(3.0 * 86_400_000.0)),
                 pair("dose", LinkRule::AtOrAfter, Some(0.5)),
             ],
+            condition: None,
             several: Several::Last { by: "when".into() },
             once: true,
         };

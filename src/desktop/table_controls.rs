@@ -29,6 +29,7 @@ mod column_edits;
 mod join_form;
 mod link_form;
 mod match_form;
+pub(super) use column_edits::column_reference;
 use column_edits::TableContext;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

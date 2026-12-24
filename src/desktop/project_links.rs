@@ -146,6 +146,7 @@ fn described(link: &ProjectLink) -> String {
         Several::Stop => String::new(),
         Several::First { by } => format!("; of several, the first by {by}"),
         Several::Last { by } => format!("; of several, the last by {by}"),
+        Several::Smallest { of } => format!("; of several, the one with the smallest {of}"),
         Several::Summarise => "; several are summarised".into(),
     };
     let to = match &link.view {
@@ -170,14 +171,7 @@ fn start_check(project: &Project, link: ProjectLink) -> Check {
     };
     let rule = link.clone();
     Task::start(link, move || {
-        let mut counts = linked::rule_matches(
-            &from,
-            &to,
-            rule.view.as_deref(),
-            &rule.pairs,
-            &rule.several,
-            rule.once,
-        )?;
+        let mut counts = linked::rule_matches(&from, &to, &rule)?;
         counts.source.clone_from(&rule.to);
         Ok(counts)
     })
@@ -347,6 +341,7 @@ impl LinkEditor {
                     to: self.to.clone(),
                     view: self.rule.view(),
                     pairs,
+                    condition: self.rule.condition(),
                     several: self.rule.several(),
                     once: self.rule.once,
                 }));

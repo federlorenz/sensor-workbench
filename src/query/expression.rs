@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r#"^(?:[a-zA-Z_][a-zA-Z_0-9]*|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|'(?:[^'\\]|\\['\\])*'|"(?:[^"\\]|\\["\\])*"|\*\*|==|!=|<=|>=|[+*/%<>&|~(),-])"#,
+    r#"^(?:(?:this|other)\.|[a-zA-Z_][a-zA-Z_0-9]*|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|'(?:[^'\\]|\\['\\])*'|"(?:[^"\\]|\\["\\])*"|\*\*|==|!=|<=|>=|[+*/%<>&|~(),-])"#,
 ).unwrap()
 });
 
@@ -86,7 +86,7 @@ impl Function {
         })
     }
 
-    fn name(&self) -> &'static str {
+    pub(super) fn name(&self) -> &'static str {
         match self {
             Self::Date => "date",
             Self::Part(Part::Year) => "year",
@@ -107,7 +107,7 @@ impl Function {
     }
 
     /// Whether it reads a clock, so its result depends on the time zone.
-    fn reads_clock(&self) -> bool {
+    pub(super) fn reads_clock(&self) -> bool {
         matches!(self, Self::Date | Self::Part(_) | Self::Text)
     }
 
@@ -241,20 +241,23 @@ impl Expression {
         input: &str,
         resolve: impl Fn(&str) -> Result<(usize, FieldKind)>,
     ) -> Result<Self> {
-        let mut tokens = Vec::new();
-        let mut tail = input.trim_start();
-        while !tail.is_empty() {
-            let token = TOKEN
-                .find(tail)
-                .context("Unsupported token in column expression")?
-                .as_str();
-            tokens.push(token);
-            ensure!(
-                tokens.len() <= 256,
-                "Column expressions support at most 256 tokens"
-            );
-            tail = tail[token.len()..].trim_start();
-        }
+        let tokens = tokens(input)?;
+        ensure!(
+            !tokens.iter().any(|token| is_side(token)),
+            "this. and other. name a column's dataset only in a link's formula; write the \
+             column's name alone"
+        );
+        Self::parse_link(input, resolve)
+    }
+
+    /// An expression whose columns are named `this.column` and
+    /// `other.column`, with either as `this.col('column')`. `resolve` gets
+    /// the name after `this.` or `other.`.
+    pub fn parse_link(
+        input: &str,
+        resolve: impl Fn(&str) -> Result<(usize, FieldKind)>,
+    ) -> Result<Self> {
+        let tokens = tokens(input)?;
         let mut parser = Parser {
             tokens: tokens.into_iter().peekable(),
             resolve,
@@ -269,6 +272,97 @@ impl Expression {
             expr,
             reductions: parser.reductions,
         })
+    }
+}
+
+fn tokens(input: &str) -> Result<Vec<&str>> {
+    let mut tokens = Vec::new();
+    let mut tail = input.trim_start();
+    while !tail.is_empty() {
+        let token = TOKEN
+            .find(tail)
+            .context("Unsupported token in column expression")?
+            .as_str();
+        tokens.push(token);
+        ensure!(
+            tokens.len() <= 256,
+            "Column expressions support at most 256 tokens"
+        );
+        tail = tail[token.len()..].trim_start();
+    }
+    Ok(tokens)
+}
+
+fn is_side(token: &str) -> bool {
+    matches!(token, "this." | "other.")
+}
+
+/// The column named by the tokens after `this.` or `other.`.
+fn sided_name<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> Result<String> {
+    const USAGE: &str = "this. and other. need a column's name after them: this.site, or \
+                         this.col('PM2.5') for a name with spaces or signs";
+    let name = tokens.next().context(USAGE)?;
+    ensure!(
+        !is_side(name) && name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_'),
+        USAGE
+    );
+    if name != "col" {
+        return Ok(name.to_owned());
+    }
+    ensure!(tokens.next() == Some("("), USAGE);
+    let quoted = tokens.next().context(USAGE)?;
+    ensure!(
+        quoted.starts_with(['\'', '"']) && tokens.next() == Some(")"),
+        USAGE
+    );
+    unquote(quoted)
+}
+
+/// The columns a link's formula names, in order, each once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FormulaNames {
+    pub(crate) this: Vec<String>,
+    pub(crate) other: Vec<String>,
+}
+
+impl FormulaNames {
+    pub(super) fn of(formula: &str) -> Result<Self> {
+        ensure!(!formula.trim().is_empty(), "Enter the formula");
+        let mut names = Self::default();
+        let mut tokens = tokens(formula)?.into_iter();
+        while let Some(token) = tokens.next() {
+            let of = match token {
+                "this." => &mut names.this,
+                "other." => &mut names.other,
+                _ => continue,
+            };
+            let name = sided_name(&mut tokens)?;
+            if !of.contains(&name) {
+                of.push(name);
+            }
+        }
+        Ok(names)
+    }
+}
+
+/// `formula` with `this.` for `other.` and the other way round. What cannot
+/// be read stays as it is.
+pub(super) fn with_sides_swapped(formula: &str) -> String {
+    let mut swapped = String::new();
+    let mut tail = formula;
+    loop {
+        let start = tail.len() - tail.trim_start().len();
+        swapped.push_str(&tail[..start]);
+        tail = &tail[start..];
+        let Some(token) = TOKEN.find(tail) else {
+            return swapped + tail;
+        };
+        swapped.push_str(match token.as_str() {
+            "this." => "other.",
+            "other." => "this.",
+            token => token,
+        });
+        tail = &tail[token.end()..];
     }
 }
 
@@ -301,6 +395,11 @@ impl<F: Fn(&str) -> Result<(usize, FieldKind)>> Parser<'_, F> {
             "true" | "True" => Expr::Literal(Value::Bool(true)),
             "false" | "False" => Expr::Literal(Value::Bool(false)),
             text if text.starts_with(['\'', '"']) => Expr::Literal(Value::Text(unquote(text)?)),
+            side if is_side(side) => {
+                let name = sided_name(&mut self.tokens)?;
+                let (index, kind) = (self.resolve)(&format!("{side}{name}"))?;
+                Expr::Field(index, kind)
+            }
             name if self.tokens.peek() == Some(&"(") => self.call(name)?,
             number if number.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.') => {
                 let number = number.parse::<f64>()?;
