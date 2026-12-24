@@ -1457,6 +1457,7 @@ impl Dataset {
                     Selection::All => {
                         copy_shard(&self.document.workspace, shard, workspace.path(), &selected)?;
                     }
+                    Selection::Repeated { .. } => unreachable!("only links repeat rows"),
                     Selection::Rows(offsets) => {
                         let frame =
                             records::read_shard(&self.document.workspace, shard, None, None)?;

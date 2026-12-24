@@ -98,15 +98,12 @@ pub(super) fn project(
     kinds: &[FieldKind],
 ) -> Result<Option<Vec<Column>>> {
     let len = range.len();
-    let offsets = match selection {
-        Selection::Rows(rows) => Some(IdxCa::from_iter_values(
+    let offsets = selection.offsets(range.clone()).map(|rows| {
+        IdxCa::from_iter_values(
             "".into(),
-            rows[range.clone()]
-                .iter()
-                .map(|&row| row - start as IdxSize),
-        )),
-        _ => None,
-    };
+            rows.into_iter().map(|row| row - start as IdxSize),
+        )
+    });
     let select = |column: &Column| -> Result<Column> {
         Ok(match &offsets {
             Some(offsets) => column.take(offsets)?,

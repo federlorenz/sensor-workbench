@@ -72,7 +72,11 @@ A link expects one match for each row, and never picks one silently. Under **If 
 - **Take the smallest of** a formula over the two rows, such as `abs(this.start - other.visit)` for the nearest in time, or `-other.score` for the highest score. If it is blank or the same for the best matches, the link stops. **Matched rows** then shows its value, largest first.
 - **Summarise them**: each column becomes a count, mean, median, minimum, maximum, sum or list of the matches' values.
 
+- **Repeat the row for each**: the row is there once for each match, the copies next to each other, such as a household once for each of its stoves. The app says how much longer that makes the table, such as *2 match several and are repeated: 4 rows become 6*.
+
 Rows without a match stay, with blanks. The section shows how many there are.
+
+Take care after repeating rows. Counts, means and plots take a repeated row once for each match, so a household with two stoves weighs twice in a mean over households. Columns that compare a reading with the previous one see the copies too. Do such steps before the link: they keep what they worked out then.
 
 ### When several rows match the same one
 
@@ -80,7 +84,7 @@ This is often right: every reading of a household takes its one stove type. Wher
 
 ### When the other dataset changes
 
-The link keeps your rule, not a copy of the data, and always shows the other dataset as it was last saved. When you save or refresh it, tables and plots that link to it are made again. If a row now matches several, or two rows match one that is to be used only once, the link stops and tells you.
+The link keeps your rule, not a copy of the data, and always shows the other dataset as it was last saved. When you save or refresh it, tables and plots that link to it are made again. If a row now matches several, or two rows match one that is to be used only once, the link stops and tells you. If you chose to repeat rows, the table grows instead, and the section shows by how much.
 
 The other dataset is found from this one's folder, so keep the two together when you move or send them. Without it, the view cannot be shown until you put the file back, or undo the link.
 

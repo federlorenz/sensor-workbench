@@ -1024,7 +1024,11 @@ demo's views or how plots are drawn, draw them again with
    datetimes are compared as instants; if either table is aggregated, as
    shown. A row that matches several stops the step, unless it takes the
    first or last by a column (which stops too if the matches tie, equally
-   near ones included), the smallest of a formula, or summarises each column over them. With `once`,
+   near ones included), the smallest of a formula, or summarises each column
+   over them. Or it is repeated for each match, next to each other and in the
+   other dataset's order: later steps, plots and exports take every copy,
+   while what earlier steps worked out is kept. That makes at most 20,000,000
+   rows, or 5,000,000 after an aggregation, and stops beyond. With `once`,
    two rows that match the same row of the other dataset stop it too. A
    formula, `condition`, may take the place of the pairs or stand beside
    them. It is an expression as for calculated columns, without whole-column

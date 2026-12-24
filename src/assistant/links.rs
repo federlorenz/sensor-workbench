@@ -185,6 +185,10 @@ impl AssistantLinks {
                         format!("Of several matches, the one with the highest `{by}` is taken."),
                     Several::Smallest { of } =>
                         format!("Of several matches, the one with the smallest `{of}` is taken."),
+                    Several::Repeat =>
+                        "A row that matches several is repeated for each, so the table gets \
+                         longer."
+                            .to_owned(),
                     Several::Stop if self.proposes_several =>
                         "What to do with a row that matches several is open: if some can, give \
                          \"several\", which the user will be asked to agree to; without it the \
@@ -352,6 +356,9 @@ pub fn several_in_words(step: &TableEdit) -> Option<String> {
         }
         Several::Smallest { of } => {
             format!("Of several matches, it takes the one with the smallest {of}.")
+        }
+        Several::Repeat => {
+            "It repeats a row that matches several, once for each: the table gets longer.".into()
         }
         Several::Summarise => {
             let columns: Vec<_> = link
