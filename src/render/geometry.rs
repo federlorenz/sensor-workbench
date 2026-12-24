@@ -739,7 +739,7 @@ fn bars(plot: &PreparedPlot, components: &PlotComponents, panels: &[Panel]) -> R
         }
         let key = |index: usize| {
             let (sum, count) = totals[index];
-            (count > 0).then(|| sum / count as f64)
+            (count > 0).then_some(sum / count as f64)
         };
         let mut order: Vec<usize> = (0..category_names.len()).collect();
         order.sort_by(|&a, &b| match (key(a), key(b)) {
