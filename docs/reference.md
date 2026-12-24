@@ -1,4 +1,4 @@
-# WBench reference
+# SWBench reference
 
 The full description of every feature, file format and option, for looking things up.
 For an overview, see the [README](../README.md); for guides, the app's **Help** (also in [`help/`](../help)).
@@ -21,10 +21,10 @@ or make one (see [Packaging](#packaging)).
 
 The app suggests the user's own folders, whatever folder it was started
 from: scans and imports cache their readings in `cache` in the app's data
-folder (`%LOCALAPPDATA%\WBench` on Windows,
-`~/Library/Application Support/WBench` on macOS,
-`$XDG_DATA_HOME/wbench` or `~/.local/share/wbench` on
-Linux; `WBENCH_DATA` overrides it), datasets, views, tables and
+folder (`%LOCALAPPDATA%\SWBench` on Windows,
+`~/Library/Application Support/SWBench` on macOS,
+`$XDG_DATA_HOME/swbench` or `~/.local/share/swbench` on
+Linux; `SWBENCH_DATA` overrides it), datasets, views, tables and
 schema drafts are saved in `Documents` (the home folder without one), and
 **Scan folder** starts at the demo's logfiles and schemas, unpacked into
 the demo's folder when first scanned.
@@ -183,10 +183,10 @@ demo's views or how plots are drawn, draw them again with
    so one very large plot cannot push out every other tab. Sizes are
    estimated from rows, points and cached pages, so the cap is approximate.
    The window shows what is kept now. The choice is saved in `settings.toml`
-   in the user's configuration folder (`~/.config/wbench` on
-   Linux, `~/Library/Application Support/WBench` on macOS,
-   `%APPDATA%\WBench` on Windows, or the file named by
-   `WBENCH_SETTINGS`). The right sidebar shows the
+   in the user's configuration folder (`~/.config/swbench` on
+   Linux, `~/Library/Application Support/SWBench` on macOS,
+   `%APPDATA%\SWBench` on Windows, or the file named by
+   `SWBENCH_SETTINGS`). The right sidebar shows the
    **General** and **Grouping** (What is plotted), **Axes**, **Reference
    lines** and **Legend** (Axes and legend), and **Visual**, **Canvas**,
    **Components**, **Panel** and **Style** (Look) sections, in **Table** mode
@@ -490,7 +490,7 @@ demo's views or how plots are drawn, draw them again with
      whose tiles number at most 36 (OpenStreetMap) or 64 (custom) and
      stops at the first that draws the area at least as wide as the
      plotting box is drawn; downloads them one at a time, on the click
-     only, with a `WBench/<version>` User-Agent and a 30-second
+     only, with a `SWBench/<version>` User-Agent and a 30-second
      limit (cancellable between tiles); stitches them (256- or 512-pixel
      tiles), crops to the area, and places the result as a Web Mercator
      image with the source's credit, in the draft, to Apply. Nothing is
@@ -1875,7 +1875,7 @@ Signing:
   Trusted Signing's.
 - Linux packages are not signed.
 
-`identifier` (`org.sensorworkbench.app`) is the app's identity to macOS
+`identifier` (`org.swbench.app`) is the app's identity to macOS
 (its bundle identifier, which signing and notarization use) and Linux;
 changing it after a release makes the system treat it as a different app,
 so choose it before the first release: a reversed domain you control.
@@ -1989,7 +1989,7 @@ field name. Preparation and page timings start after the dataset opens.
 ## Dataset methods in Rust
 
 The `sensor-workbench` package at the repository's root is the library
-(`sensor_workbench`) that the app, in `wbench/`, is built on. The library's `desktop` module is the app's windows, behind the
+(`sensor_workbench`) that the app, in `swbench/`, is built on. The library's `desktop` module is the app's windows, behind the
 `desktop` feature, which is on by default; `desktop::launch()` opens them.
 Without the feature (`default-features = false`) the library has no GUI
 dependencies: datasets, imports, queries and plot rendering only.
@@ -2001,10 +2001,10 @@ dependencies: datasets, imports, queries and plot rendering only.
 (`icon_png`), the About dialog's `tagline`, the `welcome` line shown when
 nothing is open, and an optional `extension`. The identity names the app
 everywhere it shows, and the per-user folders and environment variables:
-for the slug `wbench`, settings in `~/.config/wbench` (the name in
+for the slug `swbench`, settings in `~/.config/swbench` (the name in
 `%APPDATA%` on Windows and in `~/Library/Application Support` on macOS),
-data in `~/.local/share/wbench`, and the variables `WBENCH_DATA` and
-`WBENCH_SETTINGS`. An app that `replaces` others starts with a copy of
+data in `~/.local/share/swbench`, and the variables `SWBENCH_DATA` and
+`SWBENCH_SETTINGS`. An app that `replaces` others starts with a copy of
 their settings, and uses the local models and media they kept where they
 are. The file formats are the same for every app,
 so each opens the others' datasets, views and steps.

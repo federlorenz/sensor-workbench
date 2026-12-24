@@ -34,7 +34,7 @@ fn window_icon(png_bytes: &[u8]) -> Option<egui::IconData> {
     })
 }
 
-/// Open WBench.
+/// Open SWBench.
 pub fn launch() -> eframe::Result {
     launch_app(App::sensor_workbench())
 }

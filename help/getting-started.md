@@ -1,6 +1,6 @@
 # Getting started
 
-WBench is for field data: sensor logfiles, CSV and Excel files, and ODK forms. This page follows folders of sensor logfiles: CSV and Excel files from loggers, and SUMs export zips. It checks each file against a **schema** that says what its columns are, imports the readings once into a fast local cache (a single CSV or Excel file can also be imported without a schema), and keeps everything you do with them (metadata edits, tables, plots and figures) in one dataset file that opens on any computer.
+SWBench is for field data: sensor logfiles, CSV and Excel files, and ODK forms. This page follows folders of sensor logfiles: CSV and Excel files from loggers, and SUMs export zips. It checks each file against a **schema** that says what its columns are, imports the readings once into a fast local cache (a single CSV or Excel file can also be imported without a schema), and keeps everything you do with them (metadata edits, tables, plots and figures) in one dataset file that opens on any computer.
 
 ## How the app is laid out
 

@@ -2009,7 +2009,7 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     info: String,
     /// What apps built on the library keep with the dataset, by app slug,
-    /// such as where WBench downloaded it from.
+    /// such as where SWBench downloaded it from.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     apps: BTreeMap<String, serde_json::Value>,
 }

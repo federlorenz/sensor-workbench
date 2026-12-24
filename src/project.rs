@@ -332,7 +332,7 @@ fn files_db(path: &Path, write: bool) -> Result<Connection> {
     let application: u32 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
     ensure!(
         application == APPLICATION_ID,
-        "This file is not a WBench dataset"
+        "This file is not an SWBench dataset"
     );
     if write {
         db.execute_batch(FILE_TABLES)?;
@@ -478,11 +478,11 @@ fn read(path: &Path) -> Result<(Connection, (String, String), Document, Revision
     let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
         application == APPLICATION_ID,
-        "This file is not a WBench dataset"
+        "This file is not an SWBench dataset"
     );
     ensure!(
         (FORMAT_VERSION..=UNTIMED_FORMAT_VERSION).contains(&version),
-        "This dataset was saved by a newer version of WBench (dataset format \
+        "This dataset was saved by a newer version of SWBench (dataset format \
          {version}); this version reads formats up to {UNTIMED_FORMAT_VERSION}. Update the app \
          to open it."
     );

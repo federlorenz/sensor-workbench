@@ -471,7 +471,7 @@ fn agent() -> ureq::Agent {
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .user_agent(concat!(
-            "wbench/",
+            "swbench/",
             env!("CARGO_PKG_VERSION"),
             " (+https://github.com/federlorenz/sensor-workbench)"
         ))

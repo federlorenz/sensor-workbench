@@ -153,7 +153,7 @@ impl Desktop {
             });
             if dialog.new {
                 ui.weak(format!(
-                    "A folder for the project; a new one is made if it does not exist. WBench \
+                    "A folder for the project; a new one is made if it does not exist. SWBench \
                      keeps a {} file in it.",
                     projects::FILE
                 ));

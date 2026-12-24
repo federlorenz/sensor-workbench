@@ -1,9 +1,9 @@
-# WBench is the app, in `wbench/`. This package, at the root, is the library it
+# SWBench is the app, in `swbench/`. This package, at the root, is the library it
 # is built on, still under the name of the app it began as: datasets, tables,
-# plots, figures and the desktop windows. `cargo run --release` runs WBench.
+# plots, figures and the desktop windows. `cargo run --release` runs SWBench.
 [workspace]
-members = ["wbench"]
-default-members = [".", "wbench"]
+members = ["swbench"]
+default-members = [".", "swbench"]
 
 [package]
 name = "sensor-workbench"

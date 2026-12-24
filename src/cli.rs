@@ -380,7 +380,7 @@ pub fn run(args: &[String]) -> Result<()> {
             print!("{}", ingest::propose(Path::new(sample), timestamp, Vec::new(), None, ',')?);
             Ok(())
         }
-        _ => bail!("Usage: wbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | export-views DATASET.swb VIEWS.json | import-views DATASET VIEWS.json OUTPUT.swb | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER [--prompt full|bare|compact] | eval-score SET.toml FOLDER|--answers [REPORT.md] | models [download ID|all | remove ID | serve ID] | eval-run SET.toml FOLDER (--local ID | --model NAME (--url URL | --anthropic)) [--key-variable VAR] [--prompt STYLE] [--corrections N] [--timeout SECONDS] [--no-constrain] [--again] | eval-plan-prompts SET.toml FOLDER | eval-plan-run SET.toml FOLDER (model options as eval-run) [--make] | eval-plan-score SET.toml FOLDER [REPORT.md]]"),
+        _ => bail!("Usage: swbench [scan ROOT SCHEMA_PATH CACHE DOCUMENT [--verify-contents] | save-dataset DOCUMENT DATASET.swb | export DOCUMENT RAW_RECORDS.csv | apply-steps DATASET STEPS.json TABLE.csv|parquet | export-views DATASET.swb VIEWS.json | import-views DATASET VIEWS.json OUTPUT.swb | verify-dataset DATASET.swb | summary DATASET | render DATASET VIEW OUTPUT.png|svg [--dpi N] | render-all DATASET FOLDER [--svg] [--dpi N] | propose SAMPLE TIMESTAMP_HEADER | eval-prompts SET.toml FOLDER [--prompt full|bare|compact] | eval-score SET.toml FOLDER|--answers [REPORT.md] | models [download ID|all | remove ID | serve ID] | eval-run SET.toml FOLDER (--local ID | --model NAME (--url URL | --anthropic)) [--key-variable VAR] [--prompt STYLE] [--corrections N] [--timeout SECONDS] [--no-constrain] [--again] | eval-plan-prompts SET.toml FOLDER | eval-plan-run SET.toml FOLDER (model options as eval-run) [--make] | eval-plan-score SET.toml FOLDER [REPORT.md]]"),
     }
 }
 
@@ -391,7 +391,7 @@ fn local_models_command(arguments: &[String]) -> Result<()> {
     let store = Store::default_store().context("There is no folder for the app's data")?;
     let pick = |id: &str| {
         local_models::model(id)
-            .with_context(|| format!("No local model {id}; `wbench models` lists them"))
+            .with_context(|| format!("No local model {id}; `swbench models` lists them"))
     };
     let cancel = AtomicBool::new(false);
     let mut show = |progress: Progress| {
@@ -462,7 +462,7 @@ fn local_models_command(arguments: &[String]) -> Result<()> {
             let model = pick(id)?;
             eprintln!("Starting {} …", model.name);
             let mut server = Server::start(&store, model, &cancel).with_context(|| {
-                format!("Download it first: wbench models download {}", model.id)
+                format!("Download it first: swbench models download {}", model.id)
             })?;
             println!(
                 "Serving {} at http://127.0.0.1:{}/v1 as model {}. Press Ctrl+C to stop.",
@@ -473,7 +473,7 @@ fn local_models_command(arguments: &[String]) -> Result<()> {
             }
             bail!("The server stopped:\n{}", server.log_tail())
         }
-        _ => bail!("Use: wbench models [download ID|all | remove ID | serve ID]"),
+        _ => bail!("Use: swbench models [download ID|all | remove ID | serve ID]"),
     }
 }
 
@@ -516,7 +516,7 @@ impl ModelOptions {
                 "--local" => {
                     let id = value()?;
                     options.local = Some(crate::local_models::model(id).with_context(|| {
-                        format!("No local model {id}; `wbench models` lists them")
+                        format!("No local model {id}; `swbench models` lists them")
                     })?);
                 }
                 "--no-constrain" => connection.constrain = false,
@@ -566,7 +566,7 @@ impl ModelOptions {
                     &std::sync::atomic::AtomicBool::new(false),
                 )
                 .with_context(|| {
-                    format!("Download it first: wbench models download {}", model.id)
+                    format!("Download it first: swbench models download {}", model.id)
                 })?;
                 connection = server.connection(&connection);
                 Some(server)
