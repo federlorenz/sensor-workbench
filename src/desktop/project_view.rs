@@ -1092,6 +1092,7 @@ mod tests {
                 rule: Default::default(),
                 within: None,
             }],
+            condition: None,
             several: Default::default(),
             once: false,
         };

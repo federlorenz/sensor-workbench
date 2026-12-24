@@ -674,6 +674,7 @@ fn a_model_can_use_a_projects_links() -> anyhow::Result<()> {
             rule: LinkRule::Equal,
             within: None,
         }],
+        condition: None,
         several: Several::Summarise,
         once: false,
     };

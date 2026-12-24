@@ -123,7 +123,7 @@ pub(super) struct TableContext<'a> {
 
 /// How an expression names a column: bare when it is a plain name the
 /// parser reads as a column, else `col('…')`.
-fn column_reference(name: &str) -> String {
+pub(in crate::desktop) fn column_reference(name: &str) -> String {
     let plain = name
         .chars()
         .next()

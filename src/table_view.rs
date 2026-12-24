@@ -371,8 +371,12 @@ impl ColumnEdit {
             | Self::Match { target, .. } => target,
             // A join changes no column of the view: it reads its key.
             Self::Join { key, .. } => key,
-            // Nor does a link: it reads the columns it matches by.
-            Self::Link { link } => link.pairs.first().map_or("", |pair| &pair.column),
+            // Nor does a link: it reads the columns it matches by, or those
+            // its formula names.
+            Self::Link { link } => match (link.pairs.first(), link.columns.first()) {
+                (Some(pair), _) => &pair.column,
+                (None, column) => column.map_or("", |column| &column.name),
+            },
         }
     }
 

@@ -455,9 +455,9 @@ impl Plan {
                 ColumnEdit::Link { link } => {
                     link.check()?;
                     let inputs = link
-                        .pairs
+                        .inputs()
                         .iter()
-                        .map(|pair| resolve(&pair.column))
+                        .map(|name| resolve(name))
                         .collect::<Result<Vec<_>>>()?;
                     let mut targets = Vec::new();
                     for column in &link.columns {
@@ -786,7 +786,8 @@ impl AggregateEdits {
                 } => {
                     let kinds: Vec<_> = inputs.iter().map(|&(_, kind)| kind).collect();
                     let times = Times::Shown(settings.time_basis);
-                    let mut matcher = Matcher::new(workspace, &link, &kinds, times)?;
+                    let mut matcher =
+                        Matcher::new(workspace, &link, &kinds, times, settings.time_basis)?;
                     let mut found = Vec::with_capacity(output.len());
                     let mut values = Vec::new();
                     for row in &output {
@@ -1291,13 +1292,23 @@ impl Transform {
 /// the evaluation, and conditions compare datetimes as shown. The
 /// `timestamp_utc` column is always shown and compared in UTC.
 #[derive(Clone, Copy)]
-pub(super) struct Clock {
+pub(crate) struct Clock {
     zone: crate::model::SourceTimeZone,
     /// The slot of `timestamp_utc`, if the evaluation reads it.
     utc_slot: Option<usize>,
 }
 
 impl Clock {
+    /// The clock of `zone`, for rows whose `utc_slot` holds a
+    /// `timestamp_utc`.
+    pub(crate) fn new(zone: crate::model::SourceTimeZone, utc_slot: Option<usize>) -> Self {
+        Self { zone, utc_slot }
+    }
+
+    pub(crate) fn zone(&self) -> crate::model::SourceTimeZone {
+        self.zone
+    }
+
     /// A datetime written on this clock, as an instant. A clock time the
     /// source skipped or repeated names no single instant, so it is missing.
     /// (`timestamp_utc` is reserved, so nothing writes to it.)
@@ -2054,7 +2065,8 @@ impl EditedTable {
                 } => {
                     let begin = Instant::now();
                     let kinds: Vec<_> = inputs.iter().map(|&(_, kind)| kind).collect();
-                    let mut matcher = Matcher::new(workspace, &link, &kinds, Times::Instants)?;
+                    let mut matcher =
+                        Matcher::new(workspace, &link, &kinds, Times::Instants, table.time_basis)?;
                     let mut evaluation =
                         table.evaluation(inputs.iter().map(|&(slot, _)| slot).collect());
                     evaluation.shown = matcher.shown();
@@ -2064,6 +2076,7 @@ impl EditedTable {
                         let source = &revision.sources[block.source];
                         let shard = &source.shards[block.shard];
                         let mut rows = vec![UNMATCHED; shard.rows];
+                        matcher.read_on(evaluation.clock(source).map(|clock| clock.zone()));
                         evaluation.for_each(
                             ShardRead {
                                 workspace,

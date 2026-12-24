@@ -113,6 +113,19 @@ fn pair(other: &str, rule: LinkRule, column: &str) -> LinkPair {
     }
 }
 
+/// A rule between two files, whatever a project calls them.
+fn rule(pairs: &[LinkPair], condition: Option<&str>, several: Several) -> ProjectLink {
+    ProjectLink {
+        from: "these".into(),
+        to: "others".into(),
+        view: None,
+        pairs: pairs.to_vec(),
+        condition: condition.map(str::to_owned),
+        several,
+        once: false,
+    }
+}
+
 fn bring(column: &str, kind: ColumnKind) -> LinkColumn {
     LinkColumn {
         column: column.into(),
@@ -128,6 +141,7 @@ fn link(dataset: &str, pairs: Vec<LinkPair>, columns: Vec<LinkColumn>) -> Datase
         view: None,
         pairs,
         columns,
+        condition: None,
         several: Several::Stop,
         once: false,
     }
@@ -773,7 +787,7 @@ fn a_rule_is_checked_between_two_files() {
     let (households, visits) = trial(temp.path());
     let pairs = [pair("home", LinkRule::Equal, "household")];
     let counts = |several: Several| {
-        let counts = rule_matches(&households, &visits, None, &pairs, &several, false).unwrap();
+        let counts = rule_matches(&households, &visits, &rule(&pairs, None, several)).unwrap();
         (counts.matched, counts.unmatched, counts.several)
     };
     assert_eq!(counts(Several::Stop), (1, 1, 1));
@@ -1021,6 +1035,7 @@ fn an_assistant_uses_a_projects_links() {
         to: "households".into(),
         view: None,
         pairs: vec![pair("household", LinkRule::Equal, "home")],
+        condition: None,
         several: Several::Summarise,
         once: false,
     };
@@ -1160,7 +1175,11 @@ fn a_link_says_which_rows_it_uses_more_than_once_or_never() {
         vec![pair("home", LinkRule::Equal, "hhid"), near]
     };
     let check = |pairs: &[LinkPair], several, once| {
-        rule_matches(&monitors, &visits, None, pairs, &several, once).unwrap()
+        let rule = ProjectLink {
+            once,
+            ..rule(pairs, None, several)
+        };
+        rule_matches(&monitors, &visits, &rule).unwrap()
     };
     // Within two hours, each monitor has its own visit, or none.
     let counts = check(&within(2.0), Several::Stop, true);
@@ -1172,7 +1191,10 @@ fn a_link_says_which_rows_it_uses_more_than_once_or_never() {
     let minutes = |minutes: i64| Some(Value::Duration(minutes * 60_000));
     assert_eq!(apart, [minutes(18), minutes(-17), minutes(11)]);
     assert_eq!(counts.pairs[2].here[0], text("H2"));
-    assert_eq!(counts.columns[0], ("hhid".to_owned(), "home".to_owned()));
+    assert_eq!(
+        (&counts.here[0], &counts.there[0]),
+        (&"hhid".into(), &"home".into())
+    );
 
     // Within eight, two monitors take one visit: told, and refused when
     // each is to be used only once.
@@ -1342,4 +1364,130 @@ fn calculated_dates_and_ids_match() {
             [text("2026-01"), Value::Number(20.0)]
         ]
     );
+}
+
+/// Rows match by formulas over the two, alone or with pairs of columns.
+#[test]
+fn rows_match_by_a_formula() {
+    let temp = tempfile::tempdir().unwrap();
+    let nairobi = Some(chrono_tz::Africa::Nairobi);
+    let monitors = dataset(
+        &temp.path().join("monitors.swb"),
+        "timestamp,hhid,pm\n\
+         2026-01-05 00:30:00,hh-007,10\n\
+         2026-01-05 15:40:00,HH007,20\n\
+         2026-02-11 23:58:00,HH012,50\n\
+         2026-03-01 09:00:00,HH012,60\n",
+        nairobi,
+    );
+    let visits = dataset(
+        &temp.path().join("visits.swb"),
+        "timestamp,home,stove\n\
+         2026-01-05 08:21:00,7,lpg\n\
+         2026-01-05 16:00:00,7,wood\n\
+         2026-02-12 00:09:00,12,lpg\n\
+         2026-05-01 09:00:00,12,wood\n",
+        nairobi,
+    );
+    let check = |pairs: &[LinkPair], condition: &str, several| {
+        rule_matches(&monitors, &visits, &rule(pairs, Some(condition), several))
+    };
+    let ids = "number(extract(this.hhid, '[0-9]+')) == other.home";
+    let day = "date(this.timestamp) == date(other.timestamp)";
+    let near = "abs(this.timestamp - other.timestamp) < hours(3)";
+
+    // The same household and day, on the clock there: two visits a day are
+    // told of. Just before midnight and just after are different days.
+    let counts = check(&[], &format!("{ids} & {day}"), Several::Stop).unwrap();
+    assert_eq!(
+        (counts.matched, counts.several, counts.unmatched),
+        (0, 2, 2)
+    );
+    assert_eq!(counts.here, ["hhid", "timestamp"]);
+    assert_eq!(counts.there, ["home", "timestamp"]);
+
+    // Or a few hours apart, whatever the day.
+    let either = format!("{ids} & ({day} | {near})");
+    let counts = check(&[], &either, Several::Stop).unwrap();
+    assert_eq!(
+        (counts.matched, counts.several, counts.unmatched),
+        (1, 2, 1)
+    );
+
+    // Of several, the one with the smallest of a formula.
+    let apart = "abs(this.timestamp - other.timestamp)";
+    let smallest = |of: &str| Several::Smallest { of: of.into() };
+    let counts = check(&[], &either, smallest(apart)).unwrap();
+    assert_eq!((counts.matched, counts.several, counts.shared), (3, 0, 0));
+    assert_eq!(counts.measure.as_deref(), Some(apart));
+    let minutes = |minutes: i64| Some(Value::Duration(minutes * 60_000));
+    let found: Vec<_> = counts.pairs.iter().map(|pair| pair.apart.clone()).collect();
+    assert_eq!(found, [minutes(471), minutes(20), minutes(11)]);
+    // One that does not decide is told of.
+    let counts = check(&[], &either, smallest("other.home * 1")).unwrap();
+    assert_eq!(counts.several, 2);
+
+    // With a pair, both must hold; nearest is of the rows the formula
+    // leaves, so a nearer visit it refuses is passed over.
+    let mut nearest = pair("timestamp", LinkRule::Nearest, "timestamp");
+    let wood = format!("{ids} & other.stove == 'wood'");
+    let counts = check(&[nearest.clone()], &wood, Several::Stop).unwrap();
+    assert_eq!((counts.matched, counts.shared), (4, 2));
+    nearest.within = Some(3_600_000.0);
+    let counts = check(&[nearest], &wood, Several::Stop).unwrap();
+    assert_eq!((counts.matched, counts.unmatched), (1, 3));
+
+    // The other way round, the same rows match.
+    let forth = rule(&[], Some(&either), Several::Summarise);
+    let back = ProjectLink {
+        several: Several::Summarise,
+        ..forth.reversed()
+    };
+    let counts = rule_matches(&visits, &monitors, &back).unwrap();
+    assert_eq!((counts.matched, counts.unmatched), (3, 1));
+
+    // In a view, as a step that is written out and read again.
+    let mut step_of = link(
+        "visits.swb",
+        Vec::new(),
+        vec![bring("stove", ColumnKind::Text)],
+    );
+    step_of.condition = Some(either.clone());
+    step_of.several = smallest(apart);
+    let text = serde_json::to_string(&step(&step_of)).unwrap();
+    let read: TableEdit = serde_json::from_str(&text).unwrap();
+    let mut history = TableHistory::new(TableLayout::Full);
+    history.push(read).unwrap();
+    history
+        .push(TableEdit::Columns {
+            fields: Some(vec!["pm".into(), "their_stove".into()]),
+        })
+        .unwrap();
+    let base = open(&monitors);
+    let rows = base.rows(&history);
+    let stoves: Vec<_> = rows.iter().map(|row| row[1].clone()).collect();
+    assert_eq!(
+        stoves,
+        [
+            text_of("lpg"),
+            text_of("wood"),
+            text_of("lpg"),
+            Value::Missing
+        ]
+    );
+
+    // What is wrong with a formula is said.
+    for (formula, message) in [
+        ("this.hhid == other.home", "The formula to match by"),
+        ("this.hhid == other.house", "house"),
+        ("this.house == other.home", "house"),
+        ("hhid == home", "The formula"),
+    ] {
+        let error = format!("{:#}", check(&[], formula, Several::Stop).err().unwrap());
+        assert!(error.contains(message), "{formula}: {error}");
+    }
+}
+
+fn text_of(value: &str) -> Value {
+    Value::Text(value.into())
 }

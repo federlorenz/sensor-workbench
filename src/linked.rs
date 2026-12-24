@@ -9,8 +9,14 @@
 //! them ([`Several`]), and it stops again if several newly appear.
 use crate::{
     dataset::{FieldKind, Value},
+    model::SourceTimeZone,
     project,
-    query::{display_view_value, view_columns, ViewIndex},
+    projects::ProjectLink,
+    query::{
+        display_view_value,
+        link_formula::{self, LinkFormula},
+        view_columns, Clock, ViewIndex,
+    },
     records::check_cancelled,
     table_view::{ColumnEdit, ColumnKind, TableLayout, TableSettings, TimeBasis},
 };
@@ -40,7 +46,12 @@ pub struct DatasetLink {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
     /// What a row of the other dataset must meet, all of them, to match.
+    #[serde(default)]
     pub pairs: Vec<LinkPair>,
+    /// A formula that must also be true of the two rows, whose columns it
+    /// names as `this.column` and `other.column`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
     /// The columns brought in.
     pub columns: Vec<LinkColumn>,
     #[serde(default)]
@@ -125,6 +136,10 @@ pub enum Several {
     First { by: String },
     /// Take the match with the highest.
     Last { by: String },
+    /// Take the match with the smallest value of a formula over the two rows,
+    /// whose columns it names as `this.column` and `other.column`, such as
+    /// `abs(this.time - other.time)`.
+    Smallest { of: String },
     /// Work each column out from all the matches.
     Summarise,
 }
@@ -198,8 +213,21 @@ pub fn brought_kind(kind: FieldKind, summary: Option<LinkSummary>) -> Result<Col
 
 /// Check a link's rule on its own: the pairs, and what decides between
 /// several matches.
-pub(crate) fn check_rule(pairs: &[LinkPair], several: &Several) -> Result<()> {
-    ensure!(!pairs.is_empty(), "Choose the columns to match");
+pub(crate) fn check_rule(
+    pairs: &[LinkPair],
+    condition: Option<&str>,
+    several: &Several,
+) -> Result<()> {
+    ensure!(
+        !pairs.is_empty() || condition.is_some(),
+        "Choose the columns to match"
+    );
+    if let Some(condition) = condition {
+        link_formula::names(condition).context("The formula to match by")?;
+    }
+    if let Several::Smallest { of } = several {
+        link_formula::names(of).context("The formula that decides between matches")?;
+    }
     for pair in pairs {
         ensure!(
             !pair.column.is_empty() && !pair.other.is_empty(),
@@ -250,7 +278,10 @@ impl DatasetLink {
             [column] => column.name.clone(),
             columns => format!("{} columns", columns.len()),
         };
-        let by: Vec<_> = self.pairs.iter().map(|pair| pair.column.as_str()).collect();
+        let mut by: Vec<_> = self.pairs.iter().map(|pair| pair.column.as_str()).collect();
+        if self.condition.is_some() {
+            by.push("a formula");
+        }
         format!(
             "Link {what} from {} by {}",
             self.source_name(),
@@ -261,7 +292,7 @@ impl DatasetLink {
     /// Check what can be without reading the other dataset.
     pub(crate) fn check(&self) -> Result<()> {
         ensure!(!self.dataset.trim().is_empty(), "Choose a dataset to link");
-        check_rule(&self.pairs, &self.several)?;
+        check_rule(&self.pairs, self.condition.as_deref(), &self.several)?;
         ensure!(
             !self.columns.is_empty(),
             "Choose at least one column to bring in"
@@ -282,22 +313,59 @@ impl DatasetLink {
         Ok(())
     }
 
+    /// The columns its formulas name, in each dataset. One that cannot be
+    /// read names none: [`Self::check`] refuses it.
+    fn formula_names(&self) -> (Vec<String>, Vec<String>) {
+        let decides = match &self.several {
+            Several::Smallest { of } => Some(of),
+            _ => None,
+        };
+        let (mut this, mut other) = (Vec::new(), Vec::new());
+        for formula in self.condition.iter().chain(decides) {
+            let names = link_formula::names(formula).unwrap_or_default();
+            this.extend(names.this);
+            other.extend(names.other);
+        }
+        (this, other)
+    }
+
+    /// The view's columns the link reads: each pair's, in order, and then
+    /// the others its formulas name.
+    pub(crate) fn inputs(&self) -> Vec<String> {
+        let pairs = self.pairs.iter().map(|pair| pair.column.clone());
+        with_others(pairs.collect(), self.formula_names().0)
+    }
+
+    /// The other dataset's columns it matches by, likewise.
+    fn matched_by(&self) -> Vec<String> {
+        let pairs = self.pairs.iter().map(|pair| pair.other.clone());
+        with_others(pairs.collect(), self.formula_names().1)
+    }
+
     /// The other dataset's columns the link reads.
     fn fields(&self) -> Vec<String> {
         let by = match &self.several {
             Several::First { by } | Several::Last { by } => Some(by),
-            Several::Stop | Several::Summarise => None,
+            Several::Stop | Several::Smallest { .. } | Several::Summarise => None,
         };
-        self.pairs
-            .iter()
-            .map(|pair| &pair.other)
-            .chain(self.columns.iter().map(|column| &column.column))
-            .chain(by)
+        self.matched_by()
+            .into_iter()
+            .chain(self.columns.iter().map(|column| column.column.clone()))
+            .chain(by.cloned())
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .cloned()
             .collect()
     }
+}
+
+/// `names` and those of `others` not among them.
+fn with_others(mut names: Vec<String>, others: Vec<String>) -> Vec<String> {
+    for name in others {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 // Where the other dataset is.
@@ -492,6 +560,12 @@ struct LinkedRows {
     rows: usize,
     /// Whether datetimes are clock times rather than instants.
     shown: bool,
+    /// The clocks of the sources that instants are from, and which is each
+    /// row's.
+    zones: Vec<SourceTimeZone>,
+    zone_of: Vec<u32>,
+    /// The time its view shows, if it is a view's table.
+    basis: Option<TimeBasis>,
 }
 
 struct Kept {
@@ -628,9 +702,19 @@ fn read(path: &Path, link: &DatasetLink, fields: &[String], times: Times) -> Res
         })
         .collect();
     let mut values = vec![Vec::with_capacity(index.row_count()); fields.len()];
+    let has_times = !shown && index.field_kinds().contains(&FieldKind::Timestamp);
+    let (mut zones, mut zone_of) = (Vec::new(), Vec::new());
     index.for_each_batch(&document.workspace, &revision, |source, rows| {
         let zone = source.map(crate::model::Source::time_zone);
+        let place = zone.filter(|_| has_times).map(|zone| {
+            let known = zones.iter().position(|known| *known == zone);
+            known.unwrap_or_else(|| {
+                zones.push(zone);
+                zones.len() - 1
+            }) as u32
+        });
         for mut row in rows {
+            zone_of.extend(place);
             for &column in &on_clock {
                 if let (Some(zone), Value::Timestamp(wall)) = (zone, &row[column]) {
                     row[column] = zone
@@ -654,6 +738,9 @@ fn read(path: &Path, link: &DatasetLink, fields: &[String], times: Times) -> Res
         values,
         rows: index.row_count(),
         shown,
+        zones,
+        zone_of,
+        basis: link.view.as_ref().map(|_| settings.time_basis),
     })
 }
 
@@ -710,10 +797,15 @@ pub struct LinkCounts {
     pub shared_examples: Vec<String>,
     pub unused_examples: Vec<String>,
     /// Some of the matches, to look at: with a rule on distance, those
-    /// furthest apart first. None when matches are summarised.
+    /// furthest apart first; with a formula that decides, those with its
+    /// largest values. None when matches are summarised.
     pub pairs: Arc<Vec<MatchedPair>>,
-    /// The columns matched by, in the view and the other dataset.
-    pub columns: Vec<(String, String)>,
+    /// The columns matched by, in the view and in the other dataset.
+    pub here: Vec<String>,
+    pub there: Vec<String>,
+    /// The formula that decides between matches, whose value each pair then
+    /// has as how far apart it is.
+    pub measure: Option<String>,
     /// Whether datetimes above are in UTC, rather than as the tables show
     /// them.
     pub utc: bool,
@@ -750,6 +842,8 @@ pub struct SeveralMatches {
     pub counts: LinkCounts,
     /// The column that was to decide, but is the same or blank in several.
     by: Option<String>,
+    /// Whether a formula was to.
+    measured: bool,
 }
 
 impl fmt::Display for SeveralMatches {
@@ -783,6 +877,11 @@ impl fmt::Display for SeveralMatches {
                 f,
                 "{by} does not decide between them, as it is blank or the same. Choose another \
                  column, or summarise the matches"
+            ),
+            None if self.measured => write!(
+                f,
+                "The formula that decides between them is blank or the same for several. Change \
+                 it, or match by another column too"
             ),
             None => write!(
                 f,
@@ -962,7 +1061,7 @@ pub(crate) struct Matcher {
     /// The others. The first gives the order of each group's rows.
     ordered: Vec<Ordered>,
     /// The other dataset's rows by the values of the equal pairs.
-    groups: BTreeMap<Vec<Value>, Vec<u32>>,
+    groups: BTreeMap<Vec<Value>, Arc<[u32]>>,
     decide: Decide,
     /// For each column summarised: its place, its summary and result type.
     summaries: Vec<(usize, LinkSummary, ColumnKind)>,
@@ -980,10 +1079,100 @@ pub(crate) struct Matcher {
     uses: Vec<u32>,
     once: bool,
     pairs: Vec<(f64, MatchedPair)>,
+    condition: Option<Tried>,
+    measure: Option<Tried>,
+    /// The time zone the view's rows are now shown in, if they are instants
+    /// shown on their source's clock.
+    zone: Option<SourceTimeZone>,
+    /// Pairs of rows that formulas were tried on.
+    tried: u64,
 }
+
+/// A formula of the link's, with its parts for each row of the other
+/// dataset.
+struct Tried {
+    formula: LinkFormula,
+    /// Where the view's columns it names are among the inputs.
+    inputs: Vec<usize>,
+    /// Which of those is `timestamp_utc`.
+    utc: Option<usize>,
+    /// By the other dataset's row, then part.
+    others: Vec<Vec<Value>>,
+    /// The parts of the row being matched, then of a row tried with it.
+    row: Vec<Value>,
+}
+
+impl Tried {
+    fn new(
+        formula: LinkFormula,
+        link: &DatasetLink,
+        rows: &LinkedRows,
+        basis: TimeBasis,
+    ) -> Result<Self> {
+        let names = formula.names();
+        let read = link.inputs();
+        let inputs: Vec<_> = names
+            .this
+            .iter()
+            .filter_map(|name| read.iter().position(|input| input == name))
+            .collect();
+        let columns: Vec<_> = names.other.iter().map(|name| rows.kinds[name].0).collect();
+        let utc = |names: &[String]| names.iter().position(|name| name == "timestamp_utc");
+        // All its data is shown as the view's own rows are.
+        let on_clock = !rows.shown && rows.basis.unwrap_or(basis) == TimeBasis::SourceLocal;
+        let utc_there = utc(&names.other);
+        let mut others = Vec::with_capacity(rows.rows);
+        let mut values = Vec::with_capacity(columns.len());
+        for row in 0..rows.rows {
+            if row % 4096 == 0 {
+                check_cancelled()?;
+            }
+            values.clear();
+            values.extend(
+                columns
+                    .iter()
+                    .map(|&column| rows.values[column][row].clone()),
+            );
+            let clock = rows
+                .zone_of
+                .get(row)
+                .filter(|_| on_clock)
+                .map(|&zone| Clock::new(rows.zones[zone as usize], utc_there));
+            others.push(formula.other_parts(&values, clock.as_ref()));
+        }
+        Ok(Self {
+            inputs,
+            utc: utc(&names.this),
+            formula,
+            others,
+            row: Vec::new(),
+        })
+    }
+
+    /// Take a row of the view, to try others with.
+    fn take(&mut self, inputs: &[Value], zone: Option<SourceTimeZone>) {
+        let values: Vec<_> = self.inputs.iter().map(|&at| inputs[at].clone()).collect();
+        let clock = zone.map(|zone| Clock::new(zone, self.utc));
+        self.row = self.formula.this_parts(&values, clock.as_ref());
+    }
+
+    /// The formula's value for the row taken and one of the other dataset.
+    fn value(&mut self, row: u32) -> Value {
+        let own = self.row.len();
+        self.row.extend_from_slice(&self.others[row as usize]);
+        let value = self.formula.value(&self.row);
+        self.row.truncate(own);
+        value
+    }
+}
+
+/// The most pairs of rows formulas are tried on.
+const TRIES: u64 = 500_000_000;
 
 enum Decide {
     Stop,
+    /// The smallest value of the formula in [`Matcher::measure`].
+    Smallest,
     /// The place of the deciding column, and whether the highest is taken.
     By(usize, bool),
     Summarise,
@@ -1004,17 +1193,40 @@ impl Matcher {
         link: &DatasetLink,
         inputs: &[FieldKind],
         times: Times,
+        basis: TimeBasis,
     ) -> Result<Self> {
         link.check()?;
         let rows = load(workspace, link, times)?;
         let place = |name: &String| rows.kinds[name];
+        let here = link.inputs();
+        let there = link.matched_by();
+        let kind_here = |name: &str| {
+            let at = here.iter().position(|input| input == name);
+            Ok(inputs[at.with_context(|| format!("The view has no column {name:?}"))?])
+        };
+        let kind_there = |name: &str| Ok(rows.kinds[name].1);
+        let tried = |formula: LinkFormula| Tried::new(formula, link, &rows, basis);
+        let condition = link
+            .condition
+            .as_deref()
+            .map(|formula| LinkFormula::condition(formula, kind_here, kind_there))
+            .transpose()
+            .context("The formula to match by")?
+            .map(tried)
+            .transpose()?;
+        let measure = match &link.several {
+            Several::Smallest { of } => Some(tried(
+                LinkFormula::measure(of, kind_here, kind_there)
+                    .context("The formula that decides between matches")?,
+            )?),
+            _ => None,
+        };
         let mut equal = Vec::new();
         let mut other = Vec::new();
-        let mut others = Vec::new();
+        let others = there.iter().map(|name| place(name).0).collect();
         let mut ordered = Vec::new();
         for (input, (pair, &here)) in link.pairs.iter().zip(inputs).enumerate() {
             let (column, there) = place(&pair.other);
-            others.push(column);
             let compared = Compared::of(pair, here, there)?;
             if pair.rule == LinkRule::Equal {
                 equal.push((input, compared));
@@ -1047,6 +1259,11 @@ impl Matcher {
                 .iter()
                 .zip(&other)
                 .map(|((_, compared), &column)| compared.read(&rows.values[column][row]))
+                .chain(condition.iter().flat_map(|tried: &Tried| {
+                    let parts = &tried.others[row];
+                    let equal = tried.formula.equal.iter();
+                    equal.map(|&(_, part)| link_formula::key(&parts[part]))
+                }))
                 .collect::<Option<Vec<_>>>();
             if let Some(key) = key {
                 groups.entry(key).or_default().push(row as u32);
@@ -1089,6 +1306,7 @@ impl Matcher {
             Several::Stop => (Decide::Stop, None),
             Several::First { by } => (Decide::By(place(by).0, false), Some(by.clone())),
             Several::Last { by } => (Decide::By(place(by).0, true), Some(by.clone())),
+            Several::Smallest { .. } => (Decide::Smallest, None),
             Several::Summarise => (Decide::Summarise, None),
         };
         Ok(Self {
@@ -1099,11 +1317,12 @@ impl Matcher {
             counts: LinkCounts {
                 source: link.source_name(),
                 other_rows: rows.rows,
-                columns: link
-                    .pairs
-                    .iter()
-                    .map(|pair| (pair.column.clone(), pair.other.clone()))
-                    .collect(),
+                here,
+                there,
+                measure: match &link.several {
+                    Several::Smallest { of } => Some(of.clone()),
+                    _ => None,
+                },
                 utc: !rows.shown,
                 datetimes: inputs.contains(&FieldKind::Timestamp),
                 once: link.once,
@@ -1113,10 +1332,17 @@ impl Matcher {
             others,
             once: link.once,
             pairs: Vec::new(),
+            condition,
+            measure,
+            zone: None,
+            tried: 0,
             rows,
             equal,
             ordered,
-            groups,
+            groups: groups
+                .into_iter()
+                .map(|(key, rows)| (key, rows.into()))
+                .collect(),
             decide,
             summaries,
             last: None,
@@ -1129,6 +1355,15 @@ impl Matcher {
     /// instants.
     pub(crate) fn shown(&self) -> bool {
         self.brought.shown
+    }
+
+    /// Take the rows that follow as from a source shown in `zone`, or as
+    /// shown already.
+    pub(crate) fn read_on(&mut self, zone: Option<SourceTimeZone>) {
+        if self.zone != zone {
+            self.zone = zone;
+            self.last = None;
+        }
     }
 
     /// The match of a row with these values in the columns matched by, or
@@ -1180,21 +1415,32 @@ impl Matcher {
     /// apart, or the first ones where the rule has no distance.
     fn keep_pair(&mut self, at: u32, inputs: &[Value]) {
         // Nearest is the last of the ordered pairs.
-        let apart = self.ordered.last().and_then(|pair| {
-            let here = pair.compared.number(&inputs[pair.input])?;
-            Some((pair.compared, pair.values[at as usize] - here))
-        });
-        let distance = apart.map_or(0.0, |(_, apart)| apart.abs());
+        let apart = match &mut self.measure {
+            Some(measure) => {
+                measure.take(inputs, self.zone);
+                Some(measure.value(at))
+            }
+            None => self.ordered.last().and_then(|pair| {
+                let here = pair.compared.number(&inputs[pair.input])?;
+                let apart = pair.values[at as usize] - here;
+                Some(match pair.compared {
+                    Compared::Timestamp | Compared::Duration => Value::Duration(apart as i64),
+                    _ => Value::Number(apart),
+                })
+            }),
+        };
+        let distance = match (&self.measure, &apart) {
+            (Some(_), Some(value)) => amount(value).unwrap_or(f64::NEG_INFINITY),
+            (None, Some(apart)) => amount(apart).map_or(0.0, f64::abs),
+            (_, None) => 0.0,
+        };
         if self.pairs.len() >= PAIRS && distance <= self.pairs[PAIRS - 1].0 {
             return;
         }
         let pair = MatchedPair {
             here: inputs.to_vec(),
             there: self.values_of(at),
-            apart: apart.map(|(compared, apart)| match compared {
-                Compared::Timestamp | Compared::Duration => Value::Duration(apart as i64),
-                _ => Value::Number(apart),
-            }),
+            apart,
         };
         let place = self.pairs.partition_point(|(kept, _)| *kept >= distance);
         self.pairs.insert(place, (distance, pair));
@@ -1214,6 +1460,11 @@ impl Matcher {
             .equal
             .iter()
             .map(|(input, compared)| compared.read(&inputs[*input]))
+            .chain(self.condition.iter_mut().flat_map(|tried| {
+                tried.take(inputs, self.zone);
+                let equal = tried.formula.equal.iter();
+                equal.map(|&(part, _)| link_formula::key(&tried.row[part]))
+            }))
             .collect::<Option<Vec<_>>>();
         let Some(key) = key else {
             return Ok(Found::None);
@@ -1221,10 +1472,10 @@ impl Matcher {
         if let Some(&at) = self.known.get(&key) {
             return Ok(Found::One(at));
         }
-        let Some(group) = self.groups.get(&key) else {
+        let Some(group) = self.groups.get(&key).map(Arc::clone) else {
             return Ok(Found::None);
         };
-        let candidates = match self.candidates(group, inputs) {
+        let candidates = match self.candidates(&group, inputs)? {
             None => return Ok(Found::None),
             Some(candidates) => candidates,
         };
@@ -1250,13 +1501,35 @@ impl Matcher {
                 for (column, value) in self.brought.columns.iter_mut().zip(values) {
                     column.push(value);
                 }
-                if self.ordered.is_empty() && !self.once {
+                if self.ordered.is_empty() && !self.has_rest() && !self.once {
                     self.known.insert(key, at);
                 }
                 Ok(Found::One(at))
             }
             (_, [row]) => Ok(Found::One(*row)),
             (Decide::Stop, _) => Ok(Found::Several),
+            (Decide::Smallest, rows) => {
+                self.count_tries(rows.len())?;
+                let measure = self.measure.as_mut().context("No formula decides")?;
+                measure.take(inputs, self.zone);
+                let mut best: Option<(u32, f64)> = None;
+                let mut tied = false;
+                for &row in rows {
+                    let Some(value) = amount(&measure.value(row)) else {
+                        continue;
+                    };
+                    if best.is_none_or(|(_, best)| value < best) {
+                        best = Some((row, value));
+                        tied = false;
+                    } else if best.is_some_and(|(_, best)| value == best) {
+                        tied = true;
+                    }
+                }
+                Ok(match best {
+                    Some((row, _)) if !tied => Found::One(row),
+                    _ => Found::Several,
+                })
+            }
             (Decide::By(column, highest), rows) => {
                 let values = &self.rows.values[*column];
                 let mut best: Option<(u32, &Value)> = None;
@@ -1291,25 +1564,69 @@ impl Matcher {
         }
     }
 
-    /// The rows of `group` that meet the ordered pairs; None if the inputs
-    /// have a blank.
+    fn has_rest(&self) -> bool {
+        self.condition
+            .as_ref()
+            .is_some_and(|condition| condition.formula.has_rest())
+    }
+
+    fn count_tries(&mut self, rows: usize) -> Result<()> {
+        self.tried += rows as u64;
+        ensure!(
+            self.tried <= TRIES,
+            "The formula would have to be tried on more than {TRIES} pairs of rows. Match a \
+             column as equal too, such as the household, so that it is tried only within each"
+        );
+        if rows > 4096 {
+            check_cancelled()?;
+        }
+        Ok(())
+    }
+
+    /// The rows of `group` that meet the ordered pairs and the formula; None
+    /// if the inputs have a blank.
     fn candidates<'a>(
-        &self,
+        &mut self,
         group: &'a [u32],
         inputs: &[Value],
-    ) -> Option<std::borrow::Cow<'a, [u32]>> {
-        let Some((first, others)) = self.ordered.split_first() else {
-            return Some(group.into());
-        };
-        let at = first.compared.number(&inputs[first.input])?;
-        let [low, high] = first.stretch(group, at);
-        if others.is_empty() && high.is_empty() {
-            return Some(group[low].into());
+    ) -> Result<Option<std::borrow::Cow<'a, [u32]>>> {
+        let mut at = Vec::with_capacity(self.ordered.len());
+        for pair in &self.ordered {
+            match pair.compared.number(&inputs[pair.input]) {
+                Some(value) => at.push(value),
+                None => return Ok(None),
+            }
         }
-        let mut rows = [&group[low], &group[high]].concat();
-        for pair in others {
-            let at = pair.compared.number(&inputs[pair.input])?;
+        let has_rest = self.has_rest();
+        let mut rows = match self.ordered.first() {
+            None if !has_rest => return Ok(Some(group.into())),
+            None => group.to_vec(),
+            // Nearest is of the rows that meet the formula, so all that may
+            // be are tried.
+            Some(first) if has_rest && first.rule == LinkRule::Nearest => {
+                let value = |row: &u32| first.values[*row as usize];
+                let start = group.partition_point(|row| at[0] - value(row) > first.within);
+                let end = group.partition_point(|row| value(row) - at[0] <= first.within);
+                group[start..end.max(start)].to_vec()
+            }
+            Some(first) => {
+                let [low, high] = first.stretch(group, at[0]);
+                if self.ordered.len() == 1 && high.is_empty() && !has_rest {
+                    return Ok(Some(group[low].into()));
+                }
+                [&group[low], &group[high]].concat()
+            }
+        };
+        for (pair, &at) in self.ordered.iter().zip(&at).skip(1) {
             rows.retain(|&row| pair.meets(row, at));
+        }
+        if has_rest {
+            self.count_tries(rows.len())?;
+            if let Some(condition) = &mut self.condition {
+                rows.retain(|&row| condition.value(row) == Value::Bool(true));
+            }
+        }
+        for (pair, &at) in self.ordered.iter().zip(&at) {
             if pair.rule == LinkRule::Nearest {
                 let nearest = rows
                     .iter()
@@ -1318,7 +1635,7 @@ impl Matcher {
                 rows.retain(|&row| pair.distance(row, at) == nearest);
             }
         }
-        Some(rows.into())
+        Ok(Some(rows.into()))
     }
 
     /// The values found, once every row is matched; an error if any row had
@@ -1351,6 +1668,7 @@ impl Matcher {
             return Err(SeveralMatches {
                 counts: self.counts,
                 by: self.by,
+                measured: self.measure.is_some(),
             }
             .into());
         }
@@ -1449,36 +1767,29 @@ pub fn link_matches(
 
 /// How the whole table of the dataset file `from` matches the one at `to`,
 /// or the table of a view saved in it, by a rule that is in no view yet.
-pub fn rule_matches(
-    from: &Path,
-    to: &Path,
-    view: Option<&str>,
-    pairs: &[LinkPair],
-    several: &Several,
-    once: bool,
-) -> Result<LinkCounts> {
-    check_rule(pairs, several)?;
-    // Matching needs a column to bring in: that of the first pair.
-    let column = &pairs[0].other;
-    let (_, kind) = linkable(to, view)?
+pub fn rule_matches(from: &Path, to: &Path, rule: &ProjectLink) -> Result<LinkCounts> {
+    let mut link = rule.with_columns(
+        to.canonicalize()?.to_string_lossy().into_owned(),
+        Vec::new(),
+    );
+    check_rule(&link.pairs, link.condition.as_deref(), &link.several)?;
+    // Matching needs a column to bring in: the first it matches by.
+    let matched_by = link.matched_by();
+    let column = matched_by
+        .first()
+        .context("The formula must name a column of the linked dataset, as other.column")?;
+    let (_, kind) = linkable(to, link.view.as_deref())?
         .columns
         .into_iter()
         .find(|(name, _)| name == column)
         .with_context(|| format!("The linked dataset has no column {column:?}"))?;
-    let summary = (*several == Several::Summarise).then_some(LinkSummary::Count);
-    let link = DatasetLink {
-        dataset: to.canonicalize()?.to_string_lossy().into_owned(),
-        view: view.map(str::to_owned),
-        pairs: pairs.to_vec(),
-        columns: vec![LinkColumn {
-            column: column.clone(),
-            name: "matched value".into(),
-            kind: brought_kind(kind, summary)?,
-            summary,
-        }],
-        several: several.clone(),
-        once,
-    };
+    let summary = (link.several == Several::Summarise).then_some(LinkSummary::Count);
+    link.columns = vec![LinkColumn {
+        column: column.clone(),
+        name: "matched value".into(),
+        kind: brought_kind(kind, summary)?,
+        summary,
+    }];
     let (document, revision, _workspace) = project::open(from)?;
     let settings = table_settings(&document, None)?;
     link_matches(&document.workspace, &revision, &settings, &link)
