@@ -236,8 +236,8 @@ mod tests {
             let (family, drawn) = render_face(PlotFont::DejaVuSans, bold, italic)?;
             assert_eq!(family, "DejaVu Sans");
             assert_eq!(drawn.as_str(), style.as_str());
-            let regular = (family, 20).into_font().box_size("WBench")?;
-            let styled = (family, 20, style).into_font().box_size("WBench")?;
+            let regular = (family, 20).into_font().box_size("SWBench")?;
+            let styled = (family, 20, style).into_font().box_size("SWBench")?;
             // Bold is wider; italic is its own face, not the regular one.
             if bold {
                 assert!(styled.0 > regular.0, "{styled:?} {regular:?}");
@@ -261,7 +261,7 @@ mod tests {
             let resolved = render_family(font)?;
             assert_eq!(resolved, expected);
             let face = (resolved, 20).into_font();
-            assert!(face.box_size("WBench").is_ok());
+            assert!(face.box_size("SWBench").is_ok());
             // Bold and italic faces resolve, falling back to the regular one.
             let (family, _) = render_face(font, true, true)?;
             assert_eq!(family, resolved);

@@ -45,7 +45,7 @@ On the project's screen, **Open** shows a view again, opening its dataset if nee
 
 - The project keeps the view's steps, not its rows: the view is made again from the datasets each time.
 - Nothing is added to the dataset's file. **Save tab** is what keeps a view there.
-- WBench asks before closing a view with steps that are not saved in the project. **Don't save** leaves the project's view as it was.
+- SWBench asks before closing a view with steps that are not saved in the project. **Don't save** leaves the project's view as it was.
 - A dataset that a view uses cannot be removed from the project until the view is.
 - Combined figures belong to a dataset, not to the project.
 
@@ -77,4 +77,4 @@ Press **Collect into folder** first if some datasets are kept elsewhere. It copi
 
 If you do not collect them, keep datasets outside the folder in the same place beside it.
 
-If `project.json` changes while you have the project open, such as in a folder shared with someone, WBench does not write over their change: it asks you to close the project and open it again.
+If `project.json` changes while you have the project open, such as in a folder shared with someone, SWBench does not write over their change: it asks you to close the project and open it again.

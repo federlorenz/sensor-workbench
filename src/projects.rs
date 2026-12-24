@@ -25,6 +25,7 @@ use std::{
 /// The file that makes a folder a project.
 pub const FILE: &str = "project.json";
 /// Identifies it among other JSON files.
+/// From the app's earlier name, WBench: projects made with it open as before.
 pub const FORMAT: &str = "wbench-project";
 /// The newest format this build reads and the one it writes.
 pub const VERSION: u32 = 1;
@@ -863,12 +864,12 @@ fn read(text: &str) -> Result<ProjectFile> {
     let header: Header = serde_json::from_str(text).context("This file is not valid JSON")?;
     ensure!(
         header.format.as_deref() == Some(FORMAT),
-        "This file is not a WBench project"
+        "This file is not an SWBench project"
     );
     let version = header.version.context("The project has no version")?;
     ensure!(
         version <= VERSION,
-        "This project was made by a newer version of WBench (project format {version}); this \
+        "This project was made by a newer version of SWBench (project format {version}); this \
          version reads format {VERSION}"
     );
     let file: ProjectFile =
@@ -1001,7 +1002,7 @@ mod tests {
     fn other_files_are_refused() {
         let why = |text: &str| format!("{:#}", read(text).err().unwrap());
         assert!(why("no").contains("valid JSON"));
-        assert!(why("{}").contains("not a WBench project"));
+        assert!(why("{}").contains("not an SWBench project"));
         assert!(why(r#"{"format":"wbench-project","version":99}"#).contains("newer"));
         let damaged = r#"{"format":"wbench-project","version":1,"applied":2,"steps":[]}"#;
         assert!(why(damaged).contains("more steps"));

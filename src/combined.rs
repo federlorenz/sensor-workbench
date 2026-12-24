@@ -481,7 +481,7 @@ impl FigureSteps {
         let steps: Self = serde_json::from_str(text)?;
         ensure!(
             steps.version == VERSION,
-            "These figure steps are from a newer version of WBench"
+            "These figure steps are from a newer version of SWBench"
         );
         Ok(Some(steps))
     }

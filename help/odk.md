@@ -1,6 +1,6 @@
 # ODK forms and entities
 
-WBench makes datasets from ODK Central: a form's submissions with their repeats, or an entity list such as households. They work as any other dataset, with the same tables, plots and saved views. It only reads from the server unless you allow changes.
+SWBench makes datasets from ODK Central: a form's submissions with their repeats, or an entity list such as households. They work as any other dataset, with the same tables, plots and saved views. It only reads from the server unless you allow changes.
 
 ## Sign in to a server
 
@@ -27,7 +27,7 @@ Central can't decrypt submissions encrypted with a key of the form's own, rather
 To use an export downloaded before, without signing in:
 
 1. In Central, open the form's **Submissions** and choose **Download** to get the export ZIP. Then get the form's definition: its XML (from the form's **Versions**) or the XLSForm it was made from.
-2. In WBench, choose **Dataset → New dataset → ODK export…** and pick both files.
+2. In SWBench, choose **Dataset → New dataset → ODK export…** and pick both files.
 3. Choose:
    - **Rows' time:** when the server received each submission (`SubmissionDate`), the form's `start` or `end`, or any date or time question. A repeat's rows take their submission's time.
    - **Choices:** shown by their labels, or by the values recorded.
@@ -42,8 +42,8 @@ The dataset has a source for each table in the export: the submissions, plus one
 - A geopoint question gives latitude, longitude, altitude and accuracy columns.
 - A repeat's rows also carry their submission's answers, and their parent repeat's.
 - Columns follow the form's order, with a repeat's questions where the repeat is. Central's own columns, such as `KEY` and `SubmitterName`, come last.
-- Columns take their questions' names, such as `visit_type`. A question named like one of WBench's own columns (`start`, `end`, `length`, `group`, …) becomes `form_start` and so on. One of Central's columns named like a question becomes `server_DeviceID` and so on.
-- Views open on `identifier` (which table the row is from) and `timestamp` (the rows' time), then the questions. WBench's other built-in columns, such as a source's `start`, `end` and `length`, mean nothing for a form's tables. They are left out, but the column list still offers them.
+- Columns take their questions' names, such as `visit_type`. A question named like one of SWBench's own columns (`start`, `end`, `length`, `group`, …) becomes `form_start` and so on. One of Central's columns named like a question becomes `server_DeviceID` and so on.
+- Views open on `identifier` (which table the row is from) and `timestamp` (the rows' time), then the questions. SWBench's other built-in columns, such as a source's `start`, `end` and `length`, mean nothing for a form's tables. They are left out, but the column list still offers them.
 
 The dataset's **Info** lists every column with its question and choices.
 
@@ -68,7 +68,7 @@ A project's entity lists, such as households or samplers shared between forms, a
 
 ## Changing the server
 
-WBench only reads from the server until you tick **Allow changes** in the Server tab. That lasts until you sign out or close the app. What you can change also depends on your role in the project.
+SWBench only reads from the server until you tick **Allow changes** in the Server tab. That lasts until you sign out or close the app. What you can change also depends on your role in the project.
 
 Open the form or list as a dataset, then right-click a row of a table and choose **Change on the server…**. To change many rows, filter a view to those rows and choose **ODK → Change these rows on the server…**, up to 1,000 submissions or entities at a time.
 
@@ -114,7 +114,7 @@ A form's photo, audio, video and file questions hold their files' names. In a ta
 - **Previous** and **Next** step through the same question in the table's other rows, skipping rows without a file. A filtered view gives, for example, one submitter's photos.
 - **Open in default app** and **Save a copy…** work for any file.
 
-The dataset keeps only the files' names. The files themselves are kept on this computer, in WBench's data folder, with a folder for each server's form:
+The dataset keeps only the files' names. The files themselves are kept on this computer, in SWBench's data folder, with a folder for each server's form:
 
 - **A dataset from a server:** each file is downloaded when you first open it. Sign in to the dataset's server for that. Once kept, it opens without signing in.
 - **A dataset from an export:** the files come from the export ZIP it was made from, if it was downloaded with its media (Central's **Download** has an option for it).
@@ -144,5 +144,5 @@ A dataset opened from a server remembers its server, form and choices. **ODK →
 - **Stop** ends a refresh; the dataset then stays as it was.
 - A refresh downloads only what changed since the form was last downloaded on this computer: it compares the server's list of submissions with the last one, downloads from the oldest change on, and takes out what was deleted. Edits, deletions, review changes and photos that arrived later are all picked up, and the dataset is the same as after a full download. The status bar says what changed.
 - Everything is downloaded the first time, when the form has a new version, when much has changed, and whenever the app can't be sure of the result. An encrypted form downloaded with its passphrase is always downloaded in full, and its decrypted answers are not kept outside the dataset.
-- For this, each form's last submissions are kept on this computer, in WBench's data folder. **ODK → Kept on this computer… → Remove all…** clears them, and the next refresh is then a full one.
+- For this, each form's last submissions are kept on this computer, in SWBench's data folder. **ODK → Kept on this computer… → Remove all…** clears them, and the next refresh is then a full one.
 - Changes made in the **Sources** tab, such as deleted sources or added columns, are not carried over.

@@ -173,7 +173,7 @@ pub fn fetch(
     let plan = plan(area, width, source)?;
     let agent = ureq::Agent::config_builder()
         .user_agent(format!(
-            "WBench/{} (+https://github.com/federlorenz/sensor-workbench)",
+            "SWBench/{} (+https://github.com/federlorenz/sensor-workbench)",
             env!("CARGO_PKG_VERSION")
         ))
         .timeout_global(Some(Duration::from_secs(30)))
@@ -390,7 +390,7 @@ mod tests {
         // One request per tile, each naming the app.
         let requests = requests.lock().unwrap().clone();
         assert_eq!(requests.len(), chosen.tiles());
-        assert!(requests.iter().all(|request| request.contains("wbench/")));
+        assert!(requests.iter().all(|request| request.contains("swbench/")));
         // Placed over the area asked for, to within a pixel or so.
         assert!(background.placed());
         let span = area[2] - area[0];

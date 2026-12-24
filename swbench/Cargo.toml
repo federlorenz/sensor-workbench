@@ -1,0 +1,80 @@
+[package]
+name = "swbench"
+version = "0.7.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Sensor logs and ODK forms, in tables, plots and figures"
+authors = ["federlorenz"]
+license = "MIT"
+repository = "https://github.com/federlorenz/sensor-workbench"
+
+[[bin]]
+name = "swbench"
+path = "src/main.rs"
+
+[dependencies]
+sensor-workbench = { path = ".." }
+anyhow = "1"
+calamine = { version = "0.38", features = ["dates"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
+csv = "1"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui_extras = { version = "0.31", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
+open = "5"
+quick-xml = "0.42"
+rfd = "0.18"
+rodio = { version = "0.23", default-features = false, features = ["playback", "wav", "mp3", "mp4", "flac", "vorbis"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+ureq = "3"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.34", features = ["bundled"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1.34", default-features = false }
+
+# Installers, made by cargo-packager after `cargo build --locked --profile
+# dist` (see ../README.md and ../docs/reference.md, "Packaging").
+[package.metadata.packager]
+product-name = "SWBench"
+identifier = "org.swbench.app"
+publisher = "bof"
+category = "Productivity"
+long-description = """
+SWBench turns field data into tables, plots and figures. It reads folders of \
+sensor logfiles, CSV and Excel files, and forms and entity lists from ODK \
+Central, and keeps the data, its views and its figures in one dataset file."""
+icons = ["../assets/icon/icon.png", "../assets/icon/icon-256.png", "../assets/icon/icon.icns"]
+binaries = [{ path = "swbench", main = true }]
+out-dir = "../target/packages"
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+# "-" signs the app ad hoc: without a signature, macOS on Apple silicon calls
+# a downloaded app damaged. The release workflow puts the Developer ID here
+# when the APPLE_SIGNING_IDENTITY secret is set (see docs/reference.md, "Packaging").
+signing-identity = "-"
+
+[package.metadata.packager.nsis]
+installMode = "currentUser"
+
+[package.metadata.packager.deb]
+package-name = "swbench"
+# X11, Wayland and OpenGL are loaded when the app starts, not linked.
+depends = [
+    "libasound2",
+    "libgl1",
+    "libegl1",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+    "libxcursor1",
+    "libxi6",
+    "libxrandr2",
+    "libwayland-client0",
+]

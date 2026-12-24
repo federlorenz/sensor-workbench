@@ -68,9 +68,9 @@ jobs:
           cargo build --locked --profile dist --target aarch64-apple-darwin
           cargo build --locked --profile dist --target x86_64-apple-darwin
           mkdir -p target/dist
-          lipo -create -output target/dist/wbench \
-            target/aarch64-apple-darwin/dist/wbench \
-            target/x86_64-apple-darwin/dist/wbench
+          lipo -create -output target/dist/swbench \
+            target/aarch64-apple-darwin/dist/swbench \
+            target/x86_64-apple-darwin/dist/swbench
 
       # cargo-packager 0.11.8 saves AppRun without execute permission for
       # others, which appimagetool now refuses: fetch the tools it would
@@ -99,16 +99,16 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
-            sed -i.bak "s|^signing-identity = \"-\"|signing-identity = \"$APPLE_SIGNING_IDENTITY\"|" wbench/Cargo.toml
+            sed -i.bak "s|^signing-identity = \"-\"|signing-identity = \"$APPLE_SIGNING_IDENTITY\"|" swbench/Cargo.toml
           else
             # Unset secrets would read as empty values.
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
           fi
-          cargo packager -p wbench --profile dist --formats ${{ matrix.formats }}
+          cargo packager -p swbench --profile dist --formats ${{ matrix.formats }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: wbench-${{ matrix.name }}
+          name: swbench-${{ matrix.name }}
           path: |
             target/packages/*.deb
             target/packages/*.AppImage

@@ -286,7 +286,7 @@ pub fn prompt_parts(
 ) -> Result<PromptParts> {
     let format = serde_json::to_string(&plan_format())?;
     let fixed = format!(
-        "You plan analyses in WBench, an app for sensor logfiles \
+        "You plan analyses in SWBench, an app for sensor logfiles \
          and other time-stamped records. The user asks about their whole \
          dataset, and you propose the views that answer it. A view is one \
          table, made from the dataset's readings by steps such as filters, \
@@ -535,7 +535,7 @@ pub fn check_plan(plan: &Plan, dataset_views: &[String]) -> Option<String> {
 /// The message asking an assistant to correct its plan.
 pub fn correction(problems: &str) -> String {
     format!(
-        "WBench could not use your plan:\n{problems}\n\
+        "SWBench could not use your plan:\n{problems}\n\
          Reply again with the corrected JSON object, and nothing else."
     )
 }

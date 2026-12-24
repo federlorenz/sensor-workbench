@@ -57,7 +57,7 @@ Columns can be tidied first with **Calculate column values**: `date(timestamp)` 
 
 - Dates and hours are read on each dataset's own clock, so two sites' local days match. Datetimes themselves are compared as moments in time.
 - Text in a formula matches exactly, with its spaces and capitals: use `trim` and `lower` where they vary.
-- In a large dataset, match something as equal too, such as the household, by a pair of columns or by `==` with one dataset on each side. The formula is then tried only within each household. Without that, WBench stops after 500 million pairs of rows and says so.
+- In a large dataset, match something as equal too, such as the household, by a pair of columns or by `==` with one dataset on each side. The formula is then tried only within each household. Without that, SWBench stops after 500 million pairs of rows and says so.
 
 A formula is true or false for two rows, so it cannot say "nearest". For that, use a pair that **is nearest to**, which picks among the rows the formula leaves, or **Take the smallest of** below.
 

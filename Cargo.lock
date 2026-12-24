@@ -4359,6 +4359,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "swbench"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "calamine",
+ "chrono",
+ "chrono-tz",
+ "csv",
+ "eframe",
+ "egui_extras",
+ "image",
+ "open",
+ "quick-xml 0.42.0",
+ "rfd",
+ "rodio",
+ "rusqlite",
+ "sensor-workbench",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+ "uuid",
+ "winresource",
+ "zip",
+]
+
+[[package]]
 name = "symphonia"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5148,33 +5175,6 @@ dependencies = [
  "log",
  "once_cell",
  "pkg-config",
-]
-
-[[package]]
-name = "wbench"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "calamine",
- "chrono",
- "chrono-tz",
- "csv",
- "eframe",
- "egui_extras",
- "image",
- "open",
- "quick-xml 0.42.0",
- "rfd",
- "rodio",
- "rusqlite",
- "sensor-workbench",
- "serde",
- "serde_json",
- "tempfile",
- "ureq",
- "uuid",
- "winresource",
- "zip",
 ]
 
 [[package]]

@@ -1,12 +1,12 @@
-# WBench
+# SWBench
 
 A desktop app for turning field data into tables, plots and figures: sensor logfiles, CSV and Excel files, and forms from ODK Central.
 
 Point it at a folder of logfiles from your loggers, or sign in to your ODK server. It imports the data into a fast local cache, and keeps your metadata, tables, plots and figures together in one dataset file that opens on any computer.
 
-> WBench takes the place of **Sensor Workbench** and **ODK Workbench**, which it combines. It opens their datasets as they are, starts with their settings, and uses the media and models they kept.
+> SWBench takes the place of **Sensor Workbench** and **ODK Workbench**, which it combines. It opens their datasets as they are, starts with their settings, and uses the media and models they kept.
 
-![WBench showing hourly mean PM2.5 at two sites](docs/screenshot.png)
+![SWBench showing hourly mean PM2.5 at two sites](docs/screenshot.png)
 
 [![CI](https://github.com/federlorenz/sensor-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/federlorenz/sensor-workbench/actions/workflows/ci.yml)
 
@@ -116,22 +116,22 @@ cargo run --release --locked
 The same binary can scan and export without the window:
 
 ```bash
-wbench scan <logs-folder> <schemas> <cache-folder> <dataset.swb>
-wbench export <dataset.swb> <records.csv>
-wbench apply-steps <dataset.swb> <steps.json> <table.csv|table.parquet>
-wbench export-views <dataset.swb> <views.json>
-wbench import-views <dataset.swb> <views.json> <output.swb>
-wbench render <dataset.swb> "<saved view>" <figure.png|svg> [--dpi N]
-wbench render-all <dataset.swb> <folder> [--svg] [--dpi N]
-wbench summary <dataset.swb>
-wbench propose <sample.csv> <timestamp-column>
-wbench eval-prompts <set.toml> <folder> [--prompt full|compact|bare]
-wbench eval-score <set.toml> <folder>|--answers [report.md]
-wbench models [download ID|all | serve ID | remove ID]
-wbench eval-run <set.toml> <folder> (--local ID | --model NAME (--url URL | --anthropic))
-wbench eval-plan-prompts <plans.toml> <folder>
-wbench eval-plan-run <plans.toml> <folder> (--local ID | --model NAME (--url URL | --anthropic)) [--make]
-wbench eval-plan-score <plans.toml> <folder> [report.md]
+swbench scan <logs-folder> <schemas> <cache-folder> <dataset.swb>
+swbench export <dataset.swb> <records.csv>
+swbench apply-steps <dataset.swb> <steps.json> <table.csv|table.parquet>
+swbench export-views <dataset.swb> <views.json>
+swbench import-views <dataset.swb> <views.json> <output.swb>
+swbench render <dataset.swb> "<saved view>" <figure.png|svg> [--dpi N]
+swbench render-all <dataset.swb> <folder> [--svg] [--dpi N]
+swbench summary <dataset.swb>
+swbench propose <sample.csv> <timestamp-column>
+swbench eval-prompts <set.toml> <folder> [--prompt full|compact|bare]
+swbench eval-score <set.toml> <folder>|--answers [report.md]
+swbench models [download ID|all | serve ID | remove ID]
+swbench eval-run <set.toml> <folder> (--local ID | --model NAME (--url URL | --anthropic))
+swbench eval-plan-prompts <plans.toml> <folder>
+swbench eval-plan-run <plans.toml> <folder> (--local ID | --model NAME (--url URL | --anthropic)) [--make]
+swbench eval-plan-score <plans.toml> <folder> [report.md]
 ```
 
 `render` draws a saved view's plot, or a saved combined figure, exactly as the app's **Export** does. `render-all` draws every one into a folder, each file named after its view. `export-views` writes the dataset's saved table views to a views file, and `import-views` adds a views file's views to a copy of the dataset as saved views, saying what became of each. Together with `apply-steps` and `import-views`, a script can rebuild a paper's tables and figures from the dataset. `summary` prints what the dataset holds: time span, monitors and schemas, measurements with units and logging intervals, and size on disk. `eval-prompts`, `eval-score` and `eval-run` try an assistant on a set of requests and score its replies, and the `eval-plan-` commands do the same for the Analysis assistant's plans; see [`docs/assistant-eval.md`](docs/assistant-eval.md).
@@ -141,7 +141,7 @@ See the [reference](docs/reference.md#command-line) for all commands.
 ## Development
 
 - **Tests:** `cargo test --release --locked --workspace`. CI runs formatting, clippy (warnings count as errors) and the tests on Linux, macOS and Windows for every pull request.
-- **Layout:** the repository is a Cargo workspace. [`wbench`](wbench/README.md) is the app, with everything for ODK. The package at the root is the library it is built on: datasets, tables, plots and windows. It is still named `sensor-workbench`, after the app it began as.
+- **Layout:** the repository is a Cargo workspace. [`swbench`](swbench/README.md) is the app, with everything for ODK. The package at the root is the library it is built on: datasets, tables, plots and windows. It is still named `sensor-workbench`, after the app it began as.
 - **Reference renders:** the plot tests compare what they draw with the pictures in `tests/renders`. A plot that changes fails its test and is written to `target/render-diffs`. After a change meant to alter how plots look, redraw them with `RENDERS_WRITE=1 cargo test --release` and review the pictures.
 - **Older datasets:** `tests/compatibility.rs` checks that datasets saved by earlier releases (`tests/fixtures`) still open with their saved views.
 - **Help figures:** the pictures in `help/figures/` are the demo's views as the app draws them, and a test checks they still match. After changing the demo or how plots are drawn, redraw them with `HELP_FIGURES_WRITE=1 cargo test --release help_figures`.
@@ -149,24 +149,24 @@ See the [reference](docs/reference.md#command-line) for all commands.
 
 ### Releasing
 
-1. Change `version` in `wbench/Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and commit both files.
+1. Change `version` in `swbench/Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and commit both files.
 2. Wait for CI on `main` to pass.
 3. Create a release with a new tag such as `v0.2.0` on `main`. The [release workflow](.github/workflows/release.yml) builds the installers and attaches them.
 
 ### Packaging
 
-Installers are made with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager), configured in `wbench/Cargo.toml`. To build one locally, on the system it is for:
+Installers are made with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager), configured in `swbench/Cargo.toml`. To build one locally, on the system it is for:
 
 ```bash
 cargo install cargo-packager --locked
 cargo build --locked --profile dist
-cargo packager -p wbench --profile dist --formats deb,appimage   # or app,dmg / nsis
+cargo packager -p swbench --profile dist --formats deb,appimage   # or app,dmg / nsis
 ```
 
 The installers are written to `target/packages`. macOS builds are signed ad hoc; the [reference](docs/reference.md#packaging) explains how to sign and notarize them with an Apple Developer ID.
 
 ## License
 
-WBench is released under the [MIT License](LICENSE).
+SWBench is released under the [MIT License](LICENSE).
 
 It bundles the DejaVu Sans fonts ([licence](assets/fonts/DejaVuSans-LICENSE.txt)) and icons from [Phosphor Icons](https://github.com/phosphor-icons/core) (MIT, [licence](assets/phosphor/LICENSE)).

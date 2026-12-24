@@ -29,7 +29,7 @@ Click a column header to sort by it or filter it.
 - The **measurements**: each column read from the files or calculated per reading, with its unit, how often it was logged (the most common interval among the sources that have it), and how many sources have it.
 - Any metadata values that can't be read, with the source and reason.
 
-**Copy summary** copies all of it as text, such as for a methods section. `wbench summary dataset.swb` prints the same text without opening the app.
+**Copy summary** copies all of it as text, such as for a methods section. `swbench summary dataset.swb` prints the same text without opening the app.
 
 ## Editing metadata
 
