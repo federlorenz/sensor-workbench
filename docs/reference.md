@@ -1089,8 +1089,15 @@ demo's views or how plots are drawn, draw them again with
    `if(PM > mean(PM), 1, 0)`. A column named `if` or `is_missing` is still
    reached by its name, or with `col('if')`.
    The **Expression syntax** panel lists supported math functions. Missing
-   operands and non-finite results produce missing values. Calculations return
-   a number, boolean, duration or datetime and preserve the type when updating
+   operands and non-finite results produce missing values. `date`, `year`,
+   `month`, `day`, `hour`, `minute` and `weekday` read a datetime as the table
+   shows it (each source's local time before an aggregation in a source-local
+   table, and UTC for `timestamp_utc`); schemas' calculations cannot use them.
+   `lower`, `upper`, `trim`, `replace`, `extract` (a Rust regular expression),
+   `contains`, `number` and `text` work on text, and `+` joins it; empty text
+   is a blank. The texts and pattern given to `replace`, `extract` and
+   `contains` are quoted, not columns. Calculations return
+   a number, boolean, text, duration or datetime and preserve the type when updating
    an existing column.
    The form checks the expression as it is typed against the view's columns,
    showing the type it gives or why it cannot be worked out, and enables
