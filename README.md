@@ -76,6 +76,7 @@ Installers for Windows, macOS and Linux are on the [Releases page](https://githu
   - [Calculated columns](help/calculations.md)
   - [Values over time](help/values-over-time.md)
   - [Joining and matching data](help/combining.md)
+  - [Linking examples](help/linking-examples.md)
   - [Aggregation](help/aggregation.md)
   - [Time and time zones](help/time.md)
   - [Plots](help/plots.md)

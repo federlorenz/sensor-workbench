@@ -28,6 +28,8 @@ The file is kept in the step, so the view, the dataset file and exported steps w
 
 ## Linking another dataset
 
+**Linking examples** shows what links can be used for.
+
 1. Choose the other dataset's `.swb` file with **Browse…**, or pick it under **Open datasets** if it is open and saved. In a project, **Project's links** fills in this form from a link made on the project's screen. Under **Its table**, link all its data, or the table of a view saved in it, such as one filtered or aggregated to a row per household.
 2. Under **Match rows where**, choose a column of each dataset and how they compare. **Add columns to match** adds another pair; a row must meet them all.
 3. Say what to do **If a row matches several**.
@@ -41,7 +43,7 @@ The other dataset's value can **equal** the row's, be **at or before** it, **at 
 - *hhid* equals *hhid* and *visit time* is nearest to *Datetime*, within 6 hours: each monitor's visit, when both datasets have a row per visit and the times differ a little. Set a distance: without one, a row takes the nearest visit however long before or after it was.
 - *from* is at or before *Datetime* and *to* is at or after it: the period each reading falls in.
 
-Columns can be tidied first with **Calculate column values**: `date(Datetime)` for the day, or `number(extract(hhid, '[0-9]+'))` for IDs written differently. For the other dataset, save a view with such a column and choose it under **Its table**.
+Columns can be tidied first with **Calculate column values**: `date(timestamp)` for the day, or `number(extract(hhid, '[0-9]+'))` for IDs written differently. For the other dataset, save a view with such a column and choose it under **Its table**.
 
 ### Matching by a formula
 
@@ -71,7 +73,6 @@ A link expects one match for each row, and never picks one silently. Under **If 
 - **Take the first by** or **Take the last by** a column you choose, such as the visit's date. If that column is blank or the same in the matches, the link stops rather than guess.
 - **Take the smallest of** a formula over the two rows, such as `abs(this.start - other.visit)` for the nearest in time, or `-other.score` for the highest score. If it is blank or the same for the best matches, the link stops. **Matched rows** then shows its value, largest first.
 - **Summarise them**: each column becomes a count, mean, median, minimum, maximum, sum or list of the matches' values.
-
 - **Repeat the row for each**: the row is there once for each match, the copies next to each other, such as a household once for each of its stoves. The app says how much longer that makes the table, such as *2 match several and are repeated: 4 rows become 6*.
 
 Rows without a match stay, with blanks. The section shows how many there are.
