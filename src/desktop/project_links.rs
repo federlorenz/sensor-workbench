@@ -147,6 +147,7 @@ fn described(link: &ProjectLink) -> String {
         Several::First { by } => format!("; of several, the first by {by}"),
         Several::Last { by } => format!("; of several, the last by {by}"),
         Several::Smallest { of } => format!("; of several, the one with the smallest {of}"),
+        Several::Repeat => "; repeated for each of several".into(),
         Several::Summarise => "; several are summarised".into(),
     };
     let to = match &link.view {

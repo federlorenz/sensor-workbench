@@ -789,19 +789,31 @@ impl AggregateEdits {
                     let mut matcher =
                         Matcher::new(workspace, &link, &kinds, times, settings.time_basis)?;
                     let mut found = Vec::with_capacity(output.len());
+                    // Where each row's matches end.
+                    let mut ends = Vec::with_capacity(output.len());
                     let mut values = Vec::new();
                     for row in &output {
                         values.clear();
                         values.extend(inputs.iter().map(|&(slot, _)| row[slot].clone()));
-                        found.push(matcher.find(&values)?);
+                        matcher.find(&values, &mut found)?;
+                        ends.push(found.len());
                     }
                     let (brought, counts) = matcher.finish()?;
                     links.push(counts);
-                    for (row, at) in output.iter_mut().zip(found) {
-                        for (&(slot, _), column) in targets.iter().zip(&brought.columns) {
-                            row[slot] = column.get(at as usize).cloned().unwrap_or(Value::Missing);
+                    let mut made = Vec::with_capacity(found.len());
+                    let mut start = 0;
+                    for (row, end) in output.into_iter().zip(ends) {
+                        for &at in &found[start..end] {
+                            let mut row = row.clone();
+                            for (&(slot, _), column) in targets.iter().zip(&brought.columns) {
+                                row[slot] =
+                                    column.get(at as usize).cloned().unwrap_or(Value::Missing);
+                            }
+                            made.push(row);
                         }
+                        start = end;
                     }
+                    output = made;
                     continue;
                 }
                 Step::Calculate { target, expression } => {
@@ -952,7 +964,7 @@ enum Transform {
         column: usize,
         brought: Arc<Brought>,
         /// Each row's match, by shard and row.
-        found: Arc<HashMap<ShardKey, Vec<u32>>>,
+        found: FoundRows,
     },
 }
 
@@ -960,7 +972,7 @@ enum Transform {
 enum Found {
     Nothing,
     Window(Arc<Vec<f64>>),
-    Linked(Arc<HashMap<ShardKey, Vec<u32>>>, ShardKey),
+    Linked(FoundRows, ShardKey),
 }
 
 impl Found {
@@ -1157,6 +1169,8 @@ fn match_kind(mode: crate::table_view::MatchMode, input: FieldKind) -> Result<Fi
 
 /// A source's shard: its key and the shard's file.
 type ShardKey = (String, String);
+/// For each shard, the row of a linked dataset that each of its rows takes.
+type FoundRows = Arc<HashMap<ShardKey, Vec<u32>>>;
 
 fn shard_key(source: &Source, shard: &crate::model::Shard) -> ShardKey {
     (source.key.clone(), shard.file.clone())
@@ -1574,7 +1588,7 @@ impl Evaluation<'_> {
                     let found = &context.found[applied];
                     columnar::from_values(
                         rows.clone()
-                            .map(|index| found.value(transform, selection.offset(index), clock)),
+                            .map(|index| found.value(transform, selection.number(index), clock)),
                         *kind,
                     )
                 }
@@ -1691,7 +1705,7 @@ impl Evaluation<'_> {
                             for &(slot, kind) in &active {
                                 row[slot] = columnar::value(&slots[slot], index, kind)?;
                             }
-                            visit(selection.offset(offset), &mut row)?;
+                            visit(selection.number(offset), &mut row)?;
                         }
                         return Ok(());
                     }
@@ -1708,22 +1722,22 @@ impl Evaluation<'_> {
                     for &slot in &self.unset_slots {
                         row[slot] = Value::Missing;
                     }
-                    let physical = selection.offset(offset);
+                    let number = selection.number(offset);
                     for (&slot, binding) in self.slots.iter().zip(&bindings) {
-                        row[slot] = binding.value(physical - start)?;
+                        row[slot] = binding.value(selection.offset(offset) - start)?;
                     }
                     for (index, transform) in self.transforms.iter().enumerate() {
                         if let Transform::Window { target, .. } | Transform::Linked { target, .. } =
                             transform
                         {
                             let clock = context.clock.as_ref();
-                            row[*target] = context.found[index].value(transform, physical, clock);
+                            row[*target] = context.found[index].value(transform, number, clock);
                         } else {
                             transform.apply(&mut row, context.clock.as_ref());
                         }
                     }
                     self.show_row(&mut row, context.clock.as_ref());
-                    visit(physical, &mut row)?;
+                    visit(number, &mut row)?;
                 }
                 Ok(())
             },
@@ -1745,7 +1759,59 @@ pub(super) struct EditedTable {
     links: Vec<LinkCounts>,
 }
 
+/// The matches of a shard's rows, each row as often as it has some and once
+/// if it has none.
+#[derive(Default)]
+struct LinkedShard {
+    /// The number of the row each is of.
+    of: Vec<IdxSize>,
+    found: Vec<u32>,
+    /// Whether any row is there more than once.
+    repeats: bool,
+}
+
 impl EditedTable {
+    /// Number rows anew in all that was worked out for them so far: in each
+    /// of these shards, the row now numbered `n` was `of[n]`.
+    fn renumber(&mut self, shards: &HashMap<ShardKey, Vec<IdxSize>>) {
+        if shards.is_empty() {
+            return;
+        }
+        // The columns of one link share what it found.
+        let mut renumbered: Vec<(FoundRows, FoundRows)> = Vec::new();
+        for transform in &mut self.transforms {
+            match transform {
+                Transform::Window { values, .. } => {
+                    for (key, of) in shards {
+                        if let Some(values) = values.get_mut(key) {
+                            let new = of.iter().map(|&row| values[row as usize]).collect();
+                            *values = Arc::new(new);
+                        }
+                    }
+                }
+                Transform::Linked { found, .. } => {
+                    let known = renumbered.iter().find(|(old, _)| Arc::ptr_eq(old, found));
+                    let new = match known {
+                        Some((_, new)) => Arc::clone(new),
+                        None => {
+                            let mut new = HashMap::clone(found);
+                            for (key, of) in shards {
+                                if let Some(rows) = new.get_mut(key) {
+                                    *rows = of.iter().map(|&row| rows[row as usize]).collect();
+                                }
+                            }
+                            let new = Arc::new(new);
+                            renumbered.push((Arc::clone(found), Arc::clone(&new)));
+                            new
+                        }
+                    };
+                    *found = new;
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn evaluation(&self, mut needed: BTreeSet<usize>) -> Evaluation<'_> {
         let output = needed.iter().copied().collect();
         let mut transforms = Vec::new();
@@ -1889,7 +1955,7 @@ impl EditedTable {
                                             }
                                         }
                                         matches.push(IdxSize::try_from(
-                                            block.selection.offset(start + index),
+                                            block.selection.number(start + index),
                                         )?);
                                     }
                                     Ok(())
@@ -1920,7 +1986,7 @@ impl EditedTable {
                             }
                         }
                         if matches.len() != count {
-                            block.selection = Selection::Rows(matches);
+                            block.selection = block.selection.narrowed(matches);
                         }
                     }
                     if profile {
@@ -2070,12 +2136,12 @@ impl EditedTable {
                     let mut evaluation =
                         table.evaluation(inputs.iter().map(|&(slot, _)| slot).collect());
                     evaluation.shown = matcher.shown();
-                    let mut found = HashMap::new();
+                    let mut matches = Vec::with_capacity(blocks.len());
                     let mut values = Vec::new();
                     for block in &blocks {
                         let source = &revision.sources[block.source];
                         let shard = &source.shards[block.shard];
-                        let mut rows = vec![UNMATCHED; shard.rows];
+                        let mut rows = LinkedShard::default();
                         matcher.read_on(evaluation.clock(source).map(|clock| clock.zone()));
                         evaluation.for_each(
                             ShardRead {
@@ -2087,17 +2153,41 @@ impl EditedTable {
                             },
                             0..block.selection.len(shard),
                             None,
-                            |physical, row| {
+                            |number, row| {
                                 values.clear();
                                 values.extend(inputs.iter().map(|&(slot, _)| row[slot].clone()));
-                                rows[physical] = matcher.find(&values)?;
+                                let before = rows.found.len();
+                                matcher.find(&values, &mut rows.found)?;
+                                let of = IdxSize::try_from(number)?;
+                                rows.of.resize(rows.found.len(), of);
+                                rows.repeats |= rows.found.len() > before + 1;
                                 Ok(())
                             },
                         )?;
-                        found.insert(shard_key(source, shard), rows);
+                        matches.push(rows);
                     }
                     let (brought, counts) = matcher.finish()?;
                     table.links.push(counts);
+                    let mut found = HashMap::new();
+                    let mut renumbered = HashMap::new();
+                    for (block, rows) in blocks.iter_mut().zip(matches) {
+                        let source = &revision.sources[block.source];
+                        let shard = &source.shards[block.shard];
+                        let key = shard_key(source, shard);
+                        let matched = if rows.repeats {
+                            block.selection = block.selection.repeated(&rows.of)?;
+                            renumbered.insert(key.clone(), rows.of);
+                            rows.found
+                        } else {
+                            let mut by_number = vec![UNMATCHED; block.selection.numbers(shard)];
+                            for (&number, at) in rows.of.iter().zip(rows.found) {
+                                by_number[number as usize] = at;
+                            }
+                            by_number
+                        };
+                        found.insert(key, matched);
+                    }
+                    table.renumber(&renumbered);
                     let (brought, found) = (Arc::new(brought), Arc::new(found));
                     for (column, (target, kind)) in targets.into_iter().enumerate() {
                         table.transforms.push(Transform::Linked {
@@ -2190,7 +2280,7 @@ impl EditedTable {
                     for block in &blocks {
                         let source = &revision.sources[block.source];
                         let shard = &source.shards[block.shard];
-                        let mut found = vec![f64::NAN; shard.rows];
+                        let mut found = vec![f64::NAN; block.selection.numbers(shard)];
                         evaluation.for_each(
                             ShardRead {
                                 workspace,
@@ -2274,7 +2364,8 @@ impl EditedTable {
                         let mut shards: BTreeMap<usize, Vec<f64>> = indices
                             .iter()
                             .map(|&index| {
-                                let rows = source.shards[blocks[index].shard].rows;
+                                let block = &blocks[index];
+                                let rows = block.selection.numbers(&source.shards[block.shard]);
                                 (index, vec![f64::NAN; rows])
                             })
                             .collect();

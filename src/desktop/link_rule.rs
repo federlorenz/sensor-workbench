@@ -92,16 +92,18 @@ enum SeveralForm {
     First,
     Last,
     Smallest,
+    Repeat,
     Summarise,
 }
 
 impl SeveralForm {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Stop,
         Self::First,
         Self::Last,
         Self::Smallest,
         Self::Summarise,
+        Self::Repeat,
     ];
 
     fn label(self) -> &'static str {
@@ -110,6 +112,7 @@ impl SeveralForm {
             Self::First => "Take the first by",
             Self::Last => "Take the last by",
             Self::Smallest => "Take the smallest of",
+            Self::Repeat => "Repeat the row for each",
             Self::Summarise => "Summarise them",
         }
     }
@@ -216,6 +219,7 @@ impl RuleForm {
             Several::First { by } => (SeveralForm::First, by.as_str()),
             Several::Last { by } => (SeveralForm::Last, by.as_str()),
             Several::Smallest { .. } => (SeveralForm::Smallest, ""),
+            Several::Repeat => (SeveralForm::Repeat, ""),
             Several::Summarise => (SeveralForm::Summarise, ""),
         };
         let smallest = match &link.several {
@@ -445,6 +449,12 @@ impl RuleForm {
                 );
             });
         }
+        if self.several == SeveralForm::Repeat {
+            ui.weak(
+                "The table gets longer. Counts, means and plots then take a repeated row once for \
+                 each match.",
+            );
+        }
         ui.checkbox(&mut self.once, "Use each of its rows only once")
             .on_hover_text(
                 "Don't link while two rows match the same row of the other dataset, such as two \
@@ -498,6 +508,7 @@ impl RuleForm {
             SeveralForm::Smallest => Several::Smallest {
                 of: self.smallest.text.trim().to_owned(),
             },
+            SeveralForm::Repeat => Several::Repeat,
             SeveralForm::Summarise => Several::Summarise,
         }
     }
@@ -622,6 +633,9 @@ pub(super) fn counted(counts: &LinkCounts, of: Option<&str>) -> String {
     };
     if counts.unmatched > 0 {
         text += &format!(", {} without a match", counts.unmatched);
+    }
+    if let Some(repeated) = counts.repeated_in_words() {
+        text += &format!(". {repeated}");
     }
     let rows = |count: usize| if count == 1 { "row" } else { "rows" };
     let mut used = Vec::new();

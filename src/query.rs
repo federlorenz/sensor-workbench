@@ -453,6 +453,14 @@ pub(crate) enum Selection {
     None,
     All,
     Rows(Vec<IdxSize>),
+    /// Rows some of which a link repeated. What is worked out for a row
+    /// beforehand is kept by its number, which tells its copies apart.
+    Repeated {
+        /// The row of the file that each numbered row reads, in order.
+        reads: std::sync::Arc<[IdxSize]>,
+        /// The numbered rows selected, in order.
+        rows: Vec<IdxSize>,
+    },
 }
 
 impl Selection {
@@ -460,15 +468,79 @@ impl Selection {
         match self {
             Self::None => 0,
             Self::All => shard.rows,
-            Self::Rows(rows) => rows.len(),
+            Self::Rows(rows) | Self::Repeated { rows, .. } => rows.len(),
         }
     }
 
+    /// The row of the file that the selection's row `index` reads. Later
+    /// rows never read an earlier one.
     fn offset(&self, index: usize) -> usize {
         match self {
+            Self::Repeated { reads, rows } => reads[rows[index] as usize] as usize,
+            _ => self.number(index),
+        }
+    }
+
+    /// What tells the selection's row `index` from the shard's others: its
+    /// place in the file, until a link repeats rows.
+    fn number(&self, index: usize) -> usize {
+        match self {
             Self::All => index,
-            Self::Rows(rows) => rows[index] as usize,
+            Self::Rows(rows) | Self::Repeated { rows, .. } => rows[index] as usize,
             Self::None => unreachable!("a selection without rows has no offsets"),
+        }
+    }
+
+    /// How many numbers the shard's rows have, selected or not.
+    fn numbers(&self, shard: &Shard) -> usize {
+        match self {
+            Self::Repeated { reads, .. } => reads.len(),
+            _ => shard.rows,
+        }
+    }
+
+    /// How many rows are picked out one by one.
+    fn selected(&self) -> usize {
+        match self {
+            Self::None | Self::All => 0,
+            Self::Rows(rows) | Self::Repeated { rows, .. } => rows.len(),
+        }
+    }
+
+    /// Only the rows numbered `rows`, in order.
+    fn narrowed(&self, rows: Vec<IdxSize>) -> Self {
+        match self {
+            Self::Repeated { reads, .. } => Self::Repeated {
+                reads: reads.clone(),
+                rows,
+            },
+            _ => Self::Rows(rows),
+        }
+    }
+
+    /// The selection's rows numbered anew, once or more each: the new row
+    /// `n` is what was numbered `of[n]`.
+    fn repeated(&self, of: &[IdxSize]) -> Result<Self> {
+        let reads = match self {
+            Self::Repeated { reads, .. } => of.iter().map(|&row| reads[row as usize]).collect(),
+            _ => of.into(),
+        };
+        Ok(Self::Repeated {
+            reads,
+            rows: (0..IdxSize::try_from(of.len())?).collect(),
+        })
+    }
+
+    /// The rows of the file for a range of the selection, unless it is all
+    /// of them.
+    fn offsets(&self, range: Range<usize>) -> Option<Vec<IdxSize>> {
+        match self {
+            Self::None | Self::All => None,
+            Self::Rows(rows) => Some(rows[range].to_vec()),
+            Self::Repeated { reads, rows } => {
+                let rows = rows[range].iter();
+                Some(rows.map(|&row| reads[row as usize]).collect())
+            }
         }
     }
 }
@@ -1525,11 +1597,9 @@ fn selected_column_numbers(
     selection: &Selection,
 ) -> Result<Option<Float64Chunked>> {
     Ok(match column.f64() {
-        Ok(column) => Some(match selection {
-            Selection::Rows(offsets) => {
-                column.take(&IdxCa::new("row".into(), offsets.as_slice()))?
-            }
-            _ => column.clone(),
+        Ok(column) => Some(match selection.offsets(0..selection.selected()) {
+            Some(offsets) => column.take(&IdxCa::from_vec("row".into(), offsets))?,
+            None => column.clone(),
         }),
         Err(_) => None,
     })
@@ -1671,6 +1741,9 @@ impl ViewIndex {
                 std::mem::size_of::<ViewBlock>()
                     + match &block.selection {
                         Selection::Rows(rows) => rows.len() * std::mem::size_of::<IdxSize>(),
+                        Selection::Repeated { reads, rows } => {
+                            (reads.len() + rows.len()) * std::mem::size_of::<IdxSize>()
+                        }
                         Selection::None | Selection::All => 0,
                     }
             })
@@ -1953,10 +2026,10 @@ impl ViewIndex {
                     let block = &self.blocks[block];
                     let source = &revision.sources[block.source];
                     let shard = &source.shards[block.shard];
-                    let selected = Selection::Rows(
+                    let selected = block.selection.narrowed(
                         offsets
                             .iter()
-                            .map(|(offset, _)| IdxSize::try_from(block.selection.offset(*offset)))
+                            .map(|(offset, _)| IdxSize::try_from(block.selection.number(*offset)))
                             .collect::<std::result::Result<_, _>>()?,
                     );
                     let values = self.read_block(

@@ -140,6 +140,8 @@ pub enum Several {
     /// whose columns it names as `this.column` and `other.column`, such as
     /// `abs(this.time - other.time)`.
     Smallest { of: String },
+    /// Repeat the row, once for each match.
+    Repeat,
     /// Work each column out from all the matches.
     Summarise,
 }
@@ -346,7 +348,7 @@ impl DatasetLink {
     fn fields(&self) -> Vec<String> {
         let by = match &self.several {
             Several::First { by } | Several::Last { by } => Some(by),
-            Several::Stop | Several::Smallest { .. } | Several::Summarise => None,
+            Several::Stop | Several::Smallest { .. } | Several::Repeat | Several::Summarise => None,
         };
         self.matched_by()
             .into_iter()
@@ -782,6 +784,10 @@ pub struct LinkCounts {
     pub matched: usize,
     pub unmatched: usize,
     pub several: usize,
+    /// The view's rows repeated for their matches, and how many rows it has
+    /// after the link.
+    pub repeated: usize,
+    pub made: usize,
     /// The other dataset's rows that more than one of the view's took; not
     /// counted when matches are summarised, unless each may be used only
     /// once.
@@ -830,6 +836,18 @@ pub struct MatchedPair {
     /// How far the other dataset's value is after the view's, or before it
     /// if negative, for the rule on distance if there is one.
     pub apart: Option<Value>,
+}
+
+impl LinkCounts {
+    /// `10 rows became 14`, if rows were repeated.
+    pub fn repeated_in_words(&self) -> Option<String> {
+        (self.repeated > 0).then(|| {
+            format!(
+                "{} match several and are repeated: {} rows become {}",
+                self.repeated, self.rows, self.made
+            )
+        })
+    }
 }
 
 /// The most matches kept to look at.
@@ -1086,6 +1104,10 @@ pub(crate) struct Matcher {
     zone: Option<SourceTimeZone>,
     /// Pairs of rows that formulas were tried on.
     tried: u64,
+    /// The matches of the row last looked up, if it is to be repeated.
+    each: Vec<u32>,
+    /// The most rows to make.
+    most: usize,
 }
 
 /// A formula of the link's, with its parts for each row of the other
@@ -1175,6 +1197,7 @@ enum Decide {
     Smallest,
     /// The place of the deciding column, and whether the highest is taken.
     By(usize, bool),
+    Repeat,
     Summarise,
 }
 
@@ -1182,6 +1205,8 @@ enum Decide {
 enum Found {
     None,
     One(u32),
+    /// Those in [`Matcher::each`].
+    Each,
     Several,
 }
 
@@ -1307,6 +1332,7 @@ impl Matcher {
             Several::First { by } => (Decide::By(place(by).0, false), Some(by.clone())),
             Several::Last { by } => (Decide::By(place(by).0, true), Some(by.clone())),
             Several::Smallest { .. } => (Decide::Smallest, None),
+            Several::Repeat => (Decide::Repeat, None),
             Several::Summarise => (Decide::Summarise, None),
         };
         Ok(Self {
@@ -1336,6 +1362,12 @@ impl Matcher {
             measure,
             zone: None,
             tried: 0,
+            each: Vec::new(),
+            // Those of an aggregated table are held whole.
+            most: match times {
+                Times::Instants => 20_000_000,
+                Times::Shown(_) => MAX_ROWS,
+            },
             rows,
             equal,
             ordered,
@@ -1366,9 +1398,22 @@ impl Matcher {
         }
     }
 
-    /// The match of a row with these values in the columns matched by, or
-    /// [`UNMATCHED`].
-    pub(crate) fn find(&mut self, inputs: &[Value]) -> Result<u32> {
+    /// Add the match of a row with these values in the columns matched by to
+    /// `found`, or [`UNMATCHED`]; all of them if the row is to be repeated.
+    pub(crate) fn find(&mut self, inputs: &[Value], found: &mut Vec<u32>) -> Result<()> {
+        let before = found.len();
+        self.find_matches(inputs, found)?;
+        self.counts.made += found.len() - before;
+        ensure!(
+            self.counts.made <= self.most,
+            "Repeating the rows would make more than {} of them. Match by another column too, \
+             such as the day, or choose something else to do if a row matches several",
+            self.most
+        );
+        Ok(())
+    }
+
+    fn find_matches(&mut self, inputs: &[Value], matches: &mut Vec<u32>) -> Result<()> {
         let found = match &self.last {
             // Each use counts, when each of its rows is to be used once.
             Some((last, found)) if last == inputs && !(self.once && self.summarises()) => *found,
@@ -1389,7 +1434,20 @@ impl Matcher {
                     self.uses[at as usize] = self.uses[at as usize].saturating_add(1);
                     self.keep_pair(at, inputs);
                 }
-                return Ok(at);
+                matches.push(at);
+                return Ok(());
+            }
+            Found::Each => {
+                self.counts.matched += 1;
+                self.counts.repeated += 1;
+                let each = std::mem::take(&mut self.each);
+                for &at in &each {
+                    self.uses[at as usize] = self.uses[at as usize].saturating_add(1);
+                    self.keep_pair(at, inputs);
+                }
+                matches.extend_from_slice(&each);
+                self.each = each;
+                return Ok(());
             }
             Found::None => (
                 &mut self.counts.unmatched,
@@ -1404,7 +1462,8 @@ impl Matcher {
                 examples.push(text);
             }
         }
-        Ok(UNMATCHED)
+        matches.push(UNMATCHED);
+        Ok(())
     }
 
     fn summarises(&self) -> bool {
@@ -1508,6 +1567,12 @@ impl Matcher {
             }
             (_, [row]) => Ok(Found::One(*row)),
             (Decide::Stop, _) => Ok(Found::Several),
+            (Decide::Repeat, rows) => {
+                // In the other dataset's order, whatever they are found by.
+                self.each = rows.to_vec();
+                self.each.sort_unstable();
+                Ok(Found::Each)
+            }
             (Decide::Smallest, rows) => {
                 self.count_tries(rows.len())?;
                 let measure = self.measure.as_mut().context("No formula decides")?;

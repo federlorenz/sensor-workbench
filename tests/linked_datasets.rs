@@ -21,8 +21,8 @@ use sensor_workbench::{
     projects::{collect, Project, ProjectLink, ProjectStep},
     query::ViewIndex,
     table_view::{
-        Aggregation, ColumnEdit, ColumnKind, OwnedFilter, Statistic, TableEdit, TableHistory,
-        TableLayout,
+        Aggregation, ColumnEdit, ColumnKind, OwnedFilter, Sort, Statistic, TableEdit, TableHistory,
+        TableLayout, WindowOperation,
     },
 };
 use std::path::{Path, PathBuf};
@@ -1490,4 +1490,284 @@ fn rows_match_by_a_formula() {
 
 fn text_of(value: &str) -> Value {
     Value::Text(value.into())
+}
+
+fn only(field: &str, condition: Condition) -> TableEdit {
+    TableEdit::AddFilter {
+        filter: OwnedFilter {
+            field: field.into(),
+            condition,
+        },
+    }
+}
+
+fn window(target: &str, column: &str, operation: WindowOperation) -> TableEdit {
+    TableEdit::ColumnValues {
+        edit: ColumnEdit::Window {
+            target: target.into(),
+            column: column.into(),
+            operation,
+            time: "timestamp".into(),
+            span_ms: 0,
+            centred: false,
+            readings: 1,
+        },
+    }
+}
+
+/// The visits, a row once for each of the household's stoves.
+fn stoves_of_visits(folder: &Path) -> (Open, DatasetLink) {
+    let (_, visits) = trial(folder);
+    dataset(
+        &folder.join("stoves.swb"),
+        "home,fuel,power\nH2,wood,3\nH1,gas,1\nH9,coal,9\nH1,wood,2\n",
+        None,
+    );
+    let mut rule = link(
+        "stoves.swb",
+        vec![pair("home", LinkRule::Equal, "home")],
+        vec![
+            bring("fuel", ColumnKind::Text),
+            bring("power", ColumnKind::Number),
+        ],
+    );
+    rule.several = Several::Repeat;
+    (open(&visits), rule)
+}
+
+/// A row that matches several is there once for each, next to each other and
+/// in the other dataset's order, and it is said how many rows that makes.
+#[test]
+fn a_row_can_be_repeated_for_each_match() {
+    let temp = tempfile::tempdir().unwrap();
+    let (visits, rule) = stoves_of_visits(temp.path());
+    let history = linked(&rule, &["home", "visit"]);
+    let all = [
+        [text("H1"), number(1.0), text("gas"), number(1.0)],
+        [text("H1"), number(1.0), text("wood"), number(2.0)],
+        [text("H2"), number(1.0), text("wood"), number(3.0)],
+        [text("H1"), number(2.0), text("gas"), number(1.0)],
+        [text("H1"), number(2.0), text("wood"), number(2.0)],
+        [text("H3"), number(1.0), Value::Missing, Value::Missing],
+    ];
+    assert_eq!(visits.rows(&history), all);
+    let index = visits.index(&history).unwrap();
+    let counts = &index.links()[0];
+    assert_eq!(
+        (counts.rows, counts.matched, counts.unmatched, counts.made),
+        (4, 3, 1, 6)
+    );
+    assert_eq!((counts.repeated, counts.shared, counts.unused), (2, 2, 1));
+    assert_eq!(
+        counts.repeated_in_words().unwrap(),
+        "2 match several and are repeated: 4 rows become 6"
+    );
+    // Any part of it reads the same as the whole.
+    for start in 0..all.len() {
+        for end in start..=all.len() {
+            let rows = index.read(&visits.document.workspace, &visits.revision, start..end);
+            assert_eq!(rows.unwrap(), all[start..end], "{start}..{end}");
+        }
+    }
+    // The rows are as many whichever columns are shown.
+    let mut hidden = history.clone();
+    hidden
+        .push(TableEdit::Columns {
+            fields: Some(vec!["visit".into()]),
+        })
+        .unwrap();
+    assert_eq!(visits.rows(&hidden).len(), 6);
+
+    // Each of the other's rows only once: here two are used twice.
+    let mut once = rule.clone();
+    once.once = true;
+    let error = visits.index(&linked(&once, &["home"])).err().unwrap();
+    assert!(error.downcast_ref::<SeveralMatches>().is_some(), "{error}");
+
+    // It is saved, and said to the user before applying it.
+    let saved = serde_json::to_string(&step(&rule)).unwrap();
+    assert!(saved.contains(r#""several":"repeat""#), "{saved}");
+    assert_eq!(
+        serde_json::from_str::<TableEdit>(&saved).unwrap(),
+        step(&rule)
+    );
+    assert_eq!(
+        several_in_words(&step(&rule)).unwrap(),
+        "It repeats a row that matches several, once for each: the table gets longer."
+    );
+}
+
+/// Steps before the link are worked out on the rows as they were, and steps
+/// after it on the longer table.
+#[test]
+fn steps_before_and_after_a_repeated_row_apply() {
+    let temp = tempfile::tempdir().unwrap();
+    let (visits, rule) = stoves_of_visits(temp.path());
+    // The visits in time order: H1 60, H2 70, H1 62, H3 80.
+    let mut history = TableHistory::new(TableLayout::Full);
+    for edit in [
+        window("before", "weight", WindowOperation::Previous),
+        only("weight", Condition::Ne(number(70.0))),
+        step(&rule),
+        window("after", "weight", WindowOperation::Previous),
+        calculated("double", "their_power * 2 + visit", ColumnKind::Number),
+    ] {
+        history.push(edit).unwrap();
+    }
+    let shown = |history: &TableHistory| {
+        let mut history = history.clone();
+        let fields = ["weight", "their_fuel", "before", "after", "double"];
+        history
+            .push(TableEdit::Columns {
+                fields: Some(fields.map(str::to_owned).to_vec()),
+            })
+            .unwrap();
+        history
+    };
+    let blank = || Value::Missing;
+    let mut rows = vec![
+        [number(60.0), text("gas"), blank(), blank(), number(3.0)],
+        [
+            number(60.0),
+            text("wood"),
+            blank(),
+            number(60.0),
+            number(5.0),
+        ],
+        [
+            number(62.0),
+            text("gas"),
+            number(70.0),
+            number(60.0),
+            number(4.0),
+        ],
+        [
+            number(62.0),
+            text("wood"),
+            number(70.0),
+            number(62.0),
+            number(6.0),
+        ],
+        [number(80.0), blank(), number(62.0), number(62.0), blank()],
+    ];
+    assert_eq!(visits.rows(&shown(&history)), rows);
+
+    // A second link repeats the repeated rows, and keeps the first one's.
+    let mut twice = rule.clone();
+    for column in &mut twice.columns {
+        column.name = format!("again_{}", column.column);
+    }
+    let mut second = history.clone();
+    second.push(step(&twice)).unwrap();
+    second
+        .push(TableEdit::Columns {
+            fields: Some(
+                ["before", "after", "their_fuel", "again_fuel"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+        })
+        .unwrap();
+    let read = visits.rows(&second);
+    assert_eq!(read.len(), 9);
+    assert_eq!(read[3], [blank(), number(60.0), text("wood"), text("wood")]);
+    assert_eq!(
+        read[6],
+        [number(70.0), number(62.0), text("wood"), text("gas")]
+    );
+    let made: Vec<_> = visits
+        .index(&second)
+        .unwrap()
+        .links()
+        .iter()
+        .map(|counts| (counts.rows, counts.made))
+        .collect();
+    assert_eq!(made, [(3, 5), (5, 9)]);
+
+    // A filter after it takes single copies; a sort keeps the rest in order.
+    let mut wood = history.clone();
+    wood.push(only("their_fuel", Condition::Eq(text("wood"))))
+        .unwrap();
+    assert_eq!(
+        visits.rows(&shown(&wood)),
+        [rows[1].clone(), rows[3].clone()]
+    );
+    let index = visits.index(&wood).unwrap();
+    let values = index
+        .set_variable(&visits.document.workspace, &visits.revision, "double")
+        .unwrap();
+    assert_eq!(
+        values.into_iter().collect::<Vec<_>>(),
+        [5.0, 6.0].map(number)
+    );
+    let mut sorted = shown(&history);
+    sorted
+        .push(TableEdit::Sort {
+            by: Some(Sort {
+                field: "weight".into(),
+                descending: true,
+            }),
+        })
+        .unwrap();
+    rows.sort_by(|a, b| b[0].cmp(&a[0]));
+    assert_eq!(visits.rows(&sorted), rows);
+
+    // An aggregation takes each copy.
+    let mut means = history.clone();
+    means.push(by("their_fuel", "weight")).unwrap();
+    assert_eq!(
+        visits.rows(&means),
+        [
+            [blank(), number(80.0)],
+            [text("gas"), number(61.0)],
+            [text("wood"), number(61.0)],
+        ]
+    );
+
+    // So does an export.
+    let file = temp.path().join("table.csv");
+    visits
+        .index(&shown(&wood))
+        .unwrap()
+        .export_csv(&visits.document.workspace, &visits.revision, &file)
+        .unwrap();
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(written.lines().count(), 3, "{written}");
+}
+
+/// After an aggregation too, and never into more rows than can be handled.
+#[test]
+fn an_aggregations_rows_can_be_repeated() {
+    let temp = tempfile::tempdir().unwrap();
+    let (visits, rule) = stoves_of_visits(temp.path());
+    let mut means = TableHistory::new(TableLayout::Full);
+    means.push(by_household("weight")).unwrap();
+    means.push(step(&rule)).unwrap();
+    means
+        .push(only("their_power", Condition::Ne(number(1.0))))
+        .unwrap();
+    assert_eq!(
+        visits.rows(&means),
+        [
+            [text("H1"), number(61.0), text("wood"), number(2.0)],
+            [text("H2"), number(70.0), text("wood"), number(3.0)],
+        ]
+    );
+    let counts = visits.index(&means).unwrap().links()[0].clone();
+    assert_eq!((counts.rows, counts.made), (3, 4));
+
+    let same = |header: &str| header.to_owned() + &"H1,1\n".repeat(5_000);
+    let here = dataset(&temp.path().join("here.swb"), &same("home,a\n"), None);
+    dataset(&temp.path().join("there.swb"), &same("home,b\n"), None);
+    let mut rule = link(
+        "there.swb",
+        vec![pair("home", LinkRule::Equal, "home")],
+        vec![bring("b", ColumnKind::Number)],
+    );
+    rule.several = Several::Repeat;
+    let error = open(&here).index(&linked(&rule, &["home"])).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("would make more than 20000000"),
+        "{error:#}"
+    );
 }
