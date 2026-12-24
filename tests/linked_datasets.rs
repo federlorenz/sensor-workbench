@@ -21,8 +21,8 @@ use sensor_workbench::{
     projects::{collect, Project, ProjectLink, ProjectStep},
     query::ViewIndex,
     table_view::{
-        Aggregation, ColumnEdit, ColumnKind, OwnedFilter, Sort, Statistic, TableEdit, TableHistory,
-        TableLayout, WindowOperation,
+        Aggregation, ColumnCast, ColumnEdit, ColumnKind, OwnedFilter, Sort, Statistic, TableEdit,
+        TableHistory, TableLayout, WindowOperation,
     },
 };
 use std::path::{Path, PathBuf};
@@ -1769,5 +1769,189 @@ fn an_aggregations_rows_can_be_repeated() {
     assert!(
         format!("{error:#}").contains("would make more than 20000000"),
         "{error:#}"
+    );
+}
+
+fn truth(expression: &str) -> [TableEdit; 2] {
+    [
+        calculated("kept", expression, ColumnKind::Boolean),
+        only("kept", Condition::Eq(Value::Bool(true))),
+    ]
+}
+
+fn history(edits: impl IntoIterator<Item = TableEdit>, shown: &[&str]) -> TableHistory {
+    let mut history = TableHistory::new(TableLayout::Full);
+    let shown = (!shown.is_empty()).then(|| TableEdit::Columns {
+        fields: Some(shown.iter().map(|name| name.to_string()).collect()),
+    });
+    for edit in edits.into_iter().chain(shown) {
+        history.push(edit).unwrap();
+    }
+    history
+}
+
+/// The examples of help/linking-examples.md that link a dataset to itself.
+#[test]
+fn a_dataset_links_to_itself() {
+    let temp = tempfile::tempdir().unwrap();
+    let visits = dataset(
+        &temp.path().join("visits.swb"),
+        "timestamp,hhid,round,weight\n\
+         2026-01-05 08:00:00,H1,1,60\n\
+         2026-02-05 08:00:00,H1,2,63\n\
+         2026-03-05 08:00:00,H1,3,61\n",
+        None,
+    );
+    let mut before = link(
+        "visits.swb",
+        vec![pair("hhid", LinkRule::Equal, "hhid")],
+        vec![bring("weight", ColumnKind::Number)],
+    );
+    let weights = |link: &DatasetLink| -> Vec<Value> {
+        let rows = open(&visits).rows(&linked(link, &[]));
+        rows.into_iter().map(|mut row| row.remove(0)).collect()
+    };
+    before.condition = Some("other.timestamp < this.timestamp".into());
+    before.several = Several::Last {
+        by: "timestamp".into(),
+    };
+    assert_eq!(
+        weights(&before),
+        [Value::Missing, number(60.0), number(63.0)]
+    );
+    before.condition = Some("other.round == 1 & other.timestamp <= this.timestamp".into());
+    assert_eq!(weights(&before), [60.0, 60.0, 60.0].map(number));
+
+    // A repeated visit in place of the original.
+    let readings = dataset(
+        &temp.path().join("readings.swb"),
+        "hhid,remonitoring,pm\nH1,,100\nH2,,200\nH2,,210\nH2,yes,150\nH2,yes,160\n",
+        None,
+    );
+    let mut again = truth("~is_missing(remonitoring)").to_vec();
+    again.push(by("hhid", "pm"));
+    save_in(&readings, "Again", history(again, &[]));
+    let mut rule = link(
+        "readings.swb",
+        vec![pair("hhid", LinkRule::Equal, "hhid")],
+        vec![bring("pm_mean", ColumnKind::Number)],
+    );
+    rule.view = Some("Again".into());
+    let kept = truth("is_missing(their_pm_mean) | ~is_missing(remonitoring)");
+    assert_eq!(
+        open(&readings).rows(&history(
+            [step(&rule)].into_iter().chain(kept),
+            &["hhid", "pm"]
+        )),
+        [
+            [text("H1"), number(100.0)],
+            [text("H2"), number(150.0)],
+            [text("H2"), number(160.0)],
+        ]
+    );
+}
+
+/// Others of its examples: sessions, stations, and one link after another.
+#[test]
+fn the_helps_examples_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = |name: &str, csv: &str| dataset(&temp.path().join(name), csv, None);
+    let hhid = || pair("hhid", LinkRule::Equal, "hhid");
+    let sessions = file(
+        "sessions.swb",
+        "timestamp,hhid,finished,fuel\n\
+         2026-01-05 07:00:00,H1,2026-01-05 08:00:00,wood\n\
+         2026-01-05 18:00:00,H1,2026-01-05 19:00:00,LPG\n",
+    );
+    let readings = file(
+        "readings.swb",
+        "timestamp,hhid,pm\n\
+         2026-01-05 06:50:00,H1,20\n\
+         2026-01-05 07:20:00,H1,300\n\
+         2026-01-05 07:50:00,H1,200\n\
+         2026-01-05 18:30:00,H1,45\n",
+    );
+    let cast = || TableEdit::ColumnValues {
+        edit: ColumnEdit::Cast {
+            target: "finished".into(),
+            to: ColumnCast::Datetime,
+        },
+    };
+    save_in(&sessions, "Sessions", history([cast()], &[]));
+    let mut during = link(
+        "sessions.swb",
+        vec![
+            hhid(),
+            pair("timestamp", LinkRule::AtOrBefore, "timestamp"),
+            pair("finished", LinkRule::AtOrAfter, "timestamp"),
+        ],
+        vec![bring("fuel", ColumnKind::Text)],
+    );
+    during.view = Some("Sessions".into());
+    assert_eq!(
+        open(&readings).rows(&linked(&during, &["pm"])),
+        [
+            [number(20.0), Value::Missing],
+            [number(300.0), text("wood")],
+            [number(200.0), text("wood")],
+            [number(45.0), text("LPG")],
+        ]
+    );
+    let mut mean = link(
+        "readings.swb",
+        vec![hhid()],
+        vec![bring("pm", ColumnKind::Number)],
+    );
+    mean.several = Several::Summarise;
+    mean.columns[0].summary = Some(LinkSummary::Mean);
+    for (condition, means) in [
+        (
+            "other.timestamp >= this.timestamp & other.timestamp <= this.finished",
+            [number(250.0), number(45.0)],
+        ),
+        (
+            "other.timestamp >= this.timestamp - minutes(30) & other.timestamp < this.timestamp",
+            [number(20.0), Value::Missing],
+        ),
+    ] {
+        mean.condition = Some(condition.into());
+        let rows = open(&sessions).rows(&history([cast(), step(&mean)], &["their_pm"]));
+        assert_eq!(rows, means.map(|mean| [mean]), "{condition}");
+    }
+
+    let homes = file(
+        "homes.swb",
+        "hhid,lat,lon\nH1,0.51,35.21\nH2,0.59,35.38\nH3,5.0,40.0\n",
+    );
+    file(
+        "stations.swb",
+        "station,lat,lon\nS1,0.50,35.20\nS2,0.60,35.40\n",
+    );
+    file("sites.swb", "site,price\nS1,5\nS2,8\n");
+    let mut nearest = link(
+        "stations.swb",
+        vec![],
+        vec![bring("station", ColumnKind::Text)],
+    );
+    nearest.condition =
+        Some("abs(this.lat - other.lat) < 0.5 & abs(this.lon - other.lon) < 0.5".into());
+    nearest.several = Several::Smallest {
+        of: "(this.lat - other.lat)**2 + (this.lon - other.lon)**2".into(),
+    };
+    let price = link(
+        "sites.swb",
+        vec![pair("site", LinkRule::Equal, "their_station")],
+        vec![bring("price", ColumnKind::Number)],
+    );
+    assert_eq!(
+        open(&homes).rows(&history(
+            [step(&nearest), step(&price)],
+            &["their_station", "their_price"]
+        )),
+        [
+            [text("S1"), number(5.0)],
+            [text("S2"), number(8.0)],
+            [Value::Missing, Value::Missing],
+        ]
     );
 }

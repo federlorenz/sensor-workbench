@@ -382,22 +382,6 @@ fn tidy(number: f64) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn calculated_numbers_drop_floating_point_noise() {
-        assert_eq!(super::tidy(721.07 / 1000.0), "0.72107");
-        assert_eq!(super::tidy(720.91 / 1000.0), "0.72091");
-        assert_eq!(super::tidy(0.05 / 0.7211 * 1000.0), "69.3385106088");
-        assert_eq!(super::tidy((12.05 - 12.0) / 0.72 * 1000.0), "69.4444444444");
-        assert_eq!(super::tidy(1440.0), "1440");
-        assert_eq!(super::tidy(-2.5e-7), "-2.5e-7");
-        assert_eq!(super::tidy(0.000123), "0.000123");
-        assert_eq!(super::tidy(1.0e300), "1e300");
-        assert_eq!(super::tidy(0.0), "0");
-    }
-}
-
 fn declaration(column: &CalculatedColumn) -> MetadataType {
     MetadataType {
         kind: Kind::Number,
@@ -659,4 +643,20 @@ pub fn plan(workspace: &Path, revision: &Revision, schemas: Option<&Config>) -> 
         }
     }
     Ok(evaluation)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn calculated_numbers_drop_floating_point_noise() {
+        assert_eq!(super::tidy(721.07 / 1000.0), "0.72107");
+        assert_eq!(super::tidy(720.91 / 1000.0), "0.72091");
+        assert_eq!(super::tidy(0.05 / 0.7211 * 1000.0), "69.3385106088");
+        assert_eq!(super::tidy((12.05 - 12.0) / 0.72 * 1000.0), "69.4444444444");
+        assert_eq!(super::tidy(1440.0), "1440");
+        assert_eq!(super::tidy(-2.5e-7), "-2.5e-7");
+        assert_eq!(super::tidy(0.000123), "0.000123");
+        assert_eq!(super::tidy(1.0e300), "1e300");
+        assert_eq!(super::tidy(0.0), "0");
+    }
 }

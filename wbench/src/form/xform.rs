@@ -339,7 +339,7 @@ pub(super) fn read(xml: &str) -> Result<Form> {
         let kind = kind_of(element, bind, control);
         let labels = control
             .and_then(|control| control.label.as_ref())
-            .map(&translated)
+            .map(translated)
             .unwrap_or_default();
         let mut choice_list = None;
         if let Some(choices) = control.and_then(|control| control.choices.as_ref()) {

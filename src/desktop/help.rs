@@ -59,6 +59,10 @@ pub(super) const PAGES: &[Page] = &[
         text: include_str!("../../help/combining.md"),
     },
     Page {
+        title: "Linking examples",
+        text: include_str!("../../help/linking-examples.md"),
+    },
+    Page {
         title: "Aggregation",
         text: include_str!("../../help/aggregation.md"),
     },
@@ -178,6 +182,15 @@ pub(super) enum Block {
     Import(String),
     /// Lines between ``` fences, shown as they are in a fixed-width font.
     Code(String),
+    Table(Table),
+}
+
+/// A table, whose first row is its headings.
+#[derive(Debug, PartialEq)]
+pub(super) struct Table {
+    rows: Vec<Vec<String>>,
+    /// Whether each column is against its right side, as numbers are.
+    right: Vec<bool>,
 }
 
 /// The blocks of a page's text.
@@ -213,6 +226,21 @@ pub(super) fn parse(text: &str) -> Vec<Block> {
                 code.push(next);
             }
             Block::Code(code.join("\n"))
+        } else if let Some(headings) = cells(trimmed) {
+            let mut rows = vec![headings];
+            while let Some(row) = lines.peek().and_then(|next| cells(next.trim())) {
+                rows.push(row);
+                lines.next();
+            }
+            // The line under the headings, such as |---|---:|.
+            let ruled = rows.len() > 1 && rows[1].iter().all(|cell| cell.contains("--"));
+            let right = if ruled {
+                let rule = rows.remove(1);
+                rule.iter().map(|cell| cell.ends_with(':')).collect()
+            } else {
+                Vec::new()
+            };
+            Block::Table(Table { rows, right })
         } else if let Some(rest) = trimmed.strip_prefix("### ") {
             Block::Heading(3, rest.into())
         } else if let Some(rest) = trimmed.strip_prefix("## ") {
@@ -250,6 +278,7 @@ pub(super) fn parse(text: &str) -> Vec<Block> {
 
 fn is_block_start(line: &str) -> bool {
     line.starts_with("```")
+        || line.starts_with('|')
         || line.starts_with('#')
         || line.starts_with("- ")
         || line.starts_with("> ")
@@ -257,6 +286,12 @@ fn is_block_start(line: &str) -> bool {
         || figure(line).is_some()
         || demo(line).is_some()
         || import(line).is_some()
+}
+
+/// The cells of a table's line, `| a | b |`.
+fn cells(line: &str) -> Option<Vec<String>> {
+    let line = line.strip_prefix('|')?.strip_suffix('|')?;
+    Some(line.split('|').map(|cell| cell.trim().into()).collect())
 }
 
 fn numbered(line: &str) -> Option<(&str, &str)> {
@@ -280,8 +315,18 @@ fn import(line: &str) -> Option<&str> {
     Some(line.strip_prefix("[[import:")?.strip_suffix("]]")?.trim())
 }
 
-/// Text with `**strong**` and `` `code` `` runs, laid out to wrap. The
-/// interface font has no arrows, so a menu path's → is drawn as ›.
+/// Where a run of `*emphasis*` starts, its star against its first letter.
+fn emphasis(text: &str) -> Option<usize> {
+    let stars = text.match_indices('*');
+    let mut starts = stars.map(|(at, _)| at).filter(|&at| {
+        let next = text[at + 1..].chars().next();
+        !text[..at].ends_with('*') && next.is_some_and(|next| next != '*' && !next.is_whitespace())
+    });
+    starts.next()
+}
+
+/// Text with `**strong**`, `*emphasis*` and `` `code` `` runs, laid out to
+/// wrap. The interface font has no arrows, so a menu path's → is drawn as ›.
 fn rich(ui: &egui::Ui, text: &str, style: egui::TextStyle) -> egui::text::LayoutJob {
     let text = text.replace('→', "›");
     let text = text.as_str();
@@ -301,17 +346,22 @@ fn rich(ui: &egui::Ui, text: &str, style: egui::TextStyle) -> egui::text::Layout
         background: visuals.code_bg_color,
         ..plain.clone()
     };
+    let emphasised = egui::TextFormat {
+        italics: true,
+        ..plain.clone()
+    };
     let mut job = egui::text::LayoutJob::default();
     let mut rest = text;
     while !rest.is_empty() {
-        let next_strong = rest.find("**");
-        let next_code = rest.find('`');
-        let (at, marker, format) = match (next_strong, next_code) {
-            (Some(s), Some(c)) if c < s => (c, "`", &code),
-            (Some(s), _) => (s, "**", &strong),
-            (None, Some(c)) => (c, "`", &code),
-            (None, None) => (rest.len(), "", &plain),
-        };
+        let (at, marker, format) = [
+            (rest.find("**"), "**", &strong),
+            (emphasis(rest), "*", &emphasised),
+            (rest.find('`'), "`", &code),
+        ]
+        .into_iter()
+        .filter_map(|(at, marker, format)| Some((at?, marker, format)))
+        .min_by_key(|(at, ..)| *at)
+        .unwrap_or((rest.len(), "", &plain));
         job.append(&rest[..at], 0.0, plain.clone());
         rest = &rest[at..];
         if marker.is_empty() {
@@ -370,6 +420,10 @@ pub(super) fn show(ui: &mut egui::Ui, text: &str) -> Option<Action> {
                         ui.label(rich(ui, &text, egui::TextStyle::Body));
                     });
                 ui.add_space(6.0);
+            }
+            Block::Table(table) => {
+                show_table(ui, &table, width);
+                ui.add_space(8.0);
             }
             Block::Code(code) => {
                 egui::Frame::group(ui.style())
@@ -437,6 +491,73 @@ pub(super) fn show(ui: &mut egui::Ui, text: &str) -> Option<Action> {
     action
 }
 
+/// Draw a table no wider than `width`, wrapping its widest columns.
+fn show_table(ui: &mut egui::Ui, table: &Table, width: f32) {
+    const GAP: f32 = 18.0;
+    let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut widths = vec![0_f32; columns];
+    let mut jobs = Vec::with_capacity(table.rows.len());
+    for (at, row) in table.rows.iter().enumerate() {
+        let mut cells = Vec::with_capacity(columns);
+        for (column, cell) in row.iter().enumerate() {
+            let mut job = rich(ui, cell, egui::TextStyle::Body);
+            if at == 0 {
+                for section in &mut job.sections {
+                    section.format.color = ui.visuals().strong_text_color();
+                }
+            }
+            let natural = ui.fonts(|fonts| fonts.layout_job(job.clone())).size().x;
+            widths[column] = widths[column].max(natural.ceil() + 1.0);
+            cells.push(job);
+        }
+        jobs.push(cells);
+    }
+    // Columns narrower than an even share keep their width; the others
+    // share what is left.
+    let mut left = width - GAP * columns as f32;
+    let mut order: Vec<_> = (0..columns).collect();
+    order.sort_by(|&a, &b| widths[a].total_cmp(&widths[b]));
+    for (done, column) in order.into_iter().enumerate() {
+        widths[column] = widths[column].min(left / (columns - done) as f32).max(1.0);
+        left -= widths[column];
+    }
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        egui::Grid::new(ui.next_auto_id())
+            .striped(true)
+            .min_col_width(0.0)
+            .min_row_height(0.0)
+            .spacing([GAP, 6.0])
+            .show(ui, |ui| {
+                for mut cells in jobs {
+                    // Given the row's height, a cell is not centred on nothing.
+                    let mut height = 0_f32;
+                    for (job, width) in cells.iter_mut().zip(&widths) {
+                        job.wrap.max_width = *width;
+                        let galley = ui.fonts(|fonts| fonts.layout_job(job.clone()));
+                        height = height.max(galley.size().y);
+                    }
+                    for (column, job) in cells.into_iter().enumerate() {
+                        let right = table.right.get(column).copied().unwrap_or(false);
+                        let align = if right {
+                            egui::Align::Max
+                        } else {
+                            egui::Align::Min
+                        };
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(widths[column], height),
+                            egui::Layout::top_down(align),
+                            |ui| {
+                                ui.set_width(widths[column]);
+                                ui.label(job);
+                            },
+                        );
+                    }
+                    ui.end_row();
+                }
+            });
+    });
+}
+
 /// A figure's texture, decoded once and kept for the session.
 fn figure_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
     let id = egui::Id::new(("help_figure", name));
@@ -485,6 +606,7 @@ mod tests {
             "# Title\n\nFirst line\nsecond line.\n\n- One\n  continued\n- Two\n\
              1. Step one\n2. Step two\n> A tip\n> on two lines\n\
              ![A figure](pm25-by-site.png)\n[[demo: Help: PM2.5 by site]]\n\
+             | Home | PM |\n|---|---:|\n| *H1* | 40 |\n\
              Before code\n```json\n{\n  \"a\": 1\n\n}\n```\n## Next\n",
         );
         assert_eq!(
@@ -502,6 +624,13 @@ mod tests {
                     file: "pm25-by-site.png".into(),
                 },
                 Block::Demo("Help: PM2.5 by site".into()),
+                Block::Table(Table {
+                    rows: vec![
+                        vec!["Home".into(), "PM".into()],
+                        vec!["*H1*".into(), "40".into()],
+                    ],
+                    right: vec![false, true],
+                }),
                 Block::Paragraph("Before code".into()),
                 Block::Code("{\n  \"a\": 1\n\n}".into()),
                 Block::Heading(2, "Next".into()),
@@ -516,7 +645,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let job = rich(
                     ui,
-                    "Choose **Dataset → Scan folder** and `demo` or 2 ** 3",
+                    "Choose **Dataset → Scan folder** and *demo* or `a * b` or 2 * 3 or 2 ** 3",
                     egui::TextStyle::Body,
                 );
                 let texts: Vec<_> = job
@@ -531,7 +660,9 @@ mod tests {
                         "Dataset › Scan folder",
                         " and ",
                         "demo",
-                        " or 2 ",
+                        " or ",
+                        "a * b",
+                        " or 2 * 3 or 2 ",
                         "** 3"
                     ]
                 );
