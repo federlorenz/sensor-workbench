@@ -775,6 +775,7 @@ mod exports;
 mod extension;
 mod link_rule;
 mod project_links;
+mod project_map;
 mod project_view;
 mod project_views;
 pub use extension::{

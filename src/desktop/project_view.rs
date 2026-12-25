@@ -59,6 +59,7 @@ enum Next {
 enum Act {
     Step(ProjectStep),
     LinkStep(ProjectStep),
+    Map(project_map::MapAct),
     Collect,
     Undo,
     Redo,
@@ -516,6 +517,7 @@ impl Desktop {
             .filter_map(|dataset| Some((dataset.title(), dataset.file()?)))
             .collect();
         let views = self.view_states();
+        let nodes = self.map_nodes(project);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(&ctx.style())
@@ -538,7 +540,7 @@ impl Desktop {
                                     changes: &self.projects.changes,
                                 },
                                 &mut renaming,
-                                (&mut links, link_saved),
+                                (&mut links, &nodes, link_saved),
                             );
                         });
                 });
@@ -548,6 +550,28 @@ impl Desktop {
         if let Some(act) = act {
             self.act_on_project(ctx, parent, act);
         }
+    }
+
+    /// The project's datasets, for its map.
+    fn map_nodes(&self, project: &Project) -> Vec<project_map::Node> {
+        let datasets = project.datasets().iter();
+        datasets
+            .map(|dataset| {
+                let path = project.path(dataset).canonicalize().ok();
+                let file = path.filter(|path| path.is_file());
+                let open = self
+                    .datasets()
+                    .find(|open| file.is_some() && open.file() == file);
+                let sources = open
+                    .and_then(|open| open.revision.as_ref())
+                    .map(|revision| revision.sources.iter().flat_map(|source| &source.shards));
+                project_map::Node {
+                    name: dataset.name.clone(),
+                    file,
+                    rows: sources.map(|shards| shards.map(|shard| shard.rows).sum()),
+                }
+            })
+            .collect()
     }
 
     fn act_on_project(&mut self, ctx: &egui::Context, parent: &eframe::Frame, act: Act) {
@@ -585,6 +609,17 @@ impl Desktop {
                 self.projects.link_saved = result.is_ok();
                 result
             }
+            Act::Map(project_map::MapAct::Places(places)) => project.place_on_map(places),
+            Act::Map(project_map::MapAct::Told(told)) => {
+                // Nobody asked for it, so a project that can't be written,
+                // such as a shared one, is no error.
+                if project.told_main(told.clone()).is_err() {
+                    self.projects.links.map.remember(told);
+                }
+                return;
+            }
+            // The links' form opens for it.
+            Act::Map(project_map::MapAct::Link(_)) => return,
             Act::Collect => {
                 self.collect_project(ctx);
                 return;
@@ -604,7 +639,7 @@ impl Desktop {
             Act::Locate(name) => project
                 .place(Path::new(&file))
                 .and_then(|file| project.push(ProjectStep::MoveDataset { name, file })),
-            Act::Show(path) => {
+            Act::Show(path) | Act::Map(project_map::MapAct::Open(path)) => {
                 let was_open = self.dataset_of(&path).is_some();
                 self.open_dataset_file(ctx, &path, false);
                 if was_open {
@@ -719,7 +754,7 @@ fn show_project(
     open: &[(String, PathBuf)],
     views: &ViewsNow<'_>,
     renaming: &mut Option<(Named, String)>,
-    (links, link_saved): (&mut project_links::ProjectLinks, bool),
+    (links, nodes, link_saved): (&mut project_links::ProjectLinks, &[project_map::Node], bool),
 ) -> Option<Act> {
     let mut act = None;
     ui.horizontal(|ui| {
@@ -727,6 +762,20 @@ fn show_project(
     });
     ui.weak(project.folder().display().to_string());
     ui.separator();
+
+    // The map comes first, once there is something to link.
+    let map_first = nodes.len() > 1;
+    let mut show_links = |ui: &mut egui::Ui| match links.show(ui, project, nodes, link_saved) {
+        None => None,
+        Some(project_links::LinkAct::Step(step)) => Some(Act::LinkStep(step)),
+        Some(project_links::LinkAct::Map(done)) => Some(Act::Map(done)),
+    };
+    let mut linked = None;
+    if map_first {
+        linked = show_links(ui);
+        ui.add_space(12.0);
+        ui.separator();
+    }
 
     ui.strong("Datasets");
     if project.datasets().is_empty() {
@@ -829,10 +878,10 @@ fn show_project(
         }
     }
 
-    ui.add_space(12.0);
-    ui.separator();
-    if let Some(step) = links.show(ui, project, link_saved) {
-        act = Some(Act::LinkStep(step));
+    if !map_first {
+        ui.add_space(12.0);
+        ui.separator();
+        linked = show_links(ui);
     }
 
     ui.add_space(12.0);
@@ -925,7 +974,7 @@ fn show_project(
          datasets, and steps in an open view, are saved on their own.",
         projects::FILE
     ));
-    act
+    act.or(linked)
 }
 
 #[cfg(test)]

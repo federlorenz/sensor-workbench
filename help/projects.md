@@ -22,7 +22,40 @@ A project is a folder with a file named `project.json`. The file says which data
 
 A link says how two of the project's datasets match, once, for all their views to use.
 
-1. Press **Add link…** and choose the two datasets: the rows of one match the other.
+### The map
+
+With two datasets or more, **Links** starts with a map of them. Each circle is a dataset, with its number of rows, and each line the links between two.
+
+- **Link two datasets**: click one, then the other. The form opens with both chosen; the rows of the first match the second.
+- **See the links between two**: click their line. **Show all links**, or a click beside the lines, goes back to all of them.
+- **Move a dataset**: drag its circle. The project keeps where it is.
+- **Open a dataset**: double-click its circle.
+
+The number beside a line is how many links there are. Its color says how their rows match, and it forks at an end where there are many:
+
+| Line | Meaning |
+|---|---|
+| One to one | No row matches more than one, on either side |
+| Many to one | Several rows of one dataset match the same row of the other, such as the visits of a household |
+| Many to many | Rows on both sides match several |
+| Not known | Dashed: being checked, without a match, or not to be worked out. Solid, with a **?**: the main link is still to be chosen |
+
+This is told from the data as last saved, and told again when a dataset is saved. If a link takes one of several matches, such as the last, only that one counts.
+
+### The main link
+
+Two datasets can have several links, such as one by household and one by visit. One of them is the **main link**, which gives the line its color.
+
+- If each match of one link is a match of all the others too, that is the main link, as it says the most. Two rows of the same visit are of the same household, so it is the one by visit.
+- If none does, as with links by interviewer and by supervisor, the line has a **?**. Click it, and press **Make main** at the link that counts.
+- **Make main** also replaces a link the app found; **Let the matches tell** goes back.
+- If new data tells another main link, the app says so under the map, and changes nothing until you choose.
+
+Rows that match only by another link are counted, such as a reading in a month without a visit.
+
+### Making a link
+
+1. Click two datasets on the map, or press **Add link…** and choose them: the rows of one match the other. Only **Add link…** can link a dataset to itself.
 2. Choose the columns to match and what to do if a row matches several, as in **Linking another dataset** under **Joining and matching data**. For the second dataset you can choose a view saved in it, such as one with a row per household.
 3. Press **Check matches** to count the rows that match, and those that match nothing or several. Then press **Save link**.
 
@@ -32,6 +65,7 @@ In a view of either dataset, open **Link dataset** and choose it under **Project
 - **Check** counts the matches again, as the datasets were last saved.
 - A view keeps its own copy of the rule, so its dataset also works without the project. Changing or removing a project's link does not change views already made with it.
 - Removing a dataset from the project removes its links; **Undo** brings both back.
+- Links and main links are steps under **History**. Where the circles are is not.
 
 ## Views of the project
 

@@ -1,6 +1,7 @@
 //! A project's links: which of its datasets match, and by which columns,
 //! made and checked once for their views to use.
 use super::link_rule::{show_counts, LinkOffers, RuleForm, Sides, Task};
+use super::project_map::{self, same_two, Main, MapAct, Node, Pair, ProjectMap};
 use super::*;
 use crate::{
     linked::{self, LinkCounts, Linkable, Several},
@@ -12,6 +13,8 @@ use crate::{
 pub(super) struct LinkEditor {
     /// The link changed; none for a new one.
     was: Option<String>,
+    /// Whether it opened just now, and is to be scrolled to.
+    opened: bool,
     name: String,
     from: String,
     to: String,
@@ -29,9 +32,16 @@ type Check = Task<ProjectLink, LinkCounts>;
 /// The links section of a project's screen.
 #[derive(Default)]
 pub(super) struct ProjectLinks {
+    pub(super) map: ProjectMap,
     editor: Option<LinkEditor>,
     /// The links checked, by name.
     checks: BTreeMap<String, Check>,
+}
+
+/// What was done to the links, or on their map.
+pub(super) enum LinkAct {
+    Step(ProjectStep),
+    Map(MapAct),
 }
 
 impl Desktop {
@@ -68,18 +78,20 @@ impl Desktop {
 }
 
 impl ProjectLinks {
-    /// The links, and the form of one being made. Returns a step to make.
+    /// The map, the links, and the form of one being made. Returns what was
+    /// done.
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
         project: &Project,
+        nodes: &[Node],
         saved: bool,
-    ) -> Option<ProjectStep> {
+    ) -> Option<LinkAct> {
         // The form closes once its step is made.
         if saved {
             self.editor = None;
         }
-        let mut step = None;
+        let mut act = None;
         ui.strong("Links");
         if project.links().is_empty() && self.editor.is_none() {
             ui.weak(
@@ -87,57 +99,255 @@ impl ProjectLinks {
                  can then use it, under Link dataset, to bring in the other's columns.",
             );
         }
+        let pairs = project_map::pairs_of(project);
+        if nodes.len() > 1 || !pairs.is_empty() {
+            ui.weak("Click two datasets to link them, or a line to see its links.");
+            match self.map.show(ui, project, nodes, &pairs) {
+                Some(MapAct::Link([from, to])) => {
+                    self.editor = Some(LinkEditor {
+                        from,
+                        to,
+                        opened: true,
+                        ..LinkEditor::default()
+                    });
+                }
+                done => act = done.map(LinkAct::Map),
+            }
+        }
+        for pair in &pairs {
+            if let Main::Changed { was, now } = self.map.main(project, pair) {
+                let step = show_change(ui, pair, &was, &now);
+                act = step.map(LinkAct::Step).or(act);
+            }
+        }
+        ui.add_space(6.0);
+        if let Some(editor) = &mut self.editor {
+            let frame = egui::Frame::group(ui.style());
+            let shown = frame.show(ui, |ui| editor.show(ui, project));
+            if editor.opened {
+                // It grows once its datasets are read.
+                shown.response.scroll_to_me(None);
+                editor.opened = editor.is_reading();
+            }
+            match shown.inner {
+                None => {}
+                Some(None) => self.editor = None,
+                Some(Some(made)) => act = Some(LinkAct::Step(made)),
+            }
+            ui.add_space(6.0);
+        }
+
+        let line = self.map.line.clone();
+        let mut chosen = pairs
+            .iter()
+            .filter(|pair| (line.iter()).any(|line| same_two(&pair.between, line)));
+        if let Some(pair) = chosen.next() {
+            ui.horizontal(|ui| {
+                ui.strong(pair.title());
+                if ui.small_button("Add another link…").clicked() {
+                    let [from, to] = pair.between.clone();
+                    self.editor = Some(LinkEditor {
+                        from,
+                        to,
+                        opened: true,
+                        ..LinkEditor::default()
+                    });
+                }
+                if ui.small_button("Show all links").clicked() {
+                    self.map.line = None;
+                }
+            });
+            let step = self.show_main(ui, project, pair);
+            act = step.map(LinkAct::Step).or(act);
+            ui.add_space(4.0);
+        }
         let checks = &mut self.checks;
         checks.retain(|name, check| {
             let mut links = project.links().iter();
             links.any(|(of, link)| of == name && *link == check.made_for)
         });
-        for (name, link) in project.links() {
-            ui.push_id(name, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(name);
-                    if ui.small_button("Change…").clicked() {
-                        self.editor = Some(LinkEditor {
-                            was: Some(name.clone()),
-                            name: name.clone(),
-                            from: link.from.clone(),
-                            to: link.to.clone(),
-                            fill: Some(link.clone()),
-                            ..LinkEditor::default()
-                        });
-                    }
-                    if ui.small_button("Check").clicked() {
-                        checks.insert(name.clone(), start_check(project, link.clone()));
-                    }
-                    if ui.small_button("Remove").clicked() {
-                        step = Some(ProjectStep::RemoveLink { name: name.clone() });
-                    }
-                });
-                ui.label(described(link));
-                if let Some(check) = checks.get_mut(name) {
-                    show_check(ui, check);
-                }
-                ui.add_space(6.0);
+        for pair in &pairs {
+            if (line.iter()).any(|line| !same_two(&pair.between, line)) {
+                continue;
+            }
+            for &(name, link) in &pair.links {
+                let step = self.show_link(ui, project, pair, name, link);
+                act = step.map(LinkAct::Step).or(act);
+            }
+        }
+        if self.editor.is_none()
+            && ui
+                .add_enabled(
+                    !project.datasets().is_empty(),
+                    egui::Button::new("Add link…"),
+                )
+                .clicked()
+        {
+            self.editor = Some(LinkEditor {
+                opened: true,
+                ..LinkEditor::default()
             });
         }
-        if let Some(editor) = &mut self.editor {
-            let frame = egui::Frame::group(ui.style());
-            match frame.show(ui, |ui| editor.show(ui, project)).inner {
-                None => {}
-                Some(None) => self.editor = None,
-                Some(Some(made)) => step = Some(made),
+        act
+    }
+
+    /// One of the links, with what can be done to it.
+    fn show_link(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &Project,
+        pair: &Pair<'_>,
+        name: &String,
+        link: &ProjectLink,
+    ) -> Option<ProjectStep> {
+        let mut step = None;
+        ui.push_id(name, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(name);
+                if ui.small_button("Change…").clicked() {
+                    self.editor = Some(LinkEditor {
+                        was: Some(name.clone()),
+                        name: name.clone(),
+                        from: link.from.clone(),
+                        to: link.to.clone(),
+                        fill: Some(link.clone()),
+                        opened: true,
+                        ..LinkEditor::default()
+                    });
+                }
+                if ui.small_button("Check").clicked() {
+                    self.checks
+                        .insert(name.clone(), start_check(project, link.clone()));
+                }
+                if ui.small_button("Remove").clicked() {
+                    step = Some(ProjectStep::RemoveLink { name: name.clone() });
+                }
+                let main = self.map.main(project, pair);
+                if pair.links.len() > 1 {
+                    if main.name() == Some(name) {
+                        ui.label("Main link");
+                    } else if ui.small_button("Make main").clicked() {
+                        step = Some(ProjectStep::SetMainLink {
+                            between: pair.between.clone(),
+                            link: Some(name.clone()),
+                        });
+                    }
+                }
+                match self.map.shape(pair, name) {
+                    None => {
+                        ui.weak("Being checked…");
+                    }
+                    Some(Ok(shape)) => {
+                        let shape_of = match shape.label() {
+                            label @ "no matches" => label.to_owned(),
+                            label => format!("{label}, {} to {}", link.from, link.to),
+                        };
+                        ui.weak(shape_of);
+                    }
+                    Some(Err(error)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, "Can't be worked out")
+                            .on_hover_text(error);
+                    }
+                }
+            });
+            ui.label(described(link));
+            if let Some(check) = self.checks.get_mut(name) {
+                show_check(ui, check);
             }
-        } else if ui
-            .add_enabled(
-                !project.datasets().is_empty(),
-                egui::Button::new("Add link…"),
-            )
-            .clicked()
-        {
-            self.editor = Some(LinkEditor::default());
+            ui.add_space(6.0);
+        });
+        step
+    }
+
+    /// Which of a pair's links is the main one, and why.
+    fn show_main(
+        &self,
+        ui: &mut egui::Ui,
+        project: &Project,
+        pair: &Pair<'_>,
+    ) -> Option<ProjectStep> {
+        let mut step = None;
+        let main = self.map.main(project, pair);
+        match &main {
+            Main::Unknown | Main::Only(_) | Main::Changed { .. } => {}
+            Main::Nothing => {
+                ui.weak("None of these links has a match.");
+            }
+            Main::Told(name) => {
+                ui.label(format!(
+                    "{name} is the main link: it says the most, as each of its matches is a \
+                     match of the others too."
+                ));
+            }
+            Main::Chosen(name) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("You made {name} the main link."));
+                    if ui
+                        .small_button("Let the matches tell")
+                        .on_hover_text(
+                            "The main link is then the one whose matches are all matches of the \
+                             others too",
+                        )
+                        .clicked()
+                    {
+                        step = Some(ProjectStep::SetMainLink {
+                            between: pair.between.clone(),
+                            link: None,
+                        });
+                    }
+                });
+            }
+            Main::Ask => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "These links match different rows, or rows of different tables, so none \
+                     says all that the others do. Press Make main at the one that counts.",
+                );
+            }
+        }
+        if let Some(left_out) = main.name().and_then(|name| self.map.left_out(pair, name)) {
+            let rows: Vec<_> = left_out
+                .iter()
+                .zip(&pair.between)
+                .filter(|(rows, _)| **rows > 0)
+                .map(|(rows, of)| match rows {
+                    1 => format!("1 row of {of}"),
+                    rows => format!("{rows} rows of {of}"),
+                })
+                .collect();
+            if !rows.is_empty() {
+                ui.weak(format!(
+                    "Not matched by it, but by another link: {}.",
+                    rows.join(" and ")
+                ));
+            }
         }
         step
     }
+}
+
+/// Says that new data tells another main link, and asks which it is to be.
+fn show_change(ui: &mut egui::Ui, pair: &Pair<'_>, was: &str, now: &str) -> Option<ProjectStep> {
+    let mut step = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!(
+                "The data of {} changed: {now} now says the most, no longer {was}, which is \
+                 still the main link.",
+                pair.title()
+            ),
+        );
+        for (label, link) in [("Use", now), ("Keep", was)] {
+            if ui.small_button(format!("{label} {link}")).clicked() {
+                step = Some(ProjectStep::SetMainLink {
+                    between: pair.between.clone(),
+                    link: Some(link.to_owned()),
+                });
+            }
+        }
+    });
+    step
 }
 
 /// The link in words.
@@ -166,6 +376,22 @@ fn described(link: &ProjectLink) -> String {
     )
 }
 
+/// What a link between two datasets is called if no name is typed.
+fn own_name(project: &Project, from: &str, to: &str, was: Option<&str>) -> Option<String> {
+    if from.is_empty() || to.is_empty() {
+        return None;
+    }
+    let taken = |name: &str| {
+        let mut links = project.links().iter();
+        links.any(|(link, _)| link == name && Some(name) != was)
+    };
+    let first = format!("{from} – {to}");
+    let numbered = (2..).map(|number| format!("{first} {number}"));
+    std::iter::once(first.clone())
+        .chain(numbered)
+        .find(|name| !taken(name))
+}
+
 fn start_check(project: &Project, link: ProjectLink) -> Check {
     let (Some(from), Some(to)) = (project.path_of(&link.from), project.path_of(&link.to)) else {
         return Task::failed_with(link, "One of its datasets is not in the project".into());
@@ -190,6 +416,15 @@ fn show_check(ui: &mut egui::Ui, check: &mut Check) {
 }
 
 impl LinkEditor {
+    fn is_reading(&self) -> bool {
+        let here = self
+            .from_columns
+            .as_ref()
+            .map(|read| read.result().is_none());
+        let there = self.to_columns.as_ref().map(|read| read.result().is_none());
+        here.unwrap_or(false) || there.unwrap_or(false)
+    }
+
     /// The form. Returns the step to make, or none to close it.
     fn show(&mut self, ui: &mut egui::Ui, project: &Project) -> Option<Option<ProjectStep>> {
         ui.strong(if self.was.is_some() {
@@ -198,6 +433,8 @@ impl LinkEditor {
             "New link"
         });
         let mut close = None;
+        // A name of its own, unless one is typed.
+        let own_name = own_name(project, &self.from, &self.to, self.was.as_deref());
         egui::Grid::new("project_link")
             .num_columns(2)
             .show(ui, |ui| {
@@ -225,10 +462,7 @@ impl LinkEditor {
                     ui.end_row();
                 }
                 ui.label("Name");
-                let hint = match (self.from.as_str(), self.to.as_str()) {
-                    ("", _) | (_, "") => String::new(),
-                    (from, to) => format!("{from} – {to}"),
-                };
+                let hint = own_name.clone().unwrap_or_default();
                 ui.add(egui::TextEdit::singleline(&mut self.name).hint_text(hint));
                 ui.end_row();
             });
@@ -252,7 +486,7 @@ impl LinkEditor {
                     .clicked()
                 {
                     let name = match self.name.trim() {
-                        "" => format!("{} – {}", self.from, self.to),
+                        "" => own_name.unwrap_or_default(),
                         name => name.to_owned(),
                     };
                     close = rule.as_ref().ok().map(|link| {

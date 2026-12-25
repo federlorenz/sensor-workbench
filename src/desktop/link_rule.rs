@@ -154,30 +154,40 @@ impl<K, T: Send + 'static> Task<K, T> {
 
     /// The result, or a spinner saying `doing` until there is one.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, doing: &str) -> Option<&Result<T, String>> {
+        if self.poll().is_none() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(doing);
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        self.result()
+    }
+
+    /// The result, if it is there by now.
+    pub(super) fn poll(&mut self) -> Option<&Result<T, String>> {
         if let TaskState::Pending(receive) = &self.state {
             let result = match receive.try_recv() {
                 Ok(result) => result.map_err(|error| format!("{error:#}")),
                 Err(mpsc::TryRecvError::Disconnected) => Err("It stopped.".into()),
-                Err(mpsc::TryRecvError::Empty) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(doing);
-                    });
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(100));
-                    return None;
-                }
+                Err(mpsc::TryRecvError::Empty) => return None,
             };
             self.state = TaskState::Done(result);
         }
+        self.result()
+    }
+}
+
+impl<K, T> Task<K, T> {
+    /// The result, if it was there when last polled.
+    pub(super) fn result(&self) -> Option<&Result<T, String>> {
         match &self.state {
             TaskState::Done(result) => Some(result),
             TaskState::Pending(_) => None,
         }
     }
-}
 
-impl<K, T> Task<K, T> {
     /// Work that could not start.
     pub(super) fn failed_with(made_for: K, error: String) -> Self {
         Self {

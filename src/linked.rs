@@ -7,6 +7,8 @@
 //! A row is expected to match one row of the other dataset. Where one
 //! matches several, the link does not apply until it says what to do with
 //! them ([`Several`]), and it stops again if several newly appear.
+pub mod pairs;
+
 use crate::{
     dataset::{FieldKind, Value},
     model::SourceTimeZone,
@@ -1104,7 +1106,8 @@ pub(crate) struct Matcher {
     zone: Option<SourceTimeZone>,
     /// Pairs of rows that formulas were tried on.
     tried: u64,
-    /// The matches of the row last looked up, if it is to be repeated.
+    /// The matches of the row last looked up, if it has several: those to
+    /// repeat it for, or that nothing decides between.
     each: Vec<u32>,
     /// The most rows to make.
     most: usize,
@@ -1466,6 +1469,22 @@ impl Matcher {
         Ok(())
     }
 
+    /// Put every match of a row with these values in `found`, in order. If
+    /// the link takes one of several and nothing decides, all are.
+    fn find_every(&mut self, inputs: &[Value], found: &mut Vec<u32>) -> Result<()> {
+        found.clear();
+        match self.look_up(inputs)? {
+            Found::None => {}
+            Found::One(at) => found.push(at),
+            Found::Each | Found::Several => found.extend_from_slice(&self.each),
+        }
+        Ok(())
+    }
+
+    fn other_rows(&self) -> usize {
+        self.rows.rows
+    }
+
     fn summarises(&self) -> bool {
         matches!(self.decide, Decide::Summarise)
     }
@@ -1592,7 +1611,11 @@ impl Matcher {
                 }
                 Ok(match best {
                     Some((row, _)) if !tied => Found::One(row),
-                    _ => Found::Several,
+                    _ => {
+                        self.each = rows.to_vec();
+                        self.each.sort_unstable();
+                        Found::Several
+                    }
                 })
             }
             (Decide::By(column, highest), rows) => {
@@ -1623,7 +1646,11 @@ impl Matcher {
                 }
                 Ok(match best {
                     Some((row, _)) if !tied => Found::One(row),
-                    _ => Found::Several,
+                    _ => {
+                        self.each = rows.to_vec();
+                        self.each.sort_unstable();
+                        Found::Several
+                    }
                 })
             }
         }
@@ -1833,12 +1860,20 @@ pub fn link_matches(
 /// How the whole table of the dataset file `from` matches the one at `to`,
 /// or the table of a view saved in it, by a rule that is in no view yet.
 pub fn rule_matches(from: &Path, to: &Path, rule: &ProjectLink) -> Result<LinkCounts> {
+    let link = whole_table(to, rule)?;
+    let (document, revision, _workspace) = project::open(from)?;
+    let settings = table_settings(&document, None)?;
+    link_matches(&document.workspace, &revision, &settings, &link)
+}
+
+/// A link by `rule` to the dataset file `to`, that brings in the first
+/// column it matches by, as a link needs one.
+fn whole_table(to: &Path, rule: &ProjectLink) -> Result<DatasetLink> {
     let mut link = rule.with_columns(
         to.canonicalize()?.to_string_lossy().into_owned(),
         Vec::new(),
     );
     check_rule(&link.pairs, link.condition.as_deref(), &link.several)?;
-    // Matching needs a column to bring in: the first it matches by.
     let matched_by = link.matched_by();
     let column = matched_by
         .first()
@@ -1855,9 +1890,7 @@ pub fn rule_matches(from: &Path, to: &Path, rule: &ProjectLink) -> Result<LinkCo
         kind: brought_kind(kind, summary)?,
         summary,
     }];
-    let (document, revision, _workspace) = project::open(from)?;
-    let settings = table_settings(&document, None)?;
-    link_matches(&document.workspace, &revision, &settings, &link)
+    Ok(link)
 }
 
 #[cfg(test)]

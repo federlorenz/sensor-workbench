@@ -1221,9 +1221,9 @@ demo's views or how plots are drawn, draw them again with
    **Project** keeps datasets to open and close together: a folder with a
    `project.json` (format `wbench-project`), which lists the steps made
    (`name`, `add_dataset`, `remove_dataset`, `rename_dataset`,
-   `move_dataset`, `collect`, `set_link`, `remove_link`, `set_view`,
-   `rename_view`, `remove_view`, `check_view`) and how many are applied. Files are named from the
-   project's folder, or absolutely if they share none. Each step, undo and
+   `move_dataset`, `collect`, `set_link`, `remove_link`, `set_main_link`,
+   `set_view`, `rename_view`, `remove_view`, `check_view`) and how many are
+   applied. Files are named from the project's folder, or absolutely if they share none. Each step, undo and
    redo is written at once, after checking that the file is as last read;
    otherwise nothing is written. A new step replaces those undone. A link
    names two of its datasets, their pairs of columns and what several
@@ -1233,6 +1233,16 @@ demo's views or how plots are drawn, draw them again with
    names if taken, and saves again those whose views link to one that
    moved; it needs every dataset present and without unsaved changes. The Rust
    API is `sensor_workbench::projects`.
+   The **map** draws a line between two datasets by the matches of the main
+   link between them. Whether an end has many is counted over the whole
+   tables, in the background, one pair of datasets at a time, and again when
+   a file read for it changes; past 200,000,000 matches it stops, as those
+   are many to many. The main link is the one chosen (`set_main_link`), or
+   else the one with the fewest matches if each is a match of every other
+   link too; links to different saved views can't be compared, and neither
+   can those with more than 20,000,000 matches each. `project.json` keeps
+   the places of the circles and the main links told apart from its steps,
+   under `map`. The Rust API is `sensor_workbench::linked::pairs`.
    A view of the project (`set_view`) names the dataset its rows start from
    and holds the steps made on them, as **Export steps** writes, with links
    to the project's datasets as `project:NAME`. It opens as a tab of that
