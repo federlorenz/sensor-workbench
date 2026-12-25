@@ -473,7 +473,7 @@ fn agent() -> ureq::Agent {
         .user_agent(concat!(
             "swbench/",
             env!("CARGO_PKG_VERSION"),
-            " (+https://github.com/federlorenz/sensor-workbench)"
+            " (+https://github.com/federlorenz/swbench)"
         ))
         .build()
         .new_agent()
