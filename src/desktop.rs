@@ -792,6 +792,7 @@ mod plot_render;
 #[cfg(test)]
 mod reference_renders;
 mod scan_dialogs;
+mod shared_filters;
 mod shared_plots;
 mod shortcuts;
 mod source_table;
@@ -2129,6 +2130,7 @@ impl eframe::App for Desktop {
         self.poll_local_models();
         self.follow_linked_datasets(ctx);
         self.follow_view_datasets(ctx);
+        self.follow_shared_filters(ctx);
         if self.job.is_none() {
             // A save that ended otherwise than saved leaves nothing to resume.
             self.saving_form = None;

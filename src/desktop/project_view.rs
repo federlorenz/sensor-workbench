@@ -18,7 +18,9 @@ pub(super) struct ProjectState {
     next: Option<Next>,
     /// A name being typed: the project's, or a dataset's.
     renaming: Option<(Named, String)>,
-    links: project_links::ProjectLinks,
+    pub(super) links: project_links::ProjectLinks,
+    /// The filters shared between its linked datasets.
+    pub(super) shared: shared_filters::SharedFilters,
     pub(super) views_prompt: Option<project_views::ViewsPrompt>,
     /// The view to open once its dataset is.
     pub(super) opening_view: Option<String>,
@@ -538,6 +540,7 @@ impl Desktop {
                                 &ViewsNow {
                                     states: &views,
                                     changes: &self.projects.changes,
+                                    shared: &self.projects.shared,
                                 },
                                 &mut renaming,
                                 (&mut links, &nodes, link_saved),
@@ -569,6 +572,7 @@ impl Desktop {
                     name: dataset.name.clone(),
                     file,
                     rows: sources.map(|shards| shards.map(|shard| shard.rows).sum()),
+                    shown: self.projects.shared.shown(&dataset.name),
                 }
             })
             .collect()
@@ -741,11 +745,12 @@ fn name_field(
     act
 }
 
-/// How the project's views stand, and what changed in their datasets, by
-/// name.
+/// How the project's views stand, what changed in their datasets, by name,
+/// and where shared filters reach.
 struct ViewsNow<'a> {
     states: &'a BTreeMap<String, project_views::ViewState>,
     changes: &'a BTreeMap<String, Vec<String>>,
+    shared: &'a shared_filters::SharedFilters,
 }
 
 fn show_project(
@@ -765,11 +770,12 @@ fn show_project(
 
     // The map comes first, once there is something to link.
     let map_first = nodes.len() > 1;
-    let mut show_links = |ui: &mut egui::Ui| match links.show(ui, project, nodes, link_saved) {
-        None => None,
-        Some(project_links::LinkAct::Step(step)) => Some(Act::LinkStep(step)),
-        Some(project_links::LinkAct::Map(done)) => Some(Act::Map(done)),
-    };
+    let mut show_links =
+        |ui: &mut egui::Ui| match links.show(ui, project, nodes, views.shared, link_saved) {
+            None => None,
+            Some(project_links::LinkAct::Step(step)) => Some(Act::LinkStep(step)),
+            Some(project_links::LinkAct::Map(done)) => Some(Act::Map(done)),
+        };
     let mut linked = None;
     if map_first {
         linked = show_links(ui);

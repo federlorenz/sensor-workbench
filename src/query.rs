@@ -507,6 +507,23 @@ impl Selection {
         }
     }
 
+    /// Only those that read a row of the file that `kept` says so of.
+    fn kept(self, shard: &Shard, kept: Option<&[bool]>) -> Result<Self> {
+        let Some(kept) = kept else {
+            return Ok(self);
+        };
+        let len = self.len(shard);
+        let rows: Vec<IdxSize> = (0..len)
+            .filter(|&index| kept.get(self.offset(index)) == Some(&true))
+            .map(|index| IdxSize::try_from(self.number(index)))
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(match rows.len() {
+            0 => Self::None,
+            all if all == len => self,
+            _ => self.narrowed(rows),
+        })
+    }
+
     /// Only the rows numbered `rows`, in order.
     fn narrowed(&self, rows: Vec<IdxSize>) -> Self {
         match self {
@@ -1613,6 +1630,7 @@ fn prepare_shards(
     filters: &[Filter<'_>],
     sort: Option<&crate::table_view::Sort>,
     basis: TimeBasis,
+    kept: &crate::linked::shared::Kept,
 ) -> Result<Vec<(ViewBlock, ShardKeys)>> {
     let shards = revision
         .sources
@@ -1636,7 +1654,8 @@ fn prepare_shards(
     let prepare = |(source_index, shard_index): (usize, usize)| {
         let source = &revision.sources[source_index];
         let shard = &source.shards[shard_index];
-        let selection = select_in_time_basis(workspace, columns, source, shard, filters, basis)?;
+        let selection = select_in_time_basis(workspace, columns, source, shard, filters, basis)?
+            .kept(shard, kept.rows(source, shard))?;
         let len = selection.len(shard);
         if len == 0 {
             return Ok(None);
@@ -1729,6 +1748,30 @@ pub fn rows_memory_bytes(rows: &Rows) -> usize {
 }
 
 impl ViewIndex {
+    /// Whether each row of the whole table is among its own, for one whose
+    /// steps are filters alone.
+    pub(crate) fn rows_selected(&self, revision: &Revision) -> Vec<bool> {
+        let mut starts = Vec::new();
+        let mut rows = 0;
+        for source in &revision.sources {
+            let mut of_source = Vec::new();
+            for shard in &source.shards {
+                of_source.push(rows);
+                rows += shard.rows;
+            }
+            starts.push(of_source);
+        }
+        let mut selected = vec![false; rows];
+        for block in &self.blocks {
+            let shard = &revision.sources[block.source].shards[block.shard];
+            let start = starts[block.source][block.shard];
+            for index in 0..block.selection.len(shard) {
+                selected[start + block.selection.offset(index)] = true;
+            }
+        }
+        selected
+    }
+
     /// Roughly how much memory the index keeps: its row selections and sort
     /// order, aggregated rows, and cached sorted pages. Kept to decide how
     /// many background views to keep, so an estimate within some tens of
@@ -1836,6 +1879,7 @@ impl ViewIndex {
             &filters,
             settings.sort.as_ref(),
             settings.time_basis,
+            &settings.kept,
         )?;
         let numeric = settings.sort.is_some()
             && prepared

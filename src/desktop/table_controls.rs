@@ -4,6 +4,7 @@ use super::{
 use crate::{
     dataset::{Condition, FieldKind, Value},
     model::{Revision, ViewPane},
+    projects::ProjectStep,
     query::{
         table_calculation_kind, table_cast_options, table_field_kind, table_field_kinds,
         table_filter_kind, table_range_condition, validate_view, view_columns, ViewColumns,
@@ -29,8 +30,11 @@ mod column_edits;
 mod join_form;
 mod link_form;
 mod match_form;
+mod shared_form;
 pub(super) use column_edits::column_reference;
 use column_edits::TableContext;
+pub(super) use shared_form::SharedForm;
+use shared_form::{condition_inputs, condition_of, whole_table};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TableVersion {
@@ -1388,6 +1392,7 @@ impl Desktop {
         let blocked = self.redo_block(view);
         let mut expanded = self.open.table_controls.section;
         let link_offers = self.link_offers();
+        let own = self.project_name_of(&self.open);
         // How the table's links matched, once it is prepared.
         let links = self
             .prepared_for_current_view()
@@ -1423,6 +1428,11 @@ impl Desktop {
         let mut calculation = None;
         let mut aggregation = None;
         let mut load_categories = None;
+        // The open project, and the dataset's name in it, while links are on.
+        let linked_project = self.projects.project.as_ref().zip(own.as_ref());
+        let linked_project = linked_project.filter(|(project, _)| project.links_on());
+        let shared_form = &mut self.projects.shared.form;
+        let mut shared_step = None;
         let idle = self.job.is_none();
         let mut basis = settings.time_basis;
         ui.horizontal_wrapped(|ui| {
@@ -1714,19 +1724,27 @@ impl Desktop {
                     }
                 },
                 Section::Filters => {
-                    if column_picker(
-                        ui,
-                        "table_filter_column",
-                        &mut controls.filter_field,
-                        &column_options.selected,
-                    ) {
+                    // While links are on, a filter may be on another dataset.
+                    let mut elsewhere = false;
+                    if let Some((project, own)) = linked_project {
+                        let (other, step) = shared_form.show(ui, project, own);
+                        elsewhere = other;
+                        shared_step = step;
+                    }
+                    if !elsewhere
+                        && column_picker(
+                            ui,
+                            "table_filter_column",
+                            &mut controls.filter_field,
+                            &column_options.selected,
+                        )
+                    {
                         controls.filter_draft = FilterDraft::default();
                         controls.categories = None;
                         controls.filter_kind = None;
                     }
                     let field = &controls.filter_field;
-                    let draft = &mut controls.filter_draft;
-                    if column_options.selected.contains(field) {
+                    if !elsewhere && column_options.selected.contains(field) {
                         if controls.filter_kind.is_none() {
                             controls.filter_kind =
                                 table_filter_kind(revision, settings, field).ok();
@@ -1734,135 +1752,103 @@ impl Desktop {
                         let Some(kind) = controls.filter_kind else {
                             return;
                         };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut draft.negative, false, "Positive");
-                            ui.selectable_value(&mut draft.negative, true, "Negative");
-                        });
-                        let categorical = matches!(kind, FieldKind::Text | FieldKind::Boolean);
-                        let can_apply = if categorical {
-                            if kind == FieldKind::Text {
-                                ui.checkbox(&mut draft.regex_mode, "Match regex");
-                            }
-                            if draft.regex_mode {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut draft.pattern)
-                                        .hint_text("Regular expression"),
-                                );
-                                !draft.pattern.is_empty()
-                            } else if let Some(values) = &controls.categories {
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Select all").clicked() {
-                                        draft.hidden.clear();
-                                    }
-                                    if ui.button("Select none").clicked() {
-                                        draft.hidden = values.iter().cloned().collect();
-                                    }
-                                });
-                                let row_height = ui.spacing().interact_size.y;
-                                egui::ScrollArea::vertical()
-                                    .id_salt(("table_categories", field))
-                                    .max_height(210.0)
-                                    .show_rows(ui, row_height, values.len(), |ui, range| {
-                                        ui.style_mut().wrap_mode =
-                                            Some(egui::TextWrapMode::Truncate);
-                                        for value in &values[range] {
-                                            let mut shown = !draft.hidden.contains(value);
-                                            let label = match value {
-                                                Value::Text(value) => value.as_str(),
-                                                Value::Bool(true) => "true",
-                                                Value::Bool(false) => "false",
-                                                _ => "(Missing)",
-                                            };
-                                            if ui.checkbox(&mut shown, label).changed() {
-                                                if shown {
-                                                    draft.hidden.remove(value);
-                                                } else {
-                                                    draft.hidden.insert(value.clone());
-                                                }
-                                            }
-                                        }
-                                    });
-                                true
-                            } else {
-                                ui.weak("Loading categories…");
-                                load_categories = Some(field.clone());
-                                false
-                            }
-                        } else {
-                            if kind == FieldKind::Timestamp
-                                && ui
-                                    .checkbox(&mut draft.time_only, "Filter by time of day")
+                        let mut share = false;
+                        if linked_project.is_some() {
+                            if shared_form.is_own(revision, history, field) {
+                                let only_here = &mut shared_form.only_here;
+                                if ui
+                                    .checkbox(only_here, "Only this view")
+                                    .on_hover_text(
+                                        "Otherwise it filters every view of this dataset, and \
+                                         of those linked to it",
+                                    )
                                     .changed()
-                            {
-                                draft.from.clear();
-                                draft.to.clear();
+                                {
+                                    // The values to choose from differ.
+                                    controls.filter_draft.hidden.clear();
+                                    controls.categories = None;
+                                }
+                                share = !*only_here;
+                            } else {
+                                ui.weak(
+                                    "Only this view: the column is made by the view's steps, so \
+                                     others don't have it.",
+                                );
                             }
-                            let hint = match kind {
-                                FieldKind::Timestamp if draft.time_only => "HH:MM or HH:MM:SS",
-                                FieldKind::Timestamp => "YYYY-MM-DD or date and time",
-                                FieldKind::Duration => "2:30:00, 1d 02:00:00, 2.5h or 90m",
-                                FieldKind::Record => "Whole number",
-                                _ => "Number",
-                            };
-                            for (label, value) in [
-                                ("From (inclusive)", &mut draft.from),
-                                ("To (inclusive)", &mut draft.to),
-                            ] {
-                                ui.label(label);
-                                ui.add(egui::TextEdit::singleline(value).hint_text(hint));
-                            }
-                            ui.checkbox(&mut draft.include_missing, "Include missing values");
-                            !draft.from.trim().is_empty()
-                                || !draft.to.trim().is_empty()
-                                || !draft.include_missing
+                        }
+                        let (can_apply, wanted) = condition_inputs(
+                            ui,
+                            ("table_categories", field),
+                            kind,
+                            &mut controls.filter_draft,
+                            controls.categories.as_deref(),
+                        );
+                        if wanted {
+                            load_categories = Some((field.clone(), share));
+                        }
+                        let label = if share {
+                            "Filter all datasets"
+                        } else {
+                            "Apply filter"
                         };
                         if ui
-                            .add_enabled(can_apply, egui::Button::new("Apply filter"))
+                            .add_enabled(can_apply, egui::Button::new(label))
                             .clicked()
                         {
-                            let result = if categorical {
-                                if draft.regex_mode {
-                                    Ok(Condition::Regex(draft.pattern.clone()))
-                                } else {
-                                    let selected = controls
-                                        .categories
-                                        .iter()
-                                        .flatten()
-                                        .filter(|value| !draft.hidden.contains(*value))
-                                        .cloned()
-                                        .collect();
-                                    Ok(Condition::SelectedCategories(selected))
-                                }
-                            } else {
-                                table_range_condition(
-                                    revision,
-                                    settings,
-                                    field,
-                                    &draft.from,
-                                    &draft.to,
-                                    draft.include_missing,
-                                    draft.time_only,
-                                )
-                            };
+                            // A shared filter is worked out on the whole
+                            // table, on its clock.
+                            let whole = whole_table();
+                            let on = if share { &whole } else { settings };
+                            let result = condition_of(
+                                &controls.filter_draft,
+                                kind,
+                                controls.categories.as_deref(),
+                                |draft| {
+                                    table_range_condition(
+                                        revision,
+                                        on,
+                                        field,
+                                        &draft.from,
+                                        &draft.to,
+                                        draft.include_missing,
+                                        draft.time_only,
+                                    )
+                                },
+                            );
                             match result {
                                 Ok(condition) => {
-                                    let condition = if draft.negative {
-                                        Condition::Negated(Box::new(condition))
-                                    } else {
-                                        condition
+                                    let filter = OwnedFilter {
+                                        field: field.clone(),
+                                        condition,
                                     };
-                                    action = Some(Action::Edit(TableEdit::AddFilter {
-                                        filter: OwnedFilter {
-                                            field: field.clone(),
-                                            condition,
-                                        },
-                                    }));
+                                    match linked_project.filter(|_| share) {
+                                        Some((_, own)) => {
+                                            shared_step = Some(ProjectStep::AddSharedFilter {
+                                                dataset: own.clone(),
+                                                filter,
+                                            });
+                                        }
+                                        None => {
+                                            action =
+                                                Some(Action::Edit(TableEdit::AddFilter { filter }));
+                                        }
+                                    }
                                 }
                                 Err(error) => {
                                     self.status = format!("{error:#}");
                                     self.error = true;
                                 }
                             }
+                        }
+                    }
+                    if let Some((project, _)) = linked_project {
+                        if !project.shared_filters().is_empty() {
+                            ui.weak("On all linked datasets:");
+                            let removed = super::shared_filters::list(ui, project);
+                            shared_step = shared_step.take().or(removed);
+                        }
+                        if !settings.filters.is_empty() {
+                            ui.weak("On this view:");
                         }
                     }
                     if !settings.filters.is_empty() {
@@ -2148,7 +2134,7 @@ impl Desktop {
             },
         );
         self.open.table_controls.section = expanded;
-        if let Some(field) =
+        if let Some((field, whole)) =
             load_categories.filter(|_| action.is_none() && ui.is_enabled() && self.job.is_none())
         {
             let workspace = doc.workspace.clone();
@@ -2162,9 +2148,13 @@ impl Desktop {
                 let _keep_alive = keep_alive;
                 let result = (|| {
                     let values = match index.as_deref() {
-                        Some(TableRows::View(index)) => {
+                        Some(TableRows::View(index)) if !whole => {
                             index.set_variable(&workspace, &revision, &field)?
                         }
+                        // Of the whole dataset for a shared filter, so that it
+                        // doesn't depend on this view's own.
+                        _ if whole => ViewIndex::new(&workspace, &revision, &whole_table())?
+                            .set_variable(&workspace, &revision, &field)?,
                         _ => ViewIndex::new(&workspace, &revision, &state.settings)?
                             .set_variable(&workspace, &revision, &field)?,
                     };
@@ -2173,6 +2163,10 @@ impl Desktop {
                 Ok(Finished::TableCategories(state.version, field, result))
             });
             self.loading_table_categories = true;
+            return;
+        }
+        if let Some(step) = shared_step {
+            self.make_project_step(step);
             return;
         }
         if let Some(specification) = aggregation {

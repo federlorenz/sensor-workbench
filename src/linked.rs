@@ -8,6 +8,7 @@
 //! matches several, the link does not apply until it says what to do with
 //! them ([`Several`]), and it stops again if several newly appear.
 pub mod pairs;
+pub mod shared;
 
 use crate::{
     dataset::{FieldKind, Value},

@@ -12,7 +12,7 @@ use crate::{
     project,
     project_versions::UsedDataset,
     steps::{self, Applied, Steps},
-    table_view::{links_in, StepContext, TableEdit, TableHistory, TableLayout},
+    table_view::{links_in, OwnedFilter, StepContext, TableEdit, TableHistory, TableLayout},
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,32 @@ pub enum ProjectStep {
         between: [String; 2],
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link: Option<String>,
+    },
+    /// Whether filters are shared between the linked datasets. Turned off,
+    /// they stay in the project, for turning it on again.
+    SetLinksOn {
+        on: bool,
+    },
+    /// Whether shared filters keep the rows without a match in the dataset
+    /// filtered.
+    KeepUnmatched {
+        keep: bool,
+    },
+    /// Filter a dataset, and by the main links all others.
+    AddSharedFilter {
+        dataset: String,
+        filter: OwnedFilter,
+    },
+    /// Remove one shared filter, by its position among all of them.
+    RemoveSharedFilter {
+        index: usize,
+    },
+    ClearSharedFilters,
+    /// Of several ways as short between two datasets that no link joins,
+    /// the one that filters take: the datasets between them, from the first.
+    SetWay {
+        between: [String; 2],
+        through: Vec<String>,
     },
     /// Keep the view `name`, in place of the one it had if any.
     SetView {
@@ -265,6 +291,19 @@ impl ProjectStep {
             Self::SetMainLink {
                 between: [a, b], ..
             } => format!("Let the matches tell the main link of {a} and {b}"),
+            Self::SetLinksOn { on: true } => "Turn links on".into(),
+            Self::SetLinksOn { on: false } => "Turn links off".into(),
+            Self::KeepUnmatched { keep: true } => "Keep rows without a match".into(),
+            Self::KeepUnmatched { keep: false } => "Hide rows without a match".into(),
+            Self::AddSharedFilter { dataset, filter } => {
+                format!("Filter all by {dataset}: {}", filter.label())
+            }
+            Self::RemoveSharedFilter { index } => format!("Remove shared filter {}", index + 1),
+            Self::ClearSharedFilters => "Remove all shared filters".into(),
+            Self::SetWay {
+                between: [a, b],
+                through,
+            } => format!("Filter between {a} and {b} through {}", through.join(", ")),
             Self::SetView { name, .. } => format!("Save the view {name}"),
             Self::RenameView { name, to } => format!("Rename the view {name} to {to}"),
             Self::RemoveView { name } => format!("Remove the view {name}"),
@@ -290,6 +329,14 @@ pub struct Contents {
     pub links: Vec<(String, ProjectLink)>,
     /// Those of them chosen as the main link of their two datasets.
     pub main: Vec<String>,
+    /// Whether filters are shared, and whether rows without a match are
+    /// kept.
+    pub links_on: bool,
+    pub keep_unmatched: bool,
+    /// The shared filters, each with the dataset it is on.
+    pub shared: Vec<(String, OwnedFilter)>,
+    /// The ways chosen between two datasets.
+    pub ways: Vec<([String; 2], Vec<String>)>,
     /// The views, likewise.
     pub views: Vec<(String, ProjectView)>,
 }
@@ -322,6 +369,9 @@ impl Contents {
                 self.links
                     .retain(|(_, link)| link.from != *name && link.to != *name);
                 self.keep_main_links();
+                self.shared.retain(|(of, _)| of != name);
+                self.ways
+                    .retain(|(ends, through)| !ends.contains(name) && !through.contains(name));
             }
             ProjectStep::RenameDataset { name, to } => {
                 let at = self.position(name)?;
@@ -333,6 +383,14 @@ impl Contents {
                             end.clone_from(to);
                         }
                     }
+                }
+                let filtered = self.shared.iter_mut().map(|(of, _)| of);
+                let on_ways = self
+                    .ways
+                    .iter_mut()
+                    .flat_map(|(ends, through)| ends.iter_mut().chain(through));
+                for dataset in filtered.chain(on_ways).filter(|of| *of == name) {
+                    dataset.clone_from(to);
                 }
                 for (_, view) in &mut self.views {
                     if view.dataset == *name {
@@ -394,6 +452,30 @@ impl Contents {
                 let at = self.link_position(name)?;
                 self.links.remove(at);
                 self.keep_main_links();
+            }
+            ProjectStep::SetLinksOn { on } => self.links_on = *on,
+            ProjectStep::KeepUnmatched { keep } => self.keep_unmatched = *keep,
+            ProjectStep::AddSharedFilter { dataset, filter } => {
+                self.position(dataset)?;
+                self.shared.push((dataset.clone(), filter.clone()));
+            }
+            ProjectStep::RemoveSharedFilter { index } => {
+                ensure!(
+                    *index < self.shared.len(),
+                    "The project has no shared filter {}",
+                    index + 1
+                );
+                self.shared.remove(*index);
+            }
+            ProjectStep::ClearSharedFilters => self.shared.clear(),
+            ProjectStep::SetWay { between, through } => {
+                for name in between.iter().chain(through) {
+                    self.position(name)?;
+                }
+                let [a, b] = between;
+                self.ways
+                    .retain(|(ends, _)| !(ends.contains(a) && ends.contains(b)));
+                self.ways.push((between.clone(), through.clone()));
             }
             ProjectStep::SetMainLink { between, link } => {
                 for name in between {
@@ -626,6 +708,35 @@ impl Project {
     /// The links chosen as the main one of their two datasets.
     pub fn main_links(&self) -> &[String] {
         &self.contents.main
+    }
+
+    /// Whether filters are shared between the linked datasets.
+    pub fn links_on(&self) -> bool {
+        self.contents.links_on
+    }
+
+    /// Whether shared filters keep the rows without a match.
+    pub fn keeps_unmatched(&self) -> bool {
+        self.contents.keep_unmatched
+    }
+
+    /// The shared filters, each with the dataset it is on, whether or not
+    /// the links are on.
+    pub fn shared_filters(&self) -> &[(String, OwnedFilter)] {
+        &self.contents.shared
+    }
+
+    /// The datasets that filters go through from one to another, if chosen.
+    pub fn way(&self, from: &str, to: &str) -> Option<Vec<String>> {
+        self.contents.ways.iter().find_map(|([a, b], through)| {
+            if a == from && b == to {
+                Some(through.clone())
+            } else if a == to && b == from {
+                Some(through.iter().rev().cloned().collect())
+            } else {
+                None
+            }
+        })
     }
 
     pub fn map(&self) -> &ProjectMap {

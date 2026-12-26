@@ -14,8 +14,9 @@ use sensor_workbench::{
     linked::{
         link_matches, linkable,
         pairs::{together, PlacedLink, Together},
-        reference, rule_matches, DatasetLink, LinkColumn, LinkPair, LinkRule, LinkSummary, Several,
-        SeveralMatches, Watch,
+        reference, rule_matches,
+        shared::{shared, Hop, Restriction, Shared},
+        DatasetLink, LinkColumn, LinkPair, LinkRule, LinkSummary, Several, SeveralMatches, Watch,
     },
     model::{parse_metadata_time, Document, MetadataTime, Revision},
     project::{self, ProjectWorkspace},
@@ -2153,4 +2154,278 @@ fn the_shape_of_a_link_agrees_with_its_check() {
         assert_eq!(shape.many, [counts.shared > 0, counts.repeated > 0]);
         assert!(counts.repeated > 0);
     }
+}
+
+fn way(link: &PlacedLink, forward: bool) -> Hop {
+    Hop {
+        link: link.clone(),
+        forward,
+    }
+}
+
+fn restriction(file: &Path, filters: &[(&str, Condition)], way: Vec<Hop>) -> Restriction {
+    Restriction {
+        file: file.to_owned(),
+        filters: filters
+            .iter()
+            .map(|(field, condition)| OwnedFilter {
+                field: (*field).into(),
+                condition: condition.clone(),
+            })
+            .collect(),
+        way,
+    }
+}
+
+/// A filter on one dataset keeps the rows of another that match a row it
+/// keeps, through one link or several, and views start from those alone.
+#[test]
+fn filters_pass_through_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path();
+    let file = |name: &str, csv: &str| dataset(&folder.join(name), csv, None);
+    // H3 was never visited.
+    let monitors = file(
+        "monitors.swb",
+        "timestamp,hhid,pm\n\
+         2026-01-05 09:10:00,H1,40\n\
+         2026-03-02 14:05:00,H1,100\n\
+         2026-01-06 08:30:00,H2,210\n\
+         2026-01-07 08:30:00,H3,90\n",
+    );
+    let visits = file(
+        "visits.swb",
+        "timestamp,hhid,fuel,round\n\
+         2026-01-05 08:52:00,H1,LPG,1\n\
+         2026-03-02 14:20:00,H1,Wood,2\n\
+         2026-01-06 08:41:00,H2,Wood,1\n",
+    );
+    let homes = file("homes.swb", "hhid,village\nH1,V1\nH2,V2\nH3,V1\n");
+    let hhid = || pair("hhid", LinkRule::Equal, "hhid");
+    let nearest = LinkPair {
+        within: Some(6.0 * 3_600_000.0),
+        ..pair("timestamp", LinkRule::Nearest, "timestamp")
+    };
+    let between = |from: &str, to: &str, pairs: Vec<LinkPair>| {
+        placed(folder, from, to, link("", pairs, Vec::new()))
+    };
+    let household = between("monitors", "visits", vec![hhid()]);
+    let visit = between("monitors", "visits", vec![hhid(), nearest]);
+    let home = between("visits", "homes", vec![hhid()]);
+    let wood = ("fuel", Condition::Eq(text("Wood")));
+
+    let kept = |file: &Path, by: &[Restriction], keep_unmatched: bool| -> (Vec<Value>, Shared) {
+        let shared = shared(file, by, keep_unmatched).unwrap();
+        let mut history = TableHistory::new(TableLayout::Full);
+        history.keep_rows(shared.kept.clone());
+        let column = if file.ends_with("homes.swb") {
+            "hhid"
+        } else if file.ends_with("visits.swb") {
+            "round"
+        } else {
+            "pm"
+        };
+        history
+            .push(TableEdit::Columns {
+                fields: Some(vec![column.into()]),
+            })
+            .unwrap();
+        let rows = open(file).rows(&history);
+        assert_eq!(rows.len(), shared.shown);
+        (rows.into_iter().flatten().collect(), shared)
+    };
+
+    // By household, wood keeps both readings of H1; by visit, only the one
+    // taken with wood. H3 matches no visit at all.
+    let by = |link: &PlacedLink| {
+        [restriction(
+            &visits,
+            std::slice::from_ref(&wood),
+            vec![way(link, false)],
+        )]
+    };
+    let (rows, shared_rows) = kept(&monitors, &by(&household), false);
+    assert_eq!(rows, [40.0, 210.0, 100.0].map(number));
+    assert_eq!(
+        (
+            shared_rows.rows,
+            shared_rows.shown,
+            shared_rows.without_match
+        ),
+        (4, 3, 1)
+    );
+    assert!(shared_rows.is_current());
+    let (rows, _) = kept(&monitors, &by(&visit), false);
+    assert_eq!(rows, [210.0, 100.0].map(number));
+    let (rows, shared_rows) = kept(&monitors, &by(&visit), true);
+    assert_eq!(rows, [210.0, 90.0, 100.0].map(number));
+    assert_eq!(shared_rows.without_match, 0);
+
+    // Filters on one dataset count together: a visit both with wood and of
+    // round 1 is H2's alone, though H1 had each once.
+    let both = [wood.clone(), ("round", Condition::Eq(number(1.0)))];
+    let (rows, _) = kept(
+        &monitors,
+        &[restriction(&visits, &both, vec![way(&household, false)])],
+        false,
+    );
+    assert_eq!(rows, [number(210.0)]);
+
+    // The other way round, and on the dataset itself as well.
+    let high = ("pm", Condition::Gt(number(50.0)));
+    let (rows, _) = kept(
+        &visits,
+        &[
+            restriction(
+                &monitors,
+                std::slice::from_ref(&high),
+                vec![way(&visit, true)],
+            ),
+            restriction(&visits, &[("round", Condition::Eq(number(2.0)))], vec![]),
+        ],
+        false,
+    );
+    assert_eq!(rows, [number(2.0)]);
+
+    // Through the visits to the homes, and back.
+    let to_homes = vec![way(&visit, true), way(&home, true)];
+    let (rows, _) = kept(&homes, &[restriction(&monitors, &[high], to_homes)], false);
+    assert_eq!(rows, [text("H1"), text("H2")]);
+    let village = ("village", Condition::Eq(text("V1")));
+    let to_monitors = vec![way(&home, false), way(&visit, false)];
+    let (rows, shared_rows) = kept(
+        &monitors,
+        &[restriction(&homes, &[village], to_monitors)],
+        false,
+    );
+    assert_eq!(rows, [40.0, 100.0].map(number));
+    assert_eq!(shared_rows.without_match, 1);
+
+    // A link to a saved view, whose rows are others, passes none.
+    let mut view = household.clone();
+    view.rule.view = Some("Any".into());
+    let error = shared(&monitors, &by(&view), false).unwrap_err();
+    assert!(format!("{error:#}").contains("saved view"), "{error:#}");
+    let error = shared(
+        &monitors,
+        &[restriction(
+            &visits,
+            &[("gone", Condition::IsMissing)],
+            vec![way(&visit, false)],
+        )],
+        false,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("gone"), "{error:#}");
+}
+
+/// Whatever a view does, it works out each row's values from the whole
+/// dataset, and counts, sorts and averages only the rows kept.
+#[test]
+fn every_view_starts_from_the_rows_kept() {
+    let temp = tempfile::tempdir().unwrap();
+    let (visits, stoves) = stoves_of_visits(temp.path());
+    let file = temp.path().join("visits.swb");
+    // All but the second visit: weights 60, 62 and 80 of 60, 70, 62, 80.
+    let by = [restriction(
+        &file,
+        &[("weight", Condition::Ne(number(70.0)))],
+        vec![],
+    )];
+    let kept = shared(&file, &by, false).unwrap().kept;
+    let rows = |edits: Vec<TableEdit>, shown: &[&str]| {
+        let mut all = history(edits.clone(), shown);
+        all.keep_rows(kept.clone());
+        let read = visits.rows(&all);
+        // A filter put last would keep the same rows, unless they are gone.
+        if !edits
+            .iter()
+            .any(|edit| matches!(edit, TableEdit::Aggregate { .. }))
+        {
+            let mut filtered = edits;
+            filtered.push(only("weight", Condition::Ne(number(70.0))));
+            assert_eq!(visits.rows(&history(filtered, shown)), read);
+        }
+        let index = visits.index(&all).unwrap();
+        assert_eq!(index.row_count(), read.len());
+        read
+    };
+    let sort = |field: &str| TableEdit::Sort {
+        by: Some(Sort {
+            field: field.into(),
+            descending: true,
+        }),
+    };
+    let weights = |all: Vec<Vec<Value>>| all.into_iter().map(|row| row[0].clone());
+    let plain = rows(vec![], &["weight"]);
+    assert_eq!(
+        weights(plain).collect::<Vec<_>>(),
+        [60.0, 62.0, 80.0].map(number)
+    );
+    let sorted = rows(vec![sort("weight")], &["weight"]);
+    assert_eq!(
+        weights(sorted).collect::<Vec<_>>(),
+        [80.0, 62.0, 60.0].map(number)
+    );
+    // The reading before 62 is still the 70 that is not shown.
+    let before = window("before", "weight", WindowOperation::Previous);
+    assert_eq!(
+        rows(vec![before.clone(), sort("before")], &["weight", "before"]),
+        [
+            [number(62.0), number(70.0)],
+            [number(80.0), number(62.0)],
+            [number(60.0), Value::Missing],
+        ]
+    );
+    // Repeated rows go together.
+    assert_eq!(
+        rows(vec![step(&stoves)], &["weight", "their_fuel"]),
+        [
+            [number(60.0), text("gas")],
+            [number(60.0), text("wood")],
+            [number(62.0), text("gas")],
+            [number(62.0), text("wood")],
+            [number(80.0), Value::Missing],
+        ]
+    );
+    // Averages are of the rows kept, with and without steps before them.
+    for edits in [vec![], vec![before]] {
+        let mut edits = edits;
+        edits.push(by_household("weight"));
+        assert_eq!(
+            rows(edits, &[]),
+            [[text("H1"), number(61.0)], [text("H3"), number(80.0)]]
+        );
+    }
+
+    // So do plots.
+    let mut plot = sensor_workbench::plot_view::PlotSettings::default();
+    plot.general.x = vec!["timestamp".into()];
+    plot.general.y = vec!["weight".into()];
+    let points = |table: &TableHistory| {
+        let lines = sensor_workbench::line_plot::prepare_plot(
+            &visits.document.workspace,
+            &visits.revision,
+            &table.settings().unwrap(),
+            &plot,
+        );
+        let mut values: Vec<_> = lines
+            .unwrap()
+            .iter()
+            .flat_map(|line| line.paths().iter().flatten())
+            .filter_map(|point| point.1)
+            .collect();
+        values.sort_by(f64::total_cmp);
+        values
+    };
+    let mut plotted = history(vec![], &[]);
+    assert_eq!(points(&plotted), [60.0, 62.0, 70.0, 80.0]);
+    plotted.keep_rows(kept.clone());
+    assert_eq!(points(&plotted), [60.0, 62.0, 80.0]);
+
+    // It is no part of the view's steps.
+    let mut all = history(vec![], &["weight"]);
+    let saved = serde_json::to_string(&all).unwrap();
+    all.keep_rows(kept);
+    assert_eq!(serde_json::to_string(&all).unwrap(), saved);
 }

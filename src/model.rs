@@ -2402,6 +2402,30 @@ impl Document {
             .collect()
     }
 
+    /// Start all its views and figures, open and saved, from these rows.
+    /// Returns whether any did not already.
+    pub fn keep_rows(&mut self, kept: &crate::linked::shared::Kept) -> bool {
+        let mut changed = false;
+        let tables = self.table_histories.values_mut();
+        for history in tables.chain(self.saved_tables.values_mut()) {
+            if history.kept() != kept {
+                history.keep_rows(kept.clone());
+                changed = true;
+            }
+        }
+        let figures = self.figure_histories.values_mut();
+        for part in figures
+            .chain(self.saved_figures.values_mut())
+            .flat_map(|figure| figure.parts_mut())
+        {
+            if part.kept != *kept {
+                part.kept = kept.clone();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Every link to another dataset in its views and figures, open and
     /// saved, undone steps' included.
     pub(crate) fn links_mut(&mut self) -> impl Iterator<Item = &mut crate::linked::DatasetLink> {
