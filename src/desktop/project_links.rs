@@ -2,6 +2,7 @@
 //! made and checked once for their views to use.
 use super::link_rule::{show_counts, LinkOffers, RuleForm, Sides, Task};
 use super::project_map::{self, same_two, Main, MapAct, Node, Pair, ProjectMap};
+use super::shared_filters::SharedFilters;
 use super::*;
 use crate::{
     linked::{self, LinkCounts, Linkable, Several},
@@ -85,6 +86,7 @@ impl ProjectLinks {
         ui: &mut egui::Ui,
         project: &Project,
         nodes: &[Node],
+        shared: &SharedFilters,
         saved: bool,
     ) -> Option<LinkAct> {
         // The form closes once its step is made.
@@ -120,6 +122,8 @@ impl ProjectLinks {
                 act = step.map(LinkAct::Step).or(act);
             }
         }
+        let step = shared_filters::section(ui, project, shared);
+        act = step.map(LinkAct::Step).or(act);
         ui.add_space(6.0);
         if let Some(editor) = &mut self.editor {
             let frame = egui::Frame::group(ui.style());

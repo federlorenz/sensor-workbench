@@ -1,6 +1,7 @@
 //! Compile edited views into row selections and expressions over the imported shards.
 use super::matching;
 use super::*;
+use crate::linked::shared::Kept;
 use crate::linked::{Brought, LinkCounts, Matcher, Times, UNMATCHED};
 use crate::table_view::{ColumnCast, ColumnEdit, ColumnKind, OwnedFilter};
 use anyhow::bail;
@@ -1882,6 +1883,7 @@ impl EditedTable {
             &initial,
             None,
             settings.time_basis,
+            &Kept::default(),
         )?
         .into_iter()
         .map(|(block, _)| block)
@@ -2234,6 +2236,7 @@ impl EditedTable {
                         &[],
                         None,
                         settings.time_basis,
+                        &Kept::default(),
                     )?;
                     let mut readings = BTreeMap::<Value, Vec<(i64, f64, usize)>>::new();
                     for (block, _) in &everything {
@@ -2392,6 +2395,13 @@ impl EditedTable {
                     });
                 }
             }
+        }
+        // Last, so that the steps' values are those of the whole dataset.
+        for block in &mut blocks {
+            let source = &revision.sources[block.source];
+            let shard = &source.shards[block.shard];
+            let selection = std::mem::replace(&mut block.selection, Selection::None);
+            block.selection = selection.kept(shard, settings.kept.rows(source, shard))?;
         }
         let mut count = 0;
         blocks.retain_mut(|block| {

@@ -5,6 +5,7 @@
 //!
 //! A figure's settings come from its own steps, each setting one section
 //! wholesale, as plot steps do.
+use crate::linked::shared::Kept;
 use crate::{
     plot_view::{PlotCanvas, PlotLegend, PlotSettings, PlotType, PlotVisual},
     table_view::{TableEdit, TableHistory, TableLayout},
@@ -32,6 +33,9 @@ pub struct FigurePart {
     /// Grid columns the part spans.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub span: u32,
+    /// The rows its view starts from, as the open project says.
+    #[serde(skip)]
+    pub kept: Kept,
 }
 
 fn one() -> u32 {
@@ -59,6 +63,7 @@ impl FigurePart {
             layout: history.layout(),
             steps: history.edits()[..history.cursor()].to_vec(),
             span: 1,
+            kept: history.kept().clone(),
         }
     }
 
@@ -68,6 +73,7 @@ impl FigurePart {
         for edit in &self.steps {
             history.push(edit.clone())?;
         }
+        history.keep_rows(self.kept.clone());
         Ok(history)
     }
 
@@ -361,6 +367,11 @@ impl FigureHistory {
     /// Every link to another dataset in the parts' steps, undone steps'
     /// included.
     pub(crate) fn links_mut(&mut self) -> impl Iterator<Item = &mut crate::linked::DatasetLink> {
+        self.parts_mut()
+            .flat_map(|part| crate::table_view::links_in(&mut part.steps))
+    }
+
+    pub(crate) fn parts_mut(&mut self) -> impl Iterator<Item = &mut FigurePart> {
         self.edits
             .iter_mut()
             .filter_map(|edit| match edit {
@@ -368,7 +379,6 @@ impl FigureHistory {
                 _ => None,
             })
             .flat_map(|parts| parts.cells.iter_mut().flatten())
-            .flat_map(|part| crate::table_view::links_in(&mut part.steps))
     }
 
     pub fn cursor(&self) -> usize {

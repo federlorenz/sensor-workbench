@@ -85,7 +85,10 @@ impl PlacedLink {
     /// `to` that the rule matches it with, in order. Where the rule takes one
     /// of several, that is the only one, unless nothing decides. Stops once
     /// `visit` returns false. Returns how many rows each has.
-    fn for_each(&self, mut visit: impl FnMut(usize, &[u32]) -> Result<bool>) -> Result<[usize; 2]> {
+    pub(super) fn for_each(
+        &self,
+        mut visit: impl FnMut(usize, &[u32]) -> Result<bool>,
+    ) -> Result<[usize; 2]> {
         let mut link = whole_table(&self.to, &self.rule)?;
         if matches!(link.several, Several::Stop | Several::Summarise) {
             link.several = Several::Repeat;

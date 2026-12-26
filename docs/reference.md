@@ -1222,7 +1222,9 @@ demo's views or how plots are drawn, draw them again with
    `project.json` (format `wbench-project`), which lists the steps made
    (`name`, `add_dataset`, `remove_dataset`, `rename_dataset`,
    `move_dataset`, `collect`, `set_link`, `remove_link`, `set_main_link`,
-   `set_view`, `rename_view`, `remove_view`, `check_view`) and how many are
+   `set_links_on`, `keep_unmatched`, `add_shared_filter`,
+   `remove_shared_filter`, `clear_shared_filters`, `set_way`, `set_view`,
+   `rename_view`, `remove_view`, `check_view`) and how many are
    applied. Files are named from the project's folder, or absolutely if they share none. Each step, undo and
    redo is written at once, after checking that the file is as last read;
    otherwise nothing is written. A new step replaces those undone. A link
@@ -1243,6 +1245,18 @@ demo's views or how plots are drawn, draw them again with
    can those with more than 20,000,000 matches each. `project.json` keeps
    the places of the circles and the main links told apart from its steps,
    under `map`. The Rust API is `sensor_workbench::linked::pairs`.
+   While **links are on** (`set_links_on`), each **shared filter**
+   (`add_shared_filter`: a dataset and a filter on its whole table) also
+   filters the datasets linked to its own. The rows that pass are followed
+   by the main links along the shortest way; `set_way` holds the choice
+   between ways as short. A row is kept if it matches one that passes, for
+   each dataset filtered, and one that matches nothing is hidden unless
+   `keep_unmatched` is set. The rows are worked out in the background from
+   the files as saved, one dataset at a time, and again when a file read for
+   it changes. Every view then starts from them: calculated columns are
+   worked out on all rows, and aggregations, filters, plots and exports on
+   those kept. Views and exported steps don't hold shared filters. The Rust
+   API is `sensor_workbench::linked::shared`.
    A view of the project (`set_view`) names the dataset its rows start from
    and holds the steps made on them, as **Export steps** writes, with links
    to the project's datasets as `project:NAME`. It opens as a tab of that

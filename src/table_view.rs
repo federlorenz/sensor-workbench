@@ -1,5 +1,6 @@
 //! Saved operations for a table view. The history contains settings, never records.
 use crate::dataset::{Condition, FieldKind, Value};
+use crate::linked::shared::Kept;
 use crate::plot_view::{PlotEdit, PlotSettings};
 use crate::render::SeriesColors;
 use anyhow::{ensure, Context, Result};
@@ -13,6 +14,76 @@ pub struct OwnedFilter {
     /// The column tested.
     pub field: String,
     pub condition: Condition,
+}
+
+impl OwnedFilter {
+    /// The filter in words, with its values if they are few: `fuel is wood
+    /// or LPG`.
+    pub fn label(&self) -> String {
+        let shown = |value: &Value| crate::query::display_view_cell(&self.field, value.clone());
+        let listed = |values: Vec<&Value>| {
+            // The first two of many: one more takes no longer to say.
+            let told = if values.len() > 3 { 2 } else { 3 };
+            let mut parts: Vec<_> = values.iter().take(told).map(|value| shown(value)).collect();
+            if values.len() > told {
+                parts.push(format!("{} more", values.len() - told));
+            }
+            match parts.is_empty() {
+                true => format!("none of the values of {}", self.field),
+                false => format!("{} is {}", self.field, parts.join(" or ")),
+            }
+        };
+        let compared =
+            |sign: &str, value: &Value| format!("{} {sign} {}", self.field, shown(value));
+        match &self.condition {
+            Condition::Eq(value) => format!("{} is {}", self.field, shown(value)),
+            Condition::Ne(value) => format!("{} is not {}", self.field, shown(value)),
+            Condition::Lt(value) => compared("<", value),
+            Condition::Le(value) => compared("≤", value),
+            Condition::Gt(value) => compared(">", value),
+            Condition::Ge(value) => compared("≥", value),
+            Condition::IsMissing => format!("{} is missing", self.field),
+            Condition::IsPresent => format!("{} is not missing", self.field),
+            Condition::In(values) => listed(values.iter().collect()),
+            Condition::SelectedCategories(values) => listed(values.iter().collect()),
+            Condition::Categories { hidden } => {
+                format!("{} without {} of its values", self.field, hidden.len())
+            }
+            Condition::Regex(pattern) => format!("{} matches {pattern}", self.field),
+            Condition::Range {
+                min,
+                max,
+                include_missing,
+                time_only,
+            } => {
+                let mut text = self.field.clone();
+                let bound = |value: &Value| {
+                    let whole = shown(value);
+                    match whole.split_once(' ') {
+                        Some((_, time)) if *time_only => time.to_owned(),
+                        _ => whole,
+                    }
+                };
+                if let Some(min) = min {
+                    text += &format!(" from {}", bound(min));
+                }
+                if let Some(max) = max {
+                    text += &format!(" to {}", bound(max));
+                }
+                if *include_missing && (min.is_some() || max.is_some()) {
+                    text += ", or missing";
+                }
+                text
+            }
+            Condition::Negated(condition) => {
+                let positive = Self {
+                    field: self.field.clone(),
+                    condition: (**condition).clone(),
+                };
+                format!("not ({})", positive.label())
+            }
+        }
+    }
 }
 
 /// A colour on a table column: on every cell, or only on the cells that meet
@@ -1150,6 +1221,9 @@ pub struct TableSettings {
     pub column_edits: Vec<ColumnEdit>,
     pub(crate) filter_stages: Vec<usize>,
     pub(crate) aggregate: Option<Box<AggregateStage>>,
+    /// The rows it starts from. The steps work out each row's values from
+    /// the whole dataset; rows not kept are gone before an aggregation.
+    pub(crate) kept: Kept,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1359,6 +1433,10 @@ pub struct TableHistory {
     /// edits and undo, as they are not part of the steps.
     #[serde(default, skip_serializing_if = "SeriesColors::is_empty")]
     series_colors: SeriesColors,
+    /// The rows the view starts from, as the open project says. No step, and
+    /// not saved.
+    #[serde(skip)]
+    kept: Kept,
 }
 
 impl Default for TableHistory {
@@ -1383,6 +1461,15 @@ impl TableHistory {
         &self.series_colors
     }
 
+    /// Start the view from these rows of its dataset only.
+    pub fn keep_rows(&mut self, kept: Kept) {
+        self.kept = kept;
+    }
+
+    pub(crate) fn kept(&self) -> &Kept {
+        &self.kept
+    }
+
     /// Keep the colours the view's plot gave its groups.
     pub fn set_series_colors(&mut self, colors: SeriesColors) {
         self.series_colors = colors;
@@ -1398,6 +1485,7 @@ impl TableHistory {
             contexts: BTreeMap::new(),
             restore_before: false,
             series_colors: SeriesColors::default(),
+            kept: Kept::default(),
         }
     }
 
@@ -1628,6 +1716,7 @@ impl TableHistory {
     fn replay(&self, through: usize) -> Result<TableSettings> {
         let mut settings = TableSettings {
             layout: self.layout,
+            kept: self.kept.clone(),
             ..TableSettings::default()
         };
         for edit in &self.edits[..through] {

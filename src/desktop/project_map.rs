@@ -28,6 +28,8 @@ pub(super) struct Node {
     pub(super) file: Option<PathBuf>,
     /// Its rows, if it is open.
     pub(super) rows: Option<usize>,
+    /// Those that shared filters keep, if there are any.
+    pub(super) shown: Option<usize>,
 }
 
 /// What was done on the map.
@@ -119,6 +121,23 @@ pub(super) struct ProjectMap {
 }
 
 impl ProjectMap {
+    #[cfg(test)]
+    pub(super) fn look_again(&mut self) {
+        self.looked = None;
+    }
+
+    /// Look at the project's links while its screen isn't shown, for the
+    /// filters that pass through them, and keep the main links told.
+    pub(super) fn follow(&mut self, ctx: &egui::Context, project: &mut Project) {
+        let pairs = pairs_of(project);
+        self.look(ctx, project, &pairs);
+        if let Some(told) = self.newly_told(project, &pairs) {
+            if project.told_main(told.clone()).is_err() {
+                self.remember(told);
+            }
+        }
+    }
+
     /// Look at the links of the project in the background, one pair of
     /// datasets at a time, and again when their files change.
     fn look(&mut self, ctx: &egui::Context, project: &Project, pairs: &[Pair<'_>]) {
@@ -664,17 +683,23 @@ fn draw_node(
     let fill = visuals.widgets.inactive.weak_bg_fill;
     painter.circle(at, RADIUS, fill, egui::Stroke::new(width, edge));
     let inside = match node.rows {
-        Some(rows) => short(rows),
+        Some(rows) => match node.shown.filter(|shown| *shown != rows) {
+            Some(shown) => format!("{}\nof {}", short(shown), short(rows)),
+            None => short(rows),
+        },
         None if node.file.is_none() => "missing".into(),
         None => "closed".into(),
     };
-    painter.text(
-        at,
-        egui::Align2::CENTER_CENTER,
+    let mut inside = egui::text::LayoutJob::simple(
         inside,
         egui::FontId::proportional(12.0),
         visuals.text_color(),
+        f32::INFINITY,
     );
+    inside.halign = egui::Align::Center;
+    let inside = painter.layout_job(inside);
+    let top = at - egui::vec2(0.0, inside.size().y / 2.0);
+    painter.galley(top, inside, visuals.text_color());
     let mut name = egui::text::LayoutJob::simple(
         node.name.clone(),
         egui::FontId::proportional(14.0),
@@ -724,7 +749,7 @@ fn legend(ui: &mut egui::Ui) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         linked::{LinkPair, LinkRule},
@@ -735,7 +760,7 @@ mod tests {
 
     /// Four small datasets. Monitors and visits are linked by household and
     /// by visit; visits and staff twice, by different columns.
-    fn project(folder: &Path) -> Project {
+    pub(in crate::desktop) fn project(folder: &Path) -> Project {
         let mut project = Project::create(&folder.join("trial")).unwrap();
         for (name, csv) in [
             ("Monitors", "h,n,pm\nH1,1,40\nH1,2,50\nH2,1,210\n"),
@@ -759,7 +784,12 @@ mod tests {
         project
     }
 
-    fn set(name: &str, from: &str, to: &str, pairs: &[(&str, &str)]) -> ProjectStep {
+    pub(in crate::desktop) fn set(
+        name: &str,
+        from: &str,
+        to: &str,
+        pairs: &[(&str, &str)],
+    ) -> ProjectStep {
         ProjectStep::SetLink {
             name: name.into(),
             was: None,
@@ -783,7 +813,7 @@ mod tests {
         }
     }
 
-    fn table(path: &Path, csv: &str) {
+    pub(in crate::desktop) fn table(path: &Path, csv: &str) {
         use crate::ingest::{
             table_import::{self, ImportFile, Role},
             ScanCancellation,
@@ -831,6 +861,7 @@ mod tests {
                     name: dataset.name.clone(),
                     file: Some(project.path(dataset)),
                     rows: Some(3),
+                    shown: None,
                 })
                 .collect();
             let mut act = None;
@@ -1089,6 +1120,7 @@ mod tests {
             name: name.into(),
             file: None,
             rows: None,
+            shown: None,
         };
         let nodes: Vec<_> = (0..9).map(|at| node(&at.to_string())).collect();
         let all = places(&nodes, &BTreeMap::new());

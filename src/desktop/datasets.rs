@@ -310,6 +310,7 @@ impl Desktop {
         }
         let project_shown = self.project_shown();
         let mut show_project = false;
+        let mut links = None;
         let mut action = None;
         egui::TopBottomPanel::top("dataset_row").show(ctx, |ui| {
             ui.add_enabled_ui(self.can_switch() && !modal_open, |ui| {
@@ -326,6 +327,7 @@ impl Desktop {
                                     )
                                     .on_hover_text(project.folder().display().to_string())
                                     .clicked();
+                                links = self.links_switch(ui);
                                 ui.separator();
                             } else {
                                 ui.weak("Datasets");
@@ -364,6 +366,9 @@ impl Desktop {
         });
         if show_project {
             self.projects.shown = true;
+        }
+        if let Some(step) = links {
+            self.make_project_step(step);
         }
         match action {
             Some(RowAction::Show(at)) => {

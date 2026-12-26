@@ -556,6 +556,11 @@ impl Desktop {
                         }
                         if self.open.tab == Tab::Table {
                             self.view_changes(ui);
+                        }
+                        if matches!(self.open.tab, Tab::Table | Tab::Combined) {
+                            self.shared_filters_note(ui);
+                        }
+                        if self.open.tab == Tab::Table {
                             self.view_info(ui);
                         }
                         match self.open.tab {

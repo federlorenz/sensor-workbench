@@ -67,6 +67,48 @@ In a view of either dataset, open **Link dataset** and choose it under **Project
 - Removing a dataset from the project removes its links; **Undo** brings both back.
 - Links and main links are steps under **History**. Where the circles are is not.
 
+## Links on: filtering all datasets at once
+
+Once a project has a link, **Links off** stands beside its name, above the tabs. Click it to turn **Links on**. From then on a filter made on one dataset also filters those linked to it.
+
+Say Visits and Monitors are both linked to Households, and Households to Villages. You filter Villages to the district North:
+
+| Dataset | Rows kept |
+|---|---|
+| Villages | Those of the district North |
+| Households | Those in one of these villages |
+| Visits | Visits to one of these households |
+| Monitors | Monitors in one of these households |
+
+To make one, open **Filters** in the sidebar of any table:
+
+1. Choose the **Dataset** to filter. It need not be the one whose table you see, so no column has to be brought in first.
+2. Choose a column and its values, as for any filter.
+3. Press **Filter all datasets**. For a filter that stays where it is, tick **Only this view** first.
+
+Above each table are the shared filters and how many rows they keep, and the circles on the map say it too, such as **220 of 240**. The **×** beside a filter removes it everywhere.
+
+- Filters you made before, and those with **Only this view**, stay in their own view.
+- Filters on one dataset count together: *district is North* and *type is rural* keep the households of villages that are both. Filters on different datasets each keep rows of their own, and a row has to pass them all.
+- Plots, combined figures, averages and exports of the views start from the rows kept. **Sources**, **Coverage** and the summary still count the whole dataset.
+- Matches are found on all rows, so the order of the filters makes no difference.
+- A shared filter needs a column of the dataset itself. One made by a view's steps can only filter that view.
+- **Links off** shows all rows again and keeps the shared filters for the next time.
+- The switch and the filters are steps of the project, under **History**. The datasets' files do not change, and a view saved in one does not hold them.
+
+### Rows without a match
+
+A monitor with no household can't be said to be in the district North or not. Such rows are hidden and counted: *3 have no match*. Tick **Keep rows without a match** to show them.
+
+### Which link is used
+
+Filters pass by the main link of two datasets, and take the shortest way: the direct link if there is one, or else through the fewest datasets.
+
+- If the main link is still to be chosen, the linked dataset is not filtered, and a message above its table says so.
+- If two ways are equally short, the message asks which to take. The project keeps the answer.
+- A link to a saved view, rather than to a dataset's whole table, passes no filters.
+- Matches are found in the datasets as last saved. If one has unsaved changes to its rows, a message asks to save it.
+
 ## Views of the project
 
 A table or plot that puts several datasets together can belong to the project rather than to one dataset.

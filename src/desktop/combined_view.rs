@@ -1217,6 +1217,7 @@ impl Desktop {
                                             layout: *layout,
                                             steps: edits.clone(),
                                             span: 1,
+                                            kept: Default::default(),
                                         }));
                                     }
                                     let _ = id;
