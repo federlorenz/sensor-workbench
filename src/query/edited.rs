@@ -787,8 +787,14 @@ impl AggregateEdits {
                 } => {
                     let kinds: Vec<_> = inputs.iter().map(|&(_, kind)| kind).collect();
                     let times = Times::Shown(settings.time_basis);
-                    let mut matcher =
-                        Matcher::new(workspace, &link, &kinds, times, settings.time_basis)?;
+                    let mut matcher = Matcher::new(
+                        workspace,
+                        &link,
+                        &kinds,
+                        times,
+                        settings.time_basis,
+                        settings.rows_kept(),
+                    )?;
                     let mut found = Vec::with_capacity(output.len());
                     // Where each row's matches end.
                     let mut ends = Vec::with_capacity(output.len());
@@ -2133,8 +2139,14 @@ impl EditedTable {
                 } => {
                     let begin = Instant::now();
                     let kinds: Vec<_> = inputs.iter().map(|&(_, kind)| kind).collect();
-                    let mut matcher =
-                        Matcher::new(workspace, &link, &kinds, Times::Instants, table.time_basis)?;
+                    let mut matcher = Matcher::new(
+                        workspace,
+                        &link,
+                        &kinds,
+                        Times::Instants,
+                        table.time_basis,
+                        &settings.kept,
+                    )?;
                     let mut evaluation =
                         table.evaluation(inputs.iter().map(|&(slot, _)| slot).collect());
                     evaluation.shown = matcher.shown();

@@ -2398,8 +2398,18 @@ impl Document {
             .flat_map(|history| history.links());
         tables
             .chain(figures)
-            .map(|link| link.dataset.as_str())
+            .flat_map(|link| link.datasets())
             .collect()
+    }
+
+    /// Whether any of those links is to a view saved in the other dataset.
+    pub fn links_to_views(&self) -> bool {
+        let tables = self.table_histories.values();
+        let figures = self.figure_histories.values();
+        tables
+            .flat_map(|history| history.links())
+            .chain(figures.flat_map(|history| history.links()))
+            .any(|link| link.view.is_some())
     }
 
     /// Start all its views and figures, open and saved, from these rows.

@@ -21,6 +21,8 @@ pub(super) struct ProjectState {
     pub(super) links: project_links::ProjectLinks,
     /// The filters shared between its linked datasets.
     pub(super) shared: shared_filters::SharedFilters,
+    /// The columns taken from other datasets in the inputs of its views.
+    pub(super) columns: linked_columns::ColumnsFrom,
     pub(super) views_prompt: Option<project_views::ViewsPrompt>,
     /// The view to open once its dataset is.
     pub(super) opening_view: Option<String>,

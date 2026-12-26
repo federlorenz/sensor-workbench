@@ -1,4 +1,5 @@
 use super::{
+    linked_columns::{Here, Place},
     sidebar_sections, Desktop, Finished, RawTable, SidebarTabColor, Tab, TableRows, ViewDisplay,
 };
 use crate::{
@@ -53,6 +54,11 @@ pub(super) struct TableState {
 }
 
 impl TableState {
+    pub(super) fn columns(&self, revision: &Revision) -> &ViewColumns {
+        self.columns
+            .get_or_init(|| view_columns(revision, &self.settings))
+    }
+
     pub(super) fn selected_columns(
         &self,
         revision: &Revision,
@@ -1035,9 +1041,13 @@ impl Desktop {
             .cursor()
             .checked_sub(1)
             .map(|index| history.edits()[index].clone());
+        let linked = applied.as_ref().is_some_and(|edit| edit.link().is_some());
         if let Err(error) = self.install_table_history(version.view, history, applied.into()) {
             self.show_error(error);
             return;
+        }
+        if self.projects.columns.arrived() && linked {
+            self.keep_linked_view(version.view);
         }
         if self.table_display() == ViewDisplay::Table {
             self.finish_table(self.table_version().unwrap(), Ok(index));
@@ -1433,6 +1443,17 @@ impl Desktop {
         let linked_project = linked_project.filter(|(project, _)| project.links_on());
         let shared_form = &mut self.projects.shared.form;
         let mut shared_step = None;
+        let columns_from = &mut self.projects.columns;
+        columns_from.follow((self.open.id, view));
+        let here = linked_project.map(|(project, own)| Here {
+            project,
+            map: &self.projects.links.map,
+            own,
+            workspace: &doc.workspace,
+            settings,
+            available: fields,
+        });
+        let mut brought = None;
         let idle = self.job.is_none();
         let mut basis = settings.time_basis;
         ui.horizontal_wrapped(|ui| {
@@ -1710,14 +1731,16 @@ impl Desktop {
                 }
                 Section::Aggregate => match state.selected_columns(revision) {
                     Ok((fields, kinds)) => {
+                        let mut picks = columns_from.show(ui, Place::Aggregate, here);
                         aggregation = controls.aggregate.show(
                             ui,
-                            fields,
-                            kinds,
+                            &mut picks,
+                            (fields, kinds),
                             idle,
                             !settings.is_aggregated(),
                             settings.time_basis,
-                        )
+                        );
+                        brought = picks.finish(ui);
                     }
                     Err(error) => {
                         ui.colored_label(ui.visuals().error_fg_color, error);
@@ -2167,6 +2190,10 @@ impl Desktop {
         }
         if let Some(step) = shared_step {
             self.make_project_step(step);
+            return;
+        }
+        if let Some(brought) = brought {
+            self.bring_column(ui.ctx(), brought);
             return;
         }
         if let Some(specification) = aggregation {

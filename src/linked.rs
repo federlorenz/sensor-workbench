@@ -9,6 +9,7 @@
 //! them ([`Several`]), and it stops again if several newly appear.
 pub mod pairs;
 pub mod shared;
+pub mod through;
 
 use crate::{
     dataset::{FieldKind, Value},
@@ -25,6 +26,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use shared::Kept;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -33,6 +35,7 @@ use std::{
     sync::{Arc, Mutex},
     time::SystemTime,
 };
+use through::Way;
 
 /// The most rows a linked dataset or view may have: the columns a link reads
 /// are held in memory.
@@ -63,6 +66,31 @@ pub struct DatasetLink {
     /// of the other dataset.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
+    /// The way to the other dataset if it is matched through others, one
+    /// after the other: the last hop is to `dataset` itself. Such a link has
+    /// no pairs or formula of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<LinkHop>,
+    /// Whether its columns join those of a step before it that repeated the
+    /// rows for the same matches, rather than repeating them for each again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
+}
+
+/// A step on the way to a dataset matched through others: from the view, or
+/// from the dataset of the hop before, to the whole table of another.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LinkHop {
+    /// Named as [`DatasetLink::dataset`] is.
+    pub dataset: String,
+    #[serde(default)]
+    pub pairs: Vec<LinkPair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    /// Which match to go on from if a row has several: all of them, unless
+    /// it takes one.
+    #[serde(default)]
+    pub several: Several,
 }
 
 /// One condition of a link, between a column of the view and one of the
@@ -270,8 +298,7 @@ impl DatasetLink {
     /// The other dataset's name, for people: its file's, without folder or
     /// extension, and the view's.
     pub fn source_name(&self) -> String {
-        let file = self.dataset.rsplit(['/', '\\']).next().unwrap_or_default();
-        let name = file.strip_suffix(".swb").unwrap_or(file);
+        let name = file_name(&self.dataset);
         match &self.view {
             Some(view) => format!("{name} ({view})"),
             None => name.to_owned(),
@@ -283,6 +310,14 @@ impl DatasetLink {
             [column] => column.name.clone(),
             columns => format!("{} columns", columns.len()),
         };
+        if let [between @ .., _] = self.through.as_slice() {
+            let between: Vec<_> = between.iter().map(|hop| file_name(&hop.dataset)).collect();
+            return format!(
+                "Link {what} from {} through {}",
+                self.source_name(),
+                between.join(", ")
+            );
+        }
         let mut by: Vec<_> = self.pairs.iter().map(|pair| pair.column.as_str()).collect();
         if self.condition.is_some() {
             by.push("a formula");
@@ -297,7 +332,11 @@ impl DatasetLink {
     /// Check what can be without reading the other dataset.
     pub(crate) fn check(&self) -> Result<()> {
         ensure!(!self.dataset.trim().is_empty(), "Choose a dataset to link");
-        check_rule(&self.pairs, self.condition.as_deref(), &self.several)?;
+        if self.through.is_empty() {
+            check_rule(&self.pairs, self.condition.as_deref(), &self.several)?;
+        } else {
+            self.check_way()?;
+        }
         ensure!(
             !self.columns.is_empty(),
             "Choose at least one column to bring in"
@@ -336,13 +375,19 @@ impl DatasetLink {
 
     /// The view's columns the link reads: each pair's, in order, and then
     /// the others its formulas name.
-    pub(crate) fn inputs(&self) -> Vec<String> {
+    pub fn inputs(&self) -> Vec<String> {
+        if let Some(first) = self.through.first() {
+            return first.link(Vec::new()).inputs();
+        }
         let pairs = self.pairs.iter().map(|pair| pair.column.clone());
         with_others(pairs.collect(), self.formula_names().0)
     }
 
     /// The other dataset's columns it matches by, likewise.
     fn matched_by(&self) -> Vec<String> {
+        if let Some(last) = self.through.last() {
+            return last.link(Vec::new()).matched_by();
+        }
         let pairs = self.pairs.iter().map(|pair| pair.other.clone());
         with_others(pairs.collect(), self.formula_names().1)
     }
@@ -371,6 +416,12 @@ fn with_others(mut names: Vec<String>, others: Vec<String>) -> Vec<String> {
         }
     }
     names
+}
+
+/// A dataset's name in a link, without folder or extension.
+fn file_name(dataset: &str) -> &str {
+    let file = dataset.rsplit(['/', '\\']).next().unwrap_or_default();
+    file.strip_suffix(".swb").unwrap_or(file)
 }
 
 // Where the other dataset is.
@@ -573,8 +624,10 @@ struct LinkedRows {
     basis: Option<TimeBasis>,
 }
 
-struct Kept {
+struct Held {
     stamp: Stamp,
+    /// The rows it is limited to.
+    kept: Kept,
     view: Option<String>,
     fields: Vec<String>,
     times: Times,
@@ -585,7 +638,7 @@ struct Kept {
 
 /// The tables read last, most recent first, for a table and its plot to
 /// share.
-static RECENT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+static RECENT: Mutex<Vec<Held>> = Mutex::new(Vec::new());
 const KEPT_TABLES: usize = 4;
 const KEPT_CELLS: usize = 8_000_000;
 
@@ -596,13 +649,20 @@ pub fn forget_cached() {
     }
 }
 
-fn load(workspace: &Path, link: &DatasetLink, times: Times) -> Result<Arc<LinkedRows>> {
+fn load(
+    workspace: &Path,
+    link: &DatasetLink,
+    times: Times,
+    limits: &Kept,
+) -> Result<Arc<LinkedRows>> {
     let path = resolve(workspace, &link.dataset)?;
+    let limits = limits.of_dataset(&path, link.view.is_some());
     let stamp = Stamp::of(&path)?;
     let fields = link.fields();
     if let Ok(mut recent) = RECENT.lock() {
         let found = recent.iter().position(|kept| {
             kept.stamp == stamp
+                && kept.kept == limits
                 && kept.view == link.view
                 && kept.fields == fields
                 && kept.times == times
@@ -624,7 +684,7 @@ fn load(workspace: &Path, link: &DatasetLink, times: Times) -> Result<Arc<Linked
         link.source_name()
     );
     READING.with_borrow_mut(|reading| reading.push(place));
-    let read = tracked(|| read(&path, link, &fields, times));
+    let read = tracked(|| read(&path, link, &fields, times, &limits));
     READING.with_borrow_mut(|reading| reading.pop());
     let (rows, read) =
         read.with_context(|| format!("Could not read the linked dataset {}", link.source_name()))?;
@@ -635,8 +695,9 @@ fn load(workspace: &Path, link: &DatasetLink, times: Times) -> Result<Arc<Linked
             recent.retain(|kept| kept.stamp.path != stamp.path || kept.stamp == stamp);
             recent.insert(
                 0,
-                Kept {
+                Held {
                     stamp,
+                    kept: limits,
                     view: link.view.clone(),
                     fields,
                     times,
@@ -673,9 +734,16 @@ fn table_settings(document: &crate::model::Document, view: Option<&str>) -> Resu
     }
 }
 
-fn read(path: &Path, link: &DatasetLink, fields: &[String], times: Times) -> Result<LinkedRows> {
+fn read(
+    path: &Path,
+    link: &DatasetLink,
+    fields: &[String],
+    times: Times,
+    limits: &Kept,
+) -> Result<LinkedRows> {
     let (document, revision, _workspace) = project::open(path)?;
     let mut settings = table_settings(&document, link.view.as_deref())?;
+    settings.keep_rows(limits.clone());
     if link.view.is_none() {
         settings.time_basis = match times {
             Times::Instants => TimeBasis::Utc,
@@ -1083,6 +1151,8 @@ pub(crate) struct Matcher {
     ordered: Vec<Ordered>,
     /// The other dataset's rows by the values of the equal pairs.
     groups: BTreeMap<Vec<Value>, Arc<[u32]>>,
+    /// The way to the other dataset, if it is through others.
+    way: Option<Way>,
     decide: Decide,
     /// For each column summarised: its place, its summary and result type.
     summaries: Vec<(usize, LinkSummary, ColumnKind)>,
@@ -1223,9 +1293,28 @@ impl Matcher {
         inputs: &[FieldKind],
         times: Times,
         basis: TimeBasis,
+        limits: &Kept,
     ) -> Result<Self> {
         link.check()?;
-        let rows = load(workspace, link, times)?;
+        Self::build(workspace, link, inputs, times, basis, limits, true)
+    }
+
+    /// Without `brings`, only to find which rows match.
+    fn build(
+        workspace: &Path,
+        link: &DatasetLink,
+        inputs: &[FieldKind],
+        times: Times,
+        basis: TimeBasis,
+        limits: &Kept,
+        brings: bool,
+    ) -> Result<Self> {
+        let rows = load(workspace, link, times, limits)?;
+        let way = if link.through.is_empty() {
+            None
+        } else {
+            Some(Way::new(workspace, link, inputs, times, basis, limits)?)
+        };
         let place = |name: &String| rows.kinds[name];
         let here = link.inputs();
         let there = link.matched_by();
@@ -1308,7 +1397,7 @@ impl Matcher {
         }
         let mut columns = Vec::new();
         let mut summaries = Vec::new();
-        for column in &link.columns {
+        for column in link.columns.iter().filter(|_| brings) {
             let (at, kind) = place(&column.column);
             ensure!(
                 brought_kind(kind, column.summary)? == column.kind,
@@ -1379,6 +1468,7 @@ impl Matcher {
                 .into_iter()
                 .map(|(key, rows)| (key, rows.into()))
                 .collect(),
+            way,
             decide,
             summaries,
             last: None,
@@ -1535,6 +1625,22 @@ impl Matcher {
     }
 
     fn look_up(&mut self, inputs: &[Value]) -> Result<Found> {
+        if let Some(way) = &mut self.way {
+            let rows = way.reach(inputs, self.zone)?;
+            if !self.summarises() {
+                return self.choose(&rows, inputs);
+            }
+            if let Some(&at) = self.way.as_ref().and_then(|way| way.known.get(&rows)) {
+                return Ok(Found::One(at));
+            }
+            let found = self.choose(&rows, inputs)?;
+            if let (Some(way), Found::One(at)) = (&mut self.way, found) {
+                if !self.once {
+                    way.known.insert(rows, at);
+                }
+            }
+            return Ok(found);
+        }
         let key = self
             .equal
             .iter()
@@ -1558,7 +1664,18 @@ impl Matcher {
             None => return Ok(Found::None),
             Some(candidates) => candidates,
         };
-        match (&self.decide, candidates.as_ref()) {
+        let found = self.choose(&candidates, inputs)?;
+        if let Found::One(at) = found {
+            if self.summarises() && self.ordered.is_empty() && !self.has_rest() && !self.once {
+                self.known.insert(key, at);
+            }
+        }
+        Ok(found)
+    }
+
+    /// What the link makes of a row's matches.
+    fn choose(&mut self, candidates: &[u32], inputs: &[Value]) -> Result<Found> {
+        match (&self.decide, candidates) {
             (_, []) => Ok(Found::None),
             (Decide::Summarise, rows) => {
                 for &row in rows {
@@ -1579,9 +1696,6 @@ impl Matcher {
                     .context("Too many different matches to summarise")?;
                 for (column, value) in self.brought.columns.iter_mut().zip(values) {
                     column.push(value);
-                }
-                if self.ordered.is_empty() && !self.has_rest() && !self.once {
-                    self.known.insert(key, at);
                 }
                 Ok(Found::One(at))
             }

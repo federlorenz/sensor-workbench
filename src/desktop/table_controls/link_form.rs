@@ -361,6 +361,8 @@ impl LinkForm {
             columns: brought,
             several: self.rule.several(),
             once: self.rule.once,
+            through: Vec::new(),
+            joined: false,
         })
     }
 
@@ -401,6 +403,8 @@ impl Task<(DatasetLink, TableVersion), LinkCounts> {
                     columns: Vec::new(),
                     several: Several::Stop,
                     once: false,
+                    through: Vec::new(),
+                    joined: false,
                 },
                 version,
             ),

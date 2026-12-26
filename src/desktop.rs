@@ -774,6 +774,7 @@ mod datasets;
 mod exports;
 mod extension;
 mod link_rule;
+mod linked_columns;
 mod project_links;
 mod project_map;
 mod project_view;

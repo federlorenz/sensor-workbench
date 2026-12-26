@@ -189,8 +189,10 @@ pub fn save_keeping_files(
     let mut relinked = document.clone();
     let from = dataset_file(&document.workspace);
     for link in relinked.links_mut() {
-        if let Some(moved) = crate::linked::moved(&link.dataset, from.as_deref(), path) {
-            link.dataset = moved;
+        for dataset in link.datasets_mut() {
+            if let Some(moved) = crate::linked::moved(dataset, from.as_deref(), path) {
+                *dataset = moved;
+            }
         }
     }
     let payload = payload(&relinked, revision)?;

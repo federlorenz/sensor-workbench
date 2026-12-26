@@ -1,6 +1,7 @@
 use super::{column_picker, heading};
 use crate::{
     dataset::FieldKind,
+    desktop::linked_columns::{Pick, Picks},
     table_view::{
         Aggregation, CalendarComponent, CalendarGrouping, CompletenessScreen, EventRule, Statistic,
         TimeBasis, TimeBin, TimeUnit, WINDOW_START,
@@ -113,8 +114,8 @@ impl AggregateControls {
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
-        fields: &[String],
-        kinds: &[FieldKind],
+        picks: &mut Picks<'_>,
+        (fields, kinds): (&[String], &[FieldKind]),
         idle: bool,
         can_screen: bool,
         time_basis: TimeBasis,
@@ -152,12 +153,21 @@ impl AggregateControls {
         self.values.retain(|field| numeric.contains(&field));
 
         ui.label("Group by");
-        column_checks(ui, "aggregate_groups", fields.iter(), &mut self.groups);
+        column_checks(
+            ui,
+            picks,
+            "Group by",
+            &fields.iter().collect::<Vec<_>>(),
+            &FieldKind::ALL,
+            &mut self.groups,
+        );
         ui.label("Value columns");
         column_checks(
             ui,
-            "aggregate_values",
-            numeric.iter().copied(),
+            picks,
+            "Value columns",
+            &numeric,
+            &[FieldKind::Number, FieldKind::Record, FieldKind::Duration],
             &mut self.values,
         );
         ui.label("Statistics");
@@ -502,24 +512,36 @@ fn interval_picker(ui: &mut egui::Ui, id: &str, amount: &mut u32, unit: &mut Tim
     });
 }
 
-fn column_checks<'a>(
+fn column_checks(
     ui: &mut egui::Ui,
-    id: &str,
-    fields: impl ExactSizeIterator<Item = &'a String>,
+    picks: &mut Picks<'_>,
+    input: &str,
+    fields: &[&String],
+    accepts: &[FieldKind],
     selection: &mut BTreeSet<String>,
 ) {
+    selection.extend(picks.arrived(input, fields));
     let caption = if selection.is_empty() {
         "Choose columns".to_owned()
     } else {
         format!("{} selected", selection.len())
     };
-    ui.add_enabled_ui(fields.len() > 0, |ui| {
-        egui::ComboBox::from_id_salt(id)
+    let any = !fields.is_empty() || picks.elsewhere();
+    ui.add_enabled_ui(any, |ui| {
+        egui::ComboBox::from_id_salt(("aggregate", input))
             .selected_text(caption)
             .height(240.0)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
-                for field in fields {
+                // Those chosen from elsewhere stay in sight, to untick.
+                let mut own = false;
+                for &field in fields {
+                    if picks.elsewhere() {
+                        if !selection.contains(field) || picks.lists(field) {
+                            continue;
+                        }
+                        own = true;
+                    }
                     let mut selected = selection.contains(field);
                     let response =
                         ui.push_id(field, |ui| ui.checkbox(&mut selected, heading(field)));
@@ -530,6 +552,23 @@ fn column_checks<'a>(
                             selection.remove(field);
                         }
                     }
+                }
+                if own {
+                    ui.separator();
+                }
+                let search = match picks.elsewhere() {
+                    true => super::super::column_search(ui, ("aggregate", input)),
+                    false => String::new(),
+                };
+                let ticked = |name: &str| selection.contains(name);
+                match picks.list(ui, input, &search, accepts, ticked) {
+                    Some(Pick::Add(name)) => {
+                        selection.insert(name);
+                    }
+                    Some(Pick::Remove(name)) => {
+                        selection.remove(&name);
+                    }
+                    None => {}
                 }
             });
     });

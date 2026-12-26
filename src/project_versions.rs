@@ -149,7 +149,8 @@ impl Versions {
             .steps
             .iter()
             .filter_map(TableEdit::link)
-            .filter_map(|link| Some((project.linked_path(&link.dataset)?, link.view.clone())))
+            .flat_map(|link| link.datasets().map(|dataset| (dataset, link.view.clone())))
+            .filter_map(|(dataset, view)| Some((project.linked_path(dataset)?, view)))
             .collect();
         while let Some((path, view)) = next.pop() {
             let dataset = project.reference(&path);
@@ -189,8 +190,11 @@ impl Versions {
                 let folder = path.parent().unwrap_or(Path::new(""));
                 for link in links_in(&mut steps.steps) {
                     // Named from the file's folder, which may move.
-                    let linked = std::mem::take(&mut link.dataset);
-                    next.push((folder.join(linked), link.view.clone()));
+                    let view = link.view.clone();
+                    for dataset in link.datasets_mut() {
+                        let linked = std::mem::take(dataset);
+                        next.push((folder.join(linked), view.clone()));
+                    }
                 }
                 digest(&(steps.layout, steps.steps))
             })

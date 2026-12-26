@@ -8,6 +8,7 @@ use super::project_map::{pairs_of, Main, Pair, ProjectMap};
 use super::*;
 use crate::{
     linked::{
+        self,
         pairs::PlacedLink,
         shared::{self, Hop, Kept, Restriction, Shared},
     },
@@ -111,9 +112,9 @@ fn ways(pairs: &[Pair<'_>], from: &str, to: &str) -> Vec<Vec<String>> {
     Vec::new()
 }
 
-/// The links that filters pass from one dataset to another; none if there is
+/// The links that filters and columns pass from one dataset to another; none if there is
 /// no way.
-fn hops(
+pub(super) fn hops(
     project: &Project,
     map: &ProjectMap,
     pairs: &[Pair<'_>],
@@ -382,32 +383,42 @@ pub(super) fn section(
 /// Says why shared filters don't reach a dataset, with the ways to choose
 /// from.
 fn not_applied(ui: &mut egui::Ui, standing: &Standing) -> Option<ProjectStep> {
-    let (between, ways) = match standing {
+    match standing {
         Standing::Failed(error) => {
             let color = ui.visuals().error_fg_color;
             let text = format!("Not applied, so all rows are shown: {error}");
             ui.colored_label(color, text);
-            return None;
+            None
         }
-        Standing::Hindered(Hindrance::MainLink([a, b])) => {
-            let text = format!(
-                "Not applied: the links between {a} and {b} match different rows. Choose which \
-                 is the main one."
-            );
-            ui.colored_label(ui.visuals().warn_fg_color, text);
-            return None;
+        Standing::Hindered(hindrance) => show_hindrance(ui, "Not applied: ", hindrance),
+        _ => None,
+    }
+}
+
+/// Says what is in the way between two datasets, with the ways to choose
+/// from.
+pub(super) fn show_hindrance(
+    ui: &mut egui::Ui,
+    before: &str,
+    hindrance: &Hindrance,
+) -> Option<ProjectStep> {
+    let text = match hindrance {
+        Hindrance::Looking => return None,
+        Hindrance::MainLink([a, b]) => format!(
+            "{before}the links between {a} and {b} match different rows. Choose which is the \
+             main one."
+        ),
+        Hindrance::NoMatches([a, b]) => {
+            format!("{before}the links between {a} and {b} give no matches.")
         }
-        Standing::Hindered(Hindrance::NoMatches([a, b])) => {
-            let text = format!("Not applied: the links between {a} and {b} give no matches.");
-            ui.colored_label(ui.visuals().warn_fg_color, text);
-            return None;
-        }
-        Standing::Hindered(Hindrance::Ways { between, ways }) => (between, ways),
-        _ => return None,
+        Hindrance::Ways {
+            between: [a, b], ..
+        } => format!("{before}there are several ways from {a} to {b}. Go through"),
     };
-    let [a, b] = between;
-    let text = format!("Not applied: there are several ways from {a} to {b}. Go through");
     ui.colored_label(ui.visuals().warn_fg_color, text);
+    let Hindrance::Ways { between, ways } = hindrance else {
+        return None;
+    };
     let mut step = None;
     for through in ways {
         if ui.small_button(through.join(", ")).clicked() {
@@ -423,19 +434,36 @@ fn not_applied(ui: &mut egui::Ui, standing: &Standing) -> Option<ProjectStep> {
 impl Desktop {
     /// Give the views of each open dataset the rows that shared filters keep.
     pub(super) fn follow_shared_filters(&mut self, ctx: &egui::Context) {
-        let names: Vec<Option<String>> = std::iter::once(&self.open)
-            .chain(&self.others)
+        let open = || std::iter::once(&self.open).chain(&self.others);
+        let names: Vec<Option<String>> = open()
             .map(|dataset| self.project_name_of(dataset))
             .collect();
         let mut kept = BTreeMap::new();
-        let projects = &mut self.projects;
-        let on = |project: &&mut Project| project.links_on();
-        if let Some(project) = projects.project.as_mut().filter(on) {
-            projects.links.map.follow(ctx, project);
-            let targets: Vec<_> = names.iter().flatten().cloned().collect();
-            kept = projects
-                .shared
-                .follow(ctx, project, &projects.links.map, &targets);
+        let on = self.projects.project.as_ref();
+        let on = on.is_some_and(|project| project.links_on());
+        if on {
+            // Links find only the rows kept of the datasets they lead to.
+            let linked: Vec<_> = open().map(|of| self.linked_to(of)).collect();
+            let mut targets: Vec<_> = names.iter().flatten().cloned().collect();
+            for name in linked.iter().flatten() {
+                if !targets.contains(name) {
+                    targets.push(name.clone());
+                }
+            }
+            let projects = &mut self.projects;
+            if let Some(project) = &mut projects.project {
+                projects.links.map.follow(ctx, project);
+                let map = &projects.links.map;
+                let rows = projects.shared.follow(ctx, project, map, &targets);
+                for (name, linked) in names.iter().zip(&linked) {
+                    let Some(name) = name else { continue };
+                    let own = rows.get(name).cloned().unwrap_or_default();
+                    let others = linked.iter().filter(|other| *other != name);
+                    let others = others
+                        .filter_map(|other| Some((project.path_of(other)?, rows.get(other)?)));
+                    kept.insert(name.clone(), own.with_others(others));
+                }
+            }
         }
         let mut names = names.into_iter();
         let mut rows = || {
@@ -459,6 +487,25 @@ impl Desktop {
             self.table_session = self.table_session.wrapping_add(1);
             ctx.request_repaint();
         }
+    }
+
+    /// The project's datasets that the views of `dataset` link to; all of
+    /// them if a link is to a saved view, which may link to others.
+    pub(super) fn linked_to(&self, dataset: &DatasetState) -> Vec<String> {
+        let Some((project, document)) =
+            (self.projects.project.as_ref()).zip(dataset.document.as_ref())
+        else {
+            return Vec::new();
+        };
+        if document.links_to_views() {
+            let all = project.datasets().iter();
+            return all.map(|dataset| dataset.name.clone()).collect();
+        }
+        let linked = document.linked_datasets().into_iter();
+        let files = linked.filter_map(|name| linked::resolve(&document.workspace, name).ok());
+        files
+            .filter_map(|file| Some(project.dataset_of(&file)?.name.clone()))
+            .collect()
     }
 
     /// Make a step of the project, saying so if it can't be.
@@ -563,6 +610,17 @@ impl Desktop {
                             "Save the dataset: they are worked out from it as last saved.",
                         );
                     }
+                }
+            }
+            for linked in self.linked_to(&self.open) {
+                let standing = shared.standing(&linked).filter(|_| linked != name);
+                let hindered = standing.filter(|standing| match standing {
+                    Standing::Hindered(hindrance) => *hindrance != Hindrance::Looking,
+                    standing => matches!(standing, Standing::Failed(_)),
+                });
+                if let Some(standing) = hindered {
+                    ui.strong(&linked);
+                    step = not_applied(ui, standing).or(step.take());
                 }
             }
             if let Some(apart) = shared.apart.get(&name).filter(|apart| !apart.is_empty()) {

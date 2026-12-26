@@ -15,7 +15,8 @@ use sensor_workbench::{
         link_matches, linkable,
         pairs::{together, PlacedLink, Together},
         reference, rule_matches,
-        shared::{shared, Hop, Restriction, Shared},
+        shared::{shared, Hop, Kept, Restriction, Shared},
+        through::along,
         DatasetLink, LinkColumn, LinkPair, LinkRule, LinkSummary, Several, SeveralMatches, Watch,
     },
     model::{parse_metadata_time, Document, MetadataTime, Revision},
@@ -147,6 +148,8 @@ fn link(dataset: &str, pairs: Vec<LinkPair>, columns: Vec<LinkColumn>) -> Datase
         condition: None,
         several: Several::Stop,
         once: false,
+        through: Vec::new(),
+        joined: false,
     }
 }
 
@@ -2428,4 +2431,253 @@ fn every_view_starts_from_the_rows_kept() {
     let saved = serde_json::to_string(&all).unwrap();
     all.keep_rows(kept);
     assert_eq!(serde_json::to_string(&all).unwrap(), saved);
+}
+
+/// Villages, their households, and monitors in these: H1 has two.
+fn villages(folder: &Path) -> [PathBuf; 3] {
+    [
+        dataset(
+            &folder.join("villages.swb"),
+            "village,district,people\nV1,North,90\nV2,South,50\nV3,South,70\n",
+            None,
+        ),
+        dataset(
+            &folder.join("homes.swb"),
+            "home,village,fuel\nH1,V1,wood\nH2,V1,gas\nH3,V2,gas\nH4,V9,gas\n",
+            None,
+        ),
+        dataset(
+            &folder.join("monitors.swb"),
+            "monitor,home,room,pm\nM1,H1,kitchen,10\nM2,H1,porch,100\nM3,H2,kitchen,70\n\
+             M4,H3,kitchen,5\n",
+            None,
+        ),
+    ]
+}
+
+fn matched(from: &Path, to: &Path, pairs: &[(&str, &str)]) -> PlacedLink {
+    let pairs: Vec<_> = pairs
+        .iter()
+        .map(|(column, other)| pair(other, LinkRule::Equal, column))
+        .collect();
+    PlacedLink {
+        from: from.to_owned(),
+        to: to.to_owned(),
+        rule: rule(&pairs, None, Several::Stop),
+    }
+}
+
+/// `column` from the end of `way`, for a view of `view`.
+fn brought(view: &Open, way: &[Hop], column: LinkColumn, several: Several) -> DatasetLink {
+    let workspace = &view.document.workspace;
+    along(way, vec![column], several, |file| {
+        reference(workspace, file)
+    })
+    .unwrap()
+}
+
+fn summary(column: &str, kind: ColumnKind, summary: LinkSummary) -> LinkColumn {
+    LinkColumn {
+        summary: Some(summary),
+        ..bring(column, kind)
+    }
+}
+
+#[test]
+fn columns_come_through_other_datasets() {
+    let temp = tempfile::tempdir().unwrap();
+    let [villages, homes, monitors] = villages(temp.path());
+    let in_village = matched(&homes, &villages, &[("village", "village")]);
+    let in_home = matched(&monitors, &homes, &[("home", "home")]);
+    let (villages, monitors) = (open(&villages), open(&monitors));
+
+    // From many to one, twice: each monitor's district.
+    let there = [way(&in_home, true), way(&in_village, true)];
+    let district = bring("district", ColumnKind::Text);
+    let link = brought(&monitors, &there, district, Several::Stop);
+    assert_eq!(link.inputs(), ["home"]);
+    let history = history([step(&link)], &["monitor", "their_district"]);
+    assert_eq!(
+        monitors.rows(&history),
+        [
+            [text("M1"), text("North")],
+            [text("M2"), text("North")],
+            [text("M3"), text("North")],
+            [text("M4"), text("South")],
+        ]
+    );
+    assert_eq!(
+        history.edits()[0].label(),
+        "Link their_district from villages through homes"
+    );
+
+    // Back, from one to many twice: a village's average is of its monitors,
+    // not of its households' averages, which would be 62.5.
+    let back = [way(&in_village, false), way(&in_home, false)];
+    let mean = summary("pm", ColumnKind::Number, LinkSummary::Mean);
+    let link = brought(&villages, &back, mean, Several::Summarise);
+    let shown = ["village", "their_pm"];
+    assert_eq!(
+        villages.rows(&self::history([step(&link)], &shown)),
+        [
+            [text("V1"), number(60.0)],
+            [text("V2"), number(5.0)],
+            [text("V3"), Value::Missing],
+        ]
+    );
+    // Without a choice, it stops, as any link does.
+    let pm = bring("pm", ColumnKind::Number);
+    let stops = brought(&villages, &back, pm, Several::Stop);
+    let error = villages.index(&self::history([step(&stops)], &shown));
+    let error = format!("{:#}", error.err().unwrap());
+    assert!(error.contains("match several rows of monitors"), "{error}");
+
+    // It is read back as it was written.
+    let written = serde_json::to_string(&link).unwrap();
+    assert_eq!(serde_json::from_str::<DatasetLink>(&written).unwrap(), link);
+    // It follows an aggregation that keeps what it matches by.
+    let averaged = self::history([by("village", "people"), step(&link)], &shown);
+    assert_eq!(villages.rows(&averaged)[0], [text("V1"), number(60.0)]);
+    let without = self::history([by("district", "people"), step(&link)], &[]);
+    let error = format!("{:#}", villages.index(&without).err().unwrap());
+    assert!(error.contains("village"), "{error}");
+
+    // The average is only of the monitors that shared filters keep.
+    let kitchens = restriction(
+        &temp.path().join("monitors.swb"),
+        &[("room", Condition::Eq(text("kitchen")))],
+        vec![],
+    );
+    let kitchens = shared(&temp.path().join("monitors.swb"), &[kitchens], false).unwrap();
+    let limited_to = |kept| {
+        let others = [(temp.path().join("monitors.swb"), kept)];
+        Kept::default().with_others(others.into_iter())
+    };
+    let kept = limited_to(&kitchens.kept);
+    assert!(kept == limited_to(&kitchens.kept) && kept != Kept::default());
+    assert!(limited_to(&Kept::default()) == Kept::default());
+    let mut limited = self::history([step(&link)], &shown);
+    limited.keep_rows(kept);
+    assert_eq!(
+        villages.rows(&limited),
+        [
+            [text("V1"), number(40.0)],
+            [text("V2"), number(5.0)],
+            [text("V3"), Value::Missing],
+        ]
+    );
+}
+
+#[test]
+fn a_row_reached_in_several_ways_counts_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let (homes, visits) = trial(temp.path());
+    let nurses = dataset(
+        &temp.path().join("nurses.swb"),
+        "nurse,years,town\nAda,10,Accra\nBen,2,Tema\n",
+        None,
+    );
+    // Ada visits H2 twice, and H1 once.
+    let again = VISITS.to_owned() + "2026-01-07 09:00:00,H2,2,71,Ada\n";
+    dataset(&visits, &again, None);
+    let of_home = matched(&visits, &homes, &[("home", "household")]);
+    let of_nurse = matched(&visits, &nurses, &[("nurse", "nurse")]);
+    let homes = open(&homes);
+    let there = [way(&of_home, false), way(&of_nurse, true)];
+    let years = |how| {
+        let column = summary("years", ColumnKind::Number, how);
+        let link = brought(&homes, &there, column, Several::Summarise);
+        homes.rows(&history([step(&link)], &["household", "their_years"]))
+    };
+    let all = [
+        [text("H1"), number(12.0)],
+        [text("H2"), number(10.0)],
+        [text("H4"), Value::Missing],
+    ];
+    assert_eq!(years(LinkSummary::Sum), all);
+    assert_eq!(years(LinkSummary::Count)[0][1], number(2.0));
+
+    // Repeated for each nurse, a row gets all of a nurse's columns, however
+    // many steps bring them in.
+    let repeat = |column, kind| {
+        let link = brought(&homes, &there, bring(column, kind), Several::Repeat);
+        step(&link)
+    };
+    let edits = [
+        repeat("town", ColumnKind::Text),
+        repeat("years", ColumnKind::Number),
+    ];
+    let fields = ["household", "their_town", "their_years"];
+    let both = [
+        [text("H1"), text("Accra"), number(10.0)],
+        [text("H1"), text("Tema"), number(2.0)],
+        [text("H2"), text("Accra"), number(10.0)],
+        [text("H4"), Value::Missing, Value::Missing],
+    ];
+    assert_eq!(homes.rows(&history(edits.clone(), &fields)), both);
+    // Undoing the second leaves the first.
+    let mut undone = history(edits, &[]);
+    undone.undo();
+    assert_eq!(homes.index(&undone).unwrap().row_count(), 4);
+
+    // A rule that takes one match says nothing of the other way round.
+    let mut latest = of_home.clone();
+    latest.rule.several = Several::Last { by: "stove".into() };
+    let turned = along(
+        &[way(&latest, false)],
+        vec![bring("nurse", ColumnKind::Text)],
+        Several::Repeat,
+        |_| Ok("visits.swb".into()),
+    );
+    let error = turned.unwrap_err().to_string();
+    assert!(error.contains("Use Link dataset"), "{error}");
+}
+
+/// A project's view names every dataset on the way of its links, and
+/// follows them when they are renamed.
+#[test]
+fn a_projects_view_keeps_the_way_between_datasets() {
+    let temp = tempfile::tempdir().unwrap();
+    let files = villages(temp.path());
+    let mut project = Project::create(&temp.path().join("trial")).unwrap();
+    for file in &files {
+        let step = project.adding(file).unwrap();
+        project.push(step).unwrap();
+    }
+    let [villages, homes, monitors] = &files;
+    let there = [
+        way(&matched(monitors, homes, &[("home", "home")]), true),
+        way(&matched(homes, villages, &[("village", "village")]), true),
+    ];
+    let monitors = open(monitors);
+    let district = bring("district", ColumnKind::Text);
+    let link = brought(&monitors, &there, district, Several::Stop);
+    let made = history([step(&link)], &["their_district"]);
+    let workspace = &monitors.document.workspace;
+    let view = project.view_of("monitors", workspace, &made).unwrap();
+    let linked: Vec<_> = view.linked().into_iter().map(str::to_owned).collect();
+    assert_eq!(linked, ["homes", "villages"]);
+    let used = Versions::default().used(&project, &view, None, &[]);
+    assert_eq!(used.len(), 3, "{used:?}");
+    let name = "Districts".to_owned();
+    let set = ProjectStep::SetView {
+        name: name.clone(),
+        view,
+    };
+    project.push(set).unwrap();
+    let rename = ProjectStep::RenameDataset {
+        name: "homes".into(),
+        to: "Households".into(),
+    };
+    project.push(rename).unwrap();
+    let view = project.view(&name).unwrap();
+    assert!(view.linked().contains("Households"));
+    // A dataset on the way can't be taken out while the view needs it.
+    let remove = ProjectStep::RemoveDataset {
+        name: "Households".into(),
+    };
+    assert!(project.push(remove).is_err());
+    let view = project.view(&name).unwrap();
+    let opened = project.open_view(view, workspace, &monitors.revision);
+    assert_eq!(monitors.rows(&opened.history), monitors.rows(&made));
 }
