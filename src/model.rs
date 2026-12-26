@@ -2768,6 +2768,11 @@ pub fn atomic_write_with(
     file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn a_catalog_gets_the_tables_it_lacks() -> Result<()> {
@@ -2781,8 +2786,7 @@ pub fn atomic_write_with(
         drop(old);
         for _ in 0..2 {
             let db = catalog(folder.path())?;
-            let kept: String =
-                db.query_row("SELECT id FROM revisions", [], |row| row.get(0))?;
+            let kept: String = db.query_row("SELECT id FROM revisions", [], |row| row.get(0))?;
             assert_eq!(kept, "kept");
             db.execute("DELETE FROM field_cadence", [])?;
         }
