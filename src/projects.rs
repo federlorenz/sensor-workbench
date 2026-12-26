@@ -73,6 +73,13 @@ pub enum ProjectStep {
     RemoveLink {
         name: String,
     },
+    /// Of the links between two datasets, `link` is the main one, whatever
+    /// their matches; or the one their matches tell, if none.
+    SetMainLink {
+        between: [String; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<String>,
+    },
     /// Keep the view `name`, in place of the one it had if any.
     SetView {
         name: String,
@@ -216,6 +223,12 @@ impl ProjectLink {
         }
     }
 
+    /// Whether it is between these two datasets, either way round.
+    pub fn is_between(&self, datasets: &[String; 2]) -> bool {
+        let [a, b] = datasets;
+        (self.from == *a && self.to == *b) || (self.from == *b && self.to == *a)
+    }
+
     /// The rule in words: `home equals household and …`.
     pub fn rule(&self) -> String {
         let pairs: Vec<_> = self
@@ -245,6 +258,13 @@ impl ProjectStep {
             } => format!("Link {name}"),
             Self::SetLink { name, .. } => format!("Change the link {name}"),
             Self::RemoveLink { name } => format!("Remove the link {name}"),
+            Self::SetMainLink {
+                between: [a, b],
+                link: Some(link),
+            } => format!("Make {link} the main link of {a} and {b}"),
+            Self::SetMainLink {
+                between: [a, b], ..
+            } => format!("Let the matches tell the main link of {a} and {b}"),
             Self::SetView { name, .. } => format!("Save the view {name}"),
             Self::RenameView { name, to } => format!("Rename the view {name} to {to}"),
             Self::RemoveView { name } => format!("Remove the view {name}"),
@@ -268,6 +288,8 @@ pub struct Contents {
     pub datasets: Vec<ProjectDataset>,
     /// The links, by name, in the order made.
     pub links: Vec<(String, ProjectLink)>,
+    /// Those of them chosen as the main link of their two datasets.
+    pub main: Vec<String>,
     /// The views, likewise.
     pub views: Vec<(String, ProjectView)>,
 }
@@ -299,6 +321,7 @@ impl Contents {
                 // A link needs both its datasets.
                 self.links
                     .retain(|(_, link)| link.from != *name && link.to != *name);
+                self.keep_main_links();
             }
             ProjectStep::RenameDataset { name, to } => {
                 let at = self.position(name)?;
@@ -356,13 +379,41 @@ impl Contents {
                 );
                 let made = (name.clone(), link.clone());
                 match at {
-                    Some(at) => self.links[at] = made,
+                    Some(at) => {
+                        let (was, old) = std::mem::replace(&mut self.links[at], made);
+                        let same = link.is_between(&[old.from, old.to]);
+                        self.main.retain(|main| *main != was || same);
+                        for main in self.main.iter_mut().filter(|main| **main == was) {
+                            main.clone_from(name);
+                        }
+                    }
                     None => self.links.push(made),
                 }
             }
             ProjectStep::RemoveLink { name } => {
                 let at = self.link_position(name)?;
                 self.links.remove(at);
+                self.keep_main_links();
+            }
+            ProjectStep::SetMainLink { between, link } => {
+                for name in between {
+                    self.position(name)?;
+                }
+                if let Some(name) = link {
+                    let at = self.link_position(name)?;
+                    ensure!(
+                        self.links[at].1.is_between(between),
+                        "The link {name:?} is not between {} and {}",
+                        between[0],
+                        between[1]
+                    );
+                }
+                let links = &self.links;
+                self.main.retain(|main| {
+                    let mut links = links.iter();
+                    !links.any(|(name, link)| name == main && link.is_between(between))
+                });
+                self.main.extend(link.clone());
             }
             ProjectStep::SetView { name, view } => {
                 ensure!(!name.trim().is_empty(), "Enter a name for the view");
@@ -391,6 +442,13 @@ impl Contents {
             }
         }
         Ok(())
+    }
+
+    /// Forget the choice of links that are gone.
+    fn keep_main_links(&mut self) {
+        let links = &self.links;
+        self.main
+            .retain(|main| links.iter().any(|(name, _)| name == main));
     }
 
     fn position(&self, name: &str) -> Result<usize> {
@@ -439,6 +497,34 @@ struct ProjectFile {
     /// How many of the steps are applied; the rest were undone.
     applied: usize,
     steps: Vec<ProjectStep>,
+    #[serde(default, skip_serializing_if = "ProjectMap::is_empty")]
+    map: ProjectMap,
+}
+
+/// What the map of a project's datasets remembers. It changes nothing in the
+/// project, so it is no step.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectMap {
+    /// Where each dataset is, by name: from 0 to 1 across and down.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, [f32; 2]>,
+    /// The main links that matches told, to say when new data tells another.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub told: Vec<ToldMain>,
+}
+
+/// Of `links`, all those between two datasets, `main` was told as the main
+/// one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToldMain {
+    pub links: BTreeSet<String>,
+    pub main: String,
+}
+
+impl ProjectMap {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// An open project.
@@ -448,6 +534,7 @@ pub struct Project {
     steps: Vec<ProjectStep>,
     applied: usize,
     contents: Contents,
+    map: ProjectMap,
     /// The file as last read or written, to notice someone else's changes.
     text: String,
 }
@@ -482,6 +569,7 @@ impl Project {
             steps: Vec::new(),
             applied: 0,
             contents: Contents::default(),
+            map: ProjectMap::default(),
             text: String::new(),
         };
         project.write(Vec::new(), 0)?;
@@ -509,6 +597,7 @@ impl Project {
             contents: contents(&read.steps[..read.applied])?,
             steps: read.steps,
             applied: read.applied,
+            map: read.map,
             text,
         })
     }
@@ -532,6 +621,32 @@ impl Project {
     /// The links, by name.
     pub fn links(&self) -> &[(String, ProjectLink)] {
         &self.contents.links
+    }
+
+    /// The links chosen as the main one of their two datasets.
+    pub fn main_links(&self) -> &[String] {
+        &self.contents.main
+    }
+
+    pub fn map(&self) -> &ProjectMap {
+        &self.map
+    }
+
+    /// Put the datasets on the map, and keep it with the project.
+    pub fn place_on_map(&mut self, places: BTreeMap<String, [f32; 2]>) -> Result<()> {
+        // Those of datasets since removed or renamed stay, for undoing it.
+        self.map.places.extend(places);
+        self.write(self.steps.clone(), self.applied)
+    }
+
+    /// Remember the main link that matches told.
+    pub fn told_main(&mut self, told: ToldMain) -> Result<()> {
+        // One of links since changed is of no use.
+        self.map
+            .told
+            .retain(|old| old.links.is_disjoint(&told.links));
+        self.map.told.push(told);
+        self.write(self.steps.clone(), self.applied)
     }
 
     /// The views, by name.
@@ -646,8 +761,23 @@ impl Project {
     /// the project. Nothing changes if it cannot.
     pub fn push(&mut self, step: ProjectStep) -> Result<()> {
         let mut steps = self.steps[..self.applied].to_vec();
+        let renamed = match &step {
+            ProjectStep::RenameDataset { name, to } => {
+                let place = self.map.places.get(name);
+                place.map(|place| (to.clone(), *place))
+            }
+            _ => None,
+        };
         steps.push(step);
         let applied = steps.len();
+        // Checked first, for an invalid step to change nothing.
+        contents(&steps)?;
+        self.map.places.extend(renamed);
+        // A link with another rule may well tell another main link.
+        if let Some(ProjectStep::SetLink { name, was, .. }) = steps.last() {
+            let changed = was.as_ref().unwrap_or(name);
+            self.map.told.retain(|told| !told.links.contains(changed));
+        }
         self.write(steps, applied)
     }
 
@@ -716,6 +846,7 @@ impl Project {
             version: VERSION,
             applied,
             steps,
+            map: self.map.clone(),
         };
         let text = serde_json::to_string_pretty(&file)? + "\n";
         let mut staging = tempfile::NamedTempFile::new_in(&self.folder)?;

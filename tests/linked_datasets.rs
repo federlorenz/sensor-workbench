@@ -12,8 +12,10 @@ use sensor_workbench::{
         ScanCancellation,
     },
     linked::{
-        link_matches, linkable, reference, rule_matches, DatasetLink, LinkColumn, LinkPair,
-        LinkRule, LinkSummary, Several, SeveralMatches, Watch,
+        link_matches, linkable,
+        pairs::{together, PlacedLink, Together},
+        reference, rule_matches, DatasetLink, LinkColumn, LinkPair, LinkRule, LinkSummary, Several,
+        SeveralMatches, Watch,
     },
     model::{parse_metadata_time, Document, MetadataTime, Revision},
     project::{self, ProjectWorkspace},
@@ -1954,4 +1956,201 @@ fn the_helps_examples_work() {
             [Value::Missing, Value::Missing],
         ]
     );
+}
+
+fn placed(folder: &Path, from: &str, to: &str, link: DatasetLink) -> PlacedLink {
+    PlacedLink {
+        from: folder.join(format!("{from}.swb")),
+        to: folder.join(format!("{to}.swb")),
+        rule: ProjectLink {
+            from: from.into(),
+            to: to.into(),
+            view: link.view,
+            pairs: link.pairs,
+            condition: link.condition,
+            several: link.several,
+            once: link.once,
+        },
+    }
+}
+
+fn labels(together: &Together) -> Vec<&str> {
+    let shapes = together.shapes.iter();
+    shapes
+        .map(|shape| shape.as_ref().unwrap().label())
+        .collect()
+}
+
+/// Which ends of a link have many is told from the data, and so is which of
+/// several links between two datasets says the most.
+#[test]
+fn links_between_two_datasets_are_told_apart() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path();
+    let file = |name: &str, csv: &str| dataset(&folder.join(name), csv, None);
+    // H1 has a reading in February, when nobody visited, and H9 no visit.
+    file(
+        "monitors.swb",
+        "timestamp,hhid,site,pm\n\
+         2026-01-05 09:10:00,H1,1,40\n\
+         2026-02-05 09:10:00,H1,1,50\n\
+         2026-03-02 14:05:00,H1,1,100\n\
+         2026-01-06 08:30:00,H2,1,210\n\
+         2026-01-07 08:30:00,H9,1,90\n",
+    );
+    file(
+        "visits.swb",
+        "timestamp,hhid,site,seen,again\n\
+         2026-01-05 08:52:00,H1,1,Ada,Ben\n\
+         2026-03-02 14:20:00,H1,1,Ben,Ada\n\
+         2026-01-06 08:41:00,H2,1,Ada,Ben\n\
+         2026-01-20 08:41:00,H3,1,Ben,Ada\n",
+    );
+    file("homes.swb", "hhid,members\nH1,4\nH2,3\nH3,6\n");
+    file("staff.swb", "name\nAda\nBen\n");
+    let hhid = || pair("hhid", LinkRule::Equal, "hhid");
+    let nearest = || LinkPair {
+        within: Some(6.0 * 3_600_000.0),
+        ..pair("timestamp", LinkRule::Nearest, "timestamp")
+    };
+    let between = |from: &str, to: &str, pairs: Vec<LinkPair>| {
+        placed(folder, from, to, link("", pairs, Vec::new()))
+    };
+
+    // By household it is many to many; by visit, one to one.
+    let household = between("monitors", "visits", vec![hhid()]);
+    let visit = between("monitors", "visits", vec![hhid(), nearest()]);
+    let all = together(&[household.clone(), visit.clone()]).unwrap();
+    assert_eq!(labels(&all), ["many to many", "one to one"]);
+    let shape = all.shapes[0].as_ref().unwrap();
+    assert_eq!((shape.rows, shape.matched), ([5, 4], [4, 3]));
+    assert_eq!(shape.matches, 7);
+    // Every visit's match is one of its household, and not the reverse. The
+    // reading of February matches by household alone.
+    assert_eq!(all.precise, Some(1));
+    assert_eq!(all.left_out, [Some([0, 0]), Some([1, 0])]);
+    assert!(all.is_current());
+
+    // The same from the other side, and with a looser link yet.
+    let mut turned = visit.clone();
+    std::mem::swap(&mut turned.from, &mut turned.to);
+    turned.rule = turned.rule.reversed();
+    let site = between(
+        "monitors",
+        "visits",
+        vec![pair("site", LinkRule::Equal, "site")],
+    );
+    let all = together(&[site, turned, household.clone()]).unwrap();
+    assert_eq!(labels(&all), ["many to many", "one to one", "many to many"]);
+    assert_eq!(all.precise, Some(1));
+    assert_eq!(all.left_out[1], Some([2, 1]));
+
+    // Many to one, and one to many from the other side.
+    let home = between("monitors", "homes", vec![hhid()]);
+    let mut back = home.clone();
+    std::mem::swap(&mut back.from, &mut back.to);
+    back.rule = back.rule.reversed();
+    let all = together(&[home, back]).unwrap();
+    assert_eq!(labels(&all), ["many to one", "one to many"]);
+    // They make the same matches, so the first will do.
+    assert_eq!(all.precise, Some(0));
+
+    // Two that are about different things: neither says all the other does.
+    let seen = between(
+        "visits",
+        "staff",
+        vec![pair("name", LinkRule::Equal, "seen")],
+    );
+    let again = between(
+        "visits",
+        "staff",
+        vec![pair("name", LinkRule::Equal, "again")],
+    );
+    let all = together(&[seen, again]).unwrap();
+    assert_eq!(labels(&all), ["many to one", "many to one"]);
+    assert_eq!(all.precise, None);
+
+    // One that takes the last of several has one match for each row, and is
+    // told from a link that can't be worked out and one without matches.
+    let mut last = household.clone();
+    last.rule.several = Several::Last {
+        by: "timestamp".into(),
+    };
+    let gone = between(
+        "monitors",
+        "visits",
+        vec![pair("gone", LinkRule::Equal, "hhid")],
+    );
+    let none = between(
+        "monitors",
+        "visits",
+        vec![pair("seen", LinkRule::Equal, "hhid")],
+    );
+    let all = together(&[last, gone, none]).unwrap();
+    assert_eq!(all.shapes[0].as_ref().unwrap().label(), "many to one");
+    assert!(all.shapes[1].as_ref().unwrap_err().contains("gone"));
+    assert_eq!(all.shapes[2].as_ref().unwrap().label(), "no matches");
+    assert_eq!(all.precise, Some(0));
+
+    // Rows of a view are not those of the whole table.
+    let mut homes = TableHistory::new(TableLayout::Full);
+    homes.push(by("hhid", "members")).unwrap();
+    save_in(&folder.join("homes.swb"), "Each", homes);
+    let whole = between("monitors", "homes", vec![hhid()]);
+    let mut view = whole.clone();
+    view.rule.view = Some("Each".into());
+    let all = together(&[whole, view]).unwrap();
+    assert_eq!(labels(&all), ["many to one", "many to one"]);
+    assert_eq!((all.precise, &all.left_out[0]), (None, &None));
+}
+
+/// The map's counts are those that checking the link gives.
+#[test]
+fn the_shape_of_a_link_agrees_with_its_check() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path();
+    let mut here = "timestamp,h,v\n".to_owned();
+    let mut there = "timestamp,h,w\n".to_owned();
+    for at in 0..700_i64 {
+        let time = |minutes: i64| {
+            format!(
+                "2026-01-{:02} {:02}:{:02}:00",
+                1 + minutes / 1440,
+                minutes / 60 % 24,
+                minutes % 60
+            )
+        };
+        here += &format!("{},{},{}\n", time(at * 53), at * 7 % 61, at % 13);
+        there += &format!("{},{},{}\n", time(at * 41), at * 5 % 71, at % 11);
+    }
+    dataset(&folder.join("here.swb"), &here, None);
+    dataset(&folder.join("there.swb"), &there, None);
+    let equal = || pair("h", LinkRule::Equal, "h");
+    let before = LinkPair {
+        within: Some(50.0 * 3_600_000.0),
+        ..pair("timestamp", LinkRule::AtOrBefore, "timestamp")
+    };
+    for (pairs, condition) in [
+        (vec![equal()], None),
+        (vec![before.clone()], None),
+        (vec![equal(), before], None),
+        (vec![equal()], Some("other.w > this.v")),
+    ] {
+        let mut link = link("", pairs, Vec::new());
+        link.condition = condition.map(str::to_owned);
+        link.several = Several::Repeat;
+        let link = placed(folder, "here", "there", link);
+        let counts = rule_matches(&link.from, &link.to, &link.rule).unwrap();
+        let shape = together(&[link]).unwrap().shapes[0].clone().unwrap();
+        assert_eq!(
+            (shape.rows[0], shape.matched[0], shape.matches),
+            (counts.rows, counts.matched, counts.made - counts.unmatched)
+        );
+        assert_eq!(
+            (shape.rows[1], shape.rows[1] - shape.matched[1]),
+            (counts.other_rows, counts.unused)
+        );
+        assert_eq!(shape.many, [counts.shared > 0, counts.repeated > 0]);
+        assert!(counts.repeated > 0);
+    }
 }
