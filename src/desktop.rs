@@ -2326,6 +2326,11 @@ impl Desktop {
     }
 }
 
+/// How long a test waits for work in the background before it is taken to
+/// hang. Datasets open many times slower on GitHub's Windows machines.
+#[cfg(test)]
+const TEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
+
 #[cfg(test)]
 mod table_tests {
     use super::*;

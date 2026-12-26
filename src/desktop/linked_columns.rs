@@ -705,7 +705,7 @@ mod tests {
             if let Some(offered) = offered {
                 return offered;
             }
-            assert!(start.elapsed().as_secs() < 30);
+            assert!(start.elapsed() < crate::desktop::TEST_LIMIT);
             thread::sleep(std::time::Duration::from_millis(5));
         }
     }
@@ -821,7 +821,7 @@ mod tests {
         let start = std::time::Instant::now();
         while numbers(&app, "pm_mean") != [Some(50.0), Some(210.0)] {
             app.follow_shared_filters(&ctx);
-            assert!(start.elapsed().as_secs() < 30);
+            assert!(start.elapsed() < crate::desktop::TEST_LIMIT);
             thread::sleep(std::time::Duration::from_millis(5));
         }
 

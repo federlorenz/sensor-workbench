@@ -990,7 +990,7 @@ mod tests {
     use super::*;
 
     fn wait(app: &mut Desktop) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + crate::desktop::TEST_LIMIT;
         while app.job.is_some() && std::time::Instant::now() < deadline {
             app.poll();
             thread::sleep(std::time::Duration::from_millis(5));

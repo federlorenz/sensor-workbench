@@ -928,7 +928,7 @@ pub(super) mod tests {
                 if pairs.iter().all(known) && self.map.newly_told(project, &pairs).is_none() {
                     return all;
                 }
-                assert!(start.elapsed() < Duration::from_secs(30));
+                assert!(start.elapsed() < crate::desktop::TEST_LIMIT);
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
