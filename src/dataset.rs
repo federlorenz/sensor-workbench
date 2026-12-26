@@ -863,6 +863,15 @@ pub enum FieldKind {
 }
 
 impl FieldKind {
+    pub const ALL: [Self; 6] = [
+        Self::Text,
+        Self::Boolean,
+        Self::Number,
+        Self::Timestamp,
+        Self::Record,
+        Self::Duration,
+    ];
+
     pub(crate) fn accepts(self, value: &Value) -> bool {
         match (self, value) {
             (Self::Number, Value::Number(number)) => number.is_finite(),

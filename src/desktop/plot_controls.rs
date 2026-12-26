@@ -1,5 +1,6 @@
 use super::{app_settings::MapTileSettings, plot_render::MapWindow};
 use super::{
+    linked_columns::{Here, Pick, Picks, Place},
     plot_display::PlotDisplay,
     plot_render::ExportFormat,
     sidebar_sections,
@@ -269,20 +270,39 @@ struct Columns<'a> {
     kinds: &'a [FieldKind],
 }
 
+/// The view's columns that an input takes, and the types it takes of another
+/// dataset's.
+struct Choices<'a> {
+    fields: Vec<&'a String>,
+    accepts: Vec<FieldKind>,
+}
+
+impl<'a> Choices<'a> {
+    /// Only some of the view's own.
+    fn only(fields: impl Iterator<Item = &'a String>) -> Self {
+        Self {
+            fields: fields.collect(),
+            accepts: Vec::new(),
+        }
+    }
+}
+
 impl<'a> Columns<'a> {
-    fn matching(
-        &self,
-        accepts: impl Fn(FieldKind) -> bool + 'a,
-    ) -> impl Iterator<Item = &'a String> {
-        self.fields
-            .iter()
-            .zip(self.kinds)
-            .filter_map(move |(field, &kind)| accepts(kind).then_some(field))
+    fn matching(&self, accepts: impl Fn(FieldKind) -> bool) -> Choices<'a> {
+        let fields = self.fields.iter().zip(self.kinds);
+        let mut kinds = FieldKind::ALL.to_vec();
+        kinds.retain(|kind| accepts(*kind));
+        Choices {
+            fields: fields
+                .filter_map(|(field, &kind)| accepts(kind).then_some(field))
+                .collect(),
+            accepts: kinds,
+        }
     }
 }
 
 impl Controls {
-    fn general(&mut self, ui: &mut egui::Ui, columns: &Columns<'_>) {
+    fn general(&mut self, ui: &mut egui::Ui, columns: &Columns<'_>, picks: &mut Picks<'_>) {
         let before = self.draft.general.plot_type;
         egui::ComboBox::from_id_salt("plot_type")
             .selected_text(self.draft.general.plot_type.label())
@@ -294,29 +314,29 @@ impl Controls {
         let plot_type = self.draft.general.plot_type;
         if plot_type != before {
             // Keep only the X columns the new plot type accepts.
-            let allowed: Vec<_> = columns
-                .matching(move |kind| plot_type.allows_x(kind))
-                .cloned()
-                .collect();
+            let allowed: Vec<_> = columns.matching(|kind| plot_type.allows_x(kind)).fields;
             let x = &mut self.draft.general.x;
-            x.retain(|field| allowed.contains(field));
+            x.retain(|field| allowed.contains(&field));
             x.truncate(*plot_type.x_columns().end());
         }
         if plot_type == PlotType::Heatmap {
             required_picker(
                 ui,
+                picks,
                 "Columns (X axis)",
                 columns.matching(heatmap_axis),
                 &mut self.draft.general.x,
             );
             required_picker(
                 ui,
+                picks,
                 "Rows (Y axis)",
                 columns.matching(heatmap_axis),
                 &mut self.draft.general.rows,
             );
             multi_picker(
                 ui,
+                picks,
                 "Colour by",
                 columns.matching(numerical),
                 &mut self.draft.general.y,
@@ -330,18 +350,21 @@ impl Controls {
         if plot_type == PlotType::Map {
             required_picker(
                 ui,
+                picks,
                 "Longitude (X axis)",
                 columns.matching(numerical),
                 &mut self.draft.general.x,
             );
             required_picker(
                 ui,
+                picks,
                 "Latitude (Y axis)",
                 columns.matching(numerical),
                 &mut self.draft.general.y,
             );
             optional_picker(
                 ui,
+                picks,
                 "Colour by",
                 "None",
                 columns.matching(numerical),
@@ -357,18 +380,21 @@ impl Controls {
         if plot_type == PlotType::Paired {
             required_picker(
                 ui,
+                picks,
                 "Conditions (X axis)",
                 columns.matching(heatmap_axis),
                 &mut self.draft.general.x,
             );
             required_picker(
                 ui,
+                picks,
                 "Pairs (one line each)",
                 columns.matching(heatmap_axis),
                 &mut self.draft.general.rows,
             );
             multi_picker(
                 ui,
+                picks,
                 "Y axis",
                 columns.matching(numerical),
                 &mut self.draft.general.y,
@@ -383,21 +409,24 @@ impl Controls {
         if plot_type == PlotType::Events {
             required_picker(
                 ui,
+                picks,
                 "Time (X axis)",
-                columns.matching(move |kind| plot_type.allows_x(kind)),
+                columns.matching(|kind| plot_type.allows_x(kind)),
                 &mut self.draft.general.x,
             );
             multi_picker(
                 ui,
+                picks,
                 "Y axis",
                 columns.matching(numerical),
                 &mut self.draft.general.y,
             );
             optional_picker(
                 ui,
+                picks,
                 "Marker column",
                 "None",
-                columns.fields.iter(),
+                columns.matching(|_| true),
                 &mut self.draft.general.marker,
             );
             ui.weak(
@@ -416,8 +445,9 @@ impl Controls {
             PlotType::Box | PlotType::Bar => {
                 multi_picker(
                     ui,
+                    picks,
                     "Categories (X axis)",
-                    columns.matching(move |kind| plot_type.allows_x(kind)),
+                    columns.matching(|kind| plot_type.allows_x(kind)),
                     &mut self.draft.general.x,
                 );
                 let marks = if plot_type == PlotType::Box {
@@ -443,13 +473,15 @@ impl Controls {
             }
             PlotType::Line | PlotType::Scatter => multi_picker(
                 ui,
+                picks,
                 "X axis",
-                columns.matching(move |kind| plot_type.allows_x(kind)),
+                columns.matching(|kind| plot_type.allows_x(kind)),
                 &mut self.draft.general.x,
             ),
         }
         multi_picker(
             ui,
+            picks,
             "Y axis",
             columns.matching(numerical),
             &mut self.draft.general.y,
@@ -512,26 +544,29 @@ impl Controls {
             })
     }
 
-    fn grouping(&mut self, ui: &mut egui::Ui, columns: &Columns<'_>) {
+    fn grouping(&mut self, ui: &mut egui::Ui, columns: &Columns<'_>, picks: &mut Picks<'_>) {
         multi_picker(
             ui,
+            picks,
             "Group by",
-            columns.fields.iter(),
+            columns.matching(|_| true),
             &mut self.draft.groups,
         );
     }
 }
 
-/// One optional column: box and bar plots without one draw a box or bar for
-/// each Y column.
 /// One optional column, captioned `none` while there is none.
-fn optional_picker<'a>(
+fn optional_picker(
     ui: &mut egui::Ui,
+    picks: &mut Picks<'_>,
     label: &str,
     none: &str,
-    choices: impl Iterator<Item = &'a String>,
+    choices: Choices<'_>,
     selected: &mut Vec<String>,
 ) {
+    if let Some(name) = picks.arrived(label, &choices.fields) {
+        *selected = vec![name];
+    }
     ui.label(label);
     let caption = selected.first().map_or(none, |field| heading(field));
     egui::ComboBox::from_id_salt(label)
@@ -541,7 +576,16 @@ fn optional_picker<'a>(
             if search.is_empty() && ui.selectable_label(selected.is_empty(), "None").clicked() {
                 selected.clear();
             }
-            for field in choices {
+            if picks.elsewhere() {
+                let ticked = |name: &str| selected.first().is_some_and(|field| field == name);
+                match picks.list(ui, label, &search, &choices.accepts, ticked) {
+                    Some(Pick::Add(name)) => *selected = vec![name],
+                    Some(Pick::Remove(_)) => selected.clear(),
+                    None => {}
+                }
+                return;
+            }
+            for field in choices.fields {
                 if !super::column_matches(&search, field, heading(field)) {
                     continue;
                 }
@@ -554,12 +598,16 @@ fn optional_picker<'a>(
 }
 
 /// One column that must be chosen, such as a heatmap's rows.
-fn required_picker<'a>(
+fn required_picker(
     ui: &mut egui::Ui,
+    picks: &mut Picks<'_>,
     label: &str,
-    choices: impl Iterator<Item = &'a String>,
+    choices: Choices<'_>,
     selected: &mut Vec<String>,
 ) {
+    if let Some(name) = picks.arrived(label, &choices.fields) {
+        *selected = vec![name];
+    }
     ui.label(label);
     let caption = selected
         .first()
@@ -568,7 +616,16 @@ fn required_picker<'a>(
         .selected_text(caption)
         .show_ui(ui, |ui| {
             let search = super::column_search(ui, label);
-            for field in choices {
+            if picks.elsewhere() {
+                let ticked = |name: &str| selected.first().is_some_and(|field| field == name);
+                match picks.list(ui, label, &search, &choices.accepts, ticked) {
+                    Some(Pick::Add(name)) => *selected = vec![name],
+                    Some(Pick::Remove(_)) => selected.clear(),
+                    None => {}
+                }
+                return;
+            }
+            for field in choices.fields {
                 if !super::column_matches(&search, field, heading(field)) {
                     continue;
                 }
@@ -1562,15 +1619,24 @@ fn column_picker_popup(
         });
 }
 
-fn multi_picker<'a, Selection>(
+fn multi_picker<Selection>(
     ui: &mut egui::Ui,
+    picks: &mut Picks<'_>,
     label: &str,
-    choices: impl Iterator<Item = &'a String>,
+    choices: Choices<'_>,
     selected: &mut Selection,
 ) where
     Selection: ColumnSelection,
 {
-    let mut choices: Vec<_> = choices.collect();
+    let Choices {
+        fields: mut choices,
+        accepts,
+    } = choices;
+    if let Some(name) = picks.arrived(label, &choices) {
+        if !selected.contains_field(&name) {
+            selected.set(&name, true);
+        }
+    }
     let current = selected.fields();
     let unavailable: Vec<_> = current
         .iter()
@@ -1584,7 +1650,7 @@ fn multi_picker<'a, Selection>(
         [field] => heading(field).into(),
         fields => format!("{} columns selected", fields.len()),
     };
-    if choices.is_empty() {
+    if choices.is_empty() && !picks.elsewhere() {
         ui.weak("No eligible columns");
         return;
     }
@@ -1595,9 +1661,17 @@ fn multi_picker<'a, Selection>(
         egui::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
             let search = super::column_search(ui, label);
+            // Those chosen from elsewhere stay in sight, to untick.
+            let mut own = false;
             for field in choices {
                 if !super::column_matches(&search, field, heading(field)) {
                     continue;
+                }
+                if picks.elsewhere() {
+                    if !selected.contains_field(field) || picks.lists(field) {
+                        continue;
+                    }
+                    own = true;
                 }
                 let mut checked = selected.contains_field(field);
                 let response = if unavailable.contains(field) {
@@ -1608,6 +1682,15 @@ fn multi_picker<'a, Selection>(
                 if response.changed() {
                     selected.set(field, checked);
                 }
+            }
+            if own {
+                ui.separator();
+            }
+            let ticked = |name: &str| selected.contains_field(name);
+            match picks.list(ui, label, &search, &accepts, ticked) {
+                Some(Pick::Add(name)) => selected.set(&name, true),
+                Some(Pick::Remove(name)) => selected.set(&name, false),
+                None => {}
             }
         },
     );
@@ -1773,6 +1856,26 @@ impl Desktop {
         // Undo, Redo and the steps are the view's, in the toolbar and the
         // left sidebar's History.
         let mut action = None;
+        // Its columns can be another dataset's while links are on.
+        let own = self.project_name_of(&self.open);
+        let columns_from = &mut self.projects.columns;
+        columns_from.follow((self.open.id, view));
+        let here = self
+            .projects
+            .project
+            .as_ref()
+            .filter(|project| project.links_on())
+            .zip(own.as_deref())
+            .zip(self.open.document.as_ref())
+            .map(|((project, own), document)| Here {
+                project,
+                map: &self.projects.links.map,
+                own,
+                workspace: &document.workspace,
+                settings: &state.settings,
+                available: &state.columns(revision).available,
+            });
+        let mut brought = None;
 
         let controls = self
             .open
@@ -1960,8 +2063,9 @@ impl Desktop {
                         ui.add_enabled_ui(panel.enabled, |ui| {
                             multi_picker(
                                 ui,
+                                &mut Picks::default(),
                                 "Panel variables",
-                                groups.iter(),
+                                Choices::only(groups.iter()),
                                 &mut panel.variables,
                             );
                         });
@@ -2213,9 +2317,14 @@ impl Desktop {
                             }
                         };
                         let columns = Columns { fields, kinds };
-                        if section == General {
+                        let place = match section {
+                            General => Place::General,
+                            _ => Place::Grouping,
+                        };
+                        let mut picks = columns_from.show(ui, place, here);
+                        let edit = if section == General {
                             ui.label("Plot type");
-                            controls.general(ui, &columns);
+                            controls.general(ui, &columns, &mut picks);
                             let general = ui
                                 .add_enabled(
                                     controls.draft.general != controls.applied.general,
@@ -2227,7 +2336,7 @@ impl Desktop {
                                 });
                             general.or_else(|| controls.categories(ui, categories.as_ref()))
                         } else {
-                            controls.grouping(ui, &columns);
+                            controls.grouping(ui, &columns, &mut picks);
                             ui.add_enabled(
                                 controls.draft.groups != controls.applied.groups,
                                 egui::Button::new("Apply grouping"),
@@ -2236,7 +2345,9 @@ impl Desktop {
                             .then(|| PlotEdit::Grouping {
                                 columns: controls.draft.groups.clone(),
                             })
-                        }
+                        };
+                        brought = picks.finish(ui).or(brought.take());
+                        edit
                     } else {
                         None
                     };
@@ -2281,6 +2392,10 @@ impl Desktop {
         }
         if let Some(message) = preset_message {
             self.preset_message(message);
+        }
+        if let Some(brought) = brought {
+            self.bring_column(ui.ctx(), brought);
+            return;
         }
         if let Some(action) = action {
             if let Err(error) = self.apply_table_action(view, action) {
@@ -2686,13 +2801,10 @@ mod tests {
             (PlotType::Histogram, &[]),
             (PlotType::Bar, &["site"]),
         ] {
-            let x: Vec<_> = columns
-                .matching(move |kind| plot_type.allows_x(kind))
-                .map(String::as_str)
-                .collect();
+            let x = columns.matching(|kind| plot_type.allows_x(kind)).fields;
             assert_eq!(x, expected);
         }
-        let y: Vec<_> = columns.matching(numerical).map(String::as_str).collect();
+        let y = columns.matching(numerical).fields;
         assert_eq!(y, ["pm25", "pm25_count"]);
     }
 }

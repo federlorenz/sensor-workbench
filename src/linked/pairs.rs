@@ -104,7 +104,14 @@ impl PlacedLink {
             ensure!(available.contains(input), "It has no column {input:?}");
         }
         let kinds = crate::query::table_field_kinds(&revision, &settings, &inputs)?;
-        let mut matcher = Matcher::new(&document.workspace, &link, &kinds, Times::Instants, basis)?;
+        let mut matcher = Matcher::new(
+            &document.workspace,
+            &link,
+            &kinds,
+            Times::Instants,
+            basis,
+            &shared::Kept::default(),
+        )?;
         if !matcher.shown() {
             settings.time_basis = TimeBasis::Utc;
         }

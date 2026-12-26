@@ -1245,6 +1245,54 @@ impl TableSettings {
         self.aggregate.is_some()
     }
 
+    /// Bring the columns of a link that is to join one before it in with that
+    /// one's, so that rows are not repeated again. Returns whether there was
+    /// one.
+    fn join_repeated(&mut self, edit: &ColumnEdit) -> Result<bool> {
+        let ColumnEdit::Link { link } = edit else {
+            return Ok(false);
+        };
+        if !link.joined {
+            return Ok(false);
+        }
+        let inputs = link.inputs();
+        for made in self.column_edits.iter_mut().rev() {
+            match made {
+                ColumnEdit::Link { link: before } if link.joins(before) => {
+                    for column in &link.columns {
+                        ensure!(
+                            !before.columns.iter().any(|other| other.name == column.name),
+                            "The view already has a column {:?}; bring the linked one in \
+                             under another name",
+                            column.name
+                        );
+                    }
+                    before.columns.extend(link.columns.iter().cloned());
+                    return Ok(true);
+                }
+                // It would match by other values.
+                made if inputs.iter().any(|input| input == made.target()) => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// The rows the first of its tables starts from.
+    pub(crate) fn rows_kept(&self) -> &Kept {
+        match &self.aggregate {
+            Some(stage) => stage.input.rows_kept(),
+            None => &self.kept,
+        }
+    }
+
+    pub(crate) fn keep_rows(&mut self, kept: Kept) {
+        match &mut self.aggregate {
+            Some(stage) => stage.input.keep_rows(kept),
+            None => self.kept = kept,
+        }
+    }
+
     /// The latest aggregation, if the table is aggregated.
     pub fn aggregation(&self) -> Option<&Aggregation> {
         self.aggregate.as_ref().map(|stage| &stage.specification)
@@ -1738,7 +1786,9 @@ fn apply(settings: &mut TableSettings, edit: &TableEdit) -> Result<()> {
                     }
                 }
             }
-            settings.column_edits.push(edit.clone());
+            if !settings.join_repeated(edit)? {
+                settings.column_edits.push(edit.clone());
+            }
         }
         TableEdit::Columns { fields } => {
             if let Some(fields) = fields {

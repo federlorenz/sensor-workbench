@@ -1255,8 +1255,19 @@ demo's views or how plots are drawn, draw them again with
    the files as saved, one dataset at a time, and again when a file read for
    it changes. Every view then starts from them: calculated columns are
    worked out on all rows, and aggregations, filters, plots and exports on
-   those kept. Views and exported steps don't hold shared filters. The Rust
+   those kept. Links in the view find only the rows kept in the datasets
+   they lead to. Views and exported steps don't hold shared filters. The Rust
    API is `sensor_workbench::linked::shared`.
+   A column chosen from another dataset for a plot or an aggregation, under
+   their **Dataset** box, comes in by a link step of the view, with the main
+   links' rules. A way through several datasets is one step, whose `through`
+   lists each hop: its dataset, `pairs`, `condition` and `several` (which
+   match to go on from; all, unless it takes one). A row reached in several
+   ways counts once, and `several` of the step itself then says what to do
+   with those reached. With `joined`, a step that repeats rows adds its
+   columns to an earlier one that repeated them for the same matches. The
+   view is saved in the project once. The Rust API is
+   `sensor_workbench::linked::through`.
    A view of the project (`set_view`) names the dataset its rows start from
    and holds the steps made on them, as **Export steps** writes, with links
    to the project's datasets as `project:NAME`. It opens as a tab of that

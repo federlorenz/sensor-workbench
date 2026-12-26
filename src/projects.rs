@@ -163,11 +163,8 @@ impl ProjectView {
         self.steps
             .iter()
             .filter_map(TableEdit::link)
-            .map(|link| {
-                link.dataset
-                    .strip_prefix(OWN)
-                    .unwrap_or(link.dataset.as_str())
-            })
+            .flat_map(|link| link.datasets())
+            .map(|dataset| dataset.strip_prefix(OWN).unwrap_or(dataset))
             .collect()
     }
 
@@ -175,7 +172,8 @@ impl ProjectView {
         self.steps
             .iter()
             .filter_map(TableEdit::link)
-            .any(|link| link.dataset.strip_prefix(OWN) == Some(name))
+            .flat_map(|link| link.datasets())
+            .any(|dataset| dataset.strip_prefix(OWN) == Some(name))
     }
 }
 
@@ -246,6 +244,8 @@ impl ProjectLink {
             columns,
             several: self.several.clone(),
             once: self.once,
+            through: Vec::new(),
+            joined: false,
         }
     }
 
@@ -396,9 +396,10 @@ impl Contents {
                     if view.dataset == *name {
                         view.dataset.clone_from(to);
                     }
-                    for link in links_in(&mut view.steps) {
-                        if link.dataset.strip_prefix(OWN) == Some(name) {
-                            link.dataset = format!("{OWN}{to}");
+                    let links = links_in(&mut view.steps);
+                    for dataset in links.flat_map(|link| link.datasets_mut()) {
+                        if dataset.strip_prefix(OWN) == Some(name) {
+                            *dataset = format!("{OWN}{to}");
                         }
                     }
                     for used in &mut view.used {
@@ -786,9 +787,9 @@ impl Project {
             contexts: steps.contexts,
             used: Vec::new(),
         };
-        for link in links_in(&mut view.steps) {
-            let path = linked::resolve(workspace, &link.dataset)?;
-            link.dataset = self.reference(&path);
+        for dataset in links_in(&mut view.steps).flat_map(|link| link.datasets_mut()) {
+            let path = linked::resolve(workspace, dataset)?;
+            *dataset = self.reference(&path);
         }
         Ok(view)
     }
@@ -796,12 +797,12 @@ impl Project {
     /// The steps of a view applied to its dataset, open with `workspace`.
     pub fn open_view(&self, view: &ProjectView, workspace: &Path, revision: &Revision) -> Applied {
         let mut edits = view.steps.clone();
-        for link in links_in(&mut edits) {
-            let path = self.linked_path(&link.dataset);
+        for dataset in links_in(&mut edits).flat_map(|link| link.datasets_mut()) {
+            let path = self.linked_path(dataset);
             // One that is missing is named where it should be, for the view
             // to say so.
             if let Some(path) = path {
-                link.dataset = linked::reference(workspace, &path)
+                *dataset = linked::reference(workspace, &path)
                     .unwrap_or_else(|_| path.to_string_lossy().into_owned());
             }
         }
@@ -1071,13 +1072,13 @@ fn relink(
     let workspace = document.workspace.clone();
     // A copy's links are named from another folder.
     let mut changed = false;
-    for link in document.links_mut() {
+    for dataset in document.links_mut().flat_map(|link| link.datasets_mut()) {
         changed |= from != to;
-        match linked::resolve(&workspace, &link.dataset) {
+        match linked::resolve(&workspace, dataset) {
             Ok(path) => match places.get(&path) {
                 Some(place) if *place != path => {
                     // The save names it from the dataset's folder.
-                    link.dataset = place.to_string_lossy().into_owned();
+                    *dataset = place.to_string_lossy().into_owned();
                     changed = true;
                 }
                 Some(_) => {}
@@ -1086,7 +1087,7 @@ fn relink(
                 }
             },
             Err(_) => {
-                lacking.insert(link.dataset.clone());
+                lacking.insert(dataset.clone());
             }
         }
     }
