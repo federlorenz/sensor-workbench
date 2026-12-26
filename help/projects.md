@@ -101,9 +101,14 @@ Above each table are the shared filters and how many rows they keep, and the cir
 
 A monitor with no household can't be said to be in the district North or not. Such rows are hidden and counted: *3 have no match*. Tick **Keep rows without a match** to show them.
 
-### Columns of other datasets in plots and Aggregate
+### Columns of other datasets
 
-While links are on, **General** and **Grouping** of the plot and **Aggregate** start with a **Dataset** box too. Choose a dataset there, and the inputs below offer its columns. Tick one, and it is brought into the view and chosen. Columns chosen before stay, so an X axis can be from Households and a Y axis from Monitors.
+While links are on, these sections start with a **Dataset** box too:
+
+- in the plot's sidebar, **General** and **Grouping**
+- in the table's, **Columns**, **Calculate column values**, **Values over time**, **Aggregate**, **Sort** and **Highlights**
+
+Choose a dataset there, and the inputs below offer its columns. Tick one, and it is brought into the view and chosen. Columns chosen before stay, so an X axis can be from Households and a Y axis from Monitors. In **Calculate column values**, **Insert column** puts it in the expression where the cursor is.
 
 If each row matches one row there, as a monitor its household, that is all. If a row can match several, as a village its monitors, the app asks what to make of them:
 
@@ -114,7 +119,7 @@ If each row matches one row there, as a monitor its household, that is all. If a
 | List of values | The different values in one text, such as *gas, wood* |
 | Each value | The row is repeated for each match |
 
-Use **Each value** to group by the column: a household with a gas and a wood stove then counts once under gas and once under wood. Without that grouping it counts twice.
+Use **Each value** to group by the column: a household with a gas and a wood stove then counts once under gas and once under wood. Without that grouping it counts twice. **Sort**, **Highlights** and **Values over time** don't offer it, as they work on the rows there are.
 
 - Matches can be found through other datasets. A village's mean `pm` is of all the monitors in its households, each counted once.
 - The column comes in by a step under **Link dataset**, which **Undo** takes back. It stays when links are off.

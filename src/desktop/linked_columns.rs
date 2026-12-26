@@ -1,11 +1,11 @@
-//! The **Dataset** box over the inputs of plots and Aggregate while a
-//! project's links are on: a column of another dataset is chosen as the
+//! The **Dataset** box over the inputs of both sidebars while a project's
+//! links are on: a column of another dataset is chosen as the
 //! view's own are, and a step of the view then brings it in by the main
 //! links. Where rows match several, the user says what to make of them.
 use super::link_rule::Task;
 use super::project_map::{pairs_of, same_two, ProjectMap};
 use super::shared_filters::{hops, show_hindrance, Hindrance};
-use super::table_controls::heading;
+use super::table_controls::{column_picker, heading};
 use super::*;
 use crate::{
     dataset::FieldKind,
@@ -25,6 +25,20 @@ pub(super) enum Place {
     General,
     Grouping,
     Aggregate,
+    Columns,
+    Calculate,
+    Window,
+    Sort,
+    Highlights,
+}
+
+impl Place {
+    /// Whether a row can be repeated for each of its matches there. A row
+    /// repeated only to sort or colour the table, or on a timeline, would
+    /// change what it is about.
+    fn repeats(self) -> bool {
+        !matches!(self, Self::Window | Self::Sort | Self::Highlights)
+    }
 }
 
 /// The view the inputs are of, and the project it can take columns from.
@@ -69,6 +83,8 @@ struct Chosen {
     kind: FieldKind,
     /// The types of columns the input takes.
     accepts: Vec<FieldKind>,
+    /// Whether the row may be repeated for each match.
+    repeats: bool,
 }
 
 /// What came of the box or of the inputs under it.
@@ -83,6 +99,7 @@ pub(super) enum Outcome {
 #[derive(Default)]
 pub(super) struct Picks<'a> {
     form: Option<&'a mut Form>,
+    repeats: bool,
     source: Option<Source<'a>>,
     chosen: Option<Chosen>,
     outcome: Option<Outcome>,
@@ -146,7 +163,10 @@ impl ColumnsFrom {
             form.columns = None;
             form.asked = None;
         }
-        let mut picks = Picks::default();
+        let mut picks = Picks {
+            repeats: place.repeats(),
+            ..Picks::default()
+        };
         if !form.dataset.is_empty() {
             let (source, outcome) = source(ui, form, here);
             picks.source = source;
@@ -343,7 +363,7 @@ fn ask(
                     answer = Some(Some((Several::Summarise, Some(summary))));
                 }
             }
-            if asked.accepts.contains(&asked.kind) {
+            if asked.takes_each() {
                 let each = ui.button("Each value").on_hover_text(
                     "The row is repeated for each match. Grouped by this column, it counts once \
                      in each of its groups; without it, several times.",
@@ -361,12 +381,18 @@ fn ask(
 }
 
 impl Chosen {
+    /// Whether the input takes the column as it is, with the row repeated
+    /// for each match.
+    fn takes_each(&self) -> bool {
+        self.repeats && self.accepts.contains(&self.kind)
+    }
+
     /// The one thing that can be made of several matches, if there is no
     /// choice.
     fn only_summary(&self) -> Option<LinkSummary> {
         let mut summaries = self.summaries();
         let first = summaries.next()?;
-        let only = summaries.next().is_none() && !self.accepts.contains(&self.kind);
+        let only = summaries.next().is_none() && !self.takes_each();
         only.then_some(first)
     }
 
@@ -511,9 +537,13 @@ impl Picks<'_> {
                 column: column.clone(),
                 kind: *kind,
                 accepts: accepts.to_vec(),
+                repeats: self.repeats,
             };
-            let fits =
-                accepts.contains(kind) || (source.several && chosen.summaries().next().is_some());
+            let fits = if source.several {
+                chosen.takes_each() || chosen.summaries().next().is_some()
+            } else {
+                accepts.contains(kind)
+            };
             if !fits || (any && !source.several) {
                 continue;
             }
@@ -529,6 +559,42 @@ impl Picks<'_> {
             }
         }
         pick
+    }
+
+    /// A picker of one column, of the view's `fields` or of the other
+    /// dataset's that `input` takes. Returns whether another was chosen.
+    pub(super) fn one<'a>(
+        &mut self,
+        ui: &mut egui::Ui,
+        input: &str,
+        accepts: &[FieldKind],
+        current: &mut String,
+        fields: impl IntoIterator<Item = &'a String>,
+    ) -> bool {
+        let fields: Vec<_> = fields.into_iter().collect();
+        if let Some(name) = self.arrived(input, &fields) {
+            *current = name;
+            return true;
+        }
+        if !self.elsewhere() {
+            return column_picker(ui, input, current, fields);
+        }
+        let mut pick = None;
+        egui::ComboBox::from_id_salt(input)
+            .selected_text(match current.as_str() {
+                "" => "Choose column",
+                name => heading(name),
+            })
+            .show_ui(ui, |ui| {
+                let search = super::column_search(ui, input);
+                pick = self.list(ui, input, &search, accepts, |name| name == current);
+            });
+        match pick {
+            Some(Pick::Add(name)) => *current = name,
+            Some(Pick::Remove(_)) => current.clear(),
+            None => return false,
+        }
+        true
     }
 
     /// What is to be done, once the inputs are shown.
@@ -639,7 +705,7 @@ mod tests {
             if let Some(offered) = offered {
                 return offered;
             }
-            assert!(start.elapsed().as_secs() < 30);
+            assert!(start.elapsed() < crate::desktop::TEST_LIMIT);
             thread::sleep(std::time::Duration::from_millis(5));
         }
     }
@@ -677,6 +743,7 @@ mod tests {
             column: column.into(),
             kind,
             accepts: NUMBERS.to_vec(),
+            repeats: true,
         }
     }
 
@@ -754,7 +821,7 @@ mod tests {
         let start = std::time::Instant::now();
         while numbers(&app, "pm_mean") != [Some(50.0), Some(210.0)] {
             app.follow_shared_filters(&ctx);
-            assert!(start.elapsed().as_secs() < 30);
+            assert!(start.elapsed() < crate::desktop::TEST_LIMIT);
             thread::sleep(std::time::Duration::from_millis(5));
         }
 
@@ -781,6 +848,56 @@ mod tests {
             group.summaries().collect::<Vec<_>>(),
             [LinkSummary::Count, LinkSummary::List]
         );
+    }
+
+    #[test]
+    fn rows_are_not_repeated_to_sort_them() {
+        let all = FieldKind::ALL.to_vec();
+        for (place, repeats) in [
+            (Place::Sort, false),
+            (Place::Highlights, false),
+            (Place::Window, false),
+            (Place::Columns, true),
+            (Place::Calculate, true),
+            (Place::Aggregate, true),
+        ] {
+            let chosen = Chosen {
+                accepts: all.clone(),
+                repeats: place.repeats(),
+                ..choose("the input", "fuel", FieldKind::Text)
+            };
+            assert_eq!(chosen.takes_each(), repeats, "{place:?}");
+            // There is a choice to make either way.
+            assert_eq!(chosen.only_summary(), None);
+        }
+    }
+
+    #[test]
+    fn a_picker_of_one_column_takes_what_arrives_for_it() {
+        let ctx = egui::Context::default();
+        let fields = ["village".to_owned(), "pm_mean".to_owned()];
+        let mut form = Form {
+            ready: Some(("the sort".into(), "pm_mean".into())),
+            ..Form::default()
+        };
+        let mut current = "village".to_owned();
+        let mut changed = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut picks = Picks {
+                    form: Some(&mut form),
+                    ..Picks::default()
+                };
+                let all = &FieldKind::ALL;
+                // Not another input's, nor one the view doesn't have yet.
+                changed.push(picks.one(ui, "the highlight", all, &mut current, &fields));
+                changed.push(picks.one(ui, "the sort", all, &mut current, &fields[..1]));
+                assert_eq!(current, "village");
+                changed.push(picks.one(ui, "the sort", all, &mut current, &fields));
+            });
+        });
+        assert_eq!(changed[..3], [false, false, true]);
+        assert_eq!((current.as_str(), form.ready.is_none()), ("pm_mean", true));
     }
 
     #[test]

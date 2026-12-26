@@ -1,5 +1,6 @@
 use super::column_picker;
 use super::TableVersion;
+use crate::desktop::linked_columns::{Pick, Picks};
 use crate::{
     dataset::{Condition, FieldKind, Value},
     model::{is_reserved_metadata_name, Revision},
@@ -241,6 +242,7 @@ impl ColumnControls {
     pub fn calculate(
         &mut self,
         ui: &mut egui::Ui,
+        picks: &mut Picks<'_>,
         idle: bool,
         table: &TableContext<'_>,
     ) -> Option<(String, String)> {
@@ -273,24 +275,34 @@ impl ColumnControls {
                 Err(error) => ui.colored_label(ui.visuals().error_fg_color, error),
             };
         }
-        let mut inserted = None;
+        let there: Vec<_> = table.columns.iter().collect();
+        let mut inserted = picks.arrived("the calculation", &there);
         egui::ComboBox::from_id_salt("calculation_insert_column")
             .selected_text("Insert column")
             .show_ui(ui, |ui| {
                 let search = super::super::column_search(ui, "calculation_insert_column");
+                if picks.elsewhere() {
+                    let none = |_: &str| false;
+                    let pick = picks.list(ui, "the calculation", &search, &FieldKind::ALL, none);
+                    if let Some(Pick::Add(name)) = pick {
+                        inserted = Some(name);
+                        ui.memory_mut(|memory| memory.close_popup());
+                    }
+                    return;
+                }
                 for name in table.columns {
                     if !super::super::column_matches(&search, name, name) {
                         continue;
                     }
                     if ui.selectable_label(false, name).clicked() {
-                        inserted = Some(column_reference(name));
+                        inserted = Some(name.clone());
                     }
                 }
             })
             .response
             .on_hover_text("Add a column to the expression where the cursor is");
-        if let Some(text) = inserted {
-            self.insert_at_cursor(ui.ctx(), &text);
+        if let Some(name) = inserted {
+            self.insert_at_cursor(ui.ctx(), &column_reference(&name));
         }
         ui.collapsing("Expression syntax", |ui| {
             ui.label("Use column names or col('column name'), numbers, true or false, and 'quoted text'.");
@@ -505,6 +517,7 @@ impl ColumnControls {
     pub fn window(
         &mut self,
         ui: &mut egui::Ui,
+        picks: &mut Picks<'_>,
         options: &WindowOptions<'_>,
     ) -> Option<Result<ColumnEdit>> {
         let form = &mut self.window;
@@ -551,7 +564,16 @@ impl ColumnControls {
         if !form.column.is_empty() && !readable.iter().any(|name| **name == form.column) {
             form.column.clear();
         }
-        column_picker(ui, "window_column", &mut form.column, readable);
+        let operation = form.operation;
+        let mut accepts = FieldKind::ALL.to_vec();
+        accepts.retain(|kind| crate::query::window_output_kind(operation, *kind).is_ok());
+        picks.one(
+            ui,
+            "the calculation over time",
+            &accepts,
+            &mut form.column,
+            readable,
+        );
         ui.label("In time order by");
         column_picker(ui, "window_time", &mut form.time, times);
         let running = form.operation.is_running();

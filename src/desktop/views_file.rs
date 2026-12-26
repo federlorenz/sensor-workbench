@@ -287,7 +287,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = Desktop::default();
         app.open_demo(&ctx, Some(demo::HOURLY_VIEW.into()));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + crate::desktop::TEST_LIMIT;
         while app.job.is_some() && std::time::Instant::now() < deadline {
             app.poll();
             thread::sleep(std::time::Duration::from_millis(5));
