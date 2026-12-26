@@ -38,7 +38,7 @@ Choose a column in **Filters**, then how to match it. **Positive** keeps the row
 - **Filter by time of day**: a datetime range by clock time only, such as `07:00` to `19:00` every day.
 - **Match regex**: text that matches a regular expression.
 
-In a project with **Links on**, a filter can be on any of its datasets and filters those linked to it too, unless **Only this view** is ticked. **Aggregate** can take columns from any of them too. See **Links on** under **Projects**.
+In a project with **Links on**, a filter can be on any of its datasets and filters those linked to it too, unless **Only this view** is ticked. **Columns**, **Calculate column values**, **Values over time**, **Aggregate**, **Sort** and **Highlights** can take columns from any of them too. See **Links on** under **Projects**.
 
 ## Highlights
 

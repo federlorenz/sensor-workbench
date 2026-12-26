@@ -1,5 +1,5 @@
 use super::{
-    linked_columns::{Here, Place},
+    linked_columns::{Here, Pick, Place},
     sidebar_sections, Desktop, Finished, RawTable, SidebarTabColor, Tab, TableRows, ViewDisplay,
 };
 use crate::{
@@ -1536,103 +1536,131 @@ impl Desktop {
             headers,
             |ui, section| match section {
                 Section::Columns => {
+                    let mut picks = columns_from.show(ui, Place::Columns, here);
+                    let there: Vec<_> = fields.iter().collect();
+                    if let Some(name) = picks.arrived("the table", &there) {
+                        controls.columns.insert(name);
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut controls.column_search)
                             .hint_text("Search columns")
                             .desired_width(ui.available_width() - 8.0),
                     );
                     let search = controls.column_search.trim().to_lowercase();
-                    // The columns listed: all, or those matching the search.
-                    let listed: Vec<usize> = (0..controls.column_order.len())
-                        .filter(|&index| {
-                            let field = &controls.column_order[index];
-                            super::column_matches(&search, field, heading(field))
-                        })
-                        .collect();
-                    let (all, none) = if search.is_empty() {
-                        ("Select all", "Select none")
+                    if picks.elsewhere() {
+                        let pick = egui::ScrollArea::vertical()
+                            .id_salt("linked_column_choices")
+                            .max_height(260.0)
+                            .min_scrolled_height(260.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let shown = |name: &str| controls.columns.contains(name);
+                                picks.list(ui, "the table", &search, &FieldKind::ALL, shown)
+                            })
+                            .inner;
+                        match pick {
+                            Some(Pick::Add(name)) => {
+                                controls.columns.insert(name);
+                            }
+                            Some(Pick::Remove(name)) => {
+                                controls.columns.remove(&name);
+                            }
+                            None => {}
+                        }
                     } else {
-                        ("Select matches", "Clear matches")
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(all).clicked() {
-                            for &index in &listed {
-                                controls
-                                    .columns
-                                    .insert(controls.column_order[index].clone());
-                            }
-                        }
-                        if ui.button(none).clicked() {
-                            for &index in &listed {
-                                controls.columns.remove(&controls.column_order[index]);
-                            }
-                        }
-                    });
-                    if listed.is_empty() {
-                        ui.weak("No column matches.");
-                    }
-                    let mut moved = None;
-                    let row_height = ui.spacing().interact_size.y;
-                    egui::ScrollArea::vertical()
-                        .id_salt("table_column_choices")
-                        .max_height(260.0)
-                        .show_rows(ui, row_height, listed.len(), |ui, range| {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            for &index in &listed[range] {
+                        // The columns listed: all, or those matching the search.
+                        let listed: Vec<usize> = (0..controls.column_order.len())
+                            .filter(|&index| {
                                 let field = &controls.column_order[index];
-                                let row = ui
-                                    .push_id(field, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.dnd_drag_source(
-                                                ui.id().with("drag"),
-                                                index,
-                                                drag_handle,
-                                            )
-                                            .response
-                                            .on_hover_text("Drag to move the column");
-                                            let mut selected = controls.columns.contains(field);
-                                            let label = heading(field);
-                                            if ui
-                                                .checkbox(&mut selected, label)
-                                                .on_hover_text(label)
-                                                .changed()
-                                            {
-                                                if selected {
-                                                    controls.columns.insert(field.clone());
-                                                } else {
-                                                    controls.columns.remove(field);
-                                                }
-                                            }
-                                        })
-                                        .response
-                                    })
-                                    .inner;
-                                // Where a dragged column would go: a line at
-                                // this row's top when it moves up, its
-                                // bottom when it moves down.
-                                if let Some(from) = row.dnd_hover_payload::<usize>() {
-                                    let y = if *from > index {
-                                        row.rect.top()
-                                    } else {
-                                        row.rect.bottom()
-                                    };
-                                    ui.painter().hline(
-                                        row.rect.x_range(),
-                                        y,
-                                        egui::Stroke::new(
-                                            2.0_f32,
-                                            ui.visuals().selection.stroke.color,
-                                        ),
-                                    );
+                                super::column_matches(&search, field, heading(field))
+                            })
+                            .collect();
+                        let (all, none) = if search.is_empty() {
+                            ("Select all", "Select none")
+                        } else {
+                            ("Select matches", "Clear matches")
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button(all).clicked() {
+                                for &index in &listed {
+                                    controls
+                                        .columns
+                                        .insert(controls.column_order[index].clone());
                                 }
-                                if let Some(from) = row.dnd_release_payload::<usize>() {
-                                    moved = Some((*from, index));
+                            }
+                            if ui.button(none).clicked() {
+                                for &index in &listed {
+                                    controls.columns.remove(&controls.column_order[index]);
                                 }
                             }
                         });
-                    if let Some((from, to)) = moved {
-                        move_item(&mut controls.column_order, from, to);
+                        if listed.is_empty() {
+                            ui.weak("No column matches.");
+                        }
+                        let mut moved = None;
+                        let row_height = ui.spacing().interact_size.y;
+                        egui::ScrollArea::vertical()
+                            .id_salt("table_column_choices")
+                            .max_height(260.0)
+                            .show_rows(ui, row_height, listed.len(), |ui, range| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                for &index in &listed[range] {
+                                    let field = &controls.column_order[index];
+                                    let row = ui
+                                        .push_id(field, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.dnd_drag_source(
+                                                    ui.id().with("drag"),
+                                                    index,
+                                                    drag_handle,
+                                                )
+                                                .response
+                                                .on_hover_text("Drag to move the column");
+                                                let mut selected = controls.columns.contains(field);
+                                                let label = heading(field);
+                                                if ui
+                                                    .checkbox(&mut selected, label)
+                                                    .on_hover_text(label)
+                                                    .changed()
+                                                {
+                                                    if selected {
+                                                        controls.columns.insert(field.clone());
+                                                    } else {
+                                                        controls.columns.remove(field);
+                                                    }
+                                                }
+                                            })
+                                            .response
+                                        })
+                                        .inner;
+                                    // Where a dragged column would go: a line at
+                                    // this row's top when it moves up, its
+                                    // bottom when it moves down.
+                                    if let Some(from) = row.dnd_hover_payload::<usize>() {
+                                        let y = if *from > index {
+                                            row.rect.top()
+                                        } else {
+                                            row.rect.bottom()
+                                        };
+                                        ui.painter().hline(
+                                            row.rect.x_range(),
+                                            y,
+                                            egui::Stroke::new(
+                                                2.0_f32,
+                                                ui.visuals().selection.stroke.color,
+                                            ),
+                                        );
+                                    }
+                                    if let Some(from) = row.dnd_release_payload::<usize>() {
+                                        moved = Some((*from, index));
+                                    }
+                                }
+                            });
+                        if let Some((from, to)) = moved {
+                            move_item(&mut controls.column_order, from, to);
+                        }
                     }
+                    brought = picks.finish(ui);
                     if ui
                         .add_enabled(
                             !controls.columns.is_empty(),
@@ -1668,7 +1696,11 @@ impl Desktop {
                         workspace: &doc.workspace,
                         keep_alive: self.open.project_workspace.clone(),
                     };
-                    calculation = controls.column_edits.calculate(ui, idle, &table);
+                    let mut picks = columns_from.show(ui, Place::Calculate, here);
+                    calculation = controls
+                        .column_edits
+                        .calculate(ui, &mut picks, idle, &table);
+                    brought = picks.finish(ui);
                 }
                 Section::CastValues => {
                     let options = state.casts.get_or_init(|| {
@@ -1725,9 +1757,10 @@ impl Desktop {
                     let groups = settings
                         .aggregation()
                         .map(|stage| stage.group_by.as_slice());
-                    column_edit = controls
-                        .column_edits
-                        .window(ui, &column_edits::WindowOptions { columns, groups });
+                    let mut picks = columns_from.show(ui, Place::Window, here);
+                    let options = column_edits::WindowOptions { columns, groups };
+                    column_edit = controls.column_edits.window(ui, &mut picks, &options);
+                    brought = picks.finish(ui);
                 }
                 Section::Aggregate => match state.selected_columns(revision) {
                     Ok((fields, kinds)) => {
@@ -1904,7 +1937,10 @@ impl Desktop {
                     }
                 }
                 Section::Sort => {
-                    column_picker(ui, "table_sort_column", &mut controls.sort_field, fields);
+                    let mut picks = columns_from.show(ui, Place::Sort, here);
+                    let sort_field = &mut controls.sort_field;
+                    picks.one(ui, "the sort", &FieldKind::ALL, sort_field, fields);
+                    brought = picks.finish(ui);
                     ui.checkbox(&mut controls.descending, "Descending");
                     if ui
                         .add_enabled(
@@ -1931,12 +1967,16 @@ impl Desktop {
                 Section::Highlights => {
                     let form = &mut *highlight_form;
                     let current = history.highlights();
-                    if column_picker(
+                    let mut picks = columns_from.show(ui, Place::Highlights, here);
+                    let changed = picks.one(
                         ui,
-                        "table_highlight_column",
+                        "the highlight",
+                        &FieldKind::ALL,
                         &mut form.field,
                         &column_options.selected,
-                    ) {
+                    );
+                    brought = picks.finish(ui);
+                    if changed {
                         form.kind = None;
                         form.rule = HighlightRule::WholeColumn;
                         form.from.clear();
