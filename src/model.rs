@@ -1911,19 +1911,52 @@ pub fn digest(value: &impl Serialize) -> Result<String> {
         .to_string())
 }
 
-pub fn catalog(workspace: &Path) -> Result<Connection> {
-    fs::create_dir_all(workspace)?;
-    let db = Connection::open(workspace.join("catalog.sqlite"))?;
-    db.busy_timeout(std::time::Duration::from_secs(10))?;
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS revisions (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+const CATALOG_TABLES: &str = "CREATE TABLE IF NOT EXISTS revisions (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS imported_sources (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS import_decisions (root TEXT PRIMARY KEY, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS scan_fingerprints (path BLOB PRIMARY KEY, stamp TEXT NOT NULL, digest TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS scan_timings (id TEXT PRIMARY KEY, length_ms INTEGER, median_gap_ms INTEGER);
-        CREATE TABLE IF NOT EXISTS field_cadence (source TEXT NOT NULL, field TEXT NOT NULL, interval_ms INTEGER, PRIMARY KEY (source, field));",
-    )?;
+        CREATE TABLE IF NOT EXISTS field_cadence (source TEXT NOT NULL, field TEXT NOT NULL, interval_ms INTEGER, PRIMARY KEY (source, field));";
+
+pub fn catalog(workspace: &Path) -> Result<Connection> {
+    fs::create_dir_all(workspace)?;
+    let db = Connection::open(workspace.join("catalog.sqlite"))?;
+    db.busy_timeout(std::time::Duration::from_secs(10))?;
+    make_catalog(&db)?;
     Ok(db)
+}
+
+/// The catalog of a new workspace that is deleted with the dataset open in
+/// it. Nothing is lost if it doesn't reach the disk, which on Windows takes
+/// most of the time of opening a dataset.
+pub(crate) fn temporary_catalog(workspace: &Path) -> Result<Connection> {
+    let db = Connection::open(workspace.join("catalog.sqlite"))?;
+    db.pragma_update(None, "synchronous", "OFF")?;
+    db.pragma_update(None, "journal_mode", "MEMORY")?;
+    make_catalog(&db)?;
+    Ok(db)
+}
+
+/// Make the catalog's tables that it doesn't have, all at once: each change
+/// of its own is written through to the disk.
+fn make_catalog(db: &Connection) -> Result<()> {
+    let expected = CATALOG_TABLES.matches("CREATE TABLE").count();
+    let names = "'revisions', 'imported_sources', 'import_decisions', 'scan_fingerprints', \
+                 'scan_timings', 'field_cadence'";
+    let there: usize = db.query_row(
+        &format!("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({names})"),
+        [],
+        |row| row.get(0),
+    )?;
+    if there == expected {
+        return Ok(());
+    }
+    // Another connection may be making them: wait for it from the start.
+    let transaction =
+        rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    transaction.execute_batch(CATALOG_TABLES)?;
+    transaction.commit()?;
+    Ok(())
 }
 
 pub fn load_revision(workspace: &Path, id: &str) -> Result<Revision> {
@@ -2735,4 +2768,47 @@ pub fn atomic_write_with(
     file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_catalog_gets_the_tables_it_lacks() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        // As one made before there were others.
+        let old = Connection::open(folder.path().join("catalog.sqlite"))?;
+        old.execute_batch(
+            "CREATE TABLE revisions (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             INSERT INTO revisions VALUES ('kept', 'x');",
+        )?;
+        drop(old);
+        for _ in 0..2 {
+            let db = catalog(folder.path())?;
+            let kept: String = db.query_row("SELECT id FROM revisions", [], |row| row.get(0))?;
+            assert_eq!(kept, "kept");
+            db.execute("DELETE FROM field_cadence", [])?;
+        }
+
+        // Several may make it at the same time.
+        let new = folder.path().join("new");
+        std::thread::scope(|scope| {
+            let made: Vec<_> = (0..8)
+                .map(|id| {
+                    let new = &new;
+                    scope.spawn(move || {
+                        catalog(new)?
+                            .execute("INSERT INTO revisions VALUES (?1, 'x')", params![id])?;
+                        anyhow::Ok(())
+                    })
+                })
+                .collect();
+            made.into_iter().try_for_each(|made| made.join().unwrap())
+        })?;
+        let count: i64 =
+            catalog(&new)?.query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))?;
+        assert_eq!(count, 8);
+        Ok(())
+    }
 }

@@ -1,6 +1,6 @@
 //! Portable datasets containing one scanned revision and its document state.
 
-use crate::model::{catalog, Document, Revision};
+use crate::model::{Document, Revision};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags};
 use std::{
@@ -458,7 +458,7 @@ pub fn open(path: &Path) -> Result<(Document, Revision, ProjectWorkspace)> {
     fs::create_dir(directory.path().join("parquet"))?;
     let workspace = ProjectWorkspace::portable(directory, path, db, fingerprint(&payload))?;
     document.workspace = workspace.path().to_owned();
-    catalog(&document.workspace)?.execute(
+    crate::model::temporary_catalog(&document.workspace)?.execute(
         "INSERT INTO revisions (id, payload) VALUES (?1, ?2)",
         params![revision.id, serde_json::to_string(&revision)?],
     )?;

@@ -1542,7 +1542,7 @@ fn derived_revision(sources: Vec<Source>) -> Revision {
 fn finish(workspace: tempfile::TempDir, mut revision: Revision) -> Result<Dataset> {
     revision.id = digest(&("derived_dataset", &revision.sources, &revision.columns))?;
     let path = workspace.path().canonicalize()?;
-    catalog(&path)?.execute(
+    crate::model::temporary_catalog(&path)?.execute(
         "INSERT INTO revisions (id, payload) VALUES (?1, ?2)",
         params![revision.id, serde_json::to_string(&revision)?],
     )?;
